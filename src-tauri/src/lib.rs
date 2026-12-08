@@ -1,0 +1,599 @@
+//! BeRead Tauri 2 backend composition root.
+//!
+//! Wires Vault-sandboxed filesystem commands, debounced FSEvents watching with
+//! self-write suppression, pre-AI-turn snapshots & block diffs, and the
+//! provider-neutral CLI/ACP agent bridge.
+
+mod agent_bridge;
+mod chat_sessions;
+mod fs;
+mod git_sync;
+mod logging;
+mod snapshots;
+mod updater;
+mod watcher;
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use tauri::{Emitter, Manager};
+
+/// Structured IPC error returned by all BeRead Tauri commands.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandError {
+    pub code: String,
+    pub message: String,
+}
+
+impl CommandError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn io(context: &str, err: std::io::Error) -> Self {
+        Self::new("IO_ERROR", format!("{context}: {err}"))
+    }
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+#[cfg(target_os = "macos")]
+mod macos_traffic_lights {
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{
+        NSAutoresizingMaskOptions, NSColor, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+        NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowButton,
+        NSWindowDidBecomeKeyNotification, NSWindowDidChangeBackingPropertiesNotification,
+        NSWindowDidChangeScreenNotification, NSWindowDidDeminiaturizeNotification,
+        NSWindowDidEndLiveResizeNotification, NSWindowDidExitFullScreenNotification,
+        NSWindowDidResignKeyNotification, NSWindowDidResizeNotification, NSWindowOrderingMode,
+        NSWindowStyleMask,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
+    use std::ptr::NonNull;
+    use tauri::WebviewWindow;
+
+    // Match Tivano's traffic light geometry: close button top-left at (26, 24) pt
+    // relative to the window content area (center y = 31 pt aligns with the sidebar
+    // tray top row: tray top 8 pt + row height 46 pt / 2).
+    const TARGET_LEFT: f64 = 26.0;
+    const TARGET_TOP: f64 = 24.0;
+    const CONTAINER_BOTTOM_PAD: f64 = 8.0;
+
+    /// Configures a native behind-window material behind the WKWebView without
+    /// changing `NSWindow.alphaValue`. Retains a 0.002 alpha window background so
+    /// macOS WindowServer keeps hit-testing active and transparent areas do not
+    /// pass mouse clicks through to the desktop.
+    pub(crate) fn configure_transparency(window: &WebviewWindow) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            let win = window.clone();
+            let _ = window.run_on_main_thread(move || configure_transparency(&win));
+            return;
+        };
+        let Ok(raw_ns_window) = window.ns_window() else {
+            return;
+        };
+        if raw_ns_window.is_null() {
+            return;
+        }
+        // SAFETY: `raw_ns_window` is a valid `NSWindow` pointer owned by Tauri,
+        // and we verified above that we are executing on the main thread.
+        let ns_window = unsafe { &*(raw_ns_window as *const NSWindow) };
+        ns_window.setOpaque(false);
+        ns_window.setHasShadow(true);
+        let hit_test_clear = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.002);
+        ns_window.setBackgroundColor(Some(&hit_test_clear));
+
+        let Some(content_view) = ns_window.contentView() else {
+            return;
+        };
+        content_view.setAutoresizesSubviews(true);
+
+        let subviews = content_view.subviews();
+        let existing_material = (0..subviews.count()).find_map(|index| {
+            subviews
+                .objectAtIndex(index)
+                .downcast::<NSVisualEffectView>()
+                .ok()
+        });
+        let is_new_material = existing_material.is_none();
+        let material_view = existing_material.unwrap_or_else(|| NSVisualEffectView::new(mtm));
+
+        material_view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        material_view.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
+        material_view.setState(NSVisualEffectState::Active);
+        material_view.setFrame(content_view.bounds());
+        material_view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+
+        if is_new_material {
+            content_view.addSubview_positioned_relativeTo(
+                &material_view,
+                NSWindowOrderingMode::Below,
+                None,
+            );
+        }
+    }
+
+    /// Aligns the standard macOS traffic light buttons by measuring the actual
+    /// `CloseButton` rect in window coordinates and translating all three buttons
+    /// by the measured delta while preserving system default spacing.
+    ///
+    /// Runtime measurement is required because `tao 0.37`'s `inset_traffic_lights`
+    /// only sets the titlebar container height (`button_height + y`) and leaves
+    /// vertical button placement to AppKit, whose internal inset shifts across macOS
+    /// versions (e.g., macOS 27). Because `tauri 2.12.7` does not expose a runtime
+    /// `set_traffic_light_position` API on `WebviewWindow`/`Window`, we position via
+    /// AppKit directly and re-apply on resize and fullscreen exit.
+    pub(crate) fn align_window(window: &WebviewWindow) {
+        if MainThreadMarker::new().is_none() {
+            let win = window.clone();
+            let _ = window.run_on_main_thread(move || align_window(&win));
+            return;
+        }
+        let Ok(raw_ns_window) = window.ns_window() else {
+            return;
+        };
+        if raw_ns_window.is_null() {
+            return;
+        }
+        // SAFETY: `raw_ns_window` is a valid `NSWindow` pointer owned by Tauri,
+        // and we verified above that we are executing on the main thread.
+        let ns_window = unsafe { &*(raw_ns_window as *const NSWindow) };
+        apply(ns_window);
+    }
+
+    pub(crate) fn install_observers(window: &WebviewWindow) {
+        if MainThreadMarker::new().is_none() {
+            let win = window.clone();
+            let _ = window.run_on_main_thread(move || install_observers(&win));
+            return;
+        }
+        let Ok(raw_ns_window) = window.ns_window() else {
+            return;
+        };
+        if raw_ns_window.is_null() {
+            return;
+        }
+        // SAFETY: Valid `NSWindow` pointer on the main thread; `NSNotificationCenter`
+        // retains block observers for the lifetime of the main window.
+        let ns_window = unsafe { &*(raw_ns_window as *const NSWindow) };
+        let center = NSNotificationCenter::defaultCenter();
+        let notifications: [&'static NSNotificationName; 8] = unsafe {
+            [
+                NSWindowDidResizeNotification,
+                NSWindowDidEndLiveResizeNotification,
+                NSWindowDidExitFullScreenNotification,
+                NSWindowDidChangeBackingPropertiesNotification,
+                NSWindowDidBecomeKeyNotification,
+                NSWindowDidResignKeyNotification,
+                NSWindowDidDeminiaturizeNotification,
+                NSWindowDidChangeScreenNotification,
+            ]
+        };
+
+        for name in notifications {
+            let block: RcBlock<dyn Fn(NonNull<NSNotification>)> =
+                RcBlock::new(|notification: NonNull<NSNotification>| {
+                    if MainThreadMarker::new().is_none() {
+                        return;
+                    }
+                    // SAFETY: AppKit passes a valid `NSNotification` pointer to the block.
+                    let notification = unsafe { notification.as_ref() };
+                    if let Some(object) = notification.object() {
+                        if let Some(win) = object.downcast_ref::<NSWindow>() {
+                            apply(win);
+                        }
+                    }
+                });
+            let ns_window_obj: &AnyObject = ns_window;
+            // SAFETY: Observing standard AppKit window notifications scoped to
+            // `ns_window`; `queue: None` delivers synchronously on the main thread.
+            let _ = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(name),
+                    Some(ns_window_obj),
+                    None,
+                    &block,
+                )
+            };
+        }
+    }
+
+    fn apply(ns_window: &NSWindow) {
+        // Leave native macOS fullscreen overlay titlebars untouched.
+        if ns_window
+            .styleMask()
+            .contains(NSWindowStyleMask::FullScreen)
+        {
+            return;
+        }
+
+        let Some(close) = ns_window.standardWindowButton(NSWindowButton::CloseButton) else {
+            return;
+        };
+        let Some(miniaturize) = ns_window.standardWindowButton(NSWindowButton::MiniaturizeButton)
+        else {
+            return;
+        };
+        let Some(zoom) = ns_window.standardWindowButton(NSWindowButton::ZoomButton) else {
+            return;
+        };
+        let Some(content_view) = ns_window.contentView() else {
+            return;
+        };
+
+        // SAFETY: Standard window buttons remain attached to `NSTitlebarView` ->
+        // `NSTitlebarContainerView` while the window is live on the main thread.
+        let Some(titlebar_view) = (unsafe { close.superview() }) else {
+            return;
+        };
+        let Some(titlebar_container) = (unsafe { titlebar_view.superview() }) else {
+            return;
+        };
+
+        // Ensure the titlebar container extends below the target button rect so the
+        // buttons are never clipped and remain fully hit-testable.
+        let close_h = close.frame().size.height;
+        let window_h = ns_window.frame().size.height;
+        let desired_container_h = TARGET_TOP + close_h + CONTAINER_BOTTOM_PAD;
+        let desired_container_y = window_h - desired_container_h;
+        let mut container_frame = titlebar_container.frame();
+        if (container_frame.size.height - desired_container_h).abs() > 0.01
+            || (container_frame.origin.y - desired_container_y).abs() > 0.01
+        {
+            container_frame.size.height = desired_container_h;
+            container_frame.origin.y = desired_container_y;
+            titlebar_container.setFrame(container_frame);
+            titlebar_container.layoutSubtreeIfNeeded();
+        }
+
+        // Measure the close button's actual top-left in window coordinates.
+        let close_frame = close.frame();
+        let close_in_window = titlebar_view.convertRect_toView(close_frame, None);
+        let content_h = content_view.frame().size.height;
+        let actual_top = content_h - (close_in_window.origin.y + close_in_window.size.height);
+        let actual_left = close_in_window.origin.x;
+
+        if (actual_left - TARGET_LEFT).abs() <= 0.01 && (actual_top - TARGET_TOP).abs() <= 0.01 {
+            return;
+        }
+
+        // Convert the target window rect back into `titlebar_view` coordinates
+        // (automatically handling flipped/unflipped views and OS-specific insets),
+        // then translate all three buttons by the same delta to preserve default spacing.
+        let mut target_in_window = close_in_window;
+        target_in_window.origin.x = TARGET_LEFT;
+        target_in_window.origin.y = content_h - TARGET_TOP - close_in_window.size.height;
+        let target_close_frame = titlebar_view.convertRect_fromView(target_in_window, None);
+        let dx = target_close_frame.origin.x - close_frame.origin.x;
+        let dy = target_close_frame.origin.y - close_frame.origin.y;
+
+        for button in [&close, &miniaturize, &zoom] {
+            let mut frame = button.frame();
+            frame.origin.x += dx;
+            frame.origin.y += dy;
+            button.setFrameOrigin(frame.origin);
+        }
+        titlebar_view.updateTrackingAreas();
+    }
+}
+
+pub const APP_OPEN_EXTERNAL_FILES_EVENT: &str = "app:open-external-files";
+
+/// Holds canonical paths of Markdown files opened via startup CLI arguments or
+/// macOS Finder "Open With" / double-click before the frontend is ready.
+#[derive(Default)]
+pub struct PendingOpenedFiles {
+    paths: std::sync::Mutex<Vec<String>>,
+}
+
+impl PendingOpenedFiles {
+    pub fn push_all(&self, new_paths: &[String]) {
+        if new_paths.is_empty() {
+            return;
+        }
+        if let Ok(mut list) = self.paths.lock() {
+            for p in new_paths {
+                if !list.contains(p) {
+                    list.push(p.clone());
+                }
+            }
+        }
+    }
+
+    pub fn take_all(&self) -> Vec<String> {
+        if let Ok(mut list) = self.paths.lock() {
+            std::mem::take(&mut *list)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[tauri::command]
+fn take_pending_opened_files(
+    pending: tauri::State<'_, PendingOpenedFiles>,
+) -> Result<Vec<String>, CommandError> {
+    Ok(pending.take_all())
+}
+
+fn collect_cli_markdown_files(external: &fs::ExternalFileRegistry) -> Vec<String> {
+    let mut opened = Vec::new();
+    let cwd = std::env::current_dir().ok();
+
+    for arg in std::env::args().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+
+        let candidate = if trimmed.starts_with("file://") {
+            let Ok(url) = tauri::Url::parse(trimmed) else {
+                continue;
+            };
+            let Ok(path) = url.to_file_path() else {
+                continue;
+            };
+            path
+        } else {
+            let raw = std::path::PathBuf::from(trimmed);
+            if raw.is_absolute() {
+                raw
+            } else if let Some(ref base) = cwd {
+                base.join(raw)
+            } else {
+                raw
+            }
+        };
+
+        let resolved_input = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        let Some(path_str) = resolved_input.to_str() else {
+            continue;
+        };
+        if let Ok(canon) = external.authorize(path_str) {
+            let canon_str = canon.to_string_lossy().into_owned();
+            if !opened.contains(&canon_str) {
+                opened.push(canon_str);
+            }
+        }
+    }
+
+    opened
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerfConfig {
+    pub open_path: String,
+    pub out_path: String,
+}
+
+#[tauri::command]
+fn perf_config() -> Option<PerfConfig> {
+    let open_path = std::env::var("BEREAD_PERF_OPEN")
+        .ok()
+        .filter(|v| !v.is_empty())?;
+    let out_path = std::env::var("BEREAD_PERF_OUT")
+        .ok()
+        .filter(|v| !v.is_empty())?;
+    Some(PerfConfig {
+        open_path,
+        out_path,
+    })
+}
+
+#[tauri::command]
+fn perf_report(app: tauri::AppHandle, json: String) -> Result<(), CommandError> {
+    let out_path = std::env::var("BEREAD_PERF_OUT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| CommandError::new("PERF_NOT_CONFIGURED", "BEREAD_PERF_OUT is not set"))?;
+    let path = std::path::Path::new(&out_path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CommandError::io("Failed to create perf output directory", e))?;
+        }
+    }
+    std::fs::write(path, json.as_bytes())
+        .map_err(|e| CommandError::io("Failed to write perf report", e))?;
+    app.exit(0);
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let log_state = logging::init();
+    log::info!("BeRead v{} starting up", env!("CARGO_PKG_VERSION"));
+
+    let suppression = watcher::SuppressionRegistry::default();
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .manage(log_state)
+        .manage(updater::UpdaterState::new())
+        .manage(fs::VaultState::default())
+        .manage(fs::ExternalFileRegistry::default())
+        .manage(PendingOpenedFiles::default())
+        .manage(suppression)
+        .manage(watcher::WatcherManager::default())
+        .manage(snapshots::SnapshotStore::default())
+        .manage(agent_bridge::AgentBridgeState::default())
+        .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                {
+                    macos_traffic_lights::configure_transparency(&window);
+                    macos_traffic_lights::align_window(&window);
+                    macos_traffic_lights::install_observers(&window);
+                }
+                let _ = window.show();
+                #[cfg(target_os = "macos")]
+                macos_traffic_lights::align_window(&window);
+            }
+            if let Some(external) = app.try_state::<fs::ExternalFileRegistry>() {
+                let app_data_dir = fs::resolve_app_data_dir(app.handle());
+                external.register_loose_assets_root(app_data_dir.join("loose-assets"));
+                let cli_opened = collect_cli_markdown_files(external.inner());
+                if !cli_opened.is_empty() {
+                    if let Some(pending) = app.try_state::<PendingOpenedFiles>() {
+                        pending.push_all(&cli_opened);
+                    }
+                    let _ = app
+                        .handle()
+                        .emit(APP_OPEN_EXTERNAL_FILES_EVENT, &cli_opened);
+                }
+            }
+            if let Some(log_state) = app.try_state::<logging::LogState>() {
+                logging::spawn_background_prune(log_state.inner());
+            }
+            updater::start_background_loop(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            // Filesystem & surgical byte-range edits
+            fs::open_vault,
+            fs::get_active_vault,
+            fs::inspect_vaults,
+            fs::list_vault_tree,
+            fs::list_vault_assets,
+            fs::register_external_files,
+            fs::unregister_external_file,
+            fs::write_loose_asset,
+            fs::read_vault_file,
+            fs::read_vault_binary_base64,
+            fs::write_vault_file,
+            fs::write_vault_binary_file,
+            fs::surgical_patch_file,
+            fs::create_vault_file,
+            fs::duplicate_vault_file,
+            fs::stat_vault_file,
+            fs::create_vault_folder,
+            fs::rename_vault_entry,
+            fs::delete_vault_entry,
+            fs::delete_empty_vault_dir,
+            fs::reveal_in_finder,
+            fs::download_icloud_file,
+            fs::search_vault,
+            fs::export_html_document,
+            fs::print_document,
+            // Filesystem watcher
+            watcher::start_watching,
+            watcher::stop_watching,
+            watcher::watch_external_files,
+            // Pre-AI-turn snapshots & block-level diff/revert
+            snapshots::capture_pre_turn_snapshot,
+            snapshots::save_unsaved_backup,
+            snapshots::compute_turn_diffs,
+            snapshots::reject_block_diff,
+            snapshots::accept_block_diff,
+            snapshots::accept_all_block_diffs,
+            snapshots::revert_ai_turn,
+            snapshots::get_snapshot_storage_usage,
+            snapshots::clear_snapshot_storage,
+            snapshots::prune_vault_snapshots,
+            // Provider-neutral AI agent bridge
+            agent_bridge::probe_agent_providers,
+            agent_bridge::start_agent_session,
+            agent_bridge::send_agent_turn,
+            agent_bridge::cancel_agent_turn,
+            agent_bridge::respond_agent_permission,
+            agent_bridge::stop_agent_session,
+            agent_bridge::set_agent_session_model,
+            // Local Vault-scoped chat session persistence
+            chat_sessions::load_vault_chat_sessions,
+            chat_sessions::save_vault_chat_sessions,
+            chat_sessions::save_vault_chat_session,
+            chat_sessions::get_chat_history_storage_usage,
+            chat_sessions::clear_chat_history_storage,
+            // Git status & sync
+            git_sync::git_status,
+            git_sync::git_sync,
+            // Rolling logs & diagnostics
+            logging::log_frontend_event,
+            logging::get_log_info,
+            logging::set_log_level,
+            logging::read_recent_logs,
+            logging::open_log_dir,
+            logging::clear_old_logs,
+            logging::get_diagnostics_summary,
+            logging::export_diagnostics_log,
+            // App updates & What's New
+            updater::get_app_update_state,
+            updater::check_for_updates,
+            updater::set_auto_update_enabled,
+            updater::set_update_channel,
+            updater::sync_install_blockers,
+            updater::install_available_update,
+            updater::dismiss_whats_new,
+            updater::get_update_cache_usage,
+            updater::clear_update_cache,
+            updater::open_release_page,
+            // External file open handoff & performance measurement hooks
+            take_pending_opened_files,
+            perf_config,
+            perf_report,
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to build BeRead Tauri application");
+
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::Exit => {
+            log::info!("BeRead shutting down");
+            if let Some(watcher) = app_handle.try_state::<watcher::WatcherManager>() {
+                watcher.stop_all();
+            }
+            if let Some(bridge) = app_handle.try_state::<agent_bridge::AgentBridgeState>() {
+                tauri::async_runtime::block_on(bridge.shutdown_all());
+            }
+            updater::install_staged_on_quit(app_handle);
+            log::logger().flush();
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        tauri::RunEvent::Opened { urls } => {
+            let mut opened = Vec::new();
+            if let Some(external) = app_handle.try_state::<fs::ExternalFileRegistry>() {
+                for url in urls {
+                    if url.scheme() != "file" {
+                        continue;
+                    }
+                    let Ok(file_path) = url.to_file_path() else {
+                        continue;
+                    };
+                    let Some(path_str) = file_path.to_str() else {
+                        continue;
+                    };
+                    if let Ok(canon) = external.authorize(path_str) {
+                        let canon_str = canon.to_string_lossy().into_owned();
+                        if !opened.contains(&canon_str) {
+                            opened.push(canon_str);
+                        }
+                    }
+                }
+            }
+            if !opened.is_empty() {
+                if let Some(pending) = app_handle.try_state::<PendingOpenedFiles>() {
+                    pending.push_all(&opened);
+                }
+                let _ = app_handle.emit(APP_OPEN_EXTERNAL_FILES_EVENT, &opened);
+            }
+        }
+        _ => {}
+    });
+}

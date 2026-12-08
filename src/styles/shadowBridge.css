@@ -1,0 +1,264 @@
+/* ==========================================================================
+   BeRead Shadow DOM Bridge — Zero-specificity :where() baseline
+   Imported via Vite `?raw` and injected into every <beread-html-block> shadowRoot.
+   ========================================================================== */
+
+:host {
+  display: block;
+  margin-block: var(--beread-html-host-margin-y, 24px);
+  white-space: normal;
+  color: var(--beread-doc-text, var(--beread-text-primary, #1f2225));
+  font-family: var(--beread-font-sans, -apple-system, 'SF Pro Text', 'PingFang SC', sans-serif);
+  font-size: var(--beread-doc-font-size, 15px);
+  line-height: var(--beread-reading-line-height, 1.65);
+  container-type: inline-size;
+  -webkit-font-smoothing: antialiased;
+}
+
+:where(.beread-html-root) {
+  box-sizing: border-box;
+  color: inherit;
+  font-family: inherit;
+}
+
+:where(.beread-html-root:has(table)) {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+:where(.beread-html-root) :where(.beread-table-frame) {
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  border-radius: var(--beread-radius-md, 12px);
+  overflow: hidden;
+}
+
+:where(.beread-html-root) :where(.beread-table-wrap) {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+:where(.beread-html-root) :where(*, *::before, *::after) {
+  box-sizing: border-box;
+}
+
+:where(.beread-html-root) :where(a) {
+  color: var(--beread-doc-link, var(--beread-accent-primary, #3a85f7));
+}
+
+:where(.beread-html-root) :where(img, svg) {
+  max-width: 100%;
+  height: auto;
+}
+
+:where(.beread-html-root) :where(table) {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  background-color: var(--beread-bg-card, rgba(15, 23, 42, 0.03));
+  border: 0;
+  box-shadow: inset 0 0 0 1px var(--beread-rim-subtle, rgba(68, 82, 97, 0.08));
+  border-radius: var(--beread-radius-md, 12px);
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+:where(.beread-html-root) :where(table[data-smart-cols='true']) {
+  table-layout: fixed;
+  width: max-content;
+  min-width: 100%;
+}
+
+:where(.beread-html-root) :where(th, td) {
+  padding: 8px 11px;
+  border: none;
+  border-right: none;
+  border-bottom: 0.5px solid var(--beread-border-subtle, rgba(0, 0, 0, 0.06));
+  text-align: left;
+  vertical-align: top;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+:where(.beread-html-root) :where(th:last-child, td:last-child) {
+  border-right: none;
+}
+
+:where(.beread-html-root) :where(th) {
+  background-color: transparent;
+  border-bottom: 1px solid var(--beread-border-default, rgba(0, 0, 0, 0.09));
+  font-weight: 600;
+}
+
+:where(.beread-html-root) :where(th code, td code, th a, td a) {
+  overflow-wrap: anywhere;
+}
+
+:where(.beread-html-root) :where(thead th) {
+  border-bottom: 1px solid var(--beread-border-default, rgba(0, 0, 0, 0.09));
+}
+
+:where(.beread-html-root) :where(tbody tr:last-child > td, tbody tr:last-child > th, table > tr:last-child > td, table > tr:last-child > th, thead:last-child tr:last-child > th) {
+  border-bottom: none;
+}
+
+:where(.beread-html-root) :where(thead tr:first-child > th:first-child, thead tr:first-child > td:first-child, table > tbody:first-child > tr:first-child > th:first-child, table > tbody:first-child > tr:first-child > td:first-child, table > tr:first-child > th:first-child, table > tr:first-child > td:first-child) {
+  border-top-left-radius: calc(var(--beread-radius-md, 12px) - 1px);
+}
+
+:where(.beread-html-root) :where(thead tr:first-child > th:last-child, thead tr:first-child > td:last-child, table > tbody:first-child > tr:first-child > th:last-child, table > tbody:first-child > tr:first-child > td:last-child, table > tr:first-child > th:last-child, table > tr:first-child > td:last-child) {
+  border-top-right-radius: calc(var(--beread-radius-md, 12px) - 1px);
+}
+
+:where(.beread-html-root) :where(tbody:last-child tr:last-child > td:first-child, tbody:last-child tr:last-child > th:first-child, tfoot:last-child tr:last-child > td:first-child, tfoot:last-child tr:last-child > th:first-child, thead:last-child tr:last-child > th:first-child, table > tr:last-child > td:first-child, table > tr:last-child > th:first-child) {
+  border-bottom-left-radius: calc(var(--beread-radius-md, 12px) - 1px);
+}
+
+:where(.beread-html-root) :where(tbody:last-child tr:last-child > td:last-child, tbody:last-child tr:last-child > th:last-child, tfoot:last-child tr:last-child > td:last-child, tfoot:last-child tr:last-child > th:last-child, thead:last-child tr:last-child > th:last-child, table > tr:last-child > td:last-child, table > tr:last-child > th:last-child) {
+  border-bottom-right-radius: calc(var(--beread-radius-md, 12px) - 1px);
+}
+
+:where(.beread-html-root) :where(tbody td) {
+  transition: background-color 120ms ease;
+}
+
+:where(.beread-html-root) :where(tbody tr:hover td) {
+  background-color: var(--beread-doc-table-row-hover, rgba(15, 23, 42, 0.018));
+}
+
+:where(.beread-html-root) :where(code) {
+  font-family: var(--beread-font-mono, 'SF Mono', Menlo, monospace);
+  overflow-wrap: anywhere;
+}
+
+/* Editorial Pull-Quote baseline (zero-specificity, callout-safe, bar-free) */
+:where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout])) {
+  position: relative;
+  margin: 20px 0;
+  padding: 4px 4px 4px var(--beread-doc-quote-indent, 34px);
+  border-left: 0;
+  color: var(--beread-doc-quote-color, var(--beread-text-quote, #4a4d52));
+  line-height: var(--beread-reading-line-height, 1.65);
+}
+
+:where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]))::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 19px;
+  height: 15px;
+  background-color: var(--beread-quote-glyph, rgba(31, 34, 37, 0.22));
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 18'%3E%3Cpath fill='black' d='M9.7 1.3C4.5 2.4 1.4 6.5 1.4 12.2c0 2.5 1.9 4.4 4.4 4.4s4.4-1.9 4.4-4.4c0-2.5-2-4.5-4.7-4.35c0.1-2.45 1.9-4.35 4.7-5.15c0.5-0.15 0.4-1.4-0.5-1.4ZM21.7 1.3C16.5 2.4 13.4 6.5 13.4 12.2c0 2.5 1.9 4.4 4.4 4.4s4.4-1.9 4.4-4.4c0-2.5-2-4.5-4.7-4.35c0.1-2.45 1.9-4.35 4.7-5.15c0.5-0.15 0.4-1.4-0.5-1.4Z'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 18'%3E%3Cpath fill='black' d='M9.7 1.3C4.5 2.4 1.4 6.5 1.4 12.2c0 2.5 1.9 4.4 4.4 4.4s4.4-1.9 4.4-4.4c0-2.5-2-4.5-4.7-4.35c0.1-2.45 1.9-4.35 4.7-5.15c0.5-0.15 0.4-1.4-0.5-1.4ZM21.7 1.3C16.5 2.4 13.4 6.5 13.4 12.2c0 2.5 1.9 4.4 4.4 4.4s4.4-1.9 4.4-4.4c0-2.5-2-4.5-4.7-4.35c0.1-2.45 1.9-4.35 4.7-5.15c0.5-0.15 0.4-1.4-0.5-1.4Z'/%3E%3C/svg%3E");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]) > *) {
+  position: relative;
+  z-index: 1;
+}
+
+:where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]) > p) {
+  margin-top: 0;
+  margin-bottom: var(--beread-doc-p-gap, 18px);
+  line-height: var(--beread-reading-line-height, 1.65);
+}
+
+:where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]) > :last-child, blockquote:not(.beread-callout):not([data-callout]) > p:last-child) {
+  margin-bottom: 0;
+}
+
+:where(.beread-html-root) :where(blockquote blockquote:not(.beread-callout):not([data-callout])) {
+  margin: 12px 0 4px;
+  padding: 2px 0 2px 26px;
+}
+
+:where(.beread-html-root) :where(blockquote blockquote:not(.beread-callout):not([data-callout]))::before {
+  left: 3px;
+  top: 5px;
+  width: 14px;
+  height: 11px;
+  opacity: 0.62;
+}
+
+/* D2 Centered Three Micro-Dots Chapter Divider baseline */
+:where(.beread-html-root) :where(hr) {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 14px;
+  margin: 28px 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+:where(.beread-html-root) :where(hr)::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 3.5px;
+  height: 3.5px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background-color: var(--beread-doc-hr-color, var(--beread-hr-dot-color, rgba(31, 34, 37, 0.28)));
+  box-shadow:
+    -14px 0 0 var(--beread-doc-hr-color, var(--beread-hr-dot-color, rgba(31, 34, 37, 0.28))),
+    14px 0 0 var(--beread-doc-hr-color, var(--beread-hr-dot-color, rgba(31, 34, 37, 0.28)));
+  pointer-events: none;
+}
+
+/* M3 Glacier Mist Blue Highlight baseline */
+:where(.beread-html-root) :where(mark) {
+  background-color: var(--beread-mark-bg, rgba(58, 133, 247, 0.12));
+  box-shadow: inset 0 -1.5px 0 var(--beread-mark-rim, rgba(58, 133, 247, 0.34));
+  color: var(--beread-mark-text, inherit);
+  padding: 0.06em 0.3em;
+  border-radius: 4px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+/* Subtle in-place edit affordance: strictly scoped to edit mode */
+:host([data-editable='true']) :where([data-beread-text-id]) {
+  transition: outline-color 120ms ease, background-color 120ms ease;
+}
+
+:host([data-editable='true']) :where([data-beread-text-id]:hover) {
+  outline: 1px dashed var(--beread-accent-soft-border, rgba(58, 133, 247, 0.35));
+  outline-offset: 2px;
+  border-radius: 3px;
+  cursor: text;
+}
+
+:host([data-editable='true']) :where(td, th) > :where([data-beread-text-id]:empty) {
+  display: inline-block;
+  min-width: 1.5em;
+  min-height: 1em;
+  vertical-align: top;
+}
+
+:host([data-editable='true']) :where([data-beread-text-id][contenteditable='plaintext-only']:focus),
+:host([data-editable='true']) :where([data-beread-text-id][contenteditable='true']:focus),
+:host([data-editable='true']) :where([data-beread-text-id]:focus-visible) {
+  outline: 1.5px solid var(--beread-accent-primary, #3a85f7);
+  outline-offset: 2px;
+  border-radius: 3px;
+  background-color: var(--beread-accent-soft, rgba(58, 133, 247, 0.10));
+}

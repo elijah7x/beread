@@ -1,0 +1,572 @@
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  ASSISTANT_SIDEBAR_WIDTH_DEFAULT,
+  ASSISTANT_SIDEBAR_WIDTH_MAX,
+  ASSISTANT_SIDEBAR_WIDTH_MIN,
+  clampAssistantSidebarWidth,
+  useAgentStore,
+  type AgentMessage,
+} from '../stores/agentStore';
+import { useVaultStore } from '../stores/vaultStore';
+import { SparklesAiIcon } from './ChromeIcons';
+import type { BlockDiffItem, FileBlockDiffs } from '../types';
+import type { AiAssistantPanelHandle } from './AiAssistantPanel';
+
+const LazyAiAssistantPanel = lazy(() => import('./AiAssistantPanel'));
+
+const OUTSIDE_CLICK_IGNORE_SELECTOR = [
+  '.beread-orb-wrap',
+  '.beread-context-menu',
+  '.beread-popover-menu',
+  '.beread-vault-switcher',
+  '.beread-modal-backdrop',
+  '[role="dialog"]',
+  '.beread-settings-overlay',
+  '[data-fm-action="ask-ai"]',
+  '.beread-block-toolbar-btn',
+  '.beread-ai-mod-gutter',
+  '.beread-html-toolbar-btn',
+  '.beread-lp-bubble',
+  '.beread-tree-drag-ghost',
+].join(', ');
+
+const BLOCKING_OVERLAY_SELECTOR = [
+  '.beread-modal-backdrop',
+  '.beread-settings-overlay.is-open',
+  '.beread-context-menu',
+  '.beread-popover-menu',
+  '.beread-vault-switcher',
+  '.beread-find-bar',
+  '.beread-outline-rail:not(.is-pinned) .beread-outline-popover',
+  '[data-blocking-overlay="true"]',
+].join(', ');
+
+type LegacyFileBlockDiffs = FileBlockDiffs & {
+  filePath?: string;
+  blocks?: BlockDiffItem[];
+};
+
+export const AiAssistant: React.FC = () => {
+  const assistantOpen = useAgentStore((s) => s.assistantOpen);
+  const assistantLayout = useAgentStore((s) => s.assistantLayout);
+  const assistantSidebarWidth = useAgentStore((s) => s.assistantSidebarWidth);
+  const openAssistant = useAgentStore((s) => s.openAssistant);
+  const closeAssistant = useAgentStore((s) => s.closeAssistant);
+  const setAssistantSidebarWidth = useAgentStore((s) => s.setAssistantSidebarWidth);
+  const activeTurnId = useAgentStore((s) => s.activeTurnId);
+  const activeConversationId = useAgentStore((s) => s.activeConversationId);
+  const isStreaming = useAgentStore((s) => s.isStreaming);
+  const revertTurn = useAgentStore((s) => s.revertTurn);
+  const pendingPermissionsCount = useAgentStore((s) => s.pendingPermissions.length);
+
+  const activeFilePath = useVaultStore((s) => s.activePath);
+
+  const isDocked = assistantOpen && assistantLayout === 'sidebar';
+
+  // Lazy-mount the heavy chat panel only once assistantOpen has been true at least once
+  const [hasMountedPanel, setHasMountedPanel] = useState(assistantOpen);
+  const shouldMountPanel = hasMountedPanel || assistantOpen;
+
+  // Completion toast when a turn finishes while collapsed to the orb
+  const [toastTurnId, setToastTurnId] = useState<string | null>(null);
+  const [toastVisible, setToastVisible] = useState(false);
+  const [isResizing, setIsResizing] = useState(false);
+
+  const toastTurnDiffs = useAgentStore((s) =>
+    toastTurnId ? s.turnDiffsByTurnId[toastTurnId] : undefined
+  );
+
+  const panelHandleRef = useRef<AiAssistantPanelHandle>(null);
+  const dockRef = useRef<HTMLElement>(null);
+  const composerDraftRef = useRef('');
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const lastResizeWidthRef = useRef(assistantSidebarWidth);
+  const prevStreamingRef = useRef(isStreaming);
+  const streamingTurnIdRef = useRef<string | null>(activeTurnId);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const handleDraftChange = useCallback((nextDraft: string) => {
+    composerDraftRef.current = nextDraft;
+  }, []);
+
+  useEffect(() => {
+    if (!isResizing) {
+      lastResizeWidthRef.current = assistantSidebarWidth;
+    }
+  }, [assistantSidebarWidth, isResizing]);
+
+  useEffect(() => {
+    if (!isDocked) {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    }
+  }, [isDocked]);
+
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (assistantOpen && !hasMountedPanel) {
+      setHasMountedPanel(true);
+    }
+  }, [assistantOpen, hasMountedPanel]);
+
+  // Keep active document chip synced when switching documents or closing the last tab
+  useEffect(() => {
+    const { contextChips, removeContextChip, addContextChip } =
+      useAgentStore.getState();
+    if (!activeFilePath) {
+      for (const chip of contextChips) {
+        if (chip.kind === 'active_doc') {
+          removeContextChip(chip.id);
+        }
+      }
+      return;
+    }
+    const hasActiveChip = contextChips.some(
+      (c) => c.kind === 'active_doc' && c.path === activeFilePath
+    );
+    if (!hasActiveChip) {
+      for (const chip of contextChips) {
+        if (chip.kind === 'active_doc') {
+          removeContextChip(chip.id);
+        }
+      }
+      addContextChip({
+        id: `active_doc:${activeFilePath}`,
+        kind: 'active_doc',
+        path: activeFilePath,
+      });
+    }
+  }, [activeFilePath]);
+
+  // Dismiss toast when opening panel or switching conversations
+  useEffect(() => {
+    if (assistantOpen) {
+      setToastVisible(false);
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    }
+  }, [assistantOpen]);
+
+  const prevConversationIdRef = useRef(activeConversationId);
+  useEffect(() => {
+    if (prevConversationIdRef.current !== activeConversationId) {
+      prevConversationIdRef.current = activeConversationId;
+      setToastVisible(false);
+      setToastTurnId(null);
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    }
+  }, [activeConversationId]);
+
+  // Track active streaming turn ID
+  useEffect(() => {
+    if (activeTurnId) {
+      streamingTurnIdRef.current = activeTurnId;
+    }
+  }, [activeTurnId]);
+
+  // Detect turn completion (isStreaming true -> false) while collapsed in orb state
+  useEffect(() => {
+    const wasStreaming = prevStreamingRef.current;
+    prevStreamingRef.current = isStreaming;
+
+    if (isStreaming) {
+      setToastVisible(false);
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      return;
+    }
+
+    if (wasStreaming && !isStreaming) {
+      const trackedTurnId = streamingTurnIdRef.current;
+      streamingTurnIdRef.current = null;
+
+      if (assistantOpen) {
+        return;
+      }
+
+      const state = useAgentStore.getState();
+      const currentMessages = state.messages;
+      if (currentMessages.length === 0) return;
+
+      let finishedMsg: AgentMessage | null = null;
+      if (trackedTurnId) {
+        for (let i = currentMessages.length - 1; i >= 0; i--) {
+          const m = currentMessages[i];
+          if (m.role === 'assistant' && m.turnId === trackedTurnId) {
+            finishedMsg = m;
+            break;
+          }
+        }
+      } else {
+        for (let i = currentMessages.length - 1; i >= 0; i--) {
+          const m = currentMessages[i];
+          if (m.role === 'assistant' && m.turnId) {
+            finishedMsg = m;
+            break;
+          }
+        }
+      }
+      if (!finishedMsg || finishedMsg.turnStatus !== 'complete') {
+        return;
+      }
+      if (finishedMsg.surface === 'capsule') {
+        return;
+      }
+      const finishedTurnId = finishedMsg.turnId ?? trackedTurnId ?? null;
+      if (
+        finishedTurnId &&
+        state.capsuleOpen &&
+        state.capsuleActiveTurnId === finishedTurnId
+      ) {
+        return;
+      }
+      if (finishedTurnId) {
+        setToastTurnId(finishedTurnId);
+        setToastVisible(true);
+        if (toastTimerRef.current) {
+          clearTimeout(toastTimerRef.current);
+        }
+        toastTimerRef.current = setTimeout(() => {
+          setToastVisible(false);
+          toastTimerRef.current = null;
+        }, 8000);
+      }
+    }
+  }, [isStreaming, assistantOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Safe outside-click collapse on capture-phase document pointerdown (floating mode only)
+  useEffect(() => {
+    if (!assistantOpen || assistantLayout !== 'floating') return;
+    const handleDocumentPointerDown = (event: PointerEvent) => {
+      const liveState = useAgentStore.getState();
+      if (
+        isStreaming ||
+        liveState.isStreaming ||
+        pendingPermissionsCount > 0 ||
+        liveState.pendingPermissions.length > 0
+      ) {
+        return;
+      }
+      if (document.documentElement.dataset.spotlightActive === 'dragging') {
+        return;
+      }
+      const targetEl =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+      if (!targetEl) return;
+      if (panelHandleRef.current?.containsTarget(targetEl)) return;
+      if (targetEl.closest(OUTSIDE_CLICK_IGNORE_SELECTOR)) return;
+      if (panelHandleRef.current?.dismissOverlays()) return;
+      closeAssistant();
+    };
+    document.addEventListener('pointerdown', handleDocumentPointerDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handleDocumentPointerDown, true);
+    };
+  }, [
+    assistantOpen,
+    assistantLayout,
+    isStreaming,
+    pendingPermissionsCount,
+    closeAssistant,
+  ]);
+
+  // Window-level Escape dismissal: close child menus first; in floating mode also collapse tray
+  useEffect(() => {
+    if (!assistantOpen) return;
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (
+        pendingPermissionsCount > 0 ||
+        useAgentStore.getState().pendingPermissions.length > 0
+      ) {
+        return;
+      }
+      if (document.querySelector(BLOCKING_OVERLAY_SELECTOR)) {
+        return;
+      }
+      const dialogs = document.querySelectorAll(
+        '[role="dialog"], [role="alertdialog"]'
+      );
+      for (const el of dialogs) {
+        if (!panelHandleRef.current?.containsTarget(el)) {
+          return;
+        }
+      }
+      if (panelHandleRef.current?.dismissOverlays()) {
+        e.preventDefault();
+        return;
+      }
+      if (assistantLayout === 'sidebar') {
+        return;
+      }
+      if (e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      closeAssistant();
+    };
+    window.addEventListener('keydown', handleWindowKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown);
+    };
+  }, [assistantOpen, assistantLayout, pendingPermissionsCount, closeAssistant]);
+
+  const handleResizerPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      resizeCleanupRef.current?.();
+
+      const resizerEl = e.currentTarget;
+      const pointerId = e.pointerId;
+      if (typeof resizerEl.setPointerCapture === 'function') {
+        try {
+          resizerEl.setPointerCapture(pointerId);
+        } catch {
+          // Ignore synthetic pointer events without active capture support.
+        }
+      }
+
+      lastResizeWidthRef.current = assistantSidebarWidth;
+      setIsResizing(true);
+      document.body.classList.add('is-resizing-ai');
+
+      const handlePointerMove = (moveEvent: PointerEvent | MouseEvent) => {
+        if (!Number.isFinite(moveEvent.clientX)) return;
+        const nextWidth = clampAssistantSidebarWidth(
+          window.innerWidth - moveEvent.clientX
+        );
+        lastResizeWidthRef.current = nextWidth;
+        if (dockRef.current) {
+          dockRef.current.style.width = `${nextWidth}px`;
+        }
+      };
+
+      const finishDrag = () => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('mousemove', handlePointerMove);
+        window.removeEventListener('pointerup', finishDrag);
+        window.removeEventListener('mouseup', finishDrag);
+        window.removeEventListener('pointercancel', finishDrag);
+        window.removeEventListener('blur', finishDrag);
+        resizeCleanupRef.current = null;
+        document.body.classList.remove('is-resizing-ai');
+        setIsResizing(false);
+        if (typeof resizerEl.releasePointerCapture === 'function') {
+          try {
+            if (resizerEl.hasPointerCapture?.(pointerId)) {
+              resizerEl.releasePointerCapture(pointerId);
+            }
+          } catch {
+            // Ignore release errors.
+          }
+        }
+        setAssistantSidebarWidth(lastResizeWidthRef.current);
+      };
+
+      resizeCleanupRef.current = () => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('mousemove', handlePointerMove);
+        window.removeEventListener('pointerup', finishDrag);
+        window.removeEventListener('mouseup', finishDrag);
+        window.removeEventListener('pointercancel', finishDrag);
+        window.removeEventListener('blur', finishDrag);
+        document.body.classList.remove('is-resizing-ai');
+        setIsResizing(false);
+      };
+
+      window.addEventListener('pointermove', handlePointerMove);
+      window.addEventListener('mousemove', handlePointerMove);
+      window.addEventListener('pointerup', finishDrag);
+      window.addEventListener('mouseup', finishDrag);
+      window.addEventListener('pointercancel', finishDrag);
+      window.addEventListener('blur', finishDrag);
+    },
+    [assistantSidebarWidth, setAssistantSidebarWidth]
+  );
+
+  const handleResizerDoubleClick = useCallback(() => {
+    if (dockRef.current) {
+      dockRef.current.style.width = `${ASSISTANT_SIDEBAR_WIDTH_DEFAULT}px`;
+    }
+    setAssistantSidebarWidth(ASSISTANT_SIDEBAR_WIDTH_DEFAULT);
+  }, [setAssistantSidebarWidth]);
+
+  const toastDiffCount = useMemo(() => {
+    if (!toastTurnDiffs) return 0;
+    return toastTurnDiffs.reduce((sum, fd) => {
+      const legacy = fd as LegacyFileBlockDiffs;
+      const blocks = fd.diffs ?? legacy.blocks ?? [];
+      return sum + blocks.length;
+    }, 0);
+  }, [toastTurnDiffs]);
+
+  const showToast = toastVisible && !assistantOpen;
+  const toastCanRevert = useAgentStore((s) => {
+    if (!showToast || !toastTurnId) return false;
+    for (let i = s.messages.length - 1; i >= 0; i--) {
+      const m = s.messages[i];
+      if (m.role === 'assistant' && m.turnId === toastTurnId) {
+        return Boolean(m.canRevert);
+      }
+    }
+    return false;
+  });
+
+  const orbStreaming = isStreaming && !assistantOpen;
+
+  const dismissToast = () => {
+    setToastVisible(false);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  };
+
+  if (isDocked) {
+    return (
+      <aside
+        ref={dockRef}
+        className={`beread-assistant-dock${isResizing ? ' is-resizing' : ''}`}
+        style={{ width: `${assistantSidebarWidth}px` }}
+        aria-label="AI 助手侧边栏"
+      >
+        <div
+          className="beread-ai-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整 AI 侧边栏宽度"
+          aria-valuemin={ASSISTANT_SIDEBAR_WIDTH_MIN}
+          aria-valuemax={ASSISTANT_SIDEBAR_WIDTH_MAX}
+          aria-valuenow={assistantSidebarWidth}
+          title="拖拽调整 AI 侧边栏宽度（双击还原默认宽度）"
+          onPointerDown={handleResizerPointerDown}
+          onDoubleClick={handleResizerDoubleClick}
+        />
+        {shouldMountPanel && (
+          <Suspense fallback={null}>
+            <LazyAiAssistantPanel
+              ref={panelHandleRef}
+              assistantOpen={assistantOpen}
+              layout="sidebar"
+              initialDraft={composerDraftRef.current}
+              onDraftChange={handleDraftChange}
+            />
+          </Suspense>
+        )}
+      </aside>
+    );
+  }
+
+  return (
+    <div className="beread-assistant-layer beread-assistant-root">
+      {/* Collapsed Orb + Left Slide-Out Completion Toast */}
+      <div className="beread-orb-wrap">
+        <div
+          className={`beread-orb-toast${toastVisible && !assistantOpen ? ' is-visible' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="beread-orb-toast-dot" aria-hidden="true" />
+          <span>{toastDiffCount > 0 ? `改了 ${toastDiffCount} 处` : '已完成'}</span>
+          <span className="beread-orb-toast-sep">·</span>
+          <button
+            type="button"
+            className="beread-orb-toast-link"
+            onClick={() => {
+              dismissToast();
+              openAssistant();
+            }}
+          >
+            查看
+          </button>
+          {(toastDiffCount > 0 || toastCanRevert) && toastTurnId && (
+            <>
+              <span className="beread-orb-toast-sep">·</span>
+              <button
+                type="button"
+                className="beread-orb-toast-link is-muted"
+                onClick={() => {
+                  const tid = toastTurnId;
+                  dismissToast();
+                  void revertTurn(tid);
+                }}
+              >
+                撤销
+              </button>
+            </>
+          )}
+        </div>
+
+        <button
+          type="button"
+          className={`beread-orb-btn${assistantOpen ? ' is-concealed' : ''}`}
+          aria-label="问 AI (⌘J)"
+          aria-expanded={assistantOpen}
+          onClick={() => openAssistant()}
+        >
+          <SparklesAiIcon size={20} className="beread-orb-icon" />
+          {orbStreaming && (
+            <span className="beread-orb-stream-dot" aria-hidden="true" />
+          )}
+          <span className="beread-orb-tooltip">
+            {orbStreaming ? (
+              'AI 思考中…'
+            ) : (
+              <>
+                问 AI<kbd>⌘J</kbd>
+              </>
+            )}
+          </span>
+        </button>
+      </div>
+
+      {/* Anchored Floating Panel (lazy-loaded on first open) */}
+      {shouldMountPanel && assistantLayout === 'floating' && (
+        <Suspense fallback={null}>
+          <LazyAiAssistantPanel
+            ref={panelHandleRef}
+            assistantOpen={assistantOpen}
+            layout="floating"
+            initialDraft={composerDraftRef.current}
+            onDraftChange={handleDraftChange}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+};
+
+export default AiAssistant;
