@@ -12,13 +12,13 @@ import { parseHtmlBlockBindings } from './astParser';
 import {
   HtmlBlockElement,
   placeCaretAtPoint,
+  SHADOW_EDIT_CSS,
   SHADOW_OBSIDIAN_BRIDGE_CSS,
   toggleCheckboxOpenTag,
   upgradeSmallCircularDashedBorders,
 } from './HtmlBlockElement';
 import { segmentMarkdownDocument } from './detector';
 import {
-  buildLineStartBytes,
   createUtf16ToByteMapper,
   replaceUtf8ByteRange,
   sliceUtf8Bytes,
@@ -43,22 +43,6 @@ describe('offsetMapper', () => {
     expect(map(2)).toBe(104); // after '中' (3 bytes)
     expect(map(4)).toBe(108); // after '😀' (2 UTF-16 code units, 4 UTF-8 bytes)
     expect(map(5)).toBe(109); // after 'B'
-  });
-
-  it('builds 0-based line start byte offsets for LF and CRLF with multi-byte text', () => {
-    const lfDoc = '标题\n🚀 launch\nok';
-    expect(buildLineStartBytes(lfDoc)).toEqual([
-      0,
-      utf8ByteLength('标题\n'),
-      utf8ByteLength('标题\n🚀 launch\n'),
-    ]);
-
-    const crlfDoc = '第一行\r\n第二行\r\nend';
-    expect(buildLineStartBytes(crlfDoc)).toEqual([
-      0,
-      utf8ByteLength('第一行\r\n'),
-      utf8ByteLength('第一行\r\n第二行\r\n'),
-    ]);
   });
 
   it('slices and replaces UTF-8 byte ranges accurately', () => {
@@ -582,10 +566,11 @@ describe('HTML block editing edge cases & interaction fixes', () => {
       path.resolve(__dirname, '../styles/shadowBridge.css'),
       'utf8'
     );
-    expect(rawBridgeCss).toContain(
-      ":host([data-editable='true']) :where([data-beread-text-id]:hover)"
+    expect(SHADOW_EDIT_CSS).toContain(
+      ":host([data-editable='true']) [data-beread-text-id]:hover"
     );
-    expect(rawBridgeCss).not.toMatch(/^\s*:where\(\[data-beread-text-id\]:hover\)/m);
+    expect(SHADOW_EDIT_CSS).not.toMatch(/^\s*(?::where\()?\[data-beread-text-id\]:hover/m);
+    expect(rawBridgeCss).not.toContain('[data-beread-text-id]');
 
     const slice: HtmlBlockSlice = {
       blockId: 'blk-ro',
@@ -793,7 +778,7 @@ describe('HTML block editing edge cases & interaction fixes', () => {
     expect(shadow).toBeTruthy();
     if (!shadow) return;
 
-    const spanRead = shadow.querySelector('[data-beread-text-id]') as HTMLElement;
+    const spanRead = shadow.querySelector('a') as HTMLElement;
     const readClick = new MouseEvent('click', { bubbles: true, cancelable: true });
     spanRead.dispatchEvent(readClick);
     expect(readClick.defaultPrevented).toBe(true);
@@ -1086,10 +1071,18 @@ describe('HTML block editing edge cases & interaction fixes', () => {
       expect(segNonVoidClosed[0].slice.rawHtml).toBe('<div/>hello</div>');
     }
 
-    const docNonVoidUnclosed = '<div/>\nplain markdown';
-    const segNonVoidUnclosed = segmentMarkdownDocument(docNonVoidUnclosed);
-    expect(segNonVoidUnclosed).toHaveLength(1);
-    expect(segNonVoidUnclosed[0].kind).toBe('markdown');
+    // Unclosed <div/> stays in the surrounding markdown segment
+    for (const docUnclosed of [
+      '<div/>\nplain markdown',
+      '<div/>\nstill html\n\nplain markdown',
+    ]) {
+      const segUnclosed = segmentMarkdownDocument(docUnclosed);
+      expect(segUnclosed).toHaveLength(1);
+      expect(segUnclosed[0].kind).toBe('markdown');
+      if (segUnclosed[0].kind === 'markdown') {
+        expect(segUnclosed[0].content).toBe(docUnclosed);
+      }
+    }
 
     // 4. Unquoted attribute ending in '/' must not be misclassified as self-closing
     const docUnquotedSlash = '<div><a href=https://a.com/>link</a></div>';
@@ -1669,5 +1662,468 @@ describe('HTML block editing edge cases & interaction fixes', () => {
         document.documentElement.setAttribute('data-color-mode', prevColorMode);
       }
     }
+  });
+});
+
+describe('HTML block sanitizer hardening and CSS filtering', () => {
+  const makeSlice = (rawHtml: string): HtmlBlockSlice => ({
+    blockId: 'blk-sec',
+    fileStartByte: 0,
+    fileEndByte: utf8ByteLength(rawHtml),
+    startLine: 1,
+    endLine: rawHtml.split('\n').length,
+    rawHtml,
+  });
+
+  it('keeps form controls for mockups but strips every submission path', () => {
+    const rawHtml = [
+      '<div>',
+      '  <form action="https://evil.test/steal" method="post">',
+      '    <input type="text" name="user" value="alice">',
+      '    <input type="password" name="pw">',
+      '    <input type="hidden" name="csrf" value="1">',
+      '    <input type="submit" value="Go">',
+      '    <input type="radio" name="r">',
+      '    <input name="bare">',
+      '    <select name="s"><option value="1">Opt</option></select>',
+      '    <textarea name="t">secret</textarea>',
+      '    <button>Default Submit</button>',
+      '    <button type="submit">Explicit Submit</button>',
+      '    <button type="reset">Reset</button>',
+      '    <button type="button" formaction="https://evil.test">Hijack</button>',
+      '    <button type="button">Safe Action</button>',
+      '    <label><input type="checkbox" checked> Keep Task</label>',
+      '  </form>',
+      '</div>',
+    ].join('\n');
+
+    const { annotatedHtml } = parseHtmlBlockBindings(makeSlice(rawHtml));
+    const host = document.createElement('div');
+    host.innerHTML = annotatedHtml;
+
+    expect(host.querySelector('form')).not.toBeNull();
+    expect(annotatedHtml).not.toContain('evil.test');
+    expect(annotatedHtml).not.toContain('action=');
+    expect(annotatedHtml).not.toContain('formaction');
+    expect(host.querySelectorAll('button')).toHaveLength(5);
+    expect(host.querySelectorAll('input')).toHaveLength(7);
+    expect(host.querySelector('select option')).not.toBeNull();
+    expect(host.querySelector('textarea')?.textContent).toBe('secret');
+    expect(host.querySelector('input[type="checkbox"]')?.hasAttribute('checked')).toBe(true);
+  });
+
+  it('drops every SVG <use> so sprites cannot pull external references', () => {
+    const rawHtml = [
+      '<svg viewBox="0 0 24 24">',
+      '  <defs><circle id="dot" cx="4" cy="4" r="2"/></defs>',
+      '  <use id="u-ok-1" href="#dot"/>',
+      '  <use id="u-ok-2" xlink:href="#dot"/>',
+      '  <use id="u-ext-1" href="https://evil.test/sprite.svg#dot"/>',
+      '  <use id="u-ext-2" xlink:href="https://evil.test/sprite.svg#dot"/>',
+      '  <use id="u-rel" href="sprite.svg#dot"/>',
+      '  <use id="u-data" href="data:image/svg+xml;base64,PHN2Zz4=#dot"/>',
+      '  <use id="u-empty-hash" href="#"/>',
+      '  <use id="u-no-href"/>',
+      '  <use id="u-mixed" href="#dot" xlink:href="https://evil.test/x.svg#dot"/>',
+      '</svg>',
+    ].join('\n');
+
+    const { annotatedHtml } = parseHtmlBlockBindings(makeSlice(rawHtml));
+    const host = document.createElement('div');
+    host.innerHTML = annotatedHtml;
+
+    const uses = Array.from(host.querySelectorAll('use'));
+    const keptIds = uses.map((u) => u.getAttribute('id'));
+    expect(keptIds).toEqual([]);
+  });
+
+  it('drops tauri:, asset:, ipc:, javascript:, vbscript:, file: URLs and keeps http(s), mailto, relative, #fragment, and raster data: images only', () => {
+    const pngData = 'data:image/png;base64,iVBORw0KGgo=';
+    const rawHtml = [
+      '<div>',
+      '  <a id="a-tauri" href="tauri://localhost/index.html">tauri</a>',
+      '  <a id="a-asset" href="asset://localhost/etc/passwd">asset</a>',
+      '  <a id="a-ipc" href="ipc://localhost/cmd">ipc</a>',
+      '  <a id="a-js" href="  JaVaScRiPt:alert(1)">js</a>',
+      '  <a id="a-vbs" href="vbscript:msgbox(1)">vbs</a>',
+      '  <a id="a-file" href="file:///etc/passwd">file</a>',
+      '  <a id="a-data-html" href="data:text/html,<script>alert(1)</script>">data-html</a>',
+      `  <a id="a-data-png" href="${pngData}">data-png-link</a>`,
+      '  <img id="img-asset-raw" src="asset://localhost/etc/passwd">',
+      '  <img id="img-tauri-raw" src="tauri://localhost/pic.png">',
+      '  <img id="img-file-raw" src="file:///etc/passwd">',
+      '  <img id="img-svg-data" src="data:image/svg+xml;base64,PHN2Zz4=">',
+      '  <img id="img-bad-srcset" srcset="https://ok.test/a.png 1x, file:///etc/passwd 2x">',
+      '  <a id="a-https" href="https://beread.dev">https</a>',
+      '  <a id="a-http" href="http://example.com">http</a>',
+      '  <a id="a-mailto" href="mailto:team@beread.dev">mail</a>',
+      '  <a id="a-rel" href="./docs/guide.md#intro">rel</a>',
+      '  <a id="a-frag" href="#section-2">frag</a>',
+      `  <img id="img-data-png" src="${pngData}">`,
+      '  <img id="img-rel" src="assets/local.png">',
+      `  <img id="img-ok-srcset" srcset="${pngData} 1x, https://ok.test/b.png 2x">`,
+      '</div>',
+    ].join('\n');
+
+    const { annotatedHtml } = parseHtmlBlockBindings(makeSlice(rawHtml), {
+      resolveAssetUrl: (rawSrc) => `asset://localhost/vault/${rawSrc}`,
+    });
+    const host = document.createElement('div');
+    host.innerHTML = annotatedHtml;
+
+    for (const id of [
+      'a-tauri',
+      'a-asset',
+      'a-ipc',
+      'a-js',
+      'a-vbs',
+      'a-file',
+      'a-data-html',
+      'a-data-png',
+    ]) {
+      expect(host.querySelector(`#${id}`)?.getAttribute('href')).toBeNull();
+    }
+    // SVG in an image context is static (no scripts, no fetches), so it stays.
+    expect(host.querySelector('#img-svg-data')?.getAttribute('src')).toBe(
+      'data:image/svg+xml;base64,PHN2Zz4='
+    );
+    for (const id of ['img-asset-raw', 'img-tauri-raw', 'img-file-raw']) {
+      expect(host.querySelector(`#${id}`)?.getAttribute('src')).toBeNull();
+    }
+    expect(host.querySelector('#img-bad-srcset')?.getAttribute('srcset')).toBeNull();
+
+    expect(host.querySelector('#a-https')?.getAttribute('href')).toBe('https://beread.dev');
+    expect(host.querySelector('#a-http')?.getAttribute('href')).toBe('http://example.com');
+    expect(host.querySelector('#a-mailto')?.getAttribute('href')).toBe('mailto:team@beread.dev');
+    expect(host.querySelector('#a-rel')?.getAttribute('href')).toBe('./docs/guide.md#intro');
+    expect(host.querySelector('#a-frag')?.getAttribute('href')).toBe('#section-2');
+    expect(host.querySelector('#img-data-png')?.getAttribute('src')).toBe(pngData);
+    expect(host.querySelector('#img-rel')?.getAttribute('src')).toBe(
+      'asset://localhost/vault/assets/local.png'
+    );
+    expect(host.querySelector('#img-ok-srcset')?.getAttribute('srcset')).toBeNull();
+
+    // Hostile resolveAssetUrl output is also blocked
+    const unsafeResolved = parseHtmlBlockBindings(
+      makeSlice('<div><img id="x" src="assets/a.png"></div>'),
+      { resolveAssetUrl: () => 'javascript:alert(1)' }
+    );
+    expect(unsafeResolved.annotatedHtml).not.toContain('javascript:');
+  });
+
+  it('strips @import from <style> and style attributes while preserving image url() consistent with markdown image policy', () => {
+    const pngData = 'data:image/png;base64,iVBORw0KGgo=';
+    const rawHtml = [
+      '<style>',
+      '  @import url("https://evil.test/a.css");',
+      '  @IMPORT "https://evil.test/b.css" screen;',
+      '  @/*comment*/import url(https://evil.test/c.css);',
+      '  @\\69 mport "https://evil.test/d.css";',
+      '  @im@import "https://evil.test/e.css";port "https://evil.test/f.css";',
+      '  .ok { color: red; background: url(https://cdn.example.com/bg.png); }',
+      `  .png { background-image: url("${pngData}"); }`,
+      '  .rel { background-image: url("assets/tile.png"); }',
+      '  .svg-ref { clip-path: url(#clip-1); }',
+      '  .bad1 { background: url(javascript:alert(1)); }',
+      '  .bad2 { background: url(file:///etc/passwd); }',
+      '  .bad3 { background: url(tauri://localhost/x.png); }',
+      '  .bad4 { background: url(asset://localhost/x.png); }',
+      '  .bad5 { background: url(ipc://localhost/x); }',
+      '  .icon { background: url("data:image/svg+xml;base64,PHN2Zz4="); }',
+      '  .bad7 { background: u\\72 l(f\\69 le:///etc/hosts); }',
+      '</style>',
+      `<div id="s1" style="@import url(https://evil.test/inline.css); color: green; background: url(${pngData});">Hi</div>`,
+      '<div id="s2" style="background: url(file:///etc/passwd); color: blue;">Bye</div>',
+    ].join('\n');
+
+    const { annotatedHtml } = parseHtmlBlockBindings(makeSlice(rawHtml));
+    const host = document.createElement('div');
+    host.innerHTML = annotatedHtml;
+
+    const styleText = host.querySelector('style')?.textContent ?? '';
+    expect(styleText.toLowerCase()).not.toContain('@import');
+    expect(styleText).not.toContain('evil.test');
+    expect(styleText).not.toContain('javascript:');
+    expect(styleText).not.toContain('file:');
+    expect(styleText).not.toContain('tauri:');
+    expect(styleText).not.toContain('asset:');
+    expect(styleText).not.toContain('ipc:');
+    // Static SVG images are safe in CSS too, so inline icons keep rendering.
+    expect(styleText).toContain('url("data:image/svg+xml;base64,PHN2Zz4=")');
+    expect(styleText).not.toContain('/etc/hosts');
+
+    expect(styleText).toContain('url(https://cdn.example.com/bg.png)');
+    expect(styleText).toContain(`url("${pngData}")`);
+    expect(styleText).toContain('url("assets/tile.png")');
+    expect(styleText).toContain('url(#clip-1)');
+
+    const s1Style = host.querySelector('#s1')?.getAttribute('style') ?? '';
+    expect(s1Style.toLowerCase()).not.toContain('@import');
+    expect(s1Style).not.toContain('evil.test');
+    expect(s1Style).toContain('color: green');
+    expect(s1Style).toContain(`url(${pngData})`);
+
+    const s2Style = host.querySelector('#s2')?.getAttribute('style') ?? '';
+    expect(s2Style).not.toContain('file:');
+    expect(s2Style).toContain('color: blue');
+  });
+});
+
+describe('detector boundary fixes & well-formed characterization', () => {
+  it('keeps an unclosed HTML tag in the markdown segment without hiding later well-formed blocks', () => {
+    const doc = [
+      '<div class="unclosed">',
+      '  <p>Forgot to close',
+      '  still in block',
+      '',
+      '# Heading After Blank Line',
+      '',
+      'Normal paragraph.',
+      '',
+      '<div class="valid">',
+      '  <p>Well-formed card</p>',
+      '</div>',
+    ].join('\n');
+
+    const segments = segmentMarkdownDocument(doc);
+    expect(segments.map((seg) => seg.kind)).toEqual(['markdown', 'html']);
+    if (segments[0].kind === 'markdown') {
+      expect(segments[0].content).toContain('# Heading After Blank Line');
+    }
+    if (segments[1].kind === 'html') {
+      expect(segments[1].slice.startLine).toBe(9);
+      expect(segments[1].slice.endLine).toBe(11);
+      expect(segments[1].slice.rawHtml).toBe(
+        '<div class="valid">\n  <p>Well-formed card</p>\n</div>'
+      );
+    }
+  });
+
+  it('detects balanced HTML blocks even when they contain a blank line followed by literal triple backticks', () => {
+    const doc = [
+      '<div class="card-with-backticks">',
+      '  <p>Literal fence marker inside HTML:</p>',
+      '',
+      '```',
+      '  <span>Still inside isolated HTML block</span>',
+      '</div>',
+      '',
+      '```html',
+      '<div class="later-markdown-fence">Ignored</div>',
+      '```',
+    ].join('\n');
+
+    const segments = segmentMarkdownDocument(doc);
+    expect(segments.map((seg) => seg.kind)).toEqual(['html', 'markdown']);
+    if (segments[0].kind === 'html') {
+      expect(segments[0].slice.startLine).toBe(1);
+      expect(segments[0].slice.endLine).toBe(6);
+      expect(segments[0].slice.rawHtml).toContain('<span>Still inside isolated HTML block</span>');
+      expect(segments[0].slice.rawHtml.endsWith('</div>')).toBe(true);
+    }
+    if (segments[1].kind === 'markdown') {
+      expect(segments[1].content).toContain('later-markdown-fence');
+    }
+  });
+
+  it('lifts HTML indented under a list item into its own block so it keeps Shadow DOM rendering', () => {
+    const doc = [
+      '- Bullet item 1',
+      '',
+      '  <div class="in-bullet" style="color: red">Card</div>',
+      '- Bullet item 2',
+    ].join('\n');
+
+    const segments = segmentMarkdownDocument(doc);
+    expect(segments.map((s) => s.kind)).toEqual(['markdown', 'html', 'markdown']);
+    if (segments[1].kind === 'html') {
+      expect(segments[1].slice.startLine).toBe(3);
+      expect(segments[1].slice.rawHtml).toBe(
+        '<div class="in-bullet" style="color: red">Card</div>'
+      );
+    }
+  });
+
+  it('treats lines indented 4+ spaces or tabs as indented code, not HTML blocks (including after <style>)', () => {
+    const doc = [
+      'Paragraph before indented code.',
+      '',
+      '    <div class="indented-4">Four spaces code</div>',
+      '\t<section class="indented-tab">Tab code</section>',
+      '',
+      '<style>.card { color: red; }</style>',
+      '',
+      '    <div class="code-after-style">Still indented code</div>',
+    ].join('\n');
+
+    const segments = segmentMarkdownDocument(doc);
+    expect(segments).toHaveLength(3);
+    expect(segments[0].kind).toBe('markdown');
+    if (segments[0].kind === 'markdown') {
+      expect(segments[0].content).toContain('indented-4');
+      expect(segments[0].content).toContain('indented-tab');
+    }
+    expect(segments[1].kind).toBe('html');
+    if (segments[1].kind === 'html') {
+      expect(segments[1].slice.startLine).toBe(6);
+      expect(segments[1].slice.endLine).toBe(6);
+      expect(segments[1].slice.rawHtml).toBe('<style>.card { color: red; }</style>');
+    }
+    expect(segments[2].kind).toBe('markdown');
+    if (segments[2].kind === 'markdown') {
+      expect(segments[2].content).toContain('code-after-style');
+    }
+  });
+
+  it('finds the same HTML blocks and byte offsets whichever newline style a file uses', () => {
+    const lf = '# 标题\n\n<div class="card">\n<p>Hi 😀</p>\n</div>\n\n- a\n- b\n\n<section><b>x</b></section>\n';
+    for (const eol of ['\n', '\r\n', '\r']) {
+      const source = lf.replace(/\n/g, eol);
+      const bytes = new TextEncoder().encode(source);
+      const slices = segmentMarkdownDocument(source).flatMap((seg) =>
+        seg.kind === 'html' ? [seg.slice] : []
+      );
+      expect(slices.map((slice) => [slice.startLine, slice.endLine])).toEqual([
+        [3, 5],
+        [10, 10],
+      ]);
+      for (const slice of slices) {
+        const onDisk = bytes.slice(slice.fileStartByte, slice.fileEndByte);
+        expect(new TextDecoder().decode(onDisk)).toBe(slice.rawHtml);
+      }
+    }
+  });
+
+  it('characterization: preserves exact boundaries and UTF-8 byte offsets for well-formed HTML blocks across CRLF, multi-byte text, internal blank lines, and sibling pairing', () => {
+    const doc = [
+      '\uFEFF---',
+      'title: 边界基准 🚀',
+      '---',
+      '',
+      '前导段落：中文与😀。',
+      '',
+      '   <div class="indented-3">',
+      '  <p>Top-level with 3 leading spaces</p>',
+      '',
+      '  <div>Nested across blank line</div>',
+      '</div>',
+      '',
+      '<style>.x { padding: 4px; }</style>',
+      '<article class="x"><p>Paired article</p></article>',
+      '',
+      '<svg width="10" height="10"><circle cx="5" cy="5" r="4"/></svg>',
+      '',
+      '```html render',
+      '<figure><figcaption>围栏块 ✨</figcaption></figure>',
+      '```',
+    ].join('\r\n');
+
+    const segments = segmentMarkdownDocument(doc);
+    expect(segments).toHaveLength(5);
+
+    expect(segments[0]).toMatchObject({
+      kind: 'markdown',
+      isFrontmatter: true,
+      startLine: 1,
+      endLine: 3,
+    });
+    expect(segments[1]).toMatchObject({
+      kind: 'markdown',
+      startLine: 4,
+      endLine: 6,
+    });
+
+    const html1 = segments[2];
+    expect(html1.kind).toBe('html');
+    if (html1.kind === 'html') {
+      expect(html1.slice.startLine).toBe(7);
+      expect(html1.slice.endLine).toBe(11);
+      expect(html1.slice.rawHtml).toBe(
+        [
+          '<div class="indented-3">',
+          '  <p>Top-level with 3 leading spaces</p>',
+          '',
+          '  <div>Nested across blank line</div>',
+          '</div>',
+        ].join('\r\n')
+      );
+      expect(
+        sliceUtf8Bytes(doc, html1.slice.fileStartByte, html1.slice.fileEndByte)
+      ).toBe(html1.slice.rawHtml);
+    }
+
+    const html2 = segments[3];
+    expect(html2.kind).toBe('html');
+    if (html2.kind === 'html') {
+      expect(html2.slice.startLine).toBe(13);
+      expect(html2.slice.endLine).toBe(16);
+      expect(html2.slice.rawHtml).toBe(
+        [
+          '<style>.x { padding: 4px; }</style>',
+          '<article class="x"><p>Paired article</p></article>',
+          '',
+          '<svg width="10" height="10"><circle cx="5" cy="5" r="4"/></svg>',
+        ].join('\r\n')
+      );
+      expect(
+        sliceUtf8Bytes(doc, html2.slice.fileStartByte, html2.slice.fileEndByte)
+      ).toBe(html2.slice.rawHtml);
+    }
+
+    const html4 = segments[4];
+    expect(html4.kind).toBe('html');
+    if (html4.kind === 'html') {
+      expect(html4.slice.isFencedRender).toBe(true);
+      expect(html4.slice.startLine).toBe(19);
+      expect(html4.slice.endLine).toBe(19);
+      expect(html4.slice.rawHtml).toBe(
+        '<figure><figcaption>围栏块 ✨</figcaption></figure>'
+      );
+      expect(
+        sliceUtf8Bytes(doc, html4.slice.fileStartByte, html4.slice.fileEndByte)
+      ).toBe(html4.slice.rawHtml);
+    }
+  });
+});
+
+describe('writeback single-encode byte-exact invariant', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('encodes source once and replacement once with byte-identical output across BOM, CRLF, CJK, and emoji', () => {
+    const doc = '\uFEFF标题 🚀\r\n<div class="kpi"><strong>48ms</strong></div>\r\n尾行✨';
+    const startByte = utf8ByteLength('\uFEFF标题 🚀\r\n<div class="kpi"><strong>');
+    const endByte = startByte + utf8ByteLength('48ms');
+    const replacement = '32ms（达标🎯）';
+    const expectedNext = replaceUtf8ByteRange(doc, startByte, endByte, replacement);
+    const expectedDelta = utf8ByteLength(replacement) - (endByte - startByte);
+
+    const encodeSpy = vi.spyOn(TextEncoder.prototype, 'encode');
+    const result = applySurgicalPatchInMemory(doc, {
+      filePath: 'kpi.md',
+      startByte,
+      endByte,
+      expectedOldUtf8: '48ms',
+      newUtf8: replacement,
+    });
+
+    expect(encodeSpy).toHaveBeenCalledTimes(2);
+    expect(encodeSpy.mock.calls[0]?.[0]).toBe(doc);
+    expect(encodeSpy.mock.calls[1]?.[0]).toBe(replacement);
+    expect(result.nextSource).toBe(expectedNext);
+    expect(result.deltaBytes).toBe(expectedDelta);
+
+    encodeSpy.mockClear();
+    expect(() =>
+      applySurgicalPatchInMemory(doc, {
+        filePath: 'kpi.md',
+        startByte,
+        endByte,
+        expectedOldUtf8: 'wrong',
+        newUtf8: replacement,
+      })
+    ).toThrowError('STALE_OFFSET');
+    expect(encodeSpy).toHaveBeenCalledTimes(1);
   });
 });

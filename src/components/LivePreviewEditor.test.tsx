@@ -1,10 +1,10 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { syntaxTree } from '@codemirror/language';
 import { Text } from '@codemirror/state';
 import { undo } from '@codemirror/commands';
 import { EditorView } from '@codemirror/view';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
-  FRONTMATTER_HEAD_RE,
   LivePreviewEditor,
   detectMarkdownLinkAtPos,
 } from './LivePreviewEditor';
@@ -15,8 +15,10 @@ import {
 } from '../editor/livePreview/commands';
 import { SLASH_MENU_ITEMS } from '../editor/livePreview/overlays';
 import { summarizeFrontmatterMeta } from '../editor/frontmatter';
+import { applySurgicalPatchInMemory } from '../html_blocks/writeback';
 import { clearTabEditorViewState, useVaultStore } from '../stores/vaultStore';
 import { clearAiTypingActivity } from '../utils/aiTypingActivity';
+import type { SurgicalPatchRequest } from '../types';
 
 const INITIAL_STORE_STATE = useVaultStore.getState();
 
@@ -529,11 +531,6 @@ describe('LivePreviewEditor', () => {
   });
 
   it('summarizes empty and >3-key YAML frontmatter in the 1-line pill and supports keyboard expand/collapse', () => {
-    expect(FRONTMATTER_HEAD_RE.test('---\n---')).toBe(true);
-    expect(FRONTMATTER_HEAD_RE.test('---\r\n---')).toBe(true);
-    expect(FRONTMATTER_HEAD_RE.test('---\n...')).toBe(true);
-    expect(FRONTMATTER_HEAD_RE.test('\uFEFF---\n---')).toBe(true);
-
     // Empty frontmatter -> `YAML` + `空`
     setupDocument('---\n---\n\nBody text', '/DemoVault/empty-fm.md');
     const emptyFm = render(<LivePreviewEditor colorMode="light" />);
@@ -1621,6 +1618,13 @@ describe('LivePreviewEditor', () => {
   });
 
   it('renders TableBlockWidget with V2 smart table frame, hover xbar, and clean disposal while preserving surgical cell edits, IME Enter guard, and keyboard exit', () => {
+    // jsdom has no layout: give table containers a width so smart layout runs.
+    const tableWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return /beread-(?:lp-)?table-(?:wrap|scroll|frame)/.test(this.className) ? 720 : 0;
+      });
+    onTestFinished(() => tableWidthSpy.mockRestore());
     const tableDoc = [
       'Before table',
       '',
@@ -2398,5 +2402,340 @@ describe('LivePreviewEditor', () => {
     } finally {
       openSpy.mockRestore();
     }
+  });
+
+  it('preserves mixed line endings byte-for-byte through line-break edit and undo', () => {
+    const mixedDoc = 'Line 1\r\nLine 2\nLine 3\r\nLine 4';
+    setupDocument(mixedDoc, '/DemoVault/mixed-undo.md');
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+
+    // Delete the LF terminator between Line 2 and Line 3
+    act(() => {
+      const line2 = view.state.doc.line(2);
+      const line3 = view.state.doc.line(3);
+      view.dispatch({
+        changes: { from: line2.to, to: line3.from, insert: '' },
+      });
+      vi.advanceTimersByTime(160);
+    });
+    expect(useVaultStore.getState().content).toBe(
+      'Line 1\r\nLine 2Line 3\r\nLine 4'
+    );
+
+    // Undo restores Line 2's original LF instead of rewriting it to CRLF
+    act(() => {
+      expect(undo(view)).toBe(true);
+      vi.advanceTimersByTime(160);
+    });
+    expect(useVaultStore.getState().content).toBe(mixedDoc);
+  });
+
+  it('converts LF-normalized HTML block patch byte offsets to on-disk CRLF offsets before calling applyHtmlBlockPatch', async () => {
+    const crlfHtmlDoc = [
+      '# Title',
+      '',
+      'Intro with 中文',
+      '',
+      '<div class="card">',
+      '  <p>Original text</p>',
+      '</div>',
+      '',
+      'Outro',
+    ].join('\r\n');
+    const filePath = '/DemoVault/crlf-html-patch.md';
+    setupDocument(crlfHtmlDoc, filePath);
+
+    let capturedPatch: SurgicalPatchRequest | null = null;
+    const applyPatchMock = vi.fn(
+      async (patch: SurgicalPatchRequest, _label: string) => {
+        capturedPatch = patch;
+        const { nextSource } = applySurgicalPatchInMemory(crlfHtmlDoc, patch);
+        useVaultStore.setState({
+          content: nextSource,
+          savedContent: nextSource,
+          lastDiskContent: nextSource,
+          isDirty: false,
+        });
+      }
+    );
+    useVaultStore.setState({ applyHtmlBlockPatch: applyPatchMock });
+
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    await act(async () => {
+      vi.advanceTimersByTime(20);
+    });
+
+    const htmlWrap = container.querySelector<HTMLElement>('.beread-lp-html-block');
+    expect(htmlWrap).not.toBeNull();
+    const shadowHost = htmlWrap!.querySelector<HTMLElement>(
+      '.beread-html-shadow-host'
+    );
+    const editableSpan = shadowHost?.shadowRoot?.querySelector<HTMLElement>(
+      '[data-beread-text-id]'
+    );
+    expect(editableSpan).not.toBeNull();
+    expect(editableSpan!.textContent).toBe('Original text');
+
+    await act(async () => {
+      fireEvent.click(editableSpan!, { button: 0 });
+      editableSpan!.textContent = 'Patched text';
+      fireEvent.focusOut(editableSpan!);
+      await Promise.resolve();
+    });
+
+    expect(applyPatchMock).toHaveBeenCalledTimes(1);
+    expect(capturedPatch).not.toBeNull();
+    expect(useVaultStore.getState().content).toBe(
+      crlfHtmlDoc.replace('Original text', 'Patched text')
+    );
+  });
+
+  it('preserves pre-edit baseline sha256 and savedContent and routes into externalConflict when disk changes inside the 150ms debounce', () => {
+    const initialContent = 'Original line\nSecond line';
+    const filePath = '/DemoVault/conflict-baseline.md';
+    const { saveStub } = setupDocument(initialContent, filePath);
+    useVaultStore.setState((s) => ({
+      sha256: 'sha-base',
+      tabDocs: {
+        ...s.tabDocs,
+        [filePath]: {
+          ...s.tabDocs[filePath],
+          sha256: 'sha-base',
+        },
+      },
+    }));
+
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+
+    // Start a local edit (still inside the 150ms store sync debounce window)
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: 8, insert: 'LocalEdit' },
+      });
+    });
+
+    // External change arrives before 150ms debounce fires
+    const externalContent = 'External change\nSecond line';
+    act(() => {
+      useVaultStore.setState((s) => ({
+        content: externalContent,
+        savedContent: externalContent,
+        lastDiskContent: externalContent,
+        sha256: 'sha-external',
+        isDirty: false,
+        tabDocs: {
+          ...s.tabDocs,
+          [filePath]: {
+            ...s.tabDocs[filePath],
+            content: externalContent,
+            savedContent: externalContent,
+            lastDiskContent: externalContent,
+            sha256: 'sha-external',
+            isDirty: false,
+          },
+        },
+      }));
+      vi.advanceTimersByTime(500);
+    });
+
+    const state = useVaultStore.getState();
+    expect(state.content).toBe('LocalEdit line\nSecond line');
+    expect(state.savedContent).toBe(initialContent);
+    expect(state.sha256).toBe('sha-base');
+    expect(state.lastDiskContent).toBe(externalContent);
+    expect(state.isDirty).toBe(true);
+    expect(state.externalConflict).toEqual({ diskContent: externalContent });
+    expect(saveStub).not.toHaveBeenCalled();
+  });
+
+  it('maps selection via minimal change and preserves scroll anchor on external reload', () => {
+    const initial = 'Line 1\nLine 2\nLine 3\nTarget line\nLine 5';
+    const filePath = '/DemoVault/external-reload-anchor.md';
+    setupDocument(initial, filePath);
+
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+
+    const targetPos = initial.indexOf('Target');
+    act(() => {
+      view.dispatch({ selection: { anchor: targetPos } });
+    });
+
+    // Simulate external prepend above the cursor/viewport
+    const prefix = 'Inserted 1\nInserted 2\n';
+    const updated = prefix + initial;
+    act(() => {
+      useVaultStore.setState({
+        content: updated,
+        savedContent: updated,
+        lastDiskContent: updated,
+        sha256: 'sha-updated',
+        isDirty: false,
+      });
+    });
+
+    expect(view.state.doc.toString()).toBe(updated);
+    // Selection maps cleanly across the minimal prepend diff
+    expect(view.state.selection.main.head).toBe(targetPos + prefix.length);
+  });
+
+  it('throttles outline active cursor line updates with immediate leading emit and one trailing update', () => {
+    const doc = [
+      '# Section 1',
+      'Body 1',
+      '# Section 2',
+      'Body 2',
+      '# Section 3',
+      'Body 3',
+      '# Section 4',
+      'Body 4',
+    ].join('\n');
+    setupDocument(doc, '/DemoVault/outline-throttle.md');
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+
+    const outlineToggle = container.querySelector<HTMLButtonElement>(
+      '.beread-outline-ticks'
+    );
+    expect(outlineToggle).not.toBeNull();
+    act(() => {
+      fireEvent.click(outlineToggle!);
+    });
+
+    const getActiveOutlineHeading = () =>
+      container.querySelector<HTMLElement>(
+        '.beread-outline-item[aria-current="location"] .beread-outline-item-label'
+      )?.textContent ?? null;
+
+    expect(getActiveOutlineHeading()).toBe('Section 1');
+
+    // First cursor line change reaches the outline without advancing time
+    act(() => {
+      view.dispatch({
+        selection: { anchor: view.state.doc.line(3).from },
+      });
+    });
+    expect(getActiveOutlineHeading()).toBe('Section 2');
+
+    // Further changes within the 110ms interval wait until its end
+    act(() => {
+      vi.advanceTimersByTime(30);
+      view.dispatch({
+        selection: { anchor: view.state.doc.line(5).from },
+      });
+    });
+    expect(getActiveOutlineHeading()).toBe('Section 2');
+
+    act(() => {
+      vi.advanceTimersByTime(30);
+      view.dispatch({
+        selection: { anchor: view.state.doc.line(7).from },
+      });
+    });
+    expect(getActiveOutlineHeading()).toBe('Section 2');
+
+    act(() => {
+      vi.advanceTimersByTime(49);
+    });
+    expect(getActiveOutlineHeading()).toBe('Section 2');
+
+    // End of interval emits once with the latest line
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(getActiveOutlineHeading()).toBe('Section 4');
+
+    // After a quiet interval, the next change emits immediately again
+    act(() => {
+      vi.advanceTimersByTime(110);
+      view.dispatch({
+        selection: { anchor: view.state.doc.line(1).from },
+      });
+    });
+    expect(getActiveOutlineHeading()).toBe('Section 1');
+  });
+
+  it('does not treat Setext underlines as headings in LivePreviewEditor while preserving ATX headings, HR after paragraph, and YAML frontmatter', () => {
+    const doc = [
+      '---',
+      'title: Note',
+      '---',
+      '',
+      '# H1',
+      '## H2',
+      '',
+      '手机端：',
+      '-',
+      '',
+      'Title',
+      '===',
+      '',
+      '段落',
+      '---',
+      '',
+      'End',
+    ].join('\n');
+
+    setupDocument(doc, '/DemoVault/no-setext.md');
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+
+    // Move caret to the trailing line so frontmatter, headings, and HR are unfocused
+    act(() => {
+      view.dispatch({ selection: { anchor: view.state.doc.length } });
+    });
+
+    // Leading YAML frontmatter continues to render as the collapsed YAML pill
+    const pill = container.querySelector<HTMLElement>('.beread-lp-fm-pill');
+    expect(pill).not.toBeNull();
+    expect(pill!.querySelector('.beread-lp-fm-pill-badge')?.textContent).toBe('YAML');
+    expect(pill!.querySelector('.beread-lp-fm-pill-summary')?.textContent).toBe('title');
+
+    // Syntax tree has no SetextHeading nodes, and `---` after `段落` parses as HorizontalRule
+    const nodeNames = new Set<string>();
+    const hrNodes: Array<{ from: number; to: number }> = [];
+    syntaxTree(view.state).iterate({
+      enter(node) {
+        nodeNames.add(node.name);
+        if (node.name === 'HorizontalRule') {
+          hrNodes.push({ from: node.from, to: node.to });
+        }
+      },
+    });
+    expect(nodeNames.has('SetextHeading1')).toBe(false);
+    expect(nodeNames.has('SetextHeading2')).toBe(false);
+
+    const paragraphHrLine = view.state.doc.line(15);
+    expect(paragraphHrLine.text).toBe('---');
+    expect(
+      hrNodes.some(
+        (n) => n.from === paragraphHrLine.from && n.to === paragraphHrLine.to
+      )
+    ).toBe(true);
+
+    // Only ATX `# H1` and `## H2` receive heading classes
+    const h1Lines = Array.from(
+      container.querySelectorAll<HTMLElement>('.cm-line.beread-lp-h1')
+    );
+    const h2Lines = Array.from(
+      container.querySelectorAll<HTMLElement>('.cm-line.beread-lp-h2')
+    );
+    expect(h1Lines.map((el) => el.textContent)).toEqual(['H1']);
+    expect(h2Lines.map((el) => el.textContent)).toEqual(['H2']);
+
+    // `手机端：\n-`, `Title\n===`, and `段落` do not receive H1/H2 classes
+    const cmLines = Array.from(container.querySelectorAll<HTMLElement>('.cm-line'));
+    for (const label of ['手机端：', 'Title', '段落']) {
+      const lineEl = cmLines.find((el) => el.textContent === label);
+      expect(lineEl).toBeDefined();
+      expect(lineEl!.classList.contains('beread-lp-h1')).toBe(false);
+      expect(lineEl!.classList.contains('beread-lp-h2')).toBe(false);
+    }
+
+    // `---` immediately after `段落` renders as a HorizontalRule widget
+    const hrWidgets = container.querySelectorAll<HTMLElement>('.beread-lp-hr-widget');
+    expect(hrWidgets).toHaveLength(1);
   });
 });

@@ -1,42 +1,50 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Compartment, EditorState, Prec, type Extension } from '@codemirror/state';
 import {
-  Compartment,
-  EditorState,
-  StateEffect,
-  StateField,
-  Transaction,
-  type ChangeSet,
-  type Text,
-} from '@codemirror/state';
-import {
-  Decoration,
-  type DecorationSet,
   EditorView,
   drawSelection,
   highlightActiveLine,
   keymap,
 } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
+import { defaultKeymap, history } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { syntaxHighlighting } from '@codemirror/language';
 import {
   consumeModeSwitchViewportAnchor,
   getTabEditorViewState,
   markViewportPaneInteracted,
-  registerActiveViewportSampler,
   setTabEditorViewState,
   useVaultStore,
 } from '../stores/vaultStore';
-import { useAgentStore } from '../stores/agentStore';
-import { OutlineToc } from './OutlineToc';
 import { OverlayScrollbar } from './OverlayScrollbar';
 import { InPageFindBar, findTextMatches } from './InPageFindBar';
+import type { OutlineHeadingItem } from '../utils/outlineParser';
 import {
-  extractDocumentOutline,
-  type OutlineHeadingItem,
-} from '../utils/outlineParser';
-import { slugifyHeading } from '../utils/markdownLink';
-import type { ColorMode } from '../types';
+  EditorOutlineHost,
+  FIND_DEBOUNCE_MIN_CHARS,
+  attachScrollerMetricsObservers,
+  buildCoreEditorShortcutBindings,
+  createCursorLineChannel,
+  createFindHighlightExtension,
+  createHistoryBeforeInputGuard,
+  createLineEndingsExtension,
+  createScrollerMetricsCache,
+  findHeadingAnchorLine,
+  findHighlightStateField,
+  getHostTopClipOffset,
+  lineFlashField,
+  normalizeLineEndingsToLf,
+  registerEditorViewportSampler,
+  resolveEditorShortcuts,
+  restoreModeSwitchViewportAnchor,
+  setFindHighlightEffect,
+  setLineFlashEffect,
+  useEditorSyncAndSave,
+  type CursorLineChannel,
+  type ScrollerMetricsCache,
+} from '../editor/cmShared';
+import { matchesShortcut, resolveShortcut } from '../utils/shortcuts';
+import type { ColorMode, ShortcutOverrides } from '../types';
 
 interface SourceEditorProps {
   colorMode: ColorMode;
@@ -218,409 +226,47 @@ function createEditorTheme(isDark: boolean) {
 const LIGHT_EDITOR_THEME = createEditorTheme(false);
 const DARK_EDITOR_THEME = createEditorTheme(true);
 
-const sendSelectionToAiKeymap = {
-  key: 'Mod-l',
-  run: (view: EditorView) => {
-    const currentPath = useVaultStore.getState().activePath;
-    if (!currentPath) return false;
+const sourceFindHighlightExtension = createFindHighlightExtension(1000);
+const SOURCE_PERSIST_VIEW_STATE_MEASURE_KEY = {};
 
-    const { from, to } = view.state.selection.main;
-    const doc = view.state.doc;
-    let selectedText = '';
-    let startLine: number;
-    let endLine: number;
-
-    if (from < to) {
-      selectedText = doc.sliceString(from, to).trim();
-      startLine = doc.lineAt(from).number;
-      const endPos = to > from && doc.lineAt(to).from === to ? to - 1 : to;
-      endLine = doc.lineAt(endPos).number;
-    } else {
-      const line = doc.lineAt(from);
-      selectedText = line.text.trim();
-      startLine = line.number;
-      endLine = line.number;
-    }
-
-    if (!selectedText) return false;
-
-    const fileName = currentPath.split('/').pop() ?? currentPath;
-    const cursorLine = doc.lineAt(view.state.selection.main.head).number;
-    useAgentStore.getState().addContextChip({
-      id: `selection:${currentPath}:${startLine}-${endLine}:${Date.now()}`,
-      kind: 'selection',
-      label:
-        startLine === endLine
-          ? `${fileName} L${startLine}`
-          : `${fileName} L${startLine}-${endLine}`,
-      path: currentPath,
-      startLine,
-      endLine,
-      cursorLine,
-      excerpt: selectedText.slice(0, 800),
-    });
-    useAgentStore.getState().openAssistant();
-    return true;
-  },
-};
-
-const setFlashLineEffect = StateEffect.define<number | null>();
-
-const flashLineField = StateField.define<DecorationSet>({
-  create() {
-    return Decoration.none;
-  },
-  update(value, tr) {
-    let next = value.map(tr.changes);
-    for (const effect of tr.effects) {
-      if (effect.is(setFlashLineEffect)) {
-        const lineNum = effect.value;
-        if (lineNum == null || lineNum < 1 || lineNum > tr.state.doc.lines) {
-          next = Decoration.none;
-        } else {
-          const line = tr.state.doc.line(lineNum);
-          next = Decoration.set([
-            Decoration.line({ class: 'beread-line-flash' }).range(line.from),
-          ]);
-        }
-      }
-    }
-    return next;
-  },
-  provide: (field) => EditorView.decorations.from(field),
-});
-
-interface SourceFindHighlightPayload {
-  ranges: Array<{ from: number; to: number }>;
-  activeIndex: number;
+function buildSourceShortcutExtensions(
+  overrides: ShortcutOverrides | undefined,
+  onFlushForSave: () => void
+): Extension {
+  const resolved = resolveEditorShortcuts(overrides);
+  const bindings = buildCoreEditorShortcutBindings(resolved, onFlushForSave, {
+    includeSendToAi: true,
+  });
+  const extensions: Extension[] = [
+    createHistoryBeforeInputGuard(resolved.undoBinding, resolved.redoBinding),
+  ];
+  if (bindings.length > 0) {
+    extensions.push(Prec.high(keymap.of(bindings)));
+  }
+  return extensions;
 }
-
-const setFindHighlightsEffect =
-  StateEffect.define<SourceFindHighlightPayload | null>();
-
-const sourceFindMark = Decoration.mark({ class: 'beread-reading-find-mark' });
-const sourceFindCurrentMark = Decoration.mark({
-  class: 'beread-reading-find-mark is-current',
-});
-
-const findHighlightField = StateField.define<DecorationSet>({
-  create() {
-    return Decoration.none;
-  },
-  update(value, tr) {
-    let next = value.map(tr.changes);
-    for (const effect of tr.effects) {
-      if (effect.is(setFindHighlightsEffect)) {
-        const payload = effect.value;
-        if (!payload || payload.ranges.length === 0) {
-          next = Decoration.none;
-        } else {
-          const docLen = tr.state.doc.length;
-          const decos = [];
-          for (let i = 0; i < payload.ranges.length; i++) {
-            const range = payload.ranges[i];
-            if (range.from >= 0 && range.to > range.from && range.to <= docLen) {
-              decos.push(
-                (i === payload.activeIndex
-                  ? sourceFindCurrentMark
-                  : sourceFindMark
-                ).range(range.from, range.to)
-              );
-            }
-          }
-          next = Decoration.set(decos, true);
-        }
-      }
-    }
-    return next;
-  },
-  provide: (field) => EditorView.decorations.from(field),
-});
 
 const BASE_EXTENSIONS = [
   highlightActiveLine(),
   drawSelection(),
   history(),
-  flashLineField,
-  findHighlightField,
-  markdown({ base: markdownLanguage }),
+  lineFlashField,
+  sourceFindHighlightExtension,
+  markdown({
+    base: markdownLanguage,
+    extensions: [{ remove: ['SetextHeading'] }],
+  }),
   syntaxHighlighting(markdownHighlighter),
   EditorView.contentAttributes.of({
     spellcheck: 'false',
     autocorrect: 'off',
     autocapitalize: 'off',
   }),
-  keymap.of([sendSelectionToAiKeymap, ...defaultKeymap, ...historyKeymap]),
+  keymap.of([...defaultKeymap]),
   EditorView.lineWrapping,
 ];
 
-function computeMinimalChange(
-  oldText: string,
-  newText: string
-): { from: number; to: number; insert: string } | null {
-  if (oldText === newText) return null;
-
-  const oldLen = oldText.length;
-  const newLen = newText.length;
-  const minLen = Math.min(oldLen, newLen);
-
-  let prefixLen = 0;
-  while (
-    prefixLen < minLen &&
-    oldText.charCodeAt(prefixLen) === newText.charCodeAt(prefixLen)
-  ) {
-    prefixLen += 1;
-  }
-  if (prefixLen > 0) {
-    const prevCode = oldText.charCodeAt(prefixLen - 1);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-      prefixLen -= 1;
-    }
-  }
-
-  let suffixLen = 0;
-  const maxSuffix = minLen - prefixLen;
-  while (
-    suffixLen < maxSuffix &&
-    oldText.charCodeAt(oldLen - 1 - suffixLen) ===
-      newText.charCodeAt(newLen - 1 - suffixLen)
-  ) {
-    suffixLen += 1;
-  }
-  if (suffixLen > 0) {
-    const firstSuffixCode = oldText.charCodeAt(oldLen - suffixLen);
-    if (firstSuffixCode >= 0xdc00 && firstSuffixCode <= 0xdfff) {
-      suffixLen -= 1;
-    }
-  }
-
-  return {
-    from: prefixLen,
-    to: oldLen - suffixLen,
-    insert: newText.slice(prefixLen, newLen - suffixLen),
-  };
-}
-
-type LineEnding = '\r\n' | '\n' | '\r';
-
-function extractLineEndings(text: string): {
-  endings: LineEnding[];
-  defaultEnding: '\r\n' | '\n';
-  isUniformLf: boolean;
-} {
-  const endings: LineEnding[] = [];
-  let crlfCount = 0;
-  let crCount = 0;
-  let lfCount = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text.charCodeAt(i);
-    if (ch === 13) {
-      if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
-        endings.push('\r\n');
-        crlfCount += 1;
-        i += 1;
-      } else {
-        endings.push('\r');
-        crCount += 1;
-      }
-    } else if (ch === 10) {
-      endings.push('\n');
-      lfCount += 1;
-    }
-  }
-  const defaultEnding: '\r\n' | '\n' =
-    crlfCount > 0 && crlfCount >= lfCount ? '\r\n' : '\n';
-  const isUniformLf = crlfCount === 0 && crCount === 0;
-  return { endings, defaultEnding, isUniformLf };
-}
-
-function applyChangesToLineEndings(
-  prevEndings: readonly LineEnding[],
-  prevDoc: Text,
-  changes: ChangeSet,
-  defaultEnding: '\r\n' | '\n'
-): LineEnding[] {
-  let affectsLines = false;
-  changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-    if (affectsLines) return;
-    if (inserted.lines > 1) {
-      affectsLines = true;
-      return;
-    }
-    if (fromA < toA) {
-      const startLine = prevDoc.lineAt(fromA).number;
-      const endLine = prevDoc.lineAt(toA).number;
-      if (endLine > startLine) {
-        affectsLines = true;
-      }
-    }
-  });
-  if (!affectsLines) {
-    return prevEndings as LineEnding[];
-  }
-
-  const nextEndings: LineEnding[] = [];
-  let cursor = 0;
-  changes.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-    const startLine = prevDoc.lineAt(fromA).number;
-    const endLine = prevDoc.lineAt(toA).number;
-    const removeStart = Math.max(
-      cursor,
-      Math.min(prevEndings.length, startLine - 1)
-    );
-    const removeEnd = Math.max(
-      removeStart,
-      Math.min(prevEndings.length, endLine - 1)
-    );
-    for (let i = cursor; i < removeStart; i += 1) {
-      nextEndings.push(prevEndings[i]);
-    }
-    const insertedBreaks = inserted.lines - 1;
-    for (let i = 0; i < insertedBreaks; i += 1) {
-      nextEndings.push(defaultEnding);
-    }
-    cursor = removeEnd;
-  });
-  for (let i = cursor; i < prevEndings.length; i += 1) {
-    nextEndings.push(prevEndings[i]);
-  }
-  return nextEndings;
-}
-
-function serializeDocWithLineEndings(
-  doc: Text,
-  endings: readonly LineEnding[],
-  defaultEnding: '\r\n' | '\n',
-  isUniformLf?: boolean
-): string {
-  if (isUniformLf === true || doc.lines <= 1) {
-    return doc.toString();
-  }
-  const parts: string[] = [];
-  for (let ln = 1; ln <= doc.lines; ln += 1) {
-    parts.push(doc.line(ln).text);
-    if (ln < doc.lines) {
-      parts.push(endings[ln - 1] ?? defaultEnding);
-    }
-  }
-  return parts.join('');
-}
-
-function getHostTopClipOffset(
-  host: HTMLElement | null,
-  scrollDOM: HTMLElement | null
-): number {
-  if (!host || !scrollDOM) return 0;
-  const hostRect = host.getBoundingClientRect();
-  const scrollerRect = scrollDOM.getBoundingClientRect();
-  if (hostRect.height <= 0 || scrollerRect.height <= 0) {
-    return 0;
-  }
-  return Math.max(0, hostRect.top - scrollerRect.top);
-}
-
-const SOURCE_STORE_SYNC_DEBOUNCE_MS = 150;
-const SOURCE_SAVE_DEBOUNCE_MS = 280;
-const SOURCE_SAVE_MAX_WAIT_MS = 1500;
-const SOURCE_OUTLINE_DEBOUNCE_MS = 250;
-
-async function flushSourceSurgicalSave(targetPath?: string | null): Promise<boolean> {
-  const state = useVaultStore.getState() as ReturnType<
-    typeof useVaultStore.getState
-  > & {
-    saveDocumentSurgical?: (path?: string) => Promise<boolean>;
-    saveActiveDocumentSurgical?: () => Promise<boolean>;
-  };
-  const resolvedPath = targetPath ?? state.activePath;
-  if (!resolvedPath) return true;
-  const isTargetDirty =
-    state.activePath === resolvedPath
-      ? state.isDirty
-      : Boolean(state.tabDocs[resolvedPath]?.isDirty);
-  if (!isTargetDirty) return true;
-  if (typeof state.saveDocumentSurgical === 'function') {
-    return state.saveDocumentSurgical(resolvedPath);
-  }
-  if (
-    state.activePath === resolvedPath &&
-    typeof state.saveActiveDocumentSurgical === 'function'
-  ) {
-    return state.saveActiveDocumentSurgical();
-  }
-  if (state.activePath === resolvedPath) {
-    await state.saveActiveDocument();
-  }
-  return true;
-}
-
-interface SourceCursorLineChannel {
-  line: number;
-  emit: (line: number) => void;
-  subscribe: (listener: (line: number) => void) => () => void;
-}
-
-function createSourceCursorLineChannel(initialLine = 1): SourceCursorLineChannel {
-  const listeners = new Set<(line: number) => void>();
-  const channel: SourceCursorLineChannel = {
-    line: initialLine,
-    emit(nextLine: number) {
-      if (channel.line === nextLine) return;
-      channel.line = nextLine;
-      for (const listener of listeners) {
-        listener(nextLine);
-      }
-    },
-    subscribe(listener: (line: number) => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-  };
-  return channel;
-}
-
-interface SourceOutlineHostProps {
-  activePath: string | null;
-  cursorLineChannel: SourceCursorLineChannel;
-  onSelectHeading: (item: OutlineHeadingItem) => void;
-}
-
-const SourceOutlineHost = React.memo<SourceOutlineHostProps>(
-  ({ activePath, cursorLineChannel, onSelectHeading }) => {
-    const storeContent = useVaultStore((s) => s.content);
-    const [debouncedContent, setDebouncedContent] = useState(storeContent);
-    const [activeLine, setActiveLine] = useState(() => cursorLineChannel.line);
-    const lastPathRef = useRef(activePath);
-
-    useEffect(() => {
-      setActiveLine(cursorLineChannel.line);
-      return cursorLineChannel.subscribe(setActiveLine);
-    }, [cursorLineChannel]);
-
-    useEffect(() => {
-      if (lastPathRef.current !== activePath) {
-        lastPathRef.current = activePath;
-        setDebouncedContent(storeContent);
-        return;
-      }
-      const timer = setTimeout(() => {
-        setDebouncedContent(storeContent);
-      }, SOURCE_OUTLINE_DEBOUNCE_MS);
-      return () => clearTimeout(timer);
-    }, [activePath, storeContent]);
-
-    return (
-      <OutlineToc
-        content={debouncedContent}
-        activeLine={activeLine}
-        hidden={!activePath}
-        onSelectHeading={onSelectHeading}
-      />
-    );
-  }
-);
-SourceOutlineHost.displayName = 'SourceOutlineHost';
+const SOURCE_FIND_QUERY_DEBOUNCE_MS = 80;
 
 const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
   const activeFilePath = useVaultStore((s) => s.activePath);
@@ -631,9 +277,11 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
   const inPageFind = useVaultStore((s) => s.inPageFind);
   const setInPageFindReplace = useVaultStore((s) => s.setInPageFindReplace);
   const closeInPageFind = useVaultStore((s) => s.closeInPageFind);
+  const shortcutOverrides = useVaultStore((s) => s.shortcutOverrides);
 
   const [docVersion, setDocVersion] = useState(0);
   const [findQuery, setFindQuery] = useState('');
+  const [debouncedFindQuery, setDebouncedFindQuery] = useState('');
   const [findReplaceText, setFindReplaceText] = useState('');
   const [findCaseSensitive, setFindCaseSensitive] = useState(false);
   const [findActiveIndex, setFindActiveIndex] = useState(-1);
@@ -643,129 +291,43 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
   const viewRef = useRef<EditorView | null>(null);
   const mountedPathRef = useRef<string | null>(null);
   const themeCompartmentRef = useRef(new Compartment());
-  const syncingFromStoreRef = useRef(false);
-  const lastEmittedContentRef = useRef<string | null>(null);
-  const lineEndingsRef = useRef<LineEnding[]>([]);
-  const defaultLineEndingRef = useRef<'\r\n' | '\n'>('\n');
-  const isUniformLfRef = useRef<boolean>(true);
+  const shortcutKeymapCompartmentRef = useRef(new Compartment());
+  const scrollerMetricsCacheRef = useRef<ScrollerMetricsCache | null>(null);
+  const lastProgrammaticScrollTopRef = useRef(-1);
   const inPageFindOpenRef = useRef<boolean>(inPageFind.open);
   inPageFindOpenRef.current = inPageFind.open;
   const flashTimerRef = useRef<number | null>(null);
-  const storeSyncTimerRef = useRef<number | null>(null);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const saveMaxWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const hasUnsyncedDocRef = useRef(false);
+  const findQueryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRafRef = useRef<number | null>(null);
   const lastAppliedFindScrollKeyRef = useRef('');
-  const cursorLineChannelRef = useRef<SourceCursorLineChannel | null>(null);
+  const lastSeedOpenSeqRef = useRef(inPageFind.openSeq);
+  const cursorLineChannelRef = useRef<CursorLineChannel | null>(null);
   if (!cursorLineChannelRef.current) {
-    cursorLineChannelRef.current = createSourceCursorLineChannel(1);
+    cursorLineChannelRef.current = createCursorLineChannel(1);
   }
   const cursorLineChannel = cursorLineChannelRef.current;
 
-  const clearStoreSyncTimer = useCallback(() => {
-    if (storeSyncTimerRef.current !== null) {
-      window.clearTimeout(storeSyncTimerRef.current);
-      storeSyncTimerRef.current = null;
-    }
-  }, []);
-
-  const clearSaveTimers = useCallback(() => {
-    if (saveTimerRef.current !== null) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (saveMaxWaitTimerRef.current !== null) {
-      clearTimeout(saveMaxWaitTimerRef.current);
-      saveMaxWaitTimerRef.current = null;
-    }
-  }, []);
-
-  const flushEditorToStoreRef = useRef<
-    (targetPath?: string | null, scheduleSave?: boolean) => void
-  >(() => {});
-
-  const ensureSaveMaxWaitTimer = useCallback((targetPath?: string | null) => {
-    if (saveMaxWaitTimerRef.current !== null) return;
-    saveMaxWaitTimerRef.current = setTimeout(() => {
-      saveMaxWaitTimerRef.current = null;
-      if (saveTimerRef.current !== null) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      const effectivePath = targetPath ?? mountedPathRef.current;
-      if (hasUnsyncedDocRef.current && effectivePath) {
-        flushEditorToStoreRef.current(effectivePath, false);
-      }
-      void flushSourceSurgicalSave(effectivePath);
-    }, SOURCE_SAVE_MAX_WAIT_MS);
-  }, []);
-
-  const scheduleDebouncedSave = useCallback(
-    (targetPath?: string | null) => {
-      if (saveTimerRef.current !== null) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      saveTimerRef.current = setTimeout(() => {
-        saveTimerRef.current = null;
-        if (saveMaxWaitTimerRef.current !== null) {
-          clearTimeout(saveMaxWaitTimerRef.current);
-          saveMaxWaitTimerRef.current = null;
-        }
-        void flushSourceSurgicalSave(targetPath ?? mountedPathRef.current);
-      }, SOURCE_SAVE_DEBOUNCE_MS);
-      ensureSaveMaxWaitTimer(targetPath);
-    },
-    [ensureSaveMaxWaitTimer]
-  );
-
-  const flushEditorToStore = useCallback(
-    (targetPath?: string | null, scheduleSave = true) => {
-      clearStoreSyncTimer();
-      const view = viewRef.current;
-      const effectivePath = targetPath ?? mountedPathRef.current;
-      if (!view || !hasUnsyncedDocRef.current || !effectivePath) return;
-      hasUnsyncedDocRef.current = false;
-      const nextDoc = serializeDocWithLineEndings(
-        view.state.doc,
-        lineEndingsRef.current,
-        defaultLineEndingRef.current,
-        isUniformLfRef.current
-      );
-      lastEmittedContentRef.current = nextDoc;
-      useVaultStore.getState().updateTabContent(effectivePath, nextDoc);
-      if (scheduleSave) {
-        scheduleDebouncedSave(effectivePath);
+  const {
+    syncingFromStoreRef,
+    scheduleStoreSync,
+    flushAndSaveNow,
+    markLocalEdit,
+    subscribeExternalStoreContent,
+    resetDocSyncState,
+    clearDocSyncState,
+  } = useEditorSyncAndSave({
+    viewRef,
+    mountedPathRef,
+    scrollerMetricsCacheRef,
+    lastProgrammaticScrollTopRef,
+    preAiFlushId: 'source-editor',
+    verifySerializedOnPreAi: true,
+    onExternalContentSynced: (_view, changed) => {
+      if (changed && inPageFindOpenRef.current) {
+        setDocVersion((v) => v + 1);
       }
     },
-    [clearStoreSyncTimer, scheduleDebouncedSave]
-  );
-  flushEditorToStoreRef.current = flushEditorToStore;
-
-  const flushAndSaveNow = useCallback(
-    (targetPath?: string | null) => {
-      const effectivePath = targetPath ?? mountedPathRef.current;
-      clearSaveTimers();
-      if (hasUnsyncedDocRef.current && effectivePath) {
-        flushEditorToStore(effectivePath, false);
-      }
-      void flushSourceSurgicalSave(effectivePath);
-    },
-    [clearSaveTimers, flushEditorToStore]
-  );
-
-  const scheduleStoreSync = useCallback(
-    (targetPath?: string | null) => {
-      clearStoreSyncTimer();
-      ensureSaveMaxWaitTimer(targetPath);
-      storeSyncTimerRef.current = window.setTimeout(() => {
-        storeSyncTimerRef.current = null;
-        flushEditorToStore(targetPath, true);
-      }, SOURCE_STORE_SYNC_DEBOUNCE_MS);
-    },
-    [clearStoreSyncTimer, ensureSaveMaxWaitTimer, flushEditorToStore]
-  );
+  });
 
   const clearFlashTimer = useCallback(() => {
     if (flashTimerRef.current !== null) {
@@ -791,14 +353,14 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
       clearFlashTimer();
       if (shouldFlash) {
         view.dispatch({
-          effects: setFlashLineEffect.of(null),
+          effects: setLineFlashEffect.of(null),
         });
       }
       view.dispatch({
         selection: { anchor: lineInfo.from },
         effects: [
           EditorView.scrollIntoView(lineInfo.from, { y: scrollAlignment }),
-          ...(shouldFlash ? [setFlashLineEffect.of(clampedLine)] : []),
+          ...(shouldFlash ? [setLineFlashEffect.of(clampedLine)] : []),
         ],
       });
       cursorLineChannel.emit(clampedLine);
@@ -809,7 +371,7 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
           const currentView = viewRef.current;
           if (currentView) {
             currentView.dispatch({
-              effects: setFlashLineEffect.of(null),
+              effects: setLineFlashEffect.of(null),
             });
           }
         }, 1500);
@@ -825,15 +387,11 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
     const mountedPath = activeFilePath;
     mountedPathRef.current = mountedPath;
     const initialContent = useVaultStore.getState().content;
-    const extracted = extractLineEndings(initialContent);
-    lineEndingsRef.current = extracted.endings;
-    defaultLineEndingRef.current = extracted.defaultEnding;
-    isUniformLfRef.current = extracted.isUniformLf;
-    lastEmittedContentRef.current = initialContent;
-    hasUnsyncedDocRef.current = false;
+    resetDocSyncState(initialContent);
+    lastProgrammaticScrollTopRef.current = -1;
 
     const savedViewState = getTabEditorViewState(mountedPath);
-    const normalizedDocLen = initialContent.replace(/\r\n?/g, '\n').length;
+    const normalizedDocLen = normalizeLineEndingsToLf(initialContent).length;
     const restoredSelection =
       savedViewState &&
       Number.isFinite(savedViewState.selectionAnchor) &&
@@ -865,6 +423,7 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
       ...(restoredSelection ? { selection: restoredSelection } : {}),
       extensions: [
         ...BASE_EXTENSIONS,
+        createLineEndingsExtension(initialContent),
         EditorView.scrollMargins.of((view) => {
           const clipTop = getHostTopClipOffset(hostRef.current, view.scrollDOM);
           return {
@@ -875,15 +434,14 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
         themeCompartmentRef.current.of(
           colorMode === 'dark' ? DARK_EDITOR_THEME : LIGHT_EDITOR_THEME
         ),
-        keymap.of([
-          {
-            key: 'Mod-s',
-            run: () => {
-              flushEditorToStore(mountedPath, false);
-              return false;
-            },
-          },
-        ]),
+        shortcutKeymapCompartmentRef.current.of(
+          buildSourceShortcutExtensions(
+            useVaultStore.getState().shortcutOverrides,
+            () => {
+              void flushAndSaveNow({ targetPath: mountedPath, save: false });
+            }
+          )
+        ),
         EditorView.domEventHandlers({
           pointerdown: () => {
             markViewportPaneInteracted('source');
@@ -897,16 +455,12 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
             markViewportPaneInteracted('source');
             return false;
           },
-          blur: () => {
-            flushAndSaveNow(mountedPath);
-            return false;
-          },
           focusout: (event, view) => {
             const nextFocused = event.relatedTarget as Node | null;
             if (nextFocused && view.dom.contains(nextFocused)) {
               return false;
             }
-            flushAndSaveNow(mountedPath);
+            void flushAndSaveNow({ targetPath: mountedPath });
             return false;
           },
           compositionend: () => {
@@ -918,40 +472,37 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
         }),
         EditorView.updateListener.of((update) => {
           if (update.selectionSet) {
-            const headLine = update.state.doc.lineAt(
-              update.state.selection.main.head
-            ).number;
+            const mainSel = update.state.selection.main;
+            const headLine = update.state.doc.lineAt(mainSel.head).number;
             cursorLineChannel.emit(headLine);
-            persistViewState(update.view);
+            const anchor = mainSel.anchor;
+            const head = mainSel.head;
+            update.view.requestMeasure({
+              key: SOURCE_PERSIST_VIEW_STATE_MEASURE_KEY,
+              read(v) {
+                return v.scrollDOM.scrollTop;
+              },
+              write(scrollTop) {
+                setTabEditorViewState(mountedPath, {
+                  scrollTop,
+                  selectionAnchor: anchor,
+                  selectionHead: head,
+                });
+              },
+            });
           }
           if (!update.docChanged) return;
           if (inPageFindOpenRef.current) {
             setDocVersion((v) => v + 1);
           }
           if (syncingFromStoreRef.current) return;
-          if (
-            !isUniformLfRef.current ||
-            defaultLineEndingRef.current !== '\n'
-          ) {
-            const nextEndings = applyChangesToLineEndings(
-              lineEndingsRef.current,
-              update.startState.doc,
-              update.changes,
-              defaultLineEndingRef.current
-            );
-            lineEndingsRef.current = nextEndings;
-            if (
-              defaultLineEndingRef.current === '\n' &&
-              nextEndings.every((e) => e === '\n')
-            ) {
-              isUniformLfRef.current = true;
-            }
-          }
-          hasUnsyncedDocRef.current = true;
+          markLocalEdit(mountedPath);
           scheduleStoreSync(mountedPath);
         }),
       ],
     });
+
+    resetDocSyncState(initialContent, state);
 
     const initialLine = state.doc.lineAt(state.selection.main.head).number;
     cursorLineChannel.emit(initialLine);
@@ -963,159 +514,36 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
     viewRef.current = view;
     setDocVersion((v) => v + 1);
 
-    const clampRatio = (value: number) =>
-      Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0;
+    const metricsCache = createScrollerMetricsCache(60);
+    scrollerMetricsCacheRef.current = metricsCache;
+    const detachMetricsObservers = attachScrollerMetricsObservers(
+      host,
+      metricsCache
+    );
 
-    const getScrollerTopInset = (scrollDOM: HTMLElement): number => {
-      if (typeof getComputedStyle === 'function') {
-        const parsed = Number.parseFloat(getComputedStyle(scrollDOM).paddingTop);
-        if (Number.isFinite(parsed) && parsed > 0) {
-          return parsed;
-        }
-      }
-      return 60;
-    };
+    const unregisterViewportSampler = registerEditorViewportSampler({
+      pane: 'source',
+      view,
+      viewRef,
+      mountedPathRef,
+      fallbackPath: mountedPath,
+      metricsCache,
+    });
 
-    const getDocOffsetFromScrollerTop = (
-      targetView: EditorView,
-      topInset: number
-    ): number => {
-      const scrollerRect = targetView.scrollDOM.getBoundingClientRect();
-      const contentRect = targetView.contentDOM.getBoundingClientRect();
-      const hasLayout =
-        targetView.scrollDOM.clientHeight > 0 ||
-        scrollerRect.height > 0 ||
-        contentRect.height > 0;
-      if (hasLayout && Number.isFinite(targetView.documentTop)) {
-        return (
-          targetView.documentTop -
-          scrollerRect.top +
-          targetView.scrollDOM.scrollTop
-        );
-      }
-      return topInset;
-    };
-
-    let lastProgrammaticScrollTop = -1;
-
-    const unregisterViewportSampler = registerActiveViewportSampler(() => {
-      if (viewRef.current !== view) return null;
-      const currentPath = mountedPathRef.current ?? mountedPath;
-      if (!currentPath) return null;
-      if (view.scrollDOM.scrollTop <= 2) {
-        return {
-          path: currentPath,
-          line: 1,
-          intraBlockRatio: 0,
-          atTop: true,
-        };
-      }
-      const topInset = getScrollerTopInset(view.scrollDOM);
-      const docOffset = getDocOffsetFromScrollerTop(view, topInset);
-      const targetDocY = Math.max(
-        0,
-        view.scrollDOM.scrollTop + topInset - docOffset
-      );
-      const block = view.lineBlockAtHeight(targetDocY);
-      const blockStartLine = view.state.doc.lineAt(block.from).number;
-      const blockEndLine = Math.max(
-        blockStartLine,
-        view.state.doc.lineAt(block.to).number
-      );
-      const lineCount = Math.max(1, blockEndLine - blockStartLine + 1);
-      const blockRatio = clampRatio(
-        (targetDocY - block.top) / Math.max(1, block.height)
-      );
-      const scaledOffset = Math.min(
-        lineCount - 1e-6,
-        Math.max(0, blockRatio * lineCount)
-      );
-      const wholeOffset =
-        blockRatio >= 1 ? lineCount - 1 : Math.floor(scaledOffset);
-      const line = Math.min(blockEndLine, blockStartLine + wholeOffset);
-      const intraBlockRatio =
-        blockRatio >= 1 ? 1 : clampRatio(scaledOffset - wholeOffset);
-      return {
-        path: currentPath,
-        line,
-        intraBlockRatio,
-        atTop: false,
-      };
-    }, 'source');
-
-    let restoreScrollRaf: number | null = null;
+    let cancelRestoreScroll: (() => void) | null = null;
     const pendingTarget = useVaultStore.getState().pendingScrollTarget;
     const hasPendingTarget = pendingTarget?.path === mountedPath;
     const modeAnchor = consumeModeSwitchViewportAnchor(mountedPath);
     if (!hasPendingTarget && modeAnchor) {
-      const applyModeAnchorScroll = (): number => {
-        try {
-          if (modeAnchor.atTop) {
-            view.scrollDOM.scrollTop = 0;
-            lastProgrammaticScrollTop = 0;
-            return 0;
-          }
-          const clampedLine = Math.max(
-            1,
-            Math.min(view.state.doc.lines, Math.floor(modeAnchor.line))
-          );
-          const lineInfo = view.state.doc.line(clampedLine);
-          const block = view.lineBlockAt(lineInfo.from);
-          const blockStartLine = view.state.doc.lineAt(block.from).number;
-          const blockEndLine = Math.max(
-            blockStartLine,
-            view.state.doc.lineAt(block.to).number
-          );
-          const lineCount = Math.max(1, blockEndLine - blockStartLine + 1);
-          const effectiveBlockRatio = clampRatio(
-            (clampedLine -
-              blockStartLine +
-              clampRatio(modeAnchor.intraBlockRatio)) /
-              lineCount
-          );
-          const desiredDocY = block.top + effectiveBlockRatio * block.height;
-          const topInset = getScrollerTopInset(view.scrollDOM);
-          const docOffset = getDocOffsetFromScrollerTop(view, topInset);
-          const nextScrollTop = Math.max(
-            0,
-            Math.round(desiredDocY + docOffset - topInset)
-          );
-          view.scrollDOM.scrollTop = nextScrollTop;
-          lastProgrammaticScrollTop = view.scrollDOM.scrollTop;
-          return view.scrollDOM.scrollTop;
-        } catch {
-          view.scrollDOM.scrollTop = 0;
-          lastProgrammaticScrollTop = 0;
-          return 0;
-        }
-      };
-
-      const initialScrollTop = applyModeAnchorScroll();
-      const mainSel = view.state.selection.main;
-      setTabEditorViewState(mountedPath, {
-        scrollTop: initialScrollTop,
-        selectionAnchor: mainSel.anchor,
-        selectionHead: mainSel.head,
-      });
-      const anchoredLine = modeAnchor.atTop
-        ? 1
-        : Math.max(
-            1,
-            Math.min(view.state.doc.lines, Math.floor(modeAnchor.line))
-          );
-      cursorLineChannel.emit(anchoredLine);
-      restoreScrollRaf = window.requestAnimationFrame(() => {
-        restoreScrollRaf = null;
-        if (viewRef.current !== view) return;
-        const livePending = useVaultStore.getState().pendingScrollTarget;
-        if (livePending && livePending.path === mountedPath) return;
-        const refinedScrollTop = applyModeAnchorScroll();
-        const currentSel = view.state.selection.main;
-        setTabEditorViewState(mountedPathRef.current ?? mountedPath, {
-          scrollTop: refinedScrollTop,
-          selectionAnchor: currentSel.anchor,
-          selectionHead: currentSel.head,
-        });
+      cancelRestoreScroll = restoreModeSwitchViewportAnchor({
+        view,
+        viewRef,
+        mountedPath,
+        mountedPathRef,
+        modeAnchor,
+        metricsCache,
+        lastProgrammaticScrollTopRef,
+        onAnchoredLine: (line) => cursorLineChannel.emit(line),
       });
     } else if (
       !hasPendingTarget &&
@@ -1125,137 +553,35 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
     ) {
       const targetScrollTop = Math.max(0, savedViewState.scrollTop);
       view.scrollDOM.scrollTop = targetScrollTop;
-      lastProgrammaticScrollTop = view.scrollDOM.scrollTop;
-      restoreScrollRaf = window.requestAnimationFrame(() => {
+      lastProgrammaticScrollTopRef.current = view.scrollDOM.scrollTop;
+      let restoreScrollRaf: number | null = window.requestAnimationFrame(() => {
         restoreScrollRaf = null;
         if (viewRef.current === view) {
           view.scrollDOM.scrollTop = targetScrollTop;
-          lastProgrammaticScrollTop = view.scrollDOM.scrollTop;
+          lastProgrammaticScrollTopRef.current = view.scrollDOM.scrollTop;
         }
       });
+      cancelRestoreScroll = () => {
+        if (restoreScrollRaf !== null) {
+          window.cancelAnimationFrame(restoreScrollRaf);
+          restoreScrollRaf = null;
+        }
+      };
     }
 
-    const unregisterBeforeFlush =
-      useVaultStore.getState().registerBeforeFlushHook?.((targetPath) => {
-        if (!targetPath || targetPath === mountedPath) {
-          clearSaveTimers();
-          flushEditorToStore(mountedPath, false);
-        }
-      });
-
     const handleWindowKeyDownCapture = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 's') {
-        clearSaveTimers();
-        flushEditorToStore(mountedPath, false);
+      if (document.body?.dataset?.bereadShortcutRecording === 'true') return;
+      const saveBinding = resolveShortcut(
+        'saveDocument',
+        useVaultStore.getState().shortcutOverrides
+      );
+      if (matchesShortcut(e, saveBinding)) {
+        void flushAndSaveNow({ targetPath: mountedPath, save: false });
       }
     };
     window.addEventListener('keydown', handleWindowKeyDownCapture, true);
 
-    const handleWindowBlur = () => flushAndSaveNow(mountedPath);
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        flushAndSaveNow(mountedPath);
-      }
-    };
-    const handlePageHide = () => flushAndSaveNow(mountedPath);
-    const handleBeforeUnload = () => flushAndSaveNow(mountedPath);
-    window.addEventListener('blur', handleWindowBlur);
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('pagehide', handlePageHide);
-    window.addEventListener('beforeunload', handleBeforeUnload);
-
-    const unsubscribeStore = useVaultStore.subscribe((nextState, prevState) => {
-      if (
-        nextState.activePath !== mountedPath ||
-        nextState.content === prevState.content ||
-        nextState.content === lastEmittedContentRef.current
-      ) {
-        return;
-      }
-      const currentView = viewRef.current;
-      if (!currentView || mountedPathRef.current !== mountedPath) return;
-
-      const nextContent = nextState.content;
-      const currentSerialized = serializeDocWithLineEndings(
-        currentView.state.doc,
-        lineEndingsRef.current,
-        defaultLineEndingRef.current,
-        isUniformLfRef.current
-      );
-      const explicitConflictReload =
-        prevState.externalConflict !== null &&
-        nextState.externalConflict === null &&
-        !nextState.isDirty;
-      if (
-        hasUnsyncedDocRef.current &&
-        !explicitConflictReload &&
-        currentSerialized !== lastEmittedContentRef.current &&
-        nextContent !== currentSerialized
-      ) {
-        const prevBaseContent = lastEmittedContentRef.current;
-        flushEditorToStore(mountedPath, false);
-        if (prevBaseContent !== null && nextContent !== prevBaseContent) {
-          useVaultStore.setState((s) => {
-            if (s.activePath !== mountedPath) return {};
-            const restoredSaved = s.isDirty ? s.savedContent : prevBaseContent;
-            const restoredDirty = currentSerialized !== restoredSaved;
-            const nextConflict = restoredDirty
-              ? { diskContent: nextContent }
-              : null;
-            const activeTab = s.tabDocs[mountedPath];
-            return {
-              content: currentSerialized,
-              savedContent: restoredSaved,
-              lastDiskContent: nextContent,
-              isDirty: restoredDirty,
-              externalConflict: nextConflict,
-              tabDocs: activeTab
-                ? {
-                    ...s.tabDocs,
-                    [mountedPath]: {
-                      ...activeTab,
-                      content: currentSerialized,
-                      savedContent: restoredSaved,
-                      lastDiskContent: nextContent,
-                      isDirty: restoredDirty,
-                      externalConflict: nextConflict,
-                    },
-                  }
-                : s.tabDocs,
-            };
-          });
-        }
-        return;
-      }
-
-      clearStoreSyncTimer();
-      hasUnsyncedDocRef.current = false;
-      lastEmittedContentRef.current = nextContent;
-      if (nextContent === currentSerialized) return;
-
-      const nextExtracted = extractLineEndings(nextContent);
-      lineEndingsRef.current = nextExtracted.endings;
-      defaultLineEndingRef.current = nextExtracted.defaultEnding;
-      isUniformLfRef.current = nextExtracted.isUniformLf;
-
-      const normalizedNext = nextContent.replace(/\r\n?/g, '\n');
-      const currentDoc = currentView.state.doc.toString();
-      const change = computeMinimalChange(currentDoc, normalizedNext);
-      if (!change) return;
-
-      syncingFromStoreRef.current = true;
-      try {
-        currentView.dispatch({
-          changes: change,
-          annotations: Transaction.addToHistory.of(false),
-        });
-      } finally {
-        syncingFromStoreRef.current = false;
-      }
-      if (inPageFindOpenRef.current) {
-        setDocVersion((v) => v + 1);
-      }
-    });
+    const unsubscribeStore = subscribeExternalStoreContent(mountedPath);
 
     const handleScroll = () => {
       if (scrollRafRef.current !== null) return;
@@ -1263,24 +589,23 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
         scrollRafRef.current = null;
         const currentView = viewRef.current;
         if (!currentView) return;
-        if (
-          Math.abs(currentView.scrollDOM.scrollTop - lastProgrammaticScrollTop) >
-          1
-        ) {
-          lastProgrammaticScrollTop = -1;
+        const scrollTop = currentView.scrollDOM.scrollTop;
+        if (Math.abs(scrollTop - lastProgrammaticScrollTopRef.current) > 1) {
+          lastProgrammaticScrollTopRef.current = -1;
           markViewportPaneInteracted('source');
         }
-        const topInset = getScrollerTopInset(currentView.scrollDOM);
-        const docOffset = getDocOffsetFromScrollerTop(currentView, topInset);
+        const { topInset, docOffset } = metricsCache.get(currentView);
         const block = currentView.lineBlockAtHeight(
-          Math.max(
-            0,
-            currentView.scrollDOM.scrollTop + topInset + 20 - docOffset
-          )
+          Math.max(0, scrollTop + topInset + 20 - docOffset)
         );
         const lineNum = currentView.state.doc.lineAt(block.from).number;
         cursorLineChannel.emit(lineNum);
-        persistViewState(currentView);
+        const { anchor, head } = currentView.state.selection.main;
+        setTabEditorViewState(mountedPath, {
+          scrollTop,
+          selectionAnchor: anchor,
+          selectionHead: head,
+        });
       });
     };
 
@@ -1288,20 +613,20 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
 
     return () => {
       unregisterViewportSampler();
-      unregisterBeforeFlush?.();
+      detachMetricsObservers();
+      if (scrollerMetricsCacheRef.current === metricsCache) {
+        scrollerMetricsCacheRef.current = null;
+      }
       unsubscribeStore();
       persistViewState(view);
-      flushAndSaveNow(mountedPath);
+      void flushAndSaveNow({
+        targetPath: mountedPath,
+        fallbackToActivePath: false,
+      });
       clearFlashTimer();
       window.removeEventListener('keydown', handleWindowKeyDownCapture, true);
-      window.removeEventListener('blur', handleWindowBlur);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('pagehide', handlePageHide);
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-      if (restoreScrollRaf !== null) {
-        window.cancelAnimationFrame(restoreScrollRaf);
-        restoreScrollRaf = null;
-      }
+      cancelRestoreScroll?.();
+      cancelRestoreScroll = null;
       if (scrollRafRef.current !== null) {
         window.cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = null;
@@ -1310,54 +635,34 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
       view.destroy();
       viewRef.current = null;
       mountedPathRef.current = null;
-      lastEmittedContentRef.current = null;
-      hasUnsyncedDocRef.current = false;
+      clearDocSyncState();
     };
     // Re-create clean editor state when switching files
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFilePath]);
 
   useEffect(() => {
-    const register = useVaultStore.getState().registerPreAiFlush;
-    if (typeof register !== 'function') return;
-    return register('source-editor', async () => {
-      clearStoreSyncTimer();
-      clearSaveTimers();
-      hasUnsyncedDocRef.current = false;
-      const view = viewRef.current;
-      const effectivePath = mountedPathRef.current;
-      if (!view || !effectivePath) return;
-      const nextDoc = serializeDocWithLineEndings(
-        view.state.doc,
-        lineEndingsRef.current,
-        defaultLineEndingRef.current,
-        isUniformLfRef.current
-      );
-      const store = useVaultStore.getState();
-      const storeDoc =
-        store.activePath === effectivePath
-          ? store.content
-          : store.tabDocs[effectivePath]?.content;
-      if (
-        nextDoc !== lastEmittedContentRef.current ||
-        storeDoc !== nextDoc
-      ) {
-        lastEmittedContentRef.current = nextDoc;
-        store.updateTabContent(effectivePath, nextDoc);
-      }
-      await flushSourceSurgicalSave(effectivePath);
-    });
-  }, [clearSaveTimers, clearStoreSyncTimer]);
-
-  useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
+    scrollerMetricsCacheRef.current?.invalidate();
     view.dispatch({
       effects: themeCompartmentRef.current.reconfigure(
         colorMode === 'dark' ? DARK_EDITOR_THEME : LIGHT_EDITOR_THEME
       ),
     });
   }, [colorMode]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: shortcutKeymapCompartmentRef.current.reconfigure(
+        buildSourceShortcutExtensions(shortcutOverrides, () => {
+          void flushAndSaveNow({ targetPath: mountedPathRef.current, save: false });
+        })
+      ),
+    });
+  }, [shortcutOverrides, flushAndSaveNow]);
 
   // Handle PendingScrollTarget (from wikilinks, outline, vault search, etc.)
   useEffect(() => {
@@ -1375,18 +680,10 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
     ) {
       targetLine = pendingScrollTarget.line;
     } else if (pendingScrollTarget.headingSlug) {
-      const docText = view.state.doc.toString();
-      const targetSlug = pendingScrollTarget.headingSlug;
-      const normalizedSlug = slugifyHeading(targetSlug);
-      const headings = extractDocumentOutline(docText);
-      const matched =
-        headings.find((h) => h.id === targetSlug) ??
-        (normalizedSlug
-          ? headings.find((h) => h.id === normalizedSlug)
-          : undefined);
-      if (matched) {
-        targetLine = matched.line;
-      }
+      targetLine = findHeadingAnchorLine(
+        view.state.doc.toString(),
+        pendingScrollTarget.headingSlug
+      );
     } else if (pendingScrollTarget.highlightQuery) {
       const docText = view.state.doc.toString();
       const matches = findTextMatches(
@@ -1418,20 +715,71 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
     [jumpToSourceLine]
   );
 
-  // In-page Find & Replace
+  // In-page Find & Replace (debounced query ~80ms, visible-range decorations, exact total count)
+  const clearFindQueryTimer = useCallback(() => {
+    if (findQueryTimerRef.current !== null) {
+      clearTimeout(findQueryTimerRef.current);
+      findQueryTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (inPageFind.open && inPageFind.openSeq !== lastSeedOpenSeqRef.current) {
+      lastSeedOpenSeqRef.current = inPageFind.openSeq;
+      if (inPageFind.seedQuery) {
+        clearFindQueryTimer();
+        setFindQuery(inPageFind.seedQuery);
+        setDebouncedFindQuery(inPageFind.seedQuery);
+        setFindActiveIndex(0);
+        setFindScrollSeq((n) => n + 1);
+      }
+    }
+  }, [inPageFind.open, inPageFind.openSeq, inPageFind.seedQuery, clearFindQueryTimer]);
+
+  useEffect(() => {
+    clearFindQueryTimer();
+    if (!inPageFind.open || !findQuery) {
+      setDebouncedFindQuery('');
+      return;
+    }
+    if (findQuery === debouncedFindQuery) {
+      return;
+    }
+    const view = viewRef.current;
+    const docLength =
+      view && mountedPathRef.current === activeFilePath
+        ? view.state.doc.length
+        : useVaultStore.getState().content.length;
+    if (docLength <= FIND_DEBOUNCE_MIN_CHARS) {
+      setDebouncedFindQuery(findQuery);
+      return;
+    }
+    findQueryTimerRef.current = setTimeout(() => {
+      findQueryTimerRef.current = null;
+      setDebouncedFindQuery(findQuery);
+    }, SOURCE_FIND_QUERY_DEBOUNCE_MS);
+    return clearFindQueryTimer;
+  }, [
+    inPageFind.open,
+    activeFilePath,
+    findQuery,
+    debouncedFindQuery,
+    clearFindQueryTimer,
+  ]);
+
   const findMatches = useMemo(() => {
-    if (!inPageFind.open || !findQuery || !activeFilePath) return [];
+    if (!inPageFind.open || !debouncedFindQuery || !activeFilePath) return [];
     const view = viewRef.current;
     const liveDoc =
       view && mountedPathRef.current === activeFilePath
         ? view.state.doc.toString()
         : useVaultStore.getState().content;
-    return findTextMatches(liveDoc, findQuery, findCaseSensitive);
+    return findTextMatches(liveDoc, debouncedFindQuery, findCaseSensitive);
   }, [
     inPageFind.open,
     activeFilePath,
     docVersion,
-    findQuery,
+    debouncedFindQuery,
     findCaseSensitive,
   ]);
 
@@ -1447,10 +795,13 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
     const view = viewRef.current;
     if (!view) return;
 
-    if (!inPageFind.open || !findQuery || findMatches.length === 0) {
-      view.dispatch({
-        effects: setFindHighlightsEffect.of(null),
-      });
+    if (!inPageFind.open || !debouncedFindQuery || findMatches.length === 0) {
+      const existing = view.state.field(findHighlightStateField, false);
+      if (existing && existing.ranges.length > 0) {
+        view.dispatch({
+          effects: setFindHighlightEffect.of(null),
+        });
+      }
       return;
     }
 
@@ -1470,7 +821,7 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
 
     view.dispatch({
       effects: [
-        setFindHighlightsEffect.of({
+        setFindHighlightEffect.of({
           ranges: findMatches,
           activeIndex: effectiveFindActiveIndex,
         }),
@@ -1483,7 +834,7 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
     inPageFind.open,
     inPageFind.openSeq,
     activeFilePath,
-    findQuery,
+    debouncedFindQuery,
     findMatches,
     effectiveFindActiveIndex,
     findScrollSeq,
@@ -1491,35 +842,61 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
 
   const handleFindQueryChange = useCallback((q: string) => {
     setFindQuery(q);
+    if (!q) {
+      clearFindQueryTimer();
+      setDebouncedFindQuery('');
+    }
     setFindActiveIndex(q ? 0 : -1);
     setFindScrollSeq((n) => n + 1);
-  }, []);
+  }, [clearFindQueryTimer]);
 
   const handleToggleCaseSensitive = useCallback(() => {
+    clearFindQueryTimer();
+    if (findQuery !== debouncedFindQuery) {
+      setDebouncedFindQuery(findQuery);
+    }
     setFindCaseSensitive((prev) => !prev);
     setFindActiveIndex(0);
     setFindScrollSeq((n) => n + 1);
-  }, []);
+  }, [clearFindQueryTimer, findQuery, debouncedFindQuery]);
 
   const handleFindNext = useCallback(() => {
+    if (findQuery !== debouncedFindQuery) {
+      clearFindQueryTimer();
+      setDebouncedFindQuery(findQuery);
+      setFindActiveIndex(0);
+      setFindScrollSeq((n) => n + 1);
+      return;
+    }
     const count = findMatches.length;
     if (count === 0) return;
     setFindActiveIndex((prev) => (prev < 0 ? 0 : (prev + 1) % count));
     setFindScrollSeq((n) => n + 1);
-  }, [findMatches.length]);
+  }, [clearFindQueryTimer, debouncedFindQuery, findMatches.length, findQuery]);
 
   const handleFindPrev = useCallback(() => {
+    if (findQuery !== debouncedFindQuery) {
+      clearFindQueryTimer();
+      setDebouncedFindQuery(findQuery);
+      setFindActiveIndex(0);
+      setFindScrollSeq((n) => n + 1);
+      return;
+    }
     const count = findMatches.length;
     if (count === 0) return;
     setFindActiveIndex((prev) =>
       prev < 0 ? count - 1 : (prev - 1 + count) % count
     );
     setFindScrollSeq((n) => n + 1);
-  }, [findMatches.length]);
+  }, [clearFindQueryTimer, debouncedFindQuery, findMatches.length, findQuery]);
 
   const handleReplaceCurrent = useCallback(() => {
     const view = viewRef.current;
     if (!view || !findQuery) return;
+    if (findQuery !== debouncedFindQuery) {
+      clearFindQueryTimer();
+      setDebouncedFindQuery(findQuery);
+    }
     const liveMatches = findTextMatches(
       view.state.doc.toString(),
       findQuery,
@@ -1532,7 +909,7 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
         ? effectiveFindActiveIndex
         : 0;
     const match = liveMatches[targetIdx];
-    const normalizedReplacement = findReplaceText.replace(/\r\n?/g, '\n');
+    const normalizedReplacement = normalizeLineEndingsToLf(findReplaceText);
     const nextSearchFrom = match.from + normalizedReplacement.length;
 
     view.dispatch({
@@ -1553,17 +930,16 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
       setFindActiveIndex(nextIdx >= 0 ? nextIdx : 0);
     }
 
-    flushEditorToStore(mountedPathRef.current, false);
-    void useVaultStore
-      .getState()
-      .saveDocumentSurgical(mountedPathRef.current ?? undefined);
+    void flushAndSaveNow({ targetPath: mountedPathRef.current });
     setFindScrollSeq((n) => n + 1);
   }, [
+    clearFindQueryTimer,
+    debouncedFindQuery,
     findQuery,
     findCaseSensitive,
     effectiveFindActiveIndex,
     findReplaceText,
-    flushEditorToStore,
+    flushAndSaveNow,
   ]);
 
   const handleReplaceAll = useCallback(() => {
@@ -1583,23 +959,21 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
         insert: findReplaceText,
       })),
     });
-    flushEditorToStore(mountedPathRef.current, false);
-    void useVaultStore
-      .getState()
-      .saveDocumentSurgical(mountedPathRef.current ?? undefined);
+    void flushAndSaveNow({ targetPath: mountedPathRef.current });
     setFindActiveIndex(-1);
-  }, [findQuery, findCaseSensitive, findReplaceText, flushEditorToStore]);
+  }, [findQuery, findCaseSensitive, findReplaceText, flushAndSaveNow]);
 
   const handleCloseFind = useCallback(() => {
+    clearFindQueryTimer();
     const view = viewRef.current;
     if (view) {
       view.dispatch({
-        effects: setFindHighlightsEffect.of(null),
+        effects: setFindHighlightEffect.of(null),
       });
       view.focus();
     }
     closeInPageFind();
-  }, [closeInPageFind]);
+  }, [clearFindQueryTimer, closeInPageFind]);
 
   if (!activeFilePath) {
     return (
@@ -1619,7 +993,7 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
           null
         }
       />
-      <SourceOutlineHost
+      <EditorOutlineHost
         activePath={activeFilePath}
         cursorLineChannel={cursorLineChannel}
         onSelectHeading={handleSelectOutlineHeading}

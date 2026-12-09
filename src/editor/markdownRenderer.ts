@@ -5,17 +5,19 @@ import hljs, {
   isSupportedHljsLanguage,
   normalizeHljsLanguage,
 } from './hljs';
-import { parse as parseYaml } from 'yaml';
 import {
   FRONTMATTER_RE,
   extractFrontmatterMeta,
-  type FrontmatterMeta,
 } from './frontmatter';
 import {
   createHeadingSlugger,
+  extractPathBasename,
   isRelativeMarkdownLink,
+  isSafeLocalFileUrl,
   parseWikilinkInner,
+  safeDecodeUriSegment,
   slugifyHeading,
+  stripInlineMarkdownForSlug,
   type ParsedWikilink,
 } from '../utils/markdownLink';
 import {
@@ -27,83 +29,26 @@ import {
   type ParsedMediaEmbedMeta,
 } from './richMedia';
 
-export { createHeadingSlugger, extractFrontmatterMeta, slugifyHeading, type FrontmatterMeta };
+export { extractFrontmatterMeta };
 
-export type MarkdownReferenceMap = Record<
-  string,
-  { title: string; href: string }
->;
-
-export type MarkdownFootnoteMap = Record<
-  string,
-  { label: string; content: string }
->;
+export type MarkdownReferenceMap = Record<string, { title: string; href: string }>;
+export type MarkdownFootnoteMap = Record<string, { label: string; content: string }>;
 
 export interface RenderMarkdownProseOptions {
   resolveAssetUrl?: (rawSrc: string) => string;
-  /**
-   * Optional vault-aware resolver for Obsidian-style image embeds (`![[diagram.png]]`)
-   * so embeds resolve across vault subdirectories before falling back to `resolveAssetUrl`.
-   */
   resolveWikilinkAsset?: (rawTarget: string) => string;
-  /**
-   * Optional document-wide heading slugger shared across multiple rendered slices
-   * so duplicate headings disambiguate consistently across slice boundaries.
-   */
   headingSlugger?: (rawText: string) => string;
-  /**
-   * Whether to strip leading YAML frontmatter before rendering.
-   * Defaults to `true` for backward compatibility. Pass `false` when
-   * frontmatter has already been separated by `segmentMarkdownDocument`.
-   */
   stripFrontmatter?: boolean;
-  /**
-   * When true, fenced code blocks emit escaped plain text with a
-   * `data-hljs-lang` marker on `<pre>` instead of invoking highlight.js
-   * synchronously. Call `highlightCodeBlockElement` when blocks approach the
-   * viewport. Defaults to `false`.
-   */
   deferCodeHighlight?: boolean;
-  /**
-   * Document-wide link reference definitions extracted by `extractMarkdownReferences`.
-   * Pre-seeding `env.references` preserves CommonMark first-definition-wins precedence
-   * across sliced chunks without appending raw text to each slice.
-   */
   initialReferences?: MarkdownReferenceMap;
-  /**
-   * Document-wide footnote definitions extracted by `extractMarkdownFootnotes`.
-   * Pre-seeding `env.footnotes.defs` preserves `[^id]` references across chunk
-   * boundaries when long documents are rendered in independent slices.
-   */
   initialFootnotes?: MarkdownFootnoteMap;
-  /**
-   * When true, omits appending `<section class="beread-footnotes">` at the end
-   * of the rendered fragment (useful for intermediate slices when footnotes are
-   * collected separately). Defaults to `false`.
-   */
   omitFootnoteTail?: boolean;
-  /**
-   * Optional vault-aware resolver checking whether a wikilink or note embed
-   * target resolves to an existing note. When provided and returning `false`,
-   * `[[wikilinks]]` receive `.is-unresolved` and note embed cards receive
-   * `.is-missing`.
-   */
+  footnoteOrder?: readonly string[];
   isNoteResolved?: (target: string) => boolean;
-  /**
-   * When true, permits `file:///` links during AI prose parsing and renders
-   * local `file:///` and relative Markdown links as safe interactive file chips
-   * without allowing raw `file:` URLs into `href` or DOMPurify. Defaults to `false`.
-   */
   enableAiFileLinks?: boolean;
 }
 
-export type RenderMarkdownOptions = RenderMarkdownProseOptions;
-
 export interface RenderMarkdownProseChunksOptions {
-  /**
-   * Maximum number of top-level blocks per rendered HTML chunk.
-   * Defaults to `25`.
-   */
   maxBlocksPerChunk?: number;
 }
 
@@ -119,45 +64,14 @@ export interface MarkdownProseChunkRenderer {
   renderChunk: (chunkIndex: number) => ProseChunkDescriptor;
 }
 
-export interface FrontmatterSummaryEntry {
-  key: string;
-  value: string;
-}
-
-export interface FrontmatterSummary {
-  entries: FrontmatterSummaryEntry[];
-  count: number;
-  previewText: string;
-}
-
 const TOP_LEVEL_BLOCK_TOKEN_TYPES = new Set([
-  'paragraph_open',
-  'heading_open',
-  'bullet_list_open',
-  'ordered_list_open',
-  'blockquote_open',
-  'table_open',
-  'dl_open',
-  'fence',
-  'code_block',
-  'beread_math_block',
-  'beread_embed_block',
-  'beread_media_block',
-  'hr',
+  'paragraph_open', 'heading_open', 'bullet_list_open', 'ordered_list_open',
+  'blockquote_open', 'table_open', 'dl_open', 'fence', 'code_block',
+  'beread_math_block', 'beread_embed_block', 'beread_media_block', 'hr',
 ]);
 
-interface FootnoteDef {
-  label: string;
-  content: string;
-}
-
-interface FootnoteRefEntry {
-  label: string;
-  slug: string;
-  num: number;
-  refIds: string[];
-}
-
+interface FootnoteDef { label: string; content: string; }
+interface FootnoteRefEntry { label: string; slug: string; num: number; refIds: string[]; }
 interface FootnoteEnvState {
   defs: Record<string, FootnoteDef>;
   list: FootnoteRefEntry[];
@@ -172,6 +86,8 @@ interface MarkdownRenderEnv {
   isNoteResolved?: (target: string) => boolean;
   enableAiFileLinks?: boolean;
   footnotes?: FootnoteEnvState;
+  footnoteOrder?: readonly string[];
+  footnoteOrderIndex?: ReadonlyMap<string, number>;
   omitFootnoteTail?: boolean;
   isFootnoteContent?: boolean;
   references?: Record<string, { title: string; href: string }>;
@@ -181,192 +97,166 @@ interface MarkdownRenderEnv {
 }
 
 type CalloutTone =
-  | 'note'
-  | 'info'
-  | 'abstract'
-  | 'tip'
-  | 'success'
-  | 'question'
-  | 'warning'
-  | 'important'
-  | 'danger'
-  | 'example'
-  | 'quote';
+  | 'note' | 'info' | 'abstract' | 'tip' | 'success'
+  | 'question' | 'warning' | 'important' | 'danger' | 'example' | 'quote';
 
-interface CalloutMeta {
-  label: string;
-  tone: CalloutTone;
-}
+interface CalloutMeta { label: string; tone: CalloutTone; }
 
-const CALLOUT_TYPES: Record<string, CalloutMeta> = {
-  note: { label: 'Note', tone: 'note' },
-  info: { label: 'Info', tone: 'info' },
-  todo: { label: 'Todo', tone: 'info' },
-  abstract: { label: 'Abstract', tone: 'abstract' },
-  summary: { label: 'Summary', tone: 'abstract' },
-  tldr: { label: 'TL;DR', tone: 'abstract' },
-  tip: { label: 'Tip', tone: 'tip' },
-  hint: { label: 'Hint', tone: 'tip' },
-  success: { label: 'Success', tone: 'success' },
-  check: { label: 'Check', tone: 'success' },
-  done: { label: 'Done', tone: 'success' },
-  question: { label: 'Question', tone: 'question' },
-  help: { label: 'Help', tone: 'question' },
-  faq: { label: 'FAQ', tone: 'question' },
-  warning: { label: 'Warning', tone: 'warning' },
-  attention: { label: 'Attention', tone: 'warning' },
-  important: { label: 'Important', tone: 'important' },
-  caution: { label: 'Caution', tone: 'danger' },
-  fail: { label: 'Fail', tone: 'danger' },
-  failure: { label: 'Failure', tone: 'danger' },
-  missing: { label: 'Missing', tone: 'danger' },
-  danger: { label: 'Danger', tone: 'danger' },
-  error: { label: 'Error', tone: 'danger' },
-  bug: { label: 'Bug', tone: 'danger' },
-  example: { label: 'Example', tone: 'example' },
-  quote: { label: 'Quote', tone: 'quote' },
-  cite: { label: 'Cite', tone: 'quote' },
-};
+const CALLOUT_TYPES: Record<string, CalloutMeta> = Object.fromEntries(
+  ([
+    ['note', 'Note', 'note'], ['info', 'Info', 'info'], ['todo', 'Todo', 'info'],
+    ['abstract', 'Abstract', 'abstract'], ['summary', 'Summary', 'abstract'], ['tldr', 'TL;DR', 'abstract'],
+    ['tip', 'Tip', 'tip'], ['hint', 'Hint', 'tip'],
+    ['success', 'Success', 'success'], ['check', 'Check', 'success'], ['done', 'Done', 'success'],
+    ['question', 'Question', 'question'], ['help', 'Help', 'question'], ['faq', 'FAQ', 'question'],
+    ['warning', 'Warning', 'warning'], ['attention', 'Attention', 'warning'],
+    ['important', 'Important', 'important'],
+    ['caution', 'Caution', 'danger'], ['fail', 'Fail', 'danger'], ['failure', 'Failure', 'danger'],
+    ['missing', 'Missing', 'danger'], ['danger', 'Danger', 'danger'], ['error', 'Error', 'danger'], ['bug', 'Bug', 'danger'],
+    ['example', 'Example', 'example'], ['quote', 'Quote', 'quote'], ['cite', 'Cite', 'quote'],
+  ] as const).map(([k, label, tone]): [string, CalloutMeta] => [k, { label, tone }])
+);
 
 const CALLOUT_HEADER_RE = new RegExp(
-  `^\\[!(${Object.keys(CALLOUT_TYPES)
-    .sort((a, b) => b.length - a.length)
-    .join('|')})\\]([+-])?(?:[ \\t]+|$)`,
+  `^\\[!(${Object.keys(CALLOUT_TYPES).sort((a, b) => b.length - a.length).join('|')})\\]([+-])?(?:[ \\t]+|$)`,
   'i'
 );
 
 const MATH_FENCE_LANGS = new Set(['math', 'latex', 'tex', 'katex']);
+const RELATIVE_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+const SAFE_URL_SCHEME_RE = /^(?:https?:\/\/|asset:\/\/|mailto:|tel:|file:\/\/\/|file:\/\/localhost\/)/i;
+const FILE_SCHEME_CONTROL_RE = /[\u0000-\u0020\u007F]+/g;
+const FILE_SCHEME_RE = /^file:/i;
+const HTTP_URL_RE = /^https?:\/\//i;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const ABBR_TAG_TEST_RE = /<abbr\b/i;
+const ABBR_TAG_RE = /<abbr\b([^>]*)>/gi;
+const ABBR_TITLE_ATTR_RE = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const ABBR_CLASS_ATTR_RE = /\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const ABBR_CLASS_REPLACE_RE = /\bclass\s*=\s*(?:"[^"]*"|'[^']*')/i;
+const ABBR_DATA_TOOLTIP_RE = /\bdata-tooltip\s*=/i;
+const ABBR_ARIA_LABEL_RE = /\baria-label\s*=/i;
+const ABBR_TABINDEX_RE = /\btabindex\s*=/i;
+const INLINE_IMG_TEST_RE = /<img\b/i;
+const INLINE_IMG_SRC_RE = /(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi;
+const TABLE_ALIGN_STYLE_RE = /text-align\s*:\s*(left|center|right)/i;
+const WHITESPACE_SPLIT_RE = /\s+/;
+const CRLF_RE = /\r\n?/g;
+const FENCE_LINE_PREFIX_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE_LINE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+const ATX_HEADING_RE = /^[ ]{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
+const FOOTNOTE_DEF_HEADER_RE = /^\[\^([^\]\s]+)\]:(?:[ \t]+(.*))?$/;
+const FOOTNOTE_DEDENT_RE = /^(?:\t| {1,4})/;
+const TASK_LIST_PREFIX_RE = /^\[([ xX])\](?:[ \t]+|$)/;
+const FOOTNOTE_REF_ID_RE = /(<sup class="beread-footnote-ref"><a href="#fn-([^"]+)" id=")[^"]*"/g;
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const SAFE_DATA_IMAGE_URL_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
+const SAFE_TABLE_ALIGN_STYLE_RE = /^text-align:(?:left|right|center)$/;
 
-const WIKILINK_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif|bmp|ico)$/i;
-const WIKILINK_MEDIA_EMBED_EXT_RE = /\.(mp3|wav|ogg|m4a|mp4|webm|mov|pdf)$/i;
+const hasOwn = (obj: object, key: string): boolean =>
+  Object.prototype.hasOwnProperty.call(obj, key);
+const isAsciiWs = (ch: number): boolean =>
+  ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d;
+const isNonImageMediaKind = (kind: MediaKind | null): kind is Exclude<MediaKind, 'image'> =>
+  kind === 'video' || kind === 'audio' || kind === 'pdf';
+const isBreakToken = (t: MarkdownToken): boolean =>
+  t.type === 'softbreak' || t.type === 'hardbreak';
+const isSimpleParagraphAt = (tokens: readonly MarkdownToken[], i: number): boolean =>
+  tokens[i].type === 'paragraph_open' &&
+  i + 2 < tokens.length &&
+  tokens[i + 1].type === 'inline' &&
+  tokens[i + 2].type === 'paragraph_close' &&
+  Boolean(tokens[i + 1].children);
 
 function sanitizeFootnoteSlug(label: string): string {
-  const cleaned = label
-    .trim()
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}_-]/gu, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  return cleaned || 'note';
+  return (
+    label
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}_-]/gu, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'note'
+  );
+}
+
+function footnoteRefId(slug: string, index: number): string {
+  return index === 0 ? `fnref-${slug}` : `fnref-${slug}-${index + 1}`;
+}
+
+export function numberFootnoteRefs(html: string, seen: Map<string, number>): string {
+  if (!html.includes('class="beread-footnote-ref"')) return html;
+  return html.replace(FOOTNOTE_REF_ID_RE, (_m, prefix: string, slug: string) => {
+    const index = seen.get(slug) ?? 0;
+    seen.set(slug, index + 1);
+    return `${prefix}${footnoteRefId(slug, index)}"`;
+  });
 }
 
 function isRelativeUrl(raw: string): boolean {
   const trimmed = raw.trim();
-  if (
-    !trimmed ||
-    trimmed.startsWith('#') ||
-    trimmed.startsWith('//') ||
-    trimmed.startsWith('/\\')
-  ) {
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
     return false;
   }
-  return !/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed);
+  return !RELATIVE_URL_SCHEME_RE.test(trimmed);
 }
 
-const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
-const SAFE_DATA_IMAGE_URL_RE =
-  /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
-const SAFE_TABLE_ALIGN_STYLE_RE = /^text-align:(?:left|right|center)$/;
+const isFileSchemeUrl = (rawUrl: string): boolean =>
+  FILE_SCHEME_RE.test(rawUrl.replace(FILE_SCHEME_CONTROL_RE, ''));
 
-/**
- * Strict safe-URL allowlist used to verify whether markdown-it link/image
- * attributes can safely bypass redundant DOMPurify post-sanitization.
- * Rejects control chars, protocol-relative URLs, javascript:/vbscript:/data:text/html/
- * data:image/svg, and any relative path with a colon or backslash in its first segment.
- */
-export function isSafeMarkdownUrl(
-  rawUrl: string,
-  allowDataImage = false
-): boolean {
-  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) {
-    return false;
-  }
-
-  if (rawUrl.startsWith('#')) {
-    return true;
-  }
-
-  if (rawUrl.startsWith('/')) {
-    return !rawUrl.startsWith('//') && !rawUrl.startsWith('/\\');
-  }
-
-  if (
-    /^(?:https?:\/\/|asset:\/\/|mailto:|tel:|file:\/\/\/|file:\/\/localhost\/)/i.test(
-      rawUrl
-    )
-  ) {
-    return true;
-  }
-
-  if (allowDataImage && SAFE_DATA_IMAGE_URL_RE.test(rawUrl)) {
-    return true;
-  }
-
+export function isSafeMarkdownUrl(rawUrl: string, allowDataImage = false): boolean {
+  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) return false;
+  if (rawUrl.startsWith('#')) return true;
+  if (rawUrl.startsWith('/')) return !rawUrl.startsWith('//') && !rawUrl.startsWith('/\\');
+  if (SAFE_URL_SCHEME_RE.test(rawUrl)) return true;
+  if (allowDataImage && SAFE_DATA_IMAGE_URL_RE.test(rawUrl)) return true;
   // Relative path: reject colons or backslashes before the first '/', '?', or '#'.
   for (let i = 0; i < rawUrl.length; i++) {
     const ch = rawUrl.charCodeAt(i);
-    if (ch === 0x2f /* / */ || ch === 0x3f /* ? */ || ch === 0x23 /* # */) {
-      return true;
-    }
-    if (ch === 0x3a /* : */ || ch === 0x5c /* \ */) {
-      return false;
-    }
+    if (ch === 0x2f || ch === 0x3f || ch === 0x23) return true;
+    if (ch === 0x3a || ch === 0x5c) return false;
   }
   return true;
 }
 
-function escapeHtmlBasic(str: string): string {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+function isSafeMediaSrcUrl(rawUrl: string, allowDataImage = false): boolean {
+  return Boolean(rawUrl) && !isFileSchemeUrl(rawUrl) && isSafeMarkdownUrl(rawUrl, allowDataImage);
 }
 
-function stripHtmlComments(raw: string): string {
-  return raw.replace(/<!--[\s\S]*?-->/g, '');
+const HTML_ESCAPE_MAP: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+};
+
+function escapeHtmlBasic(str: string): string {
+  return str.replace(/[&<>"]/g, (ch) => HTML_ESCAPE_MAP[ch]);
 }
+
+const stripHtmlComments = (raw: string): string => raw.replace(HTML_COMMENT_RE, '');
 
 function enhanceAbbrElements(rawHtml: string): string {
-  if (!/<abbr\b/i.test(rawHtml)) {
-    return rawHtml;
-  }
-  return rawHtml.replace(/<abbr\b([^>]*)>/gi, (full, attrsRaw: string) => {
-    const titleMatch = attrsRaw.match(
-      /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i
-    );
-    if (!titleMatch) {
-      return full;
-    }
-    const rawTitle = titleMatch[1] ?? titleMatch[2] ?? '';
-    const escapedTooltip = rawTitle.replace(/"/g, '&quot;');
+  if (!ABBR_TAG_TEST_RE.test(rawHtml)) return rawHtml;
+  return rawHtml.replace(ABBR_TAG_RE, (full, attrsRaw: string) => {
+    const titleMatch = attrsRaw.match(ABBR_TITLE_ATTR_RE);
+    if (!titleMatch) return full;
+    const escapedTooltip = (titleMatch[1] ?? titleMatch[2] ?? '').replace(/"/g, '&quot;');
     let attrs = attrsRaw;
-
-    const classMatch = attrs.match(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const classMatch = attrs.match(ABBR_CLASS_ATTR_RE);
     if (classMatch) {
       const existing = (classMatch[1] ?? classMatch[2] ?? '').trim();
-      const parts = existing ? existing.split(/\s+/) : [];
+      const parts = existing ? existing.split(WHITESPACE_SPLIT_RE) : [];
       if (!parts.includes('beread-abbr')) {
         parts.push('beread-abbr');
-        attrs = attrs.replace(
-          /\bclass\s*=\s*(?:"[^"]*"|'[^']*')/i,
-          `class="${parts.join(' ').replace(/"/g, '&quot;')}"`
-        );
+        const escapedClass = parts.join(' ').replace(/"/g, '&quot;');
+        attrs = attrs.replace(ABBR_CLASS_REPLACE_RE, () => `class="${escapedClass}"`);
       }
     } else {
       attrs += ' class="beread-abbr"';
     }
-
-    if (!/\bdata-tooltip\s*=/i.test(attrs)) {
-      attrs += ` data-tooltip="${escapedTooltip}"`;
-    }
-    if (!/\baria-label\s*=/i.test(attrs)) {
-      attrs += ` aria-label="${escapedTooltip}"`;
-    }
-    if (!/\btabindex\s*=/i.test(attrs)) {
-      attrs += ' tabindex="0"';
-    }
-
+    if (!ABBR_DATA_TOOLTIP_RE.test(attrs)) attrs += ` data-tooltip="${escapedTooltip}"`;
+    if (!ABBR_ARIA_LABEL_RE.test(attrs)) attrs += ` aria-label="${escapedTooltip}"`;
+    if (!ABBR_TABINDEX_RE.test(attrs)) attrs += ' tabindex="0"';
     return `<abbr${attrs}>`;
   });
 }
@@ -376,74 +266,57 @@ function rewriteInlineHtmlAssets(
   resolveAssetUrl?: (rawSrc: string) => string
 ): string {
   const enhanced = enhanceAbbrElements(stripHtmlComments(rawHtml));
-  if (!resolveAssetUrl || !/<img\b/i.test(enhanced)) {
-    return enhanced;
-  }
-  return enhanced.replace(
-    /(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi,
-    (full, prefix: string, quote: string, rawSrc: string) => {
-      if (!isRelativeUrl(rawSrc)) {
-        return full;
-      }
-      const resolved = resolveAssetUrl(rawSrc);
-      if (!resolved) {
-        return full;
-      }
-      return `${prefix}${quote}${escapeHtmlBasic(resolved)}${quote}`;
-    }
-  );
+  if (!resolveAssetUrl || !INLINE_IMG_TEST_RE.test(enhanced)) return enhanced;
+  return enhanced.replace(INLINE_IMG_SRC_RE, (full, prefix: string, quote: string, rawSrc: string) => {
+    if (!isRelativeUrl(rawSrc)) return full;
+    const resolved = resolveAssetUrl(rawSrc);
+    return resolved ? `${prefix}${quote}${escapeHtmlBasic(resolved)}${quote}` : full;
+  });
 }
 
-/**
- * Shared singleton markdown-it instance for prose segments.
- * Safe inline HTML is enabled and strictly filtered through DOMPurify's
- * allowlist in `sanitizeMarkdownHtml`.
- */
+function resolveHljsLang(lang: string): string | null {
+  if (!lang) return null;
+  const resolved = hljs.getLanguage(lang) ? lang : normalizeHljsLanguage(lang);
+  return resolved && hljs.getLanguage(resolved) ? resolved : null;
+}
+
 const markdownItInstance = new MarkdownIt({
   html: true,
   linkify: true,
   typographer: true,
   breaks: true,
   highlight: (str: string, lang: string): string => {
-    const cleanLang = lang.trim().split(/\s+/)[0] ?? '';
-    if (cleanLang && hljs.getLanguage(cleanLang)) {
+    const cleanLang = lang.trim().split(WHITESPACE_SPLIT_RE)[0] ?? '';
+    const resolvedLang = resolveHljsLang(cleanLang);
+    if (resolvedLang) {
       try {
-        const highlighted = hljs.highlight(str, {
-          language: cleanLang,
-          ignoreIllegals: true,
-        }).value;
+        const highlighted = hljs.highlight(str, { language: resolvedLang, ignoreIllegals: true }).value;
         return `<pre class="hljs"><code class="language-${escapeHtmlBasic(cleanLang)}">${highlighted}</code></pre>`;
       } catch {
         // Fall back to auto-escaped pre block below
       }
     }
-
-    const escaped = escapeHtmlBasic(str);
-    const classAttr = cleanLang
-      ? ` class="language-${escapeHtmlBasic(cleanLang)}"`
-      : '';
-    return `<pre class="hljs"><code${classAttr}>${escaped}</code></pre>`;
+    const classAttr = cleanLang ? ` class="language-${escapeHtmlBasic(cleanLang)}"` : '';
+    return `<pre class="hljs"><code${classAttr}>${escapeHtmlBasic(str)}</code></pre>`;
   },
 });
 
 // Prevent `.md` filenames (like `BeRead.md`) from being auto-linked as Moldova ccTLD URLs.
 markdownItInstance.linkify.set({ fuzzyLink: false });
 
-const baseMarkdownValidateLink =
-  markdownItInstance.validateLink.bind(markdownItInstance);
+// Disable CommonMark Setext underline headings (`===` / `---`) so only ATX
+// headings (`# `..`###### `) are recognized as headings.
+markdownItInstance.disable('lheading');
 
-function isSafeAiFileUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
-    return false;
-  }
-  return /^file:\/\/\/|^file:\/\/localhost\//i.test(trimmed);
-}
+const baseMarkdownValidateLink = markdownItInstance.validateLink.bind(markdownItInstance);
+markdownItInstance.validateLink = (url: string): boolean =>
+  baseMarkdownValidateLink(url) || isSafeLocalFileUrl(url);
 
-const defaultMarkdownValidateLink = (url: string): boolean =>
-  baseMarkdownValidateLink(url) || isSafeAiFileUrl(url);
-
-markdownItInstance.validateLink = defaultMarkdownValidateLink;
+const getDefaultRule = (
+  name: string
+): NonNullable<(typeof markdownItInstance.renderer.rules)[string]> =>
+  markdownItInstance.renderer.rules[name] ??
+  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
 
 interface ParsedAiFileChipMeta {
   path: string;
@@ -457,75 +330,39 @@ interface ParsedAiFileChipMeta {
 const AI_FILE_CHIP_ICON_SVG =
   '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 2.25h4.75L12.5 5.5v8.25a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1Z"/><polyline points="9 2.25 9 5.75 12.5 5.75"/><line x1="5.75" y1="8.75" x2="10.25" y2="8.75"/><line x1="5.75" y1="11.25" x2="8.75" y2="11.25"/></svg>';
 
-function safeDecodeUriSegment(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function extractPathBasename(filePath: string): string {
-  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '');
-  const slashIdx = normalized.lastIndexOf('/');
-  return slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
-}
-
 function formatLineRangeBadge(startRaw: string, endRaw?: string): string {
   const start = Number(startRaw);
   if (!Number.isFinite(start) || start < 1) return '';
-  if (endRaw !== undefined && endRaw !== '') {
+  if (endRaw) {
     const end = Number(endRaw);
-    if (Number.isFinite(end) && end > start) {
-      return `L${start}-${end}`;
-    }
+    if (Number.isFinite(end) && end > start) return `L${start}-${end}`;
   }
   return `L${start}`;
 }
 
-function buildAiFileChipMeta(
-  rawHref: string,
-  rawLabelText: string
-): ParsedAiFileChipMeta | null {
+function buildAiFileChipMeta(rawHref: string, rawLabelText: string): ParsedAiFileChipMeta | null {
   const trimmedHref = rawHref.trim();
-  if (!trimmedHref || CONTROL_CHAR_RE.test(trimmedHref)) {
-    return null;
-  }
-
-  const isFileUrl = isSafeAiFileUrl(trimmedHref);
-  const isLocalMd = !isFileUrl && isRelativeMarkdownLink(trimmedHref);
-  if (!isFileUrl && !isLocalMd) {
-    return null;
-  }
+  if (!trimmedHref || CONTROL_CHAR_RE.test(trimmedHref)) return null;
+  const isFileUrl = isSafeLocalFileUrl(trimmedHref);
+  if (!isFileUrl && !isRelativeMarkdownLink(trimmedHref)) return null;
 
   const hashIdx = trimmedHref.indexOf('#');
   const beforeHash = hashIdx === -1 ? trimmedHref : trimmedHref.slice(0, hashIdx);
   const rawHash = hashIdx === -1 ? '' : trimmedHref.slice(hashIdx + 1);
-  const pathBeforeQuery = beforeHash.split('?')[0];
-
-  let rawPathPart = pathBeforeQuery;
+  let rawPathPart = beforeHash.split('?')[0];
   if (isFileUrl) {
-    if (/^file:\/\/localhost\//i.test(rawPathPart)) {
-      rawPathPart = rawPathPart.slice('file://localhost'.length);
-    } else {
-      rawPathPart = rawPathPart.slice('file://'.length);
-    }
+    rawPathPart = rawPathPart.slice(
+      /^file:\/\/localhost\//i.test(rawPathPart) ? 'file://localhost'.length : 'file://'.length
+    );
   }
 
   const decodedPath = safeDecodeUriSegment(rawPathPart).trim();
-  if (!decodedPath) {
-    return null;
-  }
+  if (!decodedPath) return null;
 
   let decodedHash = safeDecodeUriSegment(rawHash).trim();
-  let locBadge = '';
   const hashLineMatch = decodedHash.match(/^L(\d+)(?:-L?(\d+))?$/i);
-  if (hashLineMatch) {
-    locBadge = formatLineRangeBadge(hashLineMatch[1], hashLineMatch[2]);
-  }
-
-  const trimmedLabel = rawLabelText.replace(/\s+/g, ' ').trim();
-  let cleanLabel = trimmedLabel;
+  let locBadge = hashLineMatch ? formatLineRangeBadge(hashLineMatch[1], hashLineMatch[2]) : '';
+  let cleanLabel = rawLabelText.replace(/\s+/g, ' ').trim();
 
   const isRawUrlOrAbsPathLabel =
     !cleanLabel ||
@@ -537,33 +374,20 @@ function buildAiFileChipMeta(
   if (isRawUrlOrAbsPathLabel) {
     cleanLabel = extractPathBasename(decodedPath) || decodedPath;
   } else if (locBadge) {
-    // Strip trailing redundant line specifiers like ":6-9", ":L6-L9", "#L6-L9", or " (L6-L9)"
-    const stripped = cleanLabel
-      .replace(/(?::L?|#L?|\s*\(L?)\d+(?:-L?\d+)?\)?$/i, '')
-      .trim();
-    if (stripped.length > 0) {
-      cleanLabel = stripped;
-    }
+    const stripped = cleanLabel.replace(/(?::L?|#L?|\s*\(L?)\d+(?:-L?\d+)?\)?$/i, '').trim();
+    if (stripped.length > 0) cleanLabel = stripped;
   } else if (!decodedHash) {
-    // Support inline filename:6-9 labels when URL omitted the #L fragment
-    const inlineLocMatch = cleanLabel.match(
-      /^(.+\.[a-zA-Z0-9]{1,10}):L?(\d+)(?:-L?(\d+))?$/
-    );
+    const inlineLocMatch = cleanLabel.match(/^(.+\.[a-zA-Z0-9]{1,10}):L?(\d+)(?:-L?(\d+))?$/);
     if (inlineLocMatch) {
       const start = Number(inlineLocMatch[2]);
       const end = inlineLocMatch[3] ? Number(inlineLocMatch[3]) : undefined;
       if (Number.isFinite(start) && start >= 1) {
         cleanLabel = inlineLocMatch[1].trim();
         locBadge = formatLineRangeBadge(inlineLocMatch[2], inlineLocMatch[3]);
-        decodedHash =
-          end !== undefined && Number.isFinite(end) && end > start
-            ? `L${start}-L${end}`
-            : `L${start}`;
+        decodedHash = end !== undefined && Number.isFinite(end) && end > start ? `L${start}-L${end}` : `L${start}`;
       }
     }
   }
-
-  const tooltip = decodedHash ? `${decodedPath}#${decodedHash}` : decodedPath;
 
   return {
     path: decodedPath,
@@ -571,7 +395,7 @@ function buildAiFileChipMeta(
     kind: isFileUrl ? 'file-url' : 'md-link',
     label: cleanLabel || extractPathBasename(decodedPath) || decodedPath,
     locBadge,
-    tooltip,
+    tooltip: decodedHash ? `${decodedPath}#${decodedHash}` : decodedPath,
   };
 }
 
@@ -584,26 +408,15 @@ markdownItInstance.renderer.rules.beread_ai_file_chip = (tokens, idx) => {
   return `<a class="beread-ai-file-chip" href="#beread-file" data-beread-file-link="${escapeHtmlBasic(meta.path)}" data-beread-file-hash="${escapeHtmlBasic(meta.hash)}" data-beread-file-kind="${meta.kind}" title="${escapeHtmlBasic(meta.tooltip)}"><span class="beread-ai-file-chip-icon" aria-hidden="true">${AI_FILE_CHIP_ICON_SVG}</span><span class="beread-ai-file-chip-name">${escapeHtmlBasic(meta.label)}</span>${locHtml}</a>`;
 };
 
-const defaultLinkOpen =
-  markdownItInstance.renderer.rules.link_open ??
-  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
-
-markdownItInstance.renderer.rules.link_open = (
-  tokens,
-  idx,
-  options,
-  env,
-  self
-) => {
+const defaultLinkOpen = getDefaultRule('link_open');
+markdownItInstance.renderer.rules.link_open = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
   const href = token?.attrGet('href') ?? '';
   const renderEnv = env as MarkdownRenderEnv | undefined;
-  if (!href || !isSafeMarkdownUrl(href, false)) {
-    if (renderEnv) {
-      renderEnv.hasUnsafeRenderedAttr = true;
-    }
+  if ((!href || !isSafeMarkdownUrl(href, false)) && renderEnv) {
+    renderEnv.hasUnsafeRenderedAttr = true;
   }
-  if (/^https?:\/\//i.test(href)) {
+  if (HTTP_URL_RE.test(href)) {
     token.attrSet('target', '_blank');
     token.attrSet('rel', 'noopener noreferrer');
   } else if (isRelativeMarkdownLink(href)) {
@@ -612,9 +425,7 @@ markdownItInstance.renderer.rules.link_open = (
   return defaultLinkOpen(tokens, idx, options, env, self);
 };
 
-const defaultImageRenderer =
-  markdownItInstance.renderer.rules.image ??
-  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+const defaultImageRenderer = getDefaultRule('image');
 
 interface MediaBlockMeta {
   mediaKind: Exclude<MediaKind, 'image'>;
@@ -630,25 +441,17 @@ function resolveMediaAssetSrc(
   isWikilink: boolean
 ): string {
   const basePath = stripMediaUrlHash(rawTarget);
-  const hashSuffix =
-    basePath.length < rawTarget.length ? rawTarget.slice(basePath.length) : '';
-  let resolved = rawTarget;
-
+  const hashSuffix = basePath.length < rawTarget.length ? rawTarget.slice(basePath.length) : '';
   if (basePath && isRelativeUrl(basePath)) {
     const fn = isWikilink
       ? (renderEnv?.resolveWikilinkAsset ?? renderEnv?.resolveAssetUrl)
       : renderEnv?.resolveAssetUrl;
-    if (fn) {
-      const candidate = fn(basePath);
-      if (candidate) {
-        resolved =
-          hashSuffix && !candidate.includes('#')
-            ? `${candidate}${hashSuffix}`
-            : candidate;
-      }
+    const candidate = fn?.(basePath);
+    if (candidate) {
+      return hashSuffix && !candidate.includes('#') ? `${candidate}${hashSuffix}` : candidate;
     }
   }
-  return resolved;
+  return rawTarget;
 }
 
 let pdfSlotNonce = 0;
@@ -661,19 +464,16 @@ function renderMediaCardHtml(
   renderEnv: MarkdownRenderEnv | undefined,
   bkAttrs = ''
 ): string {
-  const isSafe = Boolean(resolvedSrc) && isSafeMarkdownUrl(resolvedSrc, false);
-  if (!isSafe && renderEnv) {
-    renderEnv.hasUnsafeRenderedAttr = true;
-  }
+  const isSafe = Boolean(resolvedSrc) && isSafeMediaSrcUrl(resolvedSrc, false);
+  if (!isSafe && renderEnv) renderEnv.hasUnsafeRenderedAttr = true;
 
   const escapedTarget = escapeHtmlBasic(rawTarget);
-  const titleText = meta.caption || meta.filename || rawTarget;
-  const escapedTitle = escapeHtmlBasic(titleText);
+  const escapedTitle = escapeHtmlBasic(meta.caption || meta.filename || rawTarget);
+  const widthAttr = meta.width ? ` width="${meta.width}"` : '';
+  const heightAttr = meta.height ? ` height="${meta.height}"` : '';
+  const srcAttr = isSafe ? ` src="${escapeHtmlBasic(resolvedSrc)}"` : '';
 
   if (kind === 'video') {
-    const widthAttr = meta.width ? ` width="${meta.width}"` : '';
-    const heightAttr = meta.height ? ` height="${meta.height}"` : '';
-    const srcAttr = isSafe ? ` src="${escapeHtmlBasic(resolvedSrc)}"` : '';
     const captionHtml = meta.caption
       ? `<figcaption class="beread-media-caption">${escapeHtmlBasic(meta.caption)}</figcaption>`
       : '';
@@ -681,31 +481,21 @@ function renderMediaCardHtml(
   }
 
   if (kind === 'audio') {
-    const srcAttr = isSafe ? ` src="${escapeHtmlBasic(resolvedSrc)}"` : '';
     return `<figure class="beread-media-card is-audio"${bkAttrs} data-media-kind="audio" data-media-target="${escapedTarget}"><div class="beread-media-header"><span class="beread-media-badge">AUDIO</span><span class="beread-media-title">${escapedTitle}</span></div><audio class="beread-media-audio"${srcAttr} controls preload="metadata"></audio></figure>`;
   }
 
-  // kind === 'pdf'
   const page = meta.page;
   const pageAttr = page ? ` data-media-page="${page}"` : '';
-  const pageBadge = page
-    ? `<span class="beread-media-page-badge">P.${page}</span>`
-    : '';
-  const iframeHeight = meta.height ?? 520;
-  const widthAttr = meta.width ? ` width="${meta.width}"` : '';
-
+  const pageBadge = page ? `<span class="beread-media-page-badge">P.${page}</span>` : '';
   let frameBodyHtml: string;
   if (!isSafe) {
     frameBodyHtml = `<div class="beread-media-fallback">无法预览此 PDF 资源</div>`;
   } else {
-    const iframeSrc = appendPdfPageHash(resolvedSrc, page);
-    const iframeHtml = `<iframe class="beread-media-pdf-frame" src="${escapeHtmlBasic(iframeSrc)}" title="${escapedTitle}" height="${iframeHeight}"${widthAttr} loading="lazy"></iframe>`;
+    const iframeHtml = `<iframe class="beread-media-pdf-frame" src="${escapeHtmlBasic(appendPdfPageHash(resolvedSrc, page))}" title="${escapedTitle}" height="${meta.height ?? 520}"${widthAttr} loading="lazy"></iframe>`;
     if (renderEnv?.usePdfSlots) {
-      if (!renderEnv.trustedPdfSlots) {
-        renderEnv.trustedPdfSlots = [];
-      }
-      const slotId = `pdf-${++pdfSlotNonce}-${renderEnv.trustedPdfSlots.length}`;
-      renderEnv.trustedPdfSlots.push({ slotId, html: iframeHtml });
+      const slots = (renderEnv.trustedPdfSlots ??= []);
+      const slotId = `pdf-${++pdfSlotNonce}-${slots.length}`;
+      slots.push({ slotId, html: iframeHtml });
       frameBodyHtml = `<div class="beread-media-pdf-slot" data-media-slot="${slotId}"></div>`;
     } else {
       frameBodyHtml = iframeHtml;
@@ -721,158 +511,100 @@ markdownItInstance.renderer.rules.image = (tokens, idx, options, env, self) => {
   const renderEnv = env as MarkdownRenderEnv | undefined;
   const mediaKind = classifyMediaKind(src);
 
-  if (mediaKind === 'video' || mediaKind === 'audio' || mediaKind === 'pdf') {
+  if (isNonImageMediaKind(mediaKind)) {
     const resolved = resolveMediaAssetSrc(src, renderEnv, false);
-    const altText = token?.children
-      ? self.renderInlineAsText(token.children, options, env)
-      : '';
-    const meta = parseMediaEmbedMeta(src, altText);
-    return renderMediaCardHtml(mediaKind, src, resolved, meta, renderEnv);
+    const altText = token?.children ? self.renderInlineAsText(token.children, options, env) : '';
+    return renderMediaCardHtml(mediaKind, src, resolved, parseMediaEmbedMeta(src, altText), renderEnv);
   }
 
   const resolver = renderEnv?.resolveAssetUrl;
   if (src && resolver && isRelativeUrl(src)) {
     const resolved = resolver(src);
-    if (resolved) {
-      token.attrSet('src', resolved);
-    }
+    if (resolved) token.attrSet('src', resolved);
   }
   const finalSrc = token?.attrGet('src') ?? '';
-  if (!finalSrc || !isSafeMarkdownUrl(finalSrc, true)) {
-    if (renderEnv) {
-      renderEnv.hasUnsafeRenderedAttr = true;
-    }
+  if ((!finalSrc || !isSafeMediaSrcUrl(finalSrc, true)) && renderEnv) {
+    renderEnv.hasUnsafeRenderedAttr = true;
   }
   token?.attrSet('loading', 'lazy');
   token?.attrSet('decoding', 'async');
   return defaultImageRenderer(tokens, idx, options, env, self);
 };
 
-markdownItInstance.renderer.rules.html_block = (tokens, idx, _options, env) => {
-  const resolver = (env as MarkdownRenderEnv | undefined)?.resolveAssetUrl;
-  return rewriteInlineHtmlAssets(tokens[idx]?.content ?? '', resolver);
-};
-
-markdownItInstance.renderer.rules.html_inline = (tokens, idx, _options, env) => {
-  const resolver = (env as MarkdownRenderEnv | undefined)?.resolveAssetUrl;
-  return rewriteInlineHtmlAssets(tokens[idx]?.content ?? '', resolver);
-};
-
-const defaultTableOpen =
-  markdownItInstance.renderer.rules.table_open ??
-  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
-
-const defaultTableClose =
-  markdownItInstance.renderer.rules.table_close ??
-  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
-
-markdownItInstance.renderer.rules.table_open = (
+const renderInlineHtmlToken: NonNullable<(typeof markdownItInstance.renderer.rules)[string]> = (
   tokens,
   idx,
-  options,
-  env,
-  self
-) => {
-  const token = tokens[idx];
+  _options,
+  env
+) => rewriteInlineHtmlAssets(tokens[idx]?.content ?? '', (env as MarkdownRenderEnv | undefined)?.resolveAssetUrl);
+
+markdownItInstance.renderer.rules.html_block = renderInlineHtmlToken;
+markdownItInstance.renderer.rules.html_inline = renderInlineHtmlToken;
+
+const defaultTableOpen = getDefaultRule('table_open');
+const defaultTableClose = getDefaultRule('table_close');
+
+function formatBkAttrs(token: MarkdownToken | undefined): string {
   const bkStart = token?.attrGet('data-bk-start');
   const bkEnd = token?.attrGet('data-bk-end');
-  const bkAttrs =
-    bkStart !== null && bkEnd !== null
-      ? ` data-bk-start="${escapeHtmlBasic(bkStart)}" data-bk-end="${escapeHtmlBasic(bkEnd)}"`
-      : '';
+  return bkStart != null && bkEnd != null
+    ? ` data-bk-start="${escapeHtmlBasic(bkStart)}" data-bk-end="${escapeHtmlBasic(bkEnd)}"`
+    : '';
+}
 
+markdownItInstance.renderer.rules.table_open = (tokens, idx, options, env, self) => {
+  const token = tokens[idx];
+  const bkAttrs = formatBkAttrs(token);
   const origAttrs = token?.attrs ?? null;
-  if (token && origAttrs && bkStart !== null && bkEnd !== null) {
-    token.attrs = origAttrs.filter(
-      ([name]) => name !== 'data-bk-start' && name !== 'data-bk-end'
-    );
+  if (token && origAttrs && bkAttrs) {
+    token.attrs = origAttrs.filter(([name]) => name !== 'data-bk-start' && name !== 'data-bk-end');
   }
   const rendered = defaultTableOpen(tokens, idx, options, env, self);
-  if (token) {
-    token.attrs = origAttrs;
-  }
-
+  if (token) token.attrs = origAttrs;
   return `<div class="beread-table-frame"${bkAttrs} data-overflow="false" data-can-scroll-left="false" data-can-scroll-right="false"><div class="beread-table-wrap"${bkAttrs}>${rendered}`;
 };
 
-markdownItInstance.renderer.rules.table_close = (
-  tokens,
-  idx,
-  options,
-  env,
-  self
-) => {
-  return `${defaultTableClose(tokens, idx, options, env, self)}</div><div class="beread-table-xbar" aria-hidden="true"><div class="beread-table-xbar-track"><div class="beread-table-xbar-thumb"></div></div></div></div>\n`;
-};
-
-const defaultThOpen =
-  markdownItInstance.renderer.rules.th_open ??
-  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
-
-const defaultTdOpen =
-  markdownItInstance.renderer.rules.td_open ??
-  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+markdownItInstance.renderer.rules.table_close = (tokens, idx, options, env, self) =>
+  `${defaultTableClose(tokens, idx, options, env, self)}</div><div class="beread-table-xbar" aria-hidden="true"><div class="beread-table-xbar-track"><div class="beread-table-xbar-thumb"></div></div></div></div>\n`;
 
 function applyTableCellAlignClass(token: MarkdownToken | undefined): void {
-  const styleAttr = token?.attrGet('style');
-  if (!styleAttr) return;
-  const match = styleAttr.match(/text-align\s*:\s*(left|center|right)/i);
+  const match = token?.attrGet('style')?.match(TABLE_ALIGN_STYLE_RE);
   if (!match) return;
   const alignClass = `beread-align-${match[1].toLowerCase()}`;
-  const existing = token?.attrGet('class') ?? '';
-  if (!existing.split(/\s+/).includes(alignClass)) {
+  if (!(token?.attrGet('class') ?? '').split(WHITESPACE_SPLIT_RE).includes(alignClass)) {
     token?.attrJoin('class', alignClass);
   }
 }
 
-markdownItInstance.renderer.rules.th_open = (tokens, idx, options, env, self) => {
-  applyTableCellAlignClass(tokens[idx]);
-  return defaultThOpen(tokens, idx, options, env, self);
-};
-
-markdownItInstance.renderer.rules.td_open = (tokens, idx, options, env, self) => {
-  applyTableCellAlignClass(tokens[idx]);
-  return defaultTdOpen(tokens, idx, options, env, self);
-};
-
-export type DiffLineKind = 'add' | 'del' | 'hunk' | 'meta' | 'ctx';
-
-export interface ParsedDiffLine {
-  kind: DiffLineKind;
-  text: string;
+for (const cellRule of ['th_open', 'td_open'] as const) {
+  const baseRule = getDefaultRule(cellRule);
+  markdownItInstance.renderer.rules[cellRule] = (tokens, idx, options, env, self) => {
+    applyTableCellAlignClass(tokens[idx]);
+    return baseRule(tokens, idx, options, env, self);
+  };
 }
 
-export interface ParsedDiffBlock {
-  filename: string | null;
-  adds: number;
-  dels: number;
-  lines: ParsedDiffLine[];
-}
+type DiffLineKind = 'add' | 'del' | 'hunk' | 'meta' | 'ctx';
+interface ParsedDiffLine { kind: DiffLineKind; text: string; }
+interface ParsedDiffBlock { filename: string | null; adds: number; dels: number; lines: ParsedDiffLine[]; }
 
 const DIFF_META_PREFIX_RE =
   /^(?:diff --git |index [0-9a-f]+\.\.[0-9a-f]+|new file mode |deleted file mode |old mode |new mode |rename from |rename to |copy from |copy to |similarity index |dissimilarity index |Binary files |---\s|\+\+\+\s)/;
 
 function cleanDiffHeaderPath(rawPath: string): string | null {
   const pathPart = rawPath.split('\t')[0]?.trim() ?? '';
-  if (!pathPart || pathPart === '/dev/null') {
-    return null;
-  }
-  const stripped = pathPart.replace(/^(?:[ab])\//, '');
-  return stripped || null;
+  if (!pathPart || pathPart === '/dev/null') return null;
+  return pathPart.replace(/^(?:[ab])\//, '') || null;
 }
 
-/**
- * Parses a unified diff / patch code block into classified lines, extracted
- * filename (preferring `+++ b/<path>`, falling back to `--- a/<path>` or
- * `diff --git`), and addition/deletion line counts.
- */
-export function parseDiffCode(rawDiff: string): ParsedDiffBlock {
-  const normalized = rawDiff.replace(/\r\n?/g, '\n');
-  const trimmed = normalized.endsWith('\n')
-    ? normalized.slice(0, -1)
-    : normalized;
-  const rawLines = trimmed.length > 0 ? trimmed.split('\n') : [];
+function normalizeTrailingNewline(raw: string): string {
+  const normalized = raw.replace(CRLF_RE, '\n');
+  return normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+}
 
+function parseDiffCode(rawDiff: string): ParsedDiffBlock {
+  const trimmed = normalizeTrailingNewline(rawDiff);
+  const rawLines = trimmed ? trimmed.split('\n') : [];
   let plusFilename: string | null = null;
   let minusFilename: string | null = null;
   let gitFilename: string | null = null;
@@ -880,27 +612,19 @@ export function parseDiffCode(rawDiff: string): ParsedDiffBlock {
   let dels = 0;
   const lines: ParsedDiffLine[] = [];
 
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i];
+  for (const line of rawLines) {
     let kind: DiffLineKind = 'ctx';
-
     if (line.startsWith('+++ ')) {
       kind = 'meta';
-      if (plusFilename === null) {
-        plusFilename = cleanDiffHeaderPath(line.slice(4));
-      }
+      plusFilename ??= cleanDiffHeaderPath(line.slice(4));
     } else if (line.startsWith('--- ')) {
       kind = 'meta';
-      if (minusFilename === null) {
-        minusFilename = cleanDiffHeaderPath(line.slice(4));
-      }
+      minusFilename ??= cleanDiffHeaderPath(line.slice(4));
     } else if (line.startsWith('diff --git ')) {
       kind = 'meta';
       if (gitFilename === null) {
         const gitMatch = line.match(/^diff --git\s+a\/(.+?)\s+b\/(.+)$/);
-        if (gitMatch?.[2]) {
-          gitFilename = gitMatch[2].trim();
-        }
+        if (gitMatch?.[2]) gitFilename = gitMatch[2].trim();
       }
     } else if (DIFF_META_PREFIX_RE.test(line)) {
       kind = 'meta';
@@ -913,50 +637,12 @@ export function parseDiffCode(rawDiff: string): ParsedDiffBlock {
       kind = 'del';
       dels++;
     }
-
     lines.push({ kind, text: line });
   }
 
-  return {
-    filename: plusFilename ?? minusFilename ?? gitFilename,
-    adds,
-    dels,
-    lines,
-  };
+  return { filename: plusFilename ?? minusFilename ?? gitFilename, adds, dels, lines };
 }
 
-/**
- * Renders the optional `.beread-diff-header` bar displaying extracted filename
- * and `+adds` / `-dels` stat badges.
- */
-export function formatDiffHeaderHtml(parsed: ParsedDiffBlock): string {
-  if (!parsed.filename && parsed.adds === 0 && parsed.dels === 0) {
-    return '';
-  }
-  const fileHtml = parsed.filename
-    ? `<span class="beread-diff-file">${escapeHtmlBasic(parsed.filename)}</span>`
-    : '';
-  const statsHtml = `<span class="beread-diff-stats"><span class="beread-diff-stat is-add">+${parsed.adds}</span><span class="beread-diff-stat is-del">-${parsed.dels}</span></span>`;
-  return `<div class="beread-diff-header">${fileHtml}${statsHtml}</div>`;
-}
-
-/**
- * Renders HTML-escaped `<span class="beread-diff-line is-...">` lines for a
- * parsed diff block. Reusable by both Read Mode and Live Preview widgets.
- */
-export function formatDiffLinesHtml(parsed: ParsedDiffBlock): string {
-  return parsed.lines
-    .map(
-      (line) =>
-        `<span class="beread-diff-line is-${line.kind}">${escapeHtmlBasic(line.text)}</span>`
-    )
-    .join('\n');
-}
-
-/**
- * Formats a complete `.beread-code-block.is-diff` HTML block for `diff` / `patch`
- * fenced code blocks. Exported for reuse in Live Preview `blockWidgets.ts`.
- */
 export function formatDiffCodeBlockHtml(
   rawDiff: string,
   options?: { lang?: string; bkAttrs?: string }
@@ -965,97 +651,43 @@ export function formatDiffCodeBlockHtml(
   const bkAttrs = options?.bkAttrs ?? '';
   const escapedLang = escapeHtmlBasic(cleanLang);
   const parsed = parseDiffCode(rawDiff);
-  const diffHeaderHtml = formatDiffHeaderHtml(parsed);
-  const linesHtml = formatDiffLinesHtml(parsed);
+  const diffHeaderHtml =
+    !parsed.filename && parsed.adds === 0 && parsed.dels === 0
+      ? ''
+      : `<div class="beread-diff-header">${
+          parsed.filename ? `<span class="beread-diff-file">${escapeHtmlBasic(parsed.filename)}</span>` : ''
+        }<span class="beread-diff-stats"><span class="beread-diff-stat is-add">+${parsed.adds}</span><span class="beread-diff-stat is-del">-${parsed.dels}</span></span></div>`;
+  const linesHtml = parsed.lines
+    .map((line) => `<span class="beread-diff-line is-${line.kind}">${escapeHtmlBasic(line.text)}</span>`)
+    .join('\n');
 
   return `<div class="beread-code-block is-diff"${bkAttrs} data-code-lang="${escapedLang}"><div class="beread-code-header"><span class="beread-code-lang">${escapedLang}</span><button type="button" class="beread-code-copy-btn" data-beread-copy-code="true" aria-label="复制代码">复制</button></div>${diffHeaderHtml}<pre class="hljs beread-diff-pre"><code class="language-${escapedLang}">${linesHtml}</code></pre></div>`;
 }
 
 export type DataviewBlockKind = 'dataview' | 'dataviewjs';
+interface DataviewClause { keyword: string; expr: string; }
+interface ParsedDataviewBlock { kind: DataviewBlockKind; verb: string; clauses: DataviewClause[]; rawSource: string; }
 
-export interface DataviewClause {
-  keyword: string;
-  expr: string;
-}
-
-export interface ParsedDataviewBlock {
-  kind: DataviewBlockKind;
-  verb: string;
-  clauses: DataviewClause[];
-  rawSource: string;
-}
-
-const DATAVIEW_VERB_RE =
-  /^\s*(TABLE(?:\s+WITHOUT\s+ID)?|LIST(?:\s+WITHOUT\s+ID)?|TASK|CALENDAR)\b/i;
-
+const DATAVIEW_VERB_RE = /^\s*(TABLE(?:\s+WITHOUT\s+ID)?|LIST(?:\s+WITHOUT\s+ID)?|TASK|CALENDAR)\b/i;
 const DATAVIEW_CLAUSE_RE =
   /^\s*(TABLE(?:\s+WITHOUT\s+ID)?|LIST(?:\s+WITHOUT\s+ID)?|TASK|CALENDAR|FROM|WHERE|SORT|GROUP\s+BY|FLATTEN|LIMIT)\b(.*)$/i;
 
-/**
- * Parses a fenced `dataview` or `dataviewjs` code block into a query verb badge
- * and structured DQL clauses for static semantic rendering.
- */
-export function parseDataviewCode(
-  rawSource: string,
-  kind: DataviewBlockKind = 'dataview'
-): ParsedDataviewBlock {
-  const normalized = rawSource.replace(/\r\n?/g, '\n');
-  const trimmed = normalized.endsWith('\n')
-    ? normalized.slice(0, -1)
-    : normalized;
+function parseDataviewCode(rawSource: string, kind: DataviewBlockKind = 'dataview'): ParsedDataviewBlock {
+  const trimmed = normalizeTrailingNewline(rawSource);
+  if (kind === 'dataviewjs') return { kind, verb: 'JS', clauses: [], rawSource: trimmed };
 
-  if (kind === 'dataviewjs') {
-    return {
-      kind,
-      verb: 'JS',
-      clauses: [],
-      rawSource: trimmed,
-    };
-  }
-
-  const lines = trimmed
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-
-  let verb = 'TABLE';
-  if (lines.length > 0) {
-    const firstMatch = lines[0].match(DATAVIEW_VERB_RE);
-    if (firstMatch) {
-      verb = firstMatch[1].split(/\s+/)[0].toUpperCase();
-    } else {
-      verb = 'DQL';
-    }
-  } else {
-    verb = 'DQL';
-  }
-
-  const clauses: DataviewClause[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+  const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
+  const firstMatch = lines[0]?.match(DATAVIEW_VERB_RE);
+  const verb = firstMatch ? firstMatch[1].split(/\s+/)[0].toUpperCase() : 'DQL';
+  const clauses: DataviewClause[] = lines.map((line) => {
     const match = line.match(DATAVIEW_CLAUSE_RE);
-    if (match) {
-      const keyword = match[1].replace(/\s+/g, ' ').toUpperCase();
-      const expr = match[2].trim();
-      clauses.push({ keyword, expr });
-    } else {
-      clauses.push({ keyword: '', expr: line });
-    }
-  }
-
-  return {
-    kind,
-    verb,
-    clauses,
-    rawSource: trimmed,
-  };
+    return match
+      ? { keyword: match[1].replace(/\s+/g, ' ').toUpperCase(), expr: match[2].trim() }
+      : { keyword: '', expr: line };
+  });
+  return { kind, verb, clauses, rawSource: trimmed };
 }
 
-/**
- * Formats a `.beread-dataview-card` static semantic view HTML block for
- * `dataview` and `dataviewjs` fences. Exported for reuse in Live Preview
- * `blockWidgets.ts`.
- */
 export function formatDataviewCardHtml(
   rawSource: string,
   kind: DataviewBlockKind = 'dataview',
@@ -1063,83 +695,50 @@ export function formatDataviewCardHtml(
 ): string {
   const bkAttrs = options?.bkAttrs ?? '';
   const parsed = parseDataviewCode(rawSource, kind);
-
-  let queryInnerHtml: string;
-  if (parsed.kind === 'dataviewjs') {
-    queryInnerHtml = `<pre class="beread-dv-js-code"><code>${escapeHtmlBasic(parsed.rawSource)}</code></pre>`;
-  } else {
-    queryInnerHtml = parsed.clauses
-      .map((clause) => {
-        const kwHtml = `<span class="beread-dv-kw">${escapeHtmlBasic(clause.keyword)}</span>`;
-        const exprHtml = clause.expr
-          ? `<span class="beread-dv-expr">${escapeHtmlBasic(clause.expr)}</span>`
-          : '';
-        return `<div class="beread-dv-clause">${kwHtml}${exprHtml}</div>`;
-      })
-      .join('');
-  }
-
+  const queryInnerHtml =
+    parsed.kind === 'dataviewjs'
+      ? `<pre class="beread-dv-js-code"><code>${escapeHtmlBasic(parsed.rawSource)}</code></pre>`
+      : parsed.clauses
+          .map(
+            (clause) =>
+              `<div class="beread-dv-clause"><span class="beread-dv-kw">${escapeHtmlBasic(clause.keyword)}</span>${
+                clause.expr ? `<span class="beread-dv-expr">${escapeHtmlBasic(clause.expr)}</span>` : ''
+              }</div>`
+          )
+          .join('');
   return `<div class="beread-dataview-card"${bkAttrs} data-dv-kind="${parsed.kind}"><div class="beread-dv-header"><span class="beread-dv-badge">${escapeHtmlBasic(parsed.verb)}</span><span class="beread-dv-title">Dataview 静态语义视图</span></div><div class="beread-dv-query">${queryInnerHtml}</div></div>`;
 }
 
-const defaultFenceRenderer =
-  markdownItInstance.renderer.rules.fence ??
-  ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
+const defaultFenceRenderer = getDefaultRule('fence');
 
 markdownItInstance.renderer.rules.fence = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
-  const bkStart = token?.attrGet('data-bk-start');
-  const bkEnd = token?.attrGet('data-bk-end');
-  const bkAttrs =
-    bkStart !== null && bkEnd !== null
-      ? ` data-bk-start="${escapeHtmlBasic(bkStart)}" data-bk-end="${escapeHtmlBasic(bkEnd)}"`
-      : '';
-
-  const info = token?.info
-    ? markdownItInstance.utils.unescapeAll(token.info).trim()
-    : '';
-  const cleanLang = info.split(/\s+/)[0] ?? '';
+  const bkAttrs = formatBkAttrs(token);
+  const info = token?.info ? markdownItInstance.utils.unescapeAll(token.info).trim() : '';
+  const cleanLang = info.split(WHITESPACE_SPLIT_RE)[0] ?? '';
   const lowerLang = cleanLang.toLowerCase();
 
   if (lowerLang === 'mermaid') {
     const rawMermaid = token?.content ?? '';
-    const escapedSrc = escapeHtmlBasic(rawMermaid);
-    const encodedSrc = encodeURIComponent(rawMermaid);
-    return `<div class="beread-mermaid-block beread-mermaid-pending"${bkAttrs} data-mermaid-src="${encodedSrc}"><pre class="beread-mermaid-fallback"><code>${escapedSrc}</code></pre></div>\n`;
+    return `<div class="beread-mermaid-block beread-mermaid-pending"${bkAttrs} data-mermaid-src="${encodeURIComponent(rawMermaid)}"><pre class="beread-mermaid-fallback"><code>${escapeHtmlBasic(rawMermaid)}</code></pre></div>\n`;
   }
-
   if (MATH_FENCE_LANGS.has(lowerLang)) {
-    const mathSrc = (token?.content ?? '').trim();
-    const escapedSrc = escapeHtmlBasic(mathSrc);
+    const escapedSrc = escapeHtmlBasic((token?.content ?? '').trim());
     return `<div class="beread-math-block beread-math-pending"${bkAttrs} data-math-src="${escapedSrc}" data-math-display="true">${escapedSrc}</div>\n`;
   }
-
   if (lowerLang === 'diff' || lowerLang === 'patch') {
-    return `${formatDiffCodeBlockHtml(token?.content ?? '', {
-      lang: cleanLang || lowerLang,
-      bkAttrs,
-    })}\n`;
+    return `${formatDiffCodeBlockHtml(token?.content ?? '', { lang: cleanLang || lowerLang, bkAttrs })}\n`;
   }
-
   if (lowerLang === 'dataview' || lowerLang === 'dataviewjs') {
-    return `${formatDataviewCardHtml(token?.content ?? '', lowerLang, {
-      bkAttrs,
-    })}\n`;
+    return `${formatDataviewCardHtml(token?.content ?? '', lowerLang, { bkAttrs })}\n`;
   }
 
   let preHtml: string;
   if ((env as MarkdownRenderEnv | undefined)?.deferCodeHighlight && token) {
-    const hasHighlightLang = Boolean(
-      cleanLang && isSupportedHljsLanguage(cleanLang)
-    );
-    const langAttr = hasHighlightLang
-      ? ` data-hljs-lang="${escapeHtmlBasic(cleanLang)}"`
-      : '';
-    const classAttr = cleanLang
-      ? ` class="language-${escapeHtmlBasic(cleanLang)}"`
-      : '';
-    const escaped = escapeHtmlBasic(token.content);
-    preHtml = `<pre class="hljs"${langAttr}><code${classAttr}>${escaped}</code></pre>`;
+    const escapedCleanLang = cleanLang ? escapeHtmlBasic(cleanLang) : '';
+    const langAttr = cleanLang && isSupportedHljsLanguage(cleanLang) ? ` data-hljs-lang="${escapedCleanLang}"` : '';
+    const classAttr = cleanLang ? ` class="language-${escapedCleanLang}"` : '';
+    preHtml = `<pre class="hljs"${langAttr}><code${classAttr}>${escapeHtmlBasic(token.content)}</code></pre>`;
   } else {
     preHtml = defaultFenceRenderer(tokens, idx, options, env, self);
   }
@@ -1149,82 +748,57 @@ markdownItInstance.renderer.rules.fence = (tokens, idx, options, env, self) => {
   return `<div class="beread-code-block"${bkAttrs} data-code-lang="${escapedLang}"><div class="beread-code-header"><span class="beread-code-lang">${displayLang}</span><button type="button" class="beread-code-copy-btn" data-beread-copy-code="true" aria-label="复制代码">复制</button></div>${preHtml}</div>\n`;
 };
 
-markdownItInstance.renderer.rules.beread_task_checkbox = (tokens, idx) => {
-  const checked = Boolean(tokens[idx]?.meta?.checked);
-  return `<input type="checkbox" class="beread-task-checkbox"${checked ? ' checked' : ''} disabled>`;
-};
+markdownItInstance.renderer.rules.beread_task_checkbox = (tokens, idx) =>
+  `<input type="checkbox" class="beread-task-checkbox"${tokens[idx]?.meta?.checked ? ' checked' : ''} disabled>`;
 
 markdownItInstance.renderer.rules.beread_li_bullet = () =>
   '<span class="beread-li-bullet" aria-hidden="true"></span>';
+
+const CALLOUT_ICON_ABSTRACT = '<rect x="3" y="2.5" width="10" height="11" rx="1.5"/><path d="M5.5 6h5"/><path d="M5.5 8.5h5"/><path d="M5.5 11h3"/>';
+const CALLOUT_ICON_TIP = '<path d="M8 2.2a4.3 4.3 0 0 0-2.5 7.8c.4.3.7.8.7 1.3V12h3.6v-.7c0-.5.3-1 .7-1.3A4.3 4.3 0 0 0 8 2.2z"/><path d="M6.4 13.8h3.2"/>';
+const CALLOUT_ICON_SUCCESS = '<circle cx="8" cy="8" r="6"/><path d="M5.5 8.2l1.7 1.7 3.3-3.5"/>';
+const CALLOUT_ICON_QUESTION = '<circle cx="8" cy="8" r="6"/><path d="M6.4 6.2a1.7 1.7 0 0 1 3.2.7c0 1.1-1.6 1.3-1.6 2.3"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/>';
+const CALLOUT_ICON_WARNING = '<path d="M8 2.4L14 13H2L8 2.4z"/><path d="M8 6.4v3.2"/><circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none"/>';
+const CALLOUT_ICON_FAIL = '<circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4"/><path d="M10.2 5.8l-4.4 4.4"/>';
+const CALLOUT_ICON_QUOTE = '<path d="M3.5 6.5h3v3.5H4a1.5 1.5 0 0 1 1.5-5M9.5 6.5h3v3.5H10a1.5 1.5 0 0 1 1.5-5"/>';
 
 const CALLOUT_ICON_PATHS: Record<string, string> = {
   note: '<path d="M11.5 2.5l2 2-7.5 7.5H4v-2l7.5-7.5z"/><path d="M3 13.5h10"/>',
   info: '<circle cx="8" cy="8" r="6"/><path d="M8 7.5v3.5"/><circle cx="8" cy="5.2" r="0.6" fill="currentColor" stroke="none"/>',
   todo: '<rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/><path d="M5.5 8.2l1.7 1.7 3.3-3.6"/>',
-  abstract: '<rect x="3" y="2.5" width="10" height="11" rx="1.5"/><path d="M5.5 6h5"/><path d="M5.5 8.5h5"/><path d="M5.5 11h3"/>',
-  summary: '<rect x="3" y="2.5" width="10" height="11" rx="1.5"/><path d="M5.5 6h5"/><path d="M5.5 8.5h5"/><path d="M5.5 11h3"/>',
-  tldr: '<rect x="3" y="2.5" width="10" height="11" rx="1.5"/><path d="M5.5 6h5"/><path d="M5.5 8.5h5"/><path d="M5.5 11h3"/>',
-  tip: '<path d="M8 2.2a4.3 4.3 0 0 0-2.5 7.8c.4.3.7.8.7 1.3V12h3.6v-.7c0-.5.3-1 .7-1.3A4.3 4.3 0 0 0 8 2.2z"/><path d="M6.4 13.8h3.2"/>',
-  hint: '<path d="M8 2.2a4.3 4.3 0 0 0-2.5 7.8c.4.3.7.8.7 1.3V12h3.6v-.7c0-.5.3-1 .7-1.3A4.3 4.3 0 0 0 8 2.2z"/><path d="M6.4 13.8h3.2"/>',
-  success: '<circle cx="8" cy="8" r="6"/><path d="M5.5 8.2l1.7 1.7 3.3-3.5"/>',
-  check: '<circle cx="8" cy="8" r="6"/><path d="M5.5 8.2l1.7 1.7 3.3-3.5"/>',
-  done: '<circle cx="8" cy="8" r="6"/><path d="M5.5 8.2l1.7 1.7 3.3-3.5"/>',
-  question: '<circle cx="8" cy="8" r="6"/><path d="M6.4 6.2a1.7 1.7 0 0 1 3.2.7c0 1.1-1.6 1.3-1.6 2.3"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/>',
-  help: '<circle cx="8" cy="8" r="6"/><path d="M6.4 6.2a1.7 1.7 0 0 1 3.2.7c0 1.1-1.6 1.3-1.6 2.3"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/>',
-  faq: '<circle cx="8" cy="8" r="6"/><path d="M6.4 6.2a1.7 1.7 0 0 1 3.2.7c0 1.1-1.6 1.3-1.6 2.3"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/>',
-  warning: '<path d="M8 2.4L14 13H2L8 2.4z"/><path d="M8 6.4v3.2"/><circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none"/>',
-  attention: '<path d="M8 2.4L14 13H2L8 2.4z"/><path d="M8 6.4v3.2"/><circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none"/>',
+  abstract: CALLOUT_ICON_ABSTRACT, summary: CALLOUT_ICON_ABSTRACT, tldr: CALLOUT_ICON_ABSTRACT,
+  tip: CALLOUT_ICON_TIP, hint: CALLOUT_ICON_TIP,
+  success: CALLOUT_ICON_SUCCESS, check: CALLOUT_ICON_SUCCESS, done: CALLOUT_ICON_SUCCESS,
+  question: CALLOUT_ICON_QUESTION, help: CALLOUT_ICON_QUESTION, faq: CALLOUT_ICON_QUESTION,
+  warning: CALLOUT_ICON_WARNING, attention: CALLOUT_ICON_WARNING, caution: CALLOUT_ICON_WARNING,
   important: '<path d="M8 2.3l1.7 3.5 3.8.5-2.8 2.7.7 3.8L8 11l-3.4 1.8.7-3.8-2.8-2.7 3.8-.5L8 2.3z"/>',
-  caution: '<path d="M8 2.4L14 13H2L8 2.4z"/><path d="M8 6.4v3.2"/><circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none"/>',
-  fail: '<circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4"/><path d="M10.2 5.8l-4.4 4.4"/>',
-  failure: '<circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4"/><path d="M10.2 5.8l-4.4 4.4"/>',
-  missing: '<circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4"/><path d="M10.2 5.8l-4.4 4.4"/>',
+  fail: CALLOUT_ICON_FAIL, failure: CALLOUT_ICON_FAIL, missing: CALLOUT_ICON_FAIL, error: CALLOUT_ICON_FAIL,
   danger: '<path d="M9 2L4.2 8.6H8L7 14l4.8-6.6H8L9 2z"/>',
-  error: '<circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4"/><path d="M10.2 5.8l-4.4 4.4"/>',
   bug: '<rect x="5" y="5" width="6" height="7" rx="3"/><path d="M6.5 5V3.5M9.5 5V3.5M3 7.5h2M11 7.5h2M3 10.5h2M11 10.5h2"/>',
   example: '<path d="M3 4.5h10M3 8h10M3 11.5h6"/>',
-  quote: '<path d="M3.5 6.5h3v3.5H4a1.5 1.5 0 0 1 1.5-5M9.5 6.5h3v3.5H10a1.5 1.5 0 0 1 1.5-5"/>',
-  cite: '<path d="M3.5 6.5h3v3.5H4a1.5 1.5 0 0 1 1.5-5M9.5 6.5h3v3.5H10a1.5 1.5 0 0 1 1.5-5"/>',
+  quote: CALLOUT_ICON_QUOTE, cite: CALLOUT_ICON_QUOTE,
 };
 
 markdownItInstance.renderer.rules.beread_callout_title = (tokens, idx) => {
   const meta = tokens[idx]?.meta as
-    | {
-        kind?: string;
-        calloutType?: string;
-        label?: string;
-        isDefaultTitle?: boolean;
-        foldable?: boolean;
-      }
+    | { kind?: string; calloutType?: string; label?: string; isDefaultTitle?: boolean; foldable?: boolean }
     | undefined;
   const label = String(meta?.label ?? 'Note');
-  const calloutType = String(
-    meta?.calloutType ?? meta?.kind ?? 'note'
-  ).toLowerCase();
-  const isDefaultTitle = meta?.isDefaultTitle !== false;
-  const foldable = Boolean(meta?.foldable);
+  const calloutType = String(meta?.calloutType ?? meta?.kind ?? 'note').toLowerCase();
   const iconInner = CALLOUT_ICON_PATHS[calloutType] ?? CALLOUT_ICON_PATHS.note;
   const iconSvg = `<svg class="beread-callout-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconInner}</svg>`;
-  const labelClass = isDefaultTitle
-    ? 'beread-callout-label is-default-title'
-    : 'beread-callout-label';
-  const titleInner = `<span class="beread-callout-title-main">${iconSvg}<span class="${labelClass}">${escapeHtmlBasic(label)}</span></span>`;
-  if (foldable) {
-    return `<div class="beread-callout-title" role="button" aria-label="${escapeHtmlBasic(label)}">${titleInner}</div>`;
-  }
-  return `<div class="beread-callout-title">${titleInner}</div>`;
+  const labelClass = meta?.isDefaultTitle !== false ? 'beread-callout-label is-default-title' : 'beread-callout-label';
+  const escapedLabel = escapeHtmlBasic(label);
+  const titleInner = `<span class="beread-callout-title-main">${iconSvg}<span class="${labelClass}">${escapedLabel}</span></span>`;
+  return meta?.foldable
+    ? `<div class="beread-callout-title" role="button" aria-label="${escapedLabel}">${titleInner}</div>`
+    : `<div class="beread-callout-title">${titleInner}</div>`;
 };
 
 markdownItInstance.renderer.rules.beread_math_block = (tokens, idx) => {
   const token = tokens[idx];
-  const bkStart = token?.attrGet('data-bk-start');
-  const bkEnd = token?.attrGet('data-bk-end');
-  const bkAttrs =
-    bkStart !== null && bkEnd !== null
-      ? ` data-bk-start="${escapeHtmlBasic(bkStart)}" data-bk-end="${escapeHtmlBasic(bkEnd)}"`
-      : '';
   const escapedSrc = escapeHtmlBasic(token?.content ?? '');
-  return `<div class="beread-math-block beread-math-pending"${bkAttrs} data-math-src="${escapedSrc}" data-math-display="true">${escapedSrc}</div>\n`;
+  return `<div class="beread-math-block beread-math-pending"${formatBkAttrs(token)} data-math-src="${escapedSrc}" data-math-display="true">${escapedSrc}</div>\n`;
 };
 
 markdownItInstance.renderer.rules.beread_math_inline = (tokens, idx) => {
@@ -1233,109 +807,71 @@ markdownItInstance.renderer.rules.beread_math_inline = (tokens, idx) => {
 };
 
 markdownItInstance.renderer.rules.beread_footnote_ref = (tokens, idx) => {
-  const meta = tokens[idx]?.meta as
-    | { num: number; refId: string; targetId: string }
-    | undefined;
+  const meta = tokens[idx]?.meta as { num: number; refId: string; targetId: string } | undefined;
   if (!meta) return '';
   return `<sup class="beread-footnote-ref"><a href="#${escapeHtmlBasic(meta.targetId)}" id="${escapeHtmlBasic(meta.refId)}">${meta.num}</a></sup>`;
 };
 
-markdownItInstance.renderer.rules.beread_footnotes_open = () =>
-  '<section class="beread-footnotes"><ol>\n';
-
-markdownItInstance.renderer.rules.beread_footnotes_close = () =>
-  '</ol></section>\n';
-
-markdownItInstance.renderer.rules.beread_footnote_item_open = (tokens, idx) => {
-  const id = String(tokens[idx]?.meta?.targetId ?? '');
-  return `<li id="${escapeHtmlBasic(id)}">\n`;
-};
-
+markdownItInstance.renderer.rules.beread_footnotes_open = () => '<section class="beread-footnotes"><ol>\n';
+markdownItInstance.renderer.rules.beread_footnotes_close = () => '</ol></section>\n';
+markdownItInstance.renderer.rules.beread_footnote_item_open = (tokens, idx) =>
+  `<li id="${escapeHtmlBasic(String(tokens[idx]?.meta?.targetId ?? ''))}">\n`;
 markdownItInstance.renderer.rules.beread_footnote_item_close = () => '</li>\n';
-
 markdownItInstance.renderer.rules.beread_footnote_backref = (tokens, idx) => {
   const refId = String(tokens[idx]?.meta?.refId ?? '');
-  if (!refId) return '';
-  return ` <a href="#${escapeHtmlBasic(refId)}" class="beread-footnote-backref" aria-label="返回正文">↩</a>`;
+  return refId ? ` <a href="#${escapeHtmlBasic(refId)}" class="beread-footnote-backref" aria-label="返回正文">↩</a>` : '';
 };
 
-export function isMediaEmbedTarget(target: string): boolean {
-  return (
-    classifyMediaKind(target) !== null ||
-    WIKILINK_IMAGE_EXT_RE.test(target) ||
-    WIKILINK_MEDIA_EMBED_EXT_RE.test(target)
-  );
+const isMediaEmbedTarget = (target: string): boolean => classifyMediaKind(target) !== null;
+
+interface FenceState { char: string; len: number; }
+
+function updateFenceState(
+  line: string,
+  inFence: FenceState | null
+): { next: FenceState | null; isFenceLine: boolean } {
+  const fenceMatch = line.match(FENCE_LINE_PREFIX_RE);
+  if (!fenceMatch) return { next: inFence, isFenceLine: false };
+  const marker = fenceMatch[1];
+  if (!inFence) return { next: { char: marker[0], len: marker.length }, isFenceLine: true };
+  const closes = marker[0] === inFence.char && marker.length >= inFence.len && FENCE_CLOSE_LINE_RE.test(line);
+  return { next: closes ? null : inFence, isFenceLine: true };
 }
 
-function stripInlineMarkdownForEmbedSlug(raw: string): string {
-  return raw
-    .replace(/`([^`]*)`/g, '$1')
-    .replace(/!\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g, '$2$1')
-    .replace(/\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|([^\]]+))?\]\]/g, (_, t, a) =>
-      a ? String(a) : String(t)
-    )
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-    .replace(/(\*\*|__|\*|_|~~|==)/g, '')
-    .replace(/<[^>]+>/g, '')
-    .trim();
-}
-
-/**
- * Slices a Markdown document (with frontmatter already stripped) to the body
- * of the first heading matching `headingQuery` (up to the next heading of equal
- * or shallower level, ignoring headings inside fenced code blocks). Returns
- * `null` when the requested heading does not exist.
- */
-export function sliceEmbedHeadingSection(
-  markdown: string,
-  headingQuery: string
-): string | null {
+export function sliceEmbedHeadingSection(markdown: string, headingQuery: string): string | null {
   const trimmedQuery = headingQuery.trim().replace(/^#+/, '').trim();
   if (!trimmedQuery) return markdown;
 
   const targetSlug = slugifyHeading(trimmedQuery);
   const lowerQuery = trimmedQuery.toLowerCase();
   const slugger = createHeadingSlugger();
-  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
-
-  let inFence: { char: string; len: number } | null = null;
+  const lines = markdown.replace(CRLF_RE, '\n').split('\n');
+  let inFence: FenceState | null = null;
   let matchStartLine = -1;
   let matchLevel = 0;
 
+  const extractRange = (endIdx?: number): string => {
+    const bodyText = lines.slice(matchStartLine + 1, endIdx).join('\n').trim();
+    return bodyText || lines.slice(matchStartLine, endIdx).join('\n').trim();
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fenceMatch = line.match(/^[ ]{0,3}(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!inFence) {
-        inFence = { char: marker[0], len: marker.length };
-      } else if (
-        marker[0] === inFence.char &&
-        marker.length >= inFence.len &&
-        /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.test(line)
-      ) {
-        inFence = null;
-      }
-      continue;
-    }
-    if (inFence) continue;
+    const fenceStep = updateFenceState(line, inFence);
+    inFence = fenceStep.next;
+    if (fenceStep.isFenceLine || inFence) continue;
 
-    const headingMatch = line.match(
-      /^[ ]{0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/
-    );
+    const headingMatch = line.match(ATX_HEADING_RE);
     if (!headingMatch) continue;
-
     const level = headingMatch[1].length;
     const rawHeading = headingMatch[2].trim();
-    const plainHeading = stripInlineMarkdownForEmbedSlug(rawHeading);
+    const plainHeading = stripInlineMarkdownForSlug(rawHeading, { stripClosingHashes: false });
     const uniqueSlug = slugger(plainHeading);
-    const baseSlug = slugifyHeading(plainHeading);
 
     if (
       matchStartLine === -1 &&
       (uniqueSlug === targetSlug ||
-        baseSlug === targetSlug ||
+        slugifyHeading(plainHeading) === targetSlug ||
         plainHeading.toLowerCase() === lowerQuery ||
         rawHeading.toLowerCase() === lowerQuery)
     ) {
@@ -1343,118 +879,63 @@ export function sliceEmbedHeadingSection(
       matchLevel = level;
       continue;
     }
-
-    if (matchStartLine !== -1 && level <= matchLevel) {
-      const bodyText = lines.slice(matchStartLine + 1, i).join('\n').trim();
-      return bodyText.length > 0
-        ? bodyText
-        : lines.slice(matchStartLine, i).join('\n').trim();
-    }
+    if (matchStartLine !== -1 && level <= matchLevel) return extractRange(i);
   }
 
-  if (matchStartLine !== -1) {
-    const bodyText = lines.slice(matchStartLine + 1).join('\n').trim();
-    return bodyText.length > 0
-      ? bodyText
-      : lines.slice(matchStartLine).join('\n').trim();
-  }
-
-  return null;
+  return matchStartLine !== -1 ? extractRange() : null;
 }
 
-/**
- * Single-level depth protection for note embeds: converts nested note embeds
- * `![[Other Note]]` into compact clickable `[[Other Note]]` wikilinks while
- * preserving all image/media embeds (`![[diagram.png]]`, `.pdf`, `.mp4`, etc.),
- * fenced code blocks, and inline code spans.
- */
 export function flattenNestedNoteEmbeds(markdown: string): string {
-  if (!markdown.includes('![[')) {
-    return markdown;
-  }
-
-  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
-  let inFence: { char: string; len: number } | null = null;
+  if (!markdown.includes('![[')) return markdown;
+  const lines = markdown.replace(CRLF_RE, '\n').split('\n');
+  let inFence: FenceState | null = null;
 
   for (let l = 0; l < lines.length; l++) {
     const line = lines[l];
-    const fenceMatch = line.match(/^[ ]{0,3}(`{3,}|~{3,})/);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!inFence) {
-        inFence = { char: marker[0], len: marker.length };
-      } else if (
-        marker[0] === inFence.char &&
-        marker.length >= inFence.len &&
-        /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.test(line)
-      ) {
-        inFence = null;
-      }
-      continue;
-    }
-    if (inFence || !line.includes('![[')) continue;
+    const fenceStep = updateFenceState(line, inFence);
+    inFence = fenceStep.next;
+    if (fenceStep.isFenceLine || inFence || !line.includes('![[')) continue;
 
     let out = '';
-    let i = 0;
-    const len = line.length;
-    while (i < len) {
+    for (let i = 0, len = line.length; i < len; ) {
       const ch = line.charCodeAt(i);
-      if (ch === 0x5c /* \ */) {
-        const end = i + 1 < len ? i + 2 : i + 1;
+      if (ch === 0x5c) {
+        const end = Math.min(len, i + 2);
         out += line.slice(i, end);
         i = end;
-        continue;
-      }
-      if (ch === 0x60 /* ` */) {
+      } else if (ch === 0x60) {
         let tickEnd = i + 1;
-        while (tickEnd < len && line.charCodeAt(tickEnd) === 0x60) {
-          tickEnd++;
-        }
+        while (tickEnd < len && line.charCodeAt(tickEnd) === 0x60) tickEnd++;
         const tickCount = tickEnd - i;
-        let scan = tickEnd;
-        let matchedClose = -1;
-        while (scan < len) {
+        let end = tickEnd;
+        for (let scan = tickEnd; scan < len; ) {
           if (line.charCodeAt(scan) === 0x60) {
             let closeEnd = scan + 1;
-            while (closeEnd < len && line.charCodeAt(closeEnd) === 0x60) {
-              closeEnd++;
-            }
+            while (closeEnd < len && line.charCodeAt(closeEnd) === 0x60) closeEnd++;
             if (closeEnd - scan === tickCount) {
-              matchedClose = closeEnd;
+              end = closeEnd;
               break;
             }
             scan = closeEnd;
-            continue;
+          } else {
+            scan++;
           }
-          scan++;
         }
-        const end = matchedClose !== -1 ? matchedClose : tickEnd;
         out += line.slice(i, end);
         i = end;
-        continue;
-      }
-      if (
-        ch === 0x21 /* ! */ &&
-        i + 2 < len &&
-        line.charCodeAt(i + 1) === 0x5b /* [ */ &&
-        line.charCodeAt(i + 2) === 0x5b /* [ */
-      ) {
+      } else if (line.startsWith('![[', i)) {
         const closeIdx = line.indexOf(']]', i + 3);
         if (closeIdx !== -1) {
           const inner = line.slice(i + 3, closeIdx);
-          const linkPart = inner.split('|')[0]?.trim() ?? '';
-          const targetPart = linkPart.split('#')[0]?.trim() ?? '';
-          if (isMediaEmbedTarget(targetPart)) {
-            out += line.slice(i, closeIdx + 2);
-          } else {
-            out += `[[${inner}]]`;
-          }
+          const targetPart = (inner.split('|')[0]?.trim() ?? '').split('#')[0]?.trim() ?? '';
+          out += isMediaEmbedTarget(targetPart) ? line.slice(i, closeIdx + 2) : `[[${inner}]]`;
           i = closeIdx + 2;
-          continue;
+        } else {
+          out += line[i++];
         }
+      } else {
+        out += line[i++];
       }
-      out += line[i];
-      i++;
     }
     lines[l] = out;
   }
@@ -1463,15 +944,10 @@ export function flattenNestedNoteEmbeds(markdown: string): string {
 }
 
 function extractEmbedTitle(parsed: ParsedWikilink): string {
-  if (parsed.alias) {
-    return parsed.alias;
-  }
+  if (parsed.alias) return parsed.alias;
   if (parsed.target) {
-    const normalized = parsed.target.replace(/\\/g, '/').replace(/\/+$/, '');
-    const slash = normalized.lastIndexOf('/');
-    const base = slash === -1 ? normalized : normalized.slice(slash + 1);
-    const stripped = base.replace(/\.(?:md|markdown|mdx)$/i, '');
-    return stripped || base;
+    const base = extractPathBasename(parsed.target);
+    return base.replace(/\.(?:md|markdown|mdx)$/i, '') || base;
   }
   return parsed.heading ? `#${parsed.heading}` : parsed.displayText;
 }
@@ -1481,246 +957,141 @@ function renderNoteEmbedCardHtml(
   renderEnv?: MarkdownRenderEnv,
   bkAttrs = ''
 ): string {
-  const isResolved =
-    !parsed.target ||
-    !renderEnv?.isNoteResolved ||
-    renderEnv.isNoteResolved(parsed.target);
-  const cardClass = isResolved
-    ? 'beread-embed-card'
-    : 'beread-embed-card is-missing';
-  const titleText = extractEmbedTitle(parsed);
-  const headingBadge =
-    parsed.heading && parsed.target
-      ? `<span class="beread-embed-heading">#${escapeHtmlBasic(parsed.heading)}</span>`
-      : '';
-
-  return `<div class="${cardClass}"${bkAttrs} data-embed-target="${escapeHtmlBasic(parsed.target)}" data-embed-heading="${escapeHtmlBasic(parsed.heading)}" data-embed-alias="${escapeHtmlBasic(parsed.alias)}"><div class="beread-embed-header"><span class="beread-embed-icon" aria-hidden="true"></span><span class="beread-embed-title">${escapeHtmlBasic(titleText)}</span>${headingBadge}<button type="button" class="beread-embed-open-btn" data-wikilink-target="${escapeHtmlBasic(parsed.target)}" data-wikilink-heading="${escapeHtmlBasic(parsed.heading)}">打开笔记</button></div><div class="beread-embed-body"></div></div>`;
+  const isResolved = !parsed.target || !renderEnv?.isNoteResolved || renderEnv.isNoteResolved(parsed.target);
+  const targetAttr = escapeHtmlBasic(parsed.target);
+  const headingAttr = escapeHtmlBasic(parsed.heading);
+  const headingBadge = parsed.heading && parsed.target
+    ? `<span class="beread-embed-heading">#${headingAttr}</span>`
+    : '';
+  return `<div class="${isResolved ? 'beread-embed-card' : 'beread-embed-card is-missing'}"${bkAttrs} data-embed-target="${targetAttr}" data-embed-heading="${headingAttr}" data-embed-alias="${escapeHtmlBasic(parsed.alias)}"><div class="beread-embed-header"><span class="beread-embed-icon" aria-hidden="true"></span><span class="beread-embed-title">${escapeHtmlBasic(extractEmbedTitle(parsed))}</span>${headingBadge}<button type="button" class="beread-embed-open-btn" data-wikilink-target="${targetAttr}" data-wikilink-heading="${headingAttr}">打开笔记</button></div><div class="beread-embed-body"></div></div>`;
 }
 
 markdownItInstance.renderer.rules.beread_obsidian_comment = () => '';
 
 markdownItInstance.renderer.rules.beread_tag = (tokens, idx) => {
-  const meta = tokens[idx]?.meta as
-    | { tag: string; priority: string }
-    | undefined;
+  const meta = tokens[idx]?.meta as { tag: string; priority: string } | undefined;
   if (!meta) return '';
   const segments = meta.tag.split('/');
   const innerSegments = segments
-    .map((seg, i) => {
-      const cls =
-        i < segments.length - 1 ? 'beread-tag-parent' : 'beread-tag-leaf';
-      return `<span class="${cls}">${escapeHtmlBasic(seg)}</span>`;
-    })
+    .map((seg, i) => `<span class="${i < segments.length - 1 ? 'beread-tag-parent' : 'beread-tag-leaf'}">${escapeHtmlBasic(seg)}</span>`)
     .join('<span class="beread-tag-sep">/</span>');
   return `<span class="beread-tag" data-tag="${escapeHtmlBasic(meta.tag)}" data-tag-priority="${escapeHtmlBasic(meta.priority)}"><span class="beread-tag-hash">#</span>${innerSegments}</span>`;
 };
 
 markdownItInstance.renderer.rules.beread_inline_field = (tokens, idx) => {
-  const meta = tokens[idx]?.meta as
-    | { key: string; value: string }
-    | undefined;
+  const meta = tokens[idx]?.meta as { key: string; value: string } | undefined;
   if (!meta) return '';
-  return `<span class="beread-inline-field" data-field-key="${escapeHtmlBasic(meta.key)}"><span class="beread-inline-field-key">${escapeHtmlBasic(meta.key)}</span><span class="beread-inline-field-val">${escapeHtmlBasic(meta.value)}</span></span>`;
+  const escapedKey = escapeHtmlBasic(meta.key);
+  return `<span class="beread-inline-field" data-field-key="${escapedKey}"><span class="beread-inline-field-key">${escapedKey}</span><span class="beread-inline-field-val">${escapeHtmlBasic(meta.value)}</span></span>`;
 };
 
 markdownItInstance.renderer.rules.beread_inline_field_open = (tokens, idx) => {
-  const key = String(tokens[idx]?.meta?.key ?? '');
-  return `<span class="beread-inline-field" data-field-key="${escapeHtmlBasic(key)}"><span class="beread-inline-field-key">${escapeHtmlBasic(key)}</span><span class="beread-inline-field-val">`;
+  const escapedKey = escapeHtmlBasic(String(tokens[idx]?.meta?.key ?? ''));
+  return `<span class="beread-inline-field" data-field-key="${escapedKey}"><span class="beread-inline-field-key">${escapedKey}</span><span class="beread-inline-field-val">`;
 };
 
-markdownItInstance.renderer.rules.beread_inline_field_close = () =>
-  '</span></span>';
+markdownItInstance.renderer.rules.beread_inline_field_close = () => '</span></span>';
 
-markdownItInstance.renderer.rules.beread_embed_block = (
-  tokens,
-  idx,
-  _options,
-  env
-) => {
+markdownItInstance.renderer.rules.beread_embed_block = (tokens, idx, _options, env) => {
   const token = tokens[idx];
   const parsed = token?.meta as ParsedWikilink | undefined;
-  if (!parsed) return '';
-  const bkStart = token?.attrGet('data-bk-start');
-  const bkEnd = token?.attrGet('data-bk-end');
-  const bkAttrs =
-    bkStart !== null && bkEnd !== null
-      ? ` data-bk-start="${escapeHtmlBasic(bkStart)}" data-bk-end="${escapeHtmlBasic(bkEnd)}"`
-      : '';
-  return `${renderNoteEmbedCardHtml(parsed, env as MarkdownRenderEnv | undefined, bkAttrs)}\n`;
+  return parsed ? `${renderNoteEmbedCardHtml(parsed, env as MarkdownRenderEnv | undefined, formatBkAttrs(token))}\n` : '';
 };
 
-markdownItInstance.renderer.rules.beread_media_block = (
-  tokens,
-  idx,
-  _options,
-  env
-) => {
+markdownItInstance.renderer.rules.beread_media_block = (tokens, idx, _options, env) => {
   const token = tokens[idx];
   const meta = token?.meta as MediaBlockMeta | undefined;
   if (!meta) return '';
   const renderEnv = env as MarkdownRenderEnv | undefined;
-  const bkStart = token?.attrGet('data-bk-start');
-  const bkEnd = token?.attrGet('data-bk-end');
-  const bkAttrs =
-    bkStart !== null && bkEnd !== null
-      ? ` data-bk-start="${escapeHtmlBasic(bkStart)}" data-bk-end="${escapeHtmlBasic(bkEnd)}"`
-      : '';
-  const resolved = resolveMediaAssetSrc(meta.rawTarget, renderEnv, meta.isWikilink);
-  const parsedMeta = parseMediaEmbedMeta(
-    meta.rawTarget,
-    meta.altOrAlias,
-    meta.heading
-  );
   return `${renderMediaCardHtml(
     meta.mediaKind,
     meta.rawTarget,
-    resolved,
-    parsedMeta,
+    resolveMediaAssetSrc(meta.rawTarget, renderEnv, meta.isWikilink),
+    parseMediaEmbedMeta(meta.rawTarget, meta.altOrAlias, meta.heading),
     renderEnv,
-    bkAttrs
+    formatBkAttrs(token)
   )}\n`;
 };
 
-markdownItInstance.renderer.rules.beread_wikilink = (
-  tokens,
-  idx,
-  _options,
-  env
-) => {
+markdownItInstance.renderer.rules.beread_wikilink = (tokens, idx, _options, env) => {
   const parsed = tokens[idx]?.meta as ParsedWikilink | undefined;
   if (!parsed) return '';
   const renderEnv = env as MarkdownRenderEnv | undefined;
   const mediaKind = classifyMediaKind(parsed.target);
 
-  if (parsed.isEmbed && mediaKind === 'image') {
-    const rawSrc = parsed.target;
-    const src = resolveMediaAssetSrc(rawSrc, renderEnv, true);
-    if (!src || !isSafeMarkdownUrl(src, true)) {
-      if (renderEnv) {
-        renderEnv.hasUnsafeRenderedAttr = true;
-      }
-    }
-
-    const embedMeta = parseMediaEmbedMeta(parsed.target, parsed.alias, parsed.heading);
-    const widthAttr = embedMeta.width ? ` width="${embedMeta.width}"` : '';
-    const heightAttr = embedMeta.height ? ` height="${embedMeta.height}"` : '';
-    const altText = embedMeta.caption || parsed.target;
-    return `<img src="${escapeHtmlBasic(src)}" alt="${escapeHtmlBasic(altText)}"${widthAttr}${heightAttr} class="beread-wikilink-image" loading="lazy" decoding="async">`;
-  }
-
-  if (
-    parsed.isEmbed &&
-    (mediaKind === 'video' || mediaKind === 'audio' || mediaKind === 'pdf')
-  ) {
-    const resolved = resolveMediaAssetSrc(parsed.target, renderEnv, true);
-    const embedMeta = parseMediaEmbedMeta(parsed.target, parsed.alias, parsed.heading);
-    return renderMediaCardHtml(
-      mediaKind,
-      parsed.target,
-      resolved,
-      embedMeta,
-      renderEnv
-    );
-  }
-
   if (parsed.isEmbed) {
+    if (mediaKind === 'image') {
+      const src = resolveMediaAssetSrc(parsed.target, renderEnv, true);
+      if ((!src || !isSafeMediaSrcUrl(src, true)) && renderEnv) renderEnv.hasUnsafeRenderedAttr = true;
+      const embedMeta = parseMediaEmbedMeta(parsed.target, parsed.alias, parsed.heading);
+      const widthAttr = embedMeta.width ? ` width="${embedMeta.width}"` : '';
+      const heightAttr = embedMeta.height ? ` height="${embedMeta.height}"` : '';
+      return `<img src="${escapeHtmlBasic(src)}" alt="${escapeHtmlBasic(embedMeta.caption || parsed.target)}"${widthAttr}${heightAttr} class="beread-wikilink-image" loading="lazy" decoding="async">`;
+    }
+    if (isNonImageMediaKind(mediaKind)) {
+      return renderMediaCardHtml(
+        mediaKind,
+        parsed.target,
+        resolveMediaAssetSrc(parsed.target, renderEnv, true),
+        parseMediaEmbedMeta(parsed.target, parsed.alias, parsed.heading),
+        renderEnv
+      );
+    }
     return renderNoteEmbedCardHtml(parsed, renderEnv);
   }
 
-  // Non-embed binary media wikilinks (`[[clip.mp4]]`, `[[paper.pdf]]`, `[[pic.png]]`)
-  // must never fire `.md` note navigation via `data-wikilink-target`.
   if (mediaKind !== null) {
     return `<span class="beread-media-link" data-media-kind="${mediaKind}" data-media-target="${escapeHtmlBasic(parsed.target)}">${escapeHtmlBasic(parsed.displayText)}</span>`;
   }
 
-  const isUnresolved =
-    Boolean(parsed.target) &&
-    Boolean(renderEnv?.isNoteResolved) &&
-    !renderEnv!.isNoteResolved!(parsed.target);
-  const className = isUnresolved
-    ? 'beread-wikilink is-unresolved'
-    : 'beread-wikilink';
-  return `<a href="#wikilink" class="${className}" data-wikilink-target="${escapeHtmlBasic(parsed.target)}" data-wikilink-heading="${escapeHtmlBasic(parsed.heading)}">${escapeHtmlBasic(parsed.displayText)}</a>`;
+  const isUnresolved = Boolean(parsed.target && renderEnv?.isNoteResolved && !renderEnv.isNoteResolved(parsed.target));
+  return `<a href="#wikilink" class="${isUnresolved ? 'beread-wikilink is-unresolved' : 'beread-wikilink'}" data-wikilink-target="${escapeHtmlBasic(parsed.target)}" data-wikilink-heading="${escapeHtmlBasic(parsed.heading)}">${escapeHtmlBasic(parsed.displayText)}</a>`;
 };
 
-// Footnote definitions (`[^id]: ...`), registered BEFORE `reference` so they are
-// never swallowed as link reference definitions.
+const blockLineText = (
+  state: { bMarks: number[]; tShift: number[]; eMarks: number[]; src: string },
+  ln: number
+): string => state.src.slice(state.bMarks[ln] + state.tShift[ln], state.eMarks[ln]);
+
+// Footnote definitions (`[^id]: ...`), registered BEFORE `reference`.
 markdownItInstance.block.ruler.before(
   'reference',
   'beread_footnote_def',
   (state, startLine, endLine, silent) => {
-    if (state.sCount[startLine] - state.blkIndent >= 4) {
-      return false;
-    }
-
+    if (state.sCount[startLine] - state.blkIndent >= 4) return false;
     const pos = state.bMarks[startLine] + state.tShift[startLine];
     const max = state.eMarks[startLine];
-    if (
-      pos + 4 > max ||
-      state.src.charCodeAt(pos) !== 0x5b /* [ */ ||
-      state.src.charCodeAt(pos + 1) !== 0x5e /* ^ */
-    ) {
+    if (pos + 4 > max || state.src.charCodeAt(pos) !== 0x5b || state.src.charCodeAt(pos + 1) !== 0x5e) {
       return false;
     }
-
-    const lineText = state.src.slice(pos, max);
-    const match = lineText.match(/^\[\^([^\]\s]+)\]:(?:[ \t]+(.*))?$/);
-    if (!match) {
-      return false;
-    }
-
-    if (silent) {
-      return true;
-    }
+    const match = state.src.slice(pos, max).match(FOOTNOTE_DEF_HEADER_RE);
+    if (!match) return false;
+    if (silent) return true;
 
     const label = match[1];
-    const lines: string[] = [];
-    if (match[2] !== undefined && match[2].length > 0) {
-      lines.push(match[2]);
-    }
-
+    const lines: string[] = match[2] ? [match[2]] : [];
     let nextLine = startLine + 1;
     while (nextLine < endLine) {
       if (state.isEmpty(nextLine)) {
         let lookAhead = nextLine + 1;
-        while (lookAhead < endLine && state.isEmpty(lookAhead)) {
-          lookAhead++;
-        }
-        if (
-          lookAhead < endLine &&
-          state.sCount[lookAhead] - state.blkIndent >= 2
-        ) {
+        while (lookAhead < endLine && state.isEmpty(lookAhead)) lookAhead++;
+        if (lookAhead < endLine && state.sCount[lookAhead] - state.blkIndent >= 2) {
           lines.push('');
           nextLine = lookAhead;
           continue;
         }
         break;
       }
-
-      const indent = state.sCount[nextLine] - state.blkIndent;
-      if (indent < 2) {
-        break;
-      }
-
-      const lineStart = state.bMarks[nextLine];
-      const lineEnd = state.eMarks[nextLine];
-      const rawLine = state.src.slice(lineStart, lineEnd);
-      const dedented = rawLine.replace(/^(?:\t| {1,4})/, '');
-      lines.push(dedented);
+      if (state.sCount[nextLine] - state.blkIndent < 2) break;
+      lines.push(state.src.slice(state.bMarks[nextLine], state.eMarks[nextLine]).replace(FOOTNOTE_DEDENT_RE, ''));
       nextLine++;
     }
 
     const env = state.env as MarkdownRenderEnv;
-    if (!env.footnotes) {
-      env.footnotes = { defs: {}, list: [], byLabel: {} };
+    const fnState = (env.footnotes ??= { defs: {}, list: [], byLabel: {} });
+    if (!hasOwn(fnState.defs, label)) {
+      fnState.defs[label] = { label, content: lines.join('\n').trim() };
     }
-    if (!env.footnotes.defs[label]) {
-      env.footnotes.defs[label] = {
-        label,
-        content: lines.join('\n').trim(),
-      };
-    }
-
     state.line = nextLine;
     return true;
   },
@@ -1732,52 +1103,34 @@ markdownItInstance.block.ruler.after(
   'fence',
   'beread_math_block',
   (state, startLine, endLine, silent) => {
-    if (state.sCount[startLine] - state.blkIndent >= 4) {
-      return false;
-    }
-
+    if (state.sCount[startLine] - state.blkIndent >= 4) return false;
     const startPos = state.bMarks[startLine] + state.tShift[startLine];
     const startMax = state.eMarks[startLine];
-    if (
-      startPos + 2 > startMax ||
-      state.src.charCodeAt(startPos) !== 0x24 /* $ */ ||
-      state.src.charCodeAt(startPos + 1) !== 0x24 /* $ */
-    ) {
+    if (startPos + 2 > startMax || state.src.charCodeAt(startPos) !== 0x24 || state.src.charCodeAt(startPos + 1) !== 0x24) {
       return false;
     }
 
-    const firstLine = state.src.slice(startPos + 2, startMax);
-    const trimmedFirst = firstLine.trim();
-
-    // Single-line `$$ E = mc^2 $$`
-    if (trimmedFirst.endsWith('$$') && trimmedFirst.length > 2) {
-      if (silent) {
-        return true;
-      }
-      const content = trimmedFirst.slice(0, -2).trim();
+    const trimmedFirst = state.src.slice(startPos + 2, startMax).trim();
+    const emitMathBlock = (content: string, endLn: number): true => {
       const token = state.push('beread_math_block', 'div', 0);
       token.block = true;
       token.markup = '$$';
       token.content = content;
-      token.map = [startLine, startLine + 1];
-      state.line = startLine + 1;
+      token.map = [startLine, endLn];
+      state.line = endLn;
       return true;
-    }
+    };
 
-    // Only treat as multi-line block math opening when nothing follows `$$`
-    if (trimmedFirst.length > 0) {
-      return false;
+    if (trimmedFirst.endsWith('$$') && trimmedFirst.length > 2) {
+      return silent ? true : emitMathBlock(trimmedFirst.slice(0, -2).trim(), startLine + 1);
     }
+    if (trimmedFirst.length > 0) return false;
 
     let nextLine = startLine + 1;
     let foundClose = false;
     let closingRemainder = '';
-
     while (nextLine < endLine) {
-      const lineStart = state.bMarks[nextLine] + state.tShift[nextLine];
-      const lineMax = state.eMarks[nextLine];
-      const lineSlice = state.src.slice(lineStart, lineMax);
-      const trimmed = lineSlice.trim();
+      const trimmed = blockLineText(state, nextLine).trim();
       if (trimmed === '$$') {
         foundClose = true;
         break;
@@ -1789,77 +1142,43 @@ markdownItInstance.block.ruler.after(
       }
       nextLine++;
     }
-
-    if (!foundClose) {
-      return false;
-    }
-
-    if (silent) {
-      return true;
-    }
+    if (!foundClose) return false;
+    if (silent) return true;
 
     const bodyLines: string[] = [];
     for (let ln = startLine + 1; ln < nextLine; ln++) {
       bodyLines.push(state.src.slice(state.bMarks[ln], state.eMarks[ln]));
     }
-    if (closingRemainder) {
-      bodyLines.push(closingRemainder);
-    }
-
-    const token = state.push('beread_math_block', 'div', 0);
-    token.block = true;
-    token.markup = '$$';
-    token.content = bodyLines.join('\n').trim();
-    token.map = [startLine, nextLine + 1];
-    state.line = nextLine + 1;
-    return true;
+    if (closingRemainder) bodyLines.push(closingRemainder);
+    return emitMathBlock(bodyLines.join('\n').trim(), nextLine + 1);
   },
   { alt: ['paragraph', 'reference', 'blockquote', 'list'] }
 );
 
-// E6: Block-level Obsidian comments (`%%...%%` and multi-line `%%\n...\n%%`).
-// Registered after `html_block` (and `fence`) so fenced code blocks and raw
-// HTML blocks are untouched, while consuming comment lines cleanly without
-// shifting `token.map` line numbers on subsequent blocks.
+// Block-level Obsidian comments (`%%...%%` and multi-line `%%\n...\n%%`).
 markdownItInstance.block.ruler.after(
   'html_block',
   'beread_obsidian_comment_block',
   (state, startLine, endLine, silent) => {
-    if (state.sCount[startLine] - state.blkIndent >= 4) {
-      return false;
-    }
-
+    if (state.sCount[startLine] - state.blkIndent >= 4) return false;
     const startPos = state.bMarks[startLine] + state.tShift[startLine];
     const startMax = state.eMarks[startLine];
-    if (
-      startPos + 2 > startMax ||
-      state.src.charCodeAt(startPos) !== 0x25 /* % */ ||
-      state.src.charCodeAt(startPos + 1) !== 0x25 /* % */
-    ) {
+    if (startPos + 2 > startMax || state.src.charCodeAt(startPos) !== 0x25 || state.src.charCodeAt(startPos + 1) !== 0x25) {
       return false;
     }
 
     const firstLineTrimmed = state.src.slice(startPos, startMax).trim();
     const sameLineClose = firstLineTrimmed.indexOf('%%', 2);
     if (sameLineClose !== -1) {
-      // Only handle as a block comment if nothing non-whitespace follows `%%`.
-      if (firstLineTrimmed.slice(sameLineClose + 2).trim().length > 0) {
-        return false;
-      }
-      if (silent) {
-        return true;
-      }
-      state.line = startLine + 1;
+      if (firstLineTrimmed.slice(sameLineClose + 2).trim().length > 0) return false;
+      if (!silent) state.line = startLine + 1;
       return true;
     }
 
-    // Multi-line block comment: scan forward for a closing `%%` line.
     let nextLine = startLine + 1;
     let foundClose = false;
     while (nextLine < endLine) {
-      const lineStart = state.bMarks[nextLine] + state.tShift[nextLine];
-      const lineMax = state.eMarks[nextLine];
-      const lineTrimmed = state.src.slice(lineStart, lineMax).trim();
+      const lineTrimmed = blockLineText(state, nextLine).trim();
       const closePos = lineTrimmed.indexOf('%%');
       if (closePos !== -1 && lineTrimmed.slice(closePos + 2).trim().length === 0) {
         foundClose = true;
@@ -1867,16 +1186,8 @@ markdownItInstance.block.ruler.after(
       }
       nextLine++;
     }
-
-    if (!foundClose) {
-      return false;
-    }
-
-    if (silent) {
-      return true;
-    }
-
-    state.line = nextLine + 1;
+    if (!foundClose) return false;
+    if (!silent) state.line = nextLine + 1;
     return true;
   },
   { alt: ['paragraph', 'reference', 'blockquote', 'list'] }
@@ -1885,140 +1196,79 @@ markdownItInstance.block.ruler.after(
 const DEFLIST_BLOCK_OPENER_RE =
   /^(?:#{1,6}[ \t]|>|```|~~~|\$\$|%%|\||(?:[-*_][ \t]*){3,}$|[-*+][ \t]|\d+[.)][ \t])/;
 
-// E4: Markdown definition lists (`Term` followed by one or more `: Definition` lines).
-// Registered immediately before `paragraph` so fences, HTML blocks, headings,
-// blockquotes, lists, tables, and comment blocks take precedence.
+// Markdown definition lists (`Term` followed by one or more `: Definition` lines).
 markdownItInstance.block.ruler.before(
   'paragraph',
   'beread_deflist',
   (state, startLine, endLine, silent) => {
     const isDefLine = (line: number): boolean => {
-      if (line >= endLine || state.isEmpty(line)) return false;
-      if (state.sCount[line] - state.blkIndent >= 4) return false;
+      if (line >= endLine || state.isEmpty(line) || state.sCount[line] - state.blkIndent >= 4) return false;
       const pos = state.bMarks[line] + state.tShift[line];
-      const max = state.eMarks[line];
-      if (pos + 2 > max) return false;
-      const c0 = state.src.charCodeAt(pos);
+      if (pos + 2 > state.eMarks[line]) return false;
       const c1 = state.src.charCodeAt(pos + 1);
-      return c0 === 0x3a /* : */ && (c1 === 0x20 || c1 === 0x09);
+      return state.src.charCodeAt(pos) === 0x3a && (c1 === 0x20 || c1 === 0x09);
     };
 
     const findDefLineAfterTerm = (termLine: number): number => {
       if (termLine + 1 >= endLine) return -1;
       if (isDefLine(termLine + 1)) return termLine + 1;
-      if (
-        state.isEmpty(termLine + 1) &&
-        termLine + 2 < endLine &&
-        isDefLine(termLine + 2)
-      ) {
-        return termLine + 2;
-      }
-      return -1;
+      return state.isEmpty(termLine + 1) && termLine + 2 < endLine && isDefLine(termLine + 2)
+        ? termLine + 2
+        : -1;
     };
 
-    if (
-      state.isEmpty(startLine) ||
-      state.sCount[startLine] - state.blkIndent >= 4
-    ) {
-      return false;
-    }
-
-    const firstDefLine = findDefLineAfterTerm(startLine);
-    if (firstDefLine === -1) {
-      return false;
-    }
-
-    if (silent) {
-      return true;
-    }
+    if (state.isEmpty(startLine) || state.sCount[startLine] - state.blkIndent >= 4) return false;
+    if (findDefLineAfterTerm(startLine) === -1) return false;
+    if (silent) return true;
 
     const dlOpen = state.push('dl_open', 'dl', 1);
     dlOpen.block = true;
     dlOpen.map = [startLine, startLine + 1];
 
+    const pushDefEntry = (tag: 'dt' | 'dd', content: string, fromLn: number, toLn: number) => {
+      const open = state.push(`${tag}_open`, tag, 1);
+      open.map = [fromLn, toLn];
+      const inl = state.push('inline', '', 0);
+      inl.content = content;
+      inl.map = [fromLn, toLn];
+      inl.children = [];
+      state.push(`${tag}_close`, tag, -1);
+    };
+
     let curTermLine = startLine;
     let curLine = startLine;
-
     while (curTermLine < endLine) {
       const defStart = findDefLineAfterTerm(curTermLine);
-      if (defStart === -1) {
-        break;
-      }
-
-      const termPos = state.bMarks[curTermLine] + state.tShift[curTermLine];
-      const termMax = state.eMarks[curTermLine];
-      const termText = state.src.slice(termPos, termMax).trim();
-
-      const dtOpen = state.push('dt_open', 'dt', 1);
-      dtOpen.map = [curTermLine, curTermLine + 1];
-      const dtInline = state.push('inline', '', 0);
-      dtInline.content = termText;
-      dtInline.map = [curTermLine, curTermLine + 1];
-      dtInline.children = [];
-      state.push('dt_close', 'dt', -1);
+      if (defStart === -1) break;
+      pushDefEntry('dt', blockLineText(state, curTermLine).trim(), curTermLine, curTermLine + 1);
 
       curLine = defStart;
       while (curLine < endLine && isDefLine(curLine)) {
         const ddStartLine = curLine;
         const pos = state.bMarks[curLine] + state.tShift[curLine];
-        const max = state.eMarks[curLine];
-        const ddLines: string[] = [state.src.slice(pos + 1, max).trim()];
+        const ddLines: string[] = [state.src.slice(pos + 1, state.eMarks[curLine]).trim()];
         curLine++;
-
-        // Collect indented continuation lines belonging to this definition.
-        while (curLine < endLine && !state.isEmpty(curLine)) {
-          if (isDefLine(curLine)) {
-            break;
-          }
-          if (state.sCount[curLine] - state.blkIndent < 2) {
-            break;
-          }
-          const contPos = state.bMarks[curLine] + state.tShift[curLine];
-          const contMax = state.eMarks[curLine];
-          ddLines.push(state.src.slice(contPos, contMax).trim());
+        while (curLine < endLine && !state.isEmpty(curLine) && !isDefLine(curLine) && state.sCount[curLine] - state.blkIndent >= 2) {
+          ddLines.push(blockLineText(state, curLine).trim());
           curLine++;
         }
-
-        const ddOpen = state.push('dd_open', 'dd', 1);
-        ddOpen.map = [ddStartLine, curLine];
-        const ddInline = state.push('inline', '', 0);
-        ddInline.content = ddLines.join('\n');
-        ddInline.map = [ddStartLine, curLine];
-        ddInline.children = [];
-        state.push('dd_close', 'dd', -1);
-
-        // Allow a single blank line between multiple `: ` definitions for the same term.
-        if (
-          curLine < endLine &&
-          state.isEmpty(curLine) &&
-          curLine + 1 < endLine &&
-          isDefLine(curLine + 1)
-        ) {
+        pushDefEntry('dd', ddLines.join('\n'), ddStartLine, curLine);
+        if (curLine < endLine && state.isEmpty(curLine) && curLine + 1 < endLine && isDefLine(curLine + 1)) {
           curLine++;
         }
       }
 
-      // Check whether another term + `: ` group continues this `<dl>`.
       let nextCandidate = curLine;
-      if (nextCandidate < endLine && state.isEmpty(nextCandidate)) {
-        nextCandidate++;
-      }
+      if (nextCandidate < endLine && state.isEmpty(nextCandidate)) nextCandidate++;
       if (
         nextCandidate < endLine &&
         !state.isEmpty(nextCandidate) &&
-        state.sCount[nextCandidate] - state.blkIndent < 4
+        state.sCount[nextCandidate] - state.blkIndent < 4 &&
+        !DEFLIST_BLOCK_OPENER_RE.test(blockLineText(state, nextCandidate).trim()) &&
+        findDefLineAfterTerm(nextCandidate) !== -1
       ) {
-        const candPos =
-          state.bMarks[nextCandidate] + state.tShift[nextCandidate];
-        const candMax = state.eMarks[nextCandidate];
-        const candText = state.src.slice(candPos, candMax).trim();
-        if (
-          !DEFLIST_BLOCK_OPENER_RE.test(candText) &&
-          findDefLineAfterTerm(nextCandidate) !== -1
-        ) {
-          curTermLine = nextCandidate;
-          continue;
-        }
+        curTermLine = nextCandidate;
+        continue;
       }
       break;
     }
@@ -2032,897 +1282,499 @@ markdownItInstance.block.ruler.before(
 );
 
 function hasOddLeadingBackslashes(src: string, idx: number): boolean {
-  let count = 0;
   let p = idx - 1;
-  while (p >= 0 && src.charCodeAt(p) === 0x5c /* \ */) {
-    count++;
-    p--;
-  }
-  return (count & 1) === 1;
+  while (p >= 0 && src.charCodeAt(p) === 0x5c) p--;
+  return ((idx - 1 - p) & 1) === 1;
 }
 
-// E6: Inline Obsidian comments (`%%...%%`, including multi-line spans inside a
-// paragraph). Runs after `backticks` so inline code spans remain literal.
-markdownItInstance.inline.ruler.after(
-  'backticks',
-  'beread_obsidian_comment_inline',
-  (state, silent) => {
-    const start = state.pos;
-    const max = state.posMax;
-    const src = state.src;
-    if (
-      start + 3 >= max ||
-      src.charCodeAt(start) !== 0x25 /* % */ ||
-      src.charCodeAt(start + 1) !== 0x25 /* % */
-    ) {
-      return false;
-    }
-    if (hasOddLeadingBackslashes(src, start)) {
-      return false;
-    }
-
-    let closeIdx = -1;
-    for (let i = start + 2; i < max - 1; i++) {
-      if (
-        src.charCodeAt(i) === 0x25 &&
-        src.charCodeAt(i + 1) === 0x25 &&
-        !hasOddLeadingBackslashes(src, i)
-      ) {
-        closeIdx = i;
-        break;
-      }
-    }
-
-    if (closeIdx === -1) {
-      return false;
-    }
-
-    if (!silent) {
-      const token = state.push('beread_obsidian_comment', '', 0);
-      token.markup = '%%';
-      token.content = '';
-    }
-
-    state.pos = closeIdx + 2;
-    return true;
+// Inline Obsidian comments (`%%...%%`).
+markdownItInstance.inline.ruler.after('backticks', 'beread_obsidian_comment_inline', (state, silent) => {
+  const { pos: start, posMax: max, src } = state;
+  if (start + 3 >= max || !src.startsWith('%%', start) || hasOddLeadingBackslashes(src, start)) {
+    return false;
   }
-);
+  let closeIdx = -1;
+  for (let i = start + 2; i < max - 1; i++) {
+    if (src.charCodeAt(i) === 0x25 && src.charCodeAt(i + 1) === 0x25 && !hasOddLeadingBackslashes(src, i)) {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx === -1) return false;
+  if (!silent) {
+    const token = state.push('beread_obsidian_comment', '', 0);
+    token.markup = '%%';
+    token.content = '';
+  }
+  state.pos = closeIdx + 2;
+  return true;
+});
 
 // Obsidian-style wikilinks (`[[...]]`) and embeds (`![[...]]`).
-markdownItInstance.inline.ruler.before(
-  'link',
-  'beread_wikilink',
-  (state, silent) => {
-    const start = state.pos;
-    const max = state.posMax;
-    const src = state.src;
+markdownItInstance.inline.ruler.before('link', 'beread_wikilink', (state, silent) => {
+  const { pos: start, posMax: max, src } = state;
+  let isEmbed = false;
+  let contentStart = -1;
 
-    let isEmbed = false;
-    let contentStart = -1;
-
+  if (start + 4 < max && src.startsWith('![[', start)) {
+    if (hasOddLeadingBackslashes(src, start)) return false;
+    isEmbed = true;
+    contentStart = start + 3;
+  } else if (start + 3 < max && src.startsWith('[[', start)) {
     if (
-      start + 4 < max &&
-      src.charCodeAt(start) === 0x21 /* ! */ &&
-      src.charCodeAt(start + 1) === 0x5b /* [ */ &&
-      src.charCodeAt(start + 2) === 0x5b /* [ */
+      hasOddLeadingBackslashes(src, start) ||
+      (start >= 2 && src.charCodeAt(start - 1) === 0x21 && hasOddLeadingBackslashes(src, start - 1))
     ) {
-      if (hasOddLeadingBackslashes(src, start)) {
-        return false;
-      }
-      isEmbed = true;
-      contentStart = start + 3;
-    } else if (
-      start + 3 < max &&
-      src.charCodeAt(start) === 0x5b /* [ */ &&
-      src.charCodeAt(start + 1) === 0x5b /* [ */
-    ) {
-      if (
-        hasOddLeadingBackslashes(src, start) ||
-        (start >= 2 &&
-          src.charCodeAt(start - 1) === 0x21 /* ! */ &&
-          hasOddLeadingBackslashes(src, start - 1))
-      ) {
-        return false;
-      }
-      contentStart = start + 2;
-    } else {
       return false;
     }
-
-    const closeIdx = src.indexOf(']]', contentStart);
-    if (closeIdx === -1 || closeIdx + 2 > max) {
-      return false;
-    }
-
-    const inner = src.slice(contentStart, closeIdx);
-    const parsed = parseWikilinkInner(inner, isEmbed);
-    if (!parsed) {
-      return false;
-    }
-
-    if (!silent) {
-      const token = state.push('beread_wikilink', isEmbed ? 'span' : 'a', 0);
-      token.markup = isEmbed ? '![[' : '[[';
-      token.content = parsed.displayText;
-      token.meta = parsed;
-    }
-
-    state.pos = closeIdx + 2;
-    return true;
+    contentStart = start + 2;
+  } else {
+    return false;
   }
-);
+
+  const closeIdx = src.indexOf(']]', contentStart);
+  if (closeIdx === -1 || closeIdx + 2 > max) return false;
+  const parsed = parseWikilinkInner(src.slice(contentStart, closeIdx), isEmbed);
+  if (!parsed) return false;
+
+  if (!silent) {
+    const token = state.push('beread_wikilink', isEmbed ? 'span' : 'a', 0);
+    token.markup = isEmbed ? '![[' : '[[';
+    token.content = parsed.displayText;
+    token.meta = parsed;
+  }
+  state.pos = closeIdx + 2;
+  return true;
+});
 
 // Inline footnote references (`[^id]`).
-markdownItInstance.inline.ruler.before(
-  'link',
-  'beread_footnote_ref',
-  (state, silent) => {
-    const start = state.pos;
-    const max = state.posMax;
-    if (
-      start + 3 >= max ||
-      state.src.charCodeAt(start) !== 0x5b /* [ */ ||
-      state.src.charCodeAt(start + 1) !== 0x5e /* ^ */
-    ) {
-      return false;
-    }
-
-    let end = -1;
-    for (let i = start + 2; i < max; i++) {
-      const ch = state.src.charCodeAt(i);
-      if (ch === 0x5d /* ] */) {
-        end = i;
-        break;
-      }
-      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x5b) {
-        return false;
-      }
-    }
-
-    if (end === -1 || end === start + 2) {
-      return false;
-    }
-
-    const label = state.src.slice(start + 2, end);
-    const env = state.env as MarkdownRenderEnv;
-    const def = env.footnotes?.defs?.[label];
-    if (!def) {
-      return false;
-    }
-
-    if (!silent) {
-      const fnState = env.footnotes!;
-      let entry = fnState.byLabel[label];
-      if (!entry) {
-        const slug = sanitizeFootnoteSlug(label);
-        entry = {
-          label,
-          slug,
-          num: fnState.list.length + 1,
-          refIds: [],
-        };
-        fnState.byLabel[label] = entry;
-        fnState.list.push(entry);
-      }
-      const refIdx = entry.refIds.length;
-      const refId =
-        refIdx === 0 ? `fnref-${entry.slug}` : `fnref-${entry.slug}-${refIdx + 1}`;
-      entry.refIds.push(refId);
-
-      const token = state.push('beread_footnote_ref', 'sup', 0);
-      token.meta = {
-        label,
-        num: entry.num,
-        refId,
-        targetId: `fn-${entry.slug}`,
-      };
-    }
-
-    state.pos = end + 1;
-    return true;
+markdownItInstance.inline.ruler.before('link', 'beread_footnote_ref', (state, silent) => {
+  const { pos: start, posMax: max, src } = state;
+  if (start + 3 >= max || src.charCodeAt(start) !== 0x5b || src.charCodeAt(start + 1) !== 0x5e) {
+    return false;
   }
-);
+  let end = -1;
+  for (let i = start + 2; i < max; i++) {
+    const ch = src.charCodeAt(i);
+    if (ch === 0x5d) {
+      end = i;
+      break;
+    }
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x5b) return false;
+  }
+  if (end <= start + 2) return false;
+
+  const label = src.slice(start + 2, end);
+  const env = state.env as MarkdownRenderEnv;
+  if (!env.footnotes?.defs || !hasOwn(env.footnotes.defs, label)) return false;
+
+  if (!silent) {
+    const fnState = env.footnotes;
+    let entry = fnState.byLabel[label];
+    if (!entry) {
+      const slug = sanitizeFootnoteSlug(label);
+      const orderIdx = env.footnoteOrderIndex
+        ? (env.footnoteOrderIndex.get(label) ?? -1)
+        : (env.footnoteOrder?.indexOf(label) ?? -1);
+      entry = {
+        label,
+        slug,
+        num: orderIdx !== -1 ? orderIdx + 1 : fnState.list.length + 1,
+        refIds: [],
+      };
+      fnState.byLabel[label] = entry;
+      fnState.list.push(entry);
+    }
+    const refId = footnoteRefId(entry.slug, entry.refIds.length);
+    entry.refIds.push(refId);
+    const token = state.push('beread_footnote_ref', 'sup', 0);
+    token.meta = { label, num: entry.num, refId, targetId: `fn-${entry.slug}` };
+  }
+  state.pos = end + 1;
+  return true;
+});
 
 // Inline highlight (`==text==`) rendering `<mark class="beread-mark">`.
-markdownItInstance.inline.ruler.before(
-  'emphasis',
-  'beread_mark',
-  (state, silent) => {
-    const start = state.pos;
-    const max = state.posMax;
-    if (
-      start + 4 > max ||
-      state.src.charCodeAt(start) !== 0x3d /* = */ ||
-      state.src.charCodeAt(start + 1) !== 0x3d /* = */
-    ) {
-      return false;
-    }
-
-    const afterOpen = state.src.charCodeAt(start + 2);
-    if (
-      afterOpen === 0x3d ||
-      afterOpen === 0x20 ||
-      afterOpen === 0x09 ||
-      afterOpen === 0x0a
-    ) {
-      return false;
-    }
-
-    let end = -1;
-    for (let i = start + 2; i < max - 1; i++) {
-      if (state.src.charCodeAt(i) === 0x5c /* \ */) {
-        i++;
-        continue;
-      }
-      if (
-        state.src.charCodeAt(i) === 0x3d &&
-        state.src.charCodeAt(i + 1) === 0x3d
-      ) {
-        const beforeClose = state.src.charCodeAt(i - 1);
-        const afterClose = i + 2 < max ? state.src.charCodeAt(i + 2) : 0;
-        if (
-          beforeClose !== 0x20 &&
-          beforeClose !== 0x09 &&
-          beforeClose !== 0x0a &&
-          afterClose !== 0x3d
-        ) {
-          end = i;
-          break;
-        }
-      }
-    }
-
-    if (end === -1 || end === start + 2) {
-      return false;
-    }
-
-    if (!silent) {
-      const openToken = state.push('beread_mark_open', 'mark', 1);
-      openToken.markup = '==';
-      openToken.attrSet('class', 'beread-mark');
-
-      const oldPos = state.pos;
-      const oldMax = state.posMax;
-      state.pos = start + 2;
-      state.posMax = end;
-      state.md.inline.tokenize(state);
-      state.pos = oldPos;
-      state.posMax = oldMax;
-
-      const closeToken = state.push('beread_mark_close', 'mark', -1);
-      closeToken.markup = '==';
-    }
-
-    state.pos = end + 2;
-    return true;
+markdownItInstance.inline.ruler.before('emphasis', 'beread_mark', (state, silent) => {
+  const { pos: start, posMax: max, src } = state;
+  if (start + 4 > max || src.charCodeAt(start) !== 0x3d || src.charCodeAt(start + 1) !== 0x3d) {
+    return false;
   }
-);
+  const afterOpen = src.charCodeAt(start + 2);
+  if (afterOpen === 0x3d || afterOpen === 0x20 || afterOpen === 0x09 || afterOpen === 0x0a) {
+    return false;
+  }
 
-// Inline math (`$...$`) and mid-line single-line `$$...$$` math with currency heuristics:
-// single `$` requires non-space after opening `$`, non-space before closing `$`,
-// and closing `$` not immediately followed by an ASCII digit.
-markdownItInstance.inline.ruler.after(
-  'escape',
-  'beread_math_inline',
-  (state, silent) => {
-    const start = state.pos;
-    const max = state.posMax;
-    if (start + 2 >= max || state.src.charCodeAt(start) !== 0x24 /* $ */) {
-      return false;
+  let end = -1;
+  for (let i = start + 2; i < max - 1; i++) {
+    if (src.charCodeAt(i) === 0x5c) {
+      i++;
+      continue;
     }
-
-    const afterOpen = state.src.charCodeAt(start + 1);
-
-    // Mid-line single-line `$$a + b$$` math without stray `$` delimiters.
-    if (afterOpen === 0x24 /* $ */) {
-      let closeDouble = -1;
-      for (let i = start + 2; i < max - 1; i++) {
-        const ch = state.src.charCodeAt(i);
-        if (ch === 0x5c /* \ */) {
-          i++;
-          continue;
-        }
-        if (ch === 0x0a || ch === 0x0d) {
-          return false;
-        }
-        if (ch === 0x24 && state.src.charCodeAt(i + 1) === 0x24) {
-          closeDouble = i;
-          break;
-        }
-      }
-      if (closeDouble === -1) {
-        return false;
-      }
-      const inner = state.src.slice(start + 2, closeDouble).trim();
-      if (!inner) {
-        return false;
-      }
-      if (!silent) {
-        const token = state.push('beread_math_inline', 'span', 0);
-        token.markup = '$$';
-        token.content = inner;
-      }
-      state.pos = closeDouble + 2;
-      return true;
-    }
-
-    if (
-      afterOpen === 0x20 ||
-      afterOpen === 0x09 ||
-      afterOpen === 0x0a ||
-      afterOpen === 0x0d
-    ) {
-      return false;
-    }
-
-    let end = -1;
-    for (let i = start + 1; i < max; i++) {
-      const ch = state.src.charCodeAt(i);
-      if (ch === 0x5c /* \ */) {
-        i++;
-        continue;
-      }
-      if (ch === 0x0a || ch === 0x0d) {
-        return false;
-      }
-      if (ch === 0x24 /* $ */) {
-        const beforeClose = state.src.charCodeAt(i - 1);
-        if (
-          beforeClose === 0x20 ||
-          beforeClose === 0x09 ||
-          beforeClose === 0x0a ||
-          beforeClose === 0x0d
-        ) {
-          return false;
-        }
-        const afterClose = i + 1 < max ? state.src.charCodeAt(i + 1) : 0;
-        // Reject when closing `$` is immediately followed by a digit (e.g. `$5+$10`)
-        if (afterClose >= 0x30 && afterClose <= 0x39) {
-          return false;
-        }
+    if (src.charCodeAt(i) === 0x3d && src.charCodeAt(i + 1) === 0x3d) {
+      const beforeClose = src.charCodeAt(i - 1);
+      const afterClose = i + 2 < max ? src.charCodeAt(i + 2) : 0;
+      if (beforeClose !== 0x20 && beforeClose !== 0x09 && beforeClose !== 0x0a && afterClose !== 0x3d) {
         end = i;
         break;
       }
     }
+  }
+  if (end <= start + 2) return false;
 
-    if (end === -1 || end === start + 1) {
-      return false;
+  if (!silent) {
+    const openToken = state.push('beread_mark_open', 'mark', 1);
+    openToken.markup = '==';
+    openToken.attrSet('class', 'beread-mark');
+    const [oldPos, oldMax] = [state.pos, state.posMax];
+    state.pos = start + 2;
+    state.posMax = end;
+    state.md.inline.tokenize(state);
+    state.pos = oldPos;
+    state.posMax = oldMax;
+    const closeToken = state.push('beread_mark_close', 'mark', -1);
+    closeToken.markup = '==';
+  }
+  state.pos = end + 2;
+  return true;
+});
+
+// Inline math (`$...$`) and mid-line single-line `$$...$$` with currency heuristics.
+markdownItInstance.inline.ruler.after('escape', 'beread_math_inline', (state, silent) => {
+  const { pos: start, posMax: max, src } = state;
+  if (start + 2 >= max || src.charCodeAt(start) !== 0x24) return false;
+  const afterOpen = src.charCodeAt(start + 1);
+
+  if (afterOpen === 0x24) {
+    let closeDouble = -1;
+    for (let i = start + 2; i < max - 1; i++) {
+      const ch = src.charCodeAt(i);
+      if (ch === 0x5c) { i++; continue; }
+      if (ch === 0x0a || ch === 0x0d) return false;
+      if (ch === 0x24 && src.charCodeAt(i + 1) === 0x24) { closeDouble = i; break; }
     }
-
+    if (closeDouble === -1) return false;
+    const inner = src.slice(start + 2, closeDouble).trim();
+    if (!inner) return false;
     if (!silent) {
       const token = state.push('beread_math_inline', 'span', 0);
-      token.markup = '$';
-      token.content = state.src.slice(start + 1, end);
+      token.markup = '$$';
+      token.content = inner;
     }
-
-    state.pos = end + 1;
+    state.pos = closeDouble + 2;
     return true;
   }
-);
 
-// Strip comment-only HTML blocks and Obsidian `%%...%%` comment tokens/empty
-// comment-only paragraphs so comments never show as literal text or empty `<p>`.
-markdownItInstance.core.ruler.after(
-  'inline',
-  'beread_strip_html_comments',
-  (state) => {
-    const tokens = state.tokens;
-    let outTokens: typeof tokens | null = null;
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (token.type === 'html_block') {
-        const stripped = stripHtmlComments(token.content);
-        if (stripped.trim().length === 0) {
-          if (!outTokens) {
-            outTokens = tokens.slice(0, i);
-          }
-          continue;
-        }
-        token.content = stripped;
-      } else if (
-        token.type === 'paragraph_open' &&
-        i + 2 < tokens.length &&
-        tokens[i + 1].type === 'inline' &&
-        tokens[i + 2].type === 'paragraph_close' &&
-        tokens[i + 1].children
-      ) {
-        const children = tokens[i + 1].children!;
-        let hasObsComment = false;
-        let hasVisibleContent = false;
-        for (let j = 0; j < children.length; j++) {
-          const child = children[j];
-          if (child.type === 'beread_obsidian_comment') {
-            hasObsComment = true;
-          } else if (child.type === 'html_inline') {
-            child.content = stripHtmlComments(child.content);
-            if (child.content.trim().length > 0) {
-              hasVisibleContent = true;
-            }
-          } else if (child.type === 'text') {
-            if (child.content.trim().length > 0) {
-              hasVisibleContent = true;
-            }
-          } else if (child.type !== 'softbreak') {
-            hasVisibleContent = true;
-          }
-        }
-        if (hasObsComment && !hasVisibleContent) {
-          if (!outTokens) {
-            outTokens = tokens.slice(0, i);
-          }
-          i += 2;
-          continue;
-        }
-        if (hasObsComment) {
-          tokens[i + 1].children = children.filter(
-            (child) => child.type !== 'beread_obsidian_comment'
-          );
-        }
-      } else if (token.type === 'inline' && token.children) {
-        let hasObsComment = false;
-        for (let j = 0; j < token.children.length; j++) {
-          const child = token.children[j];
-          if (child.type === 'html_inline') {
-            child.content = stripHtmlComments(child.content);
-          } else if (child.type === 'beread_obsidian_comment') {
-            hasObsComment = true;
-          }
-        }
-        if (hasObsComment) {
-          token.children = token.children.filter(
-            (child) => child.type !== 'beread_obsidian_comment'
-          );
-        }
-      }
-      if (outTokens) {
-        outTokens.push(token);
-      }
-    }
-    if (outTokens) {
-      state.tokens = outTokens;
+  if (isAsciiWs(afterOpen)) return false;
+  let end = -1;
+  for (let i = start + 1; i < max; i++) {
+    const ch = src.charCodeAt(i);
+    if (ch === 0x5c) { i++; continue; }
+    if (ch === 0x0a || ch === 0x0d) return false;
+    if (ch === 0x24) {
+      if (isAsciiWs(src.charCodeAt(i - 1))) return false;
+      const afterClose = i + 1 < max ? src.charCodeAt(i + 1) : 0;
+      if (afterClose >= 0x30 && afterClose <= 0x39) return false;
+      end = i;
+      break;
     }
   }
-);
+  if (end <= start + 1) return false;
 
-// E3: Promote standalone note-embed paragraphs (`![[Note]]` on its own line)
-// to top-level `beread_embed_block` tokens so `.beread-embed-card` avoids
-// invalid `<p><div>` nesting and preserves exact `data-bk-start`/`data-bk-end`.
-markdownItInstance.core.ruler.after(
-  'beread_strip_html_comments',
-  'beread_note_embed_blocks',
-  (state) => {
-    const tokens = state.tokens;
-    let outTokens: typeof tokens | null = null;
+  if (!silent) {
+    const token = state.push('beread_math_inline', 'span', 0);
+    token.markup = '$';
+    token.content = src.slice(start + 1, end);
+  }
+  state.pos = end + 1;
+  return true;
+});
 
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (
-        token.type === 'paragraph_open' &&
-        i + 2 < tokens.length &&
-        tokens[i + 1].type === 'inline' &&
-        tokens[i + 2].type === 'paragraph_close' &&
-        tokens[i + 1].children
-      ) {
-        const children = tokens[i + 1].children!;
-        let embedChild: MarkdownToken | null = null;
-        let onlyEmbed = true;
-        for (let j = 0; j < children.length; j++) {
-          const child = children[j];
-          if (child.type === 'text' && child.content.trim().length === 0) {
-            continue;
-          }
-          if (child.type === 'beread_wikilink' && embedChild === null) {
-            const parsed = child.meta as ParsedWikilink | undefined;
-            if (parsed?.isEmbed && !isMediaEmbedTarget(parsed.target)) {
-              embedChild = child;
-              continue;
-            }
-          }
-          onlyEmbed = false;
-          break;
-        }
-
-        if (onlyEmbed && embedChild) {
-          if (!outTokens) {
-            outTokens = tokens.slice(0, i);
-          }
-          const blockToken = new state.Token('beread_embed_block', 'div', 0);
-          blockToken.block = true;
-          blockToken.level = token.level;
-          blockToken.map = token.map;
-          blockToken.meta = embedChild.meta;
-          outTokens.push(blockToken);
-          i += 2;
-          continue;
+// Strip comment-only HTML blocks and Obsidian `%%...%%` comments.
+markdownItInstance.core.ruler.after('inline', 'beread_strip_html_comments', (state) => {
+  const tokens = state.tokens;
+  let outTokens: typeof tokens | null = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token.type === 'html_block') {
+      const stripped = stripHtmlComments(token.content);
+      if (!stripped.trim()) {
+        outTokens ??= tokens.slice(0, i);
+        continue;
+      }
+      token.content = stripped;
+    } else if (isSimpleParagraphAt(tokens, i)) {
+      const children = tokens[i + 1].children!;
+      let hasObsComment = false;
+      let hasVisibleContent = false;
+      for (const child of children) {
+        if (child.type === 'beread_obsidian_comment') {
+          hasObsComment = true;
+        } else if (child.type === 'html_inline') {
+          child.content = stripHtmlComments(child.content);
+          if (child.content.trim()) hasVisibleContent = true;
+        } else if (child.type === 'text') {
+          if (child.content.trim()) hasVisibleContent = true;
+        } else if (child.type !== 'softbreak') {
+          hasVisibleContent = true;
         }
       }
-
-      if (outTokens) {
-        outTokens.push(token);
+      if (hasObsComment && !hasVisibleContent) {
+        outTokens ??= tokens.slice(0, i);
+        i += 2;
+        continue;
+      }
+      if (hasObsComment) {
+        tokens[i + 1].children = children.filter((c) => c.type !== 'beread_obsidian_comment');
+      }
+    } else if (token.type === 'inline' && token.children) {
+      let hasObsComment = false;
+      for (const child of token.children) {
+        if (child.type === 'html_inline') child.content = stripHtmlComments(child.content);
+        else if (child.type === 'beread_obsidian_comment') hasObsComment = true;
+      }
+      if (hasObsComment) {
+        token.children = token.children.filter((c) => c.type !== 'beread_obsidian_comment');
       }
     }
+    outTokens?.push(token);
+  }
+  if (outTokens) state.tokens = outTokens;
+});
 
-    if (outTokens) {
-      state.tokens = outTokens;
+function matchStandaloneEmbedChild(
+  child: MarkdownToken
+): { type: string; tag: string; meta: unknown } | null {
+  if (child.type === 'beread_wikilink') {
+    const parsed = child.meta as ParsedWikilink | undefined;
+    if (!parsed?.isEmbed) return null;
+    const kind = classifyMediaKind(parsed.target);
+    if (isNonImageMediaKind(kind)) {
+      return {
+        type: 'beread_media_block',
+        tag: 'figure',
+        meta: {
+          mediaKind: kind,
+          rawTarget: parsed.target,
+          altOrAlias: parsed.alias,
+          heading: parsed.heading,
+          isWikilink: true,
+        } satisfies MediaBlockMeta,
+      };
+    }
+    return isMediaEmbedTarget(parsed.target)
+      ? null
+      : { type: 'beread_embed_block', tag: 'div', meta: parsed };
+  }
+  if (child.type === 'image') {
+    const src = child.attrGet('src') ?? '';
+    const kind = classifyMediaKind(src);
+    if (isNonImageMediaKind(kind)) {
+      return {
+        type: 'beread_media_block',
+        tag: 'figure',
+        meta: {
+          mediaKind: kind,
+          rawTarget: src,
+          altOrAlias: extractInlinePlainText(child.children),
+          heading: '',
+          isWikilink: false,
+        } satisfies MediaBlockMeta,
+      };
     }
   }
-);
+  return null;
+}
 
-// Promote standalone video/audio/pdf media embeds (`![alt](url)` or `![[target|...]]`)
-// out of `<p>` into top-level `beread_media_block` tokens so `<figure>` avoids
-// invalid `<p><figure>` nesting and preserves exact `data-bk-start`/`data-bk-end`.
-markdownItInstance.core.ruler.after(
-  'beread_note_embed_blocks',
-  'beread_media_embed_blocks',
-  (state) => {
-    const tokens = state.tokens;
-    let outTokens: typeof tokens | null = null;
-
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (
-        token.type === 'paragraph_open' &&
-        i + 2 < tokens.length &&
-        tokens[i + 1].type === 'inline' &&
-        tokens[i + 2].type === 'paragraph_close' &&
-        tokens[i + 1].children
-      ) {
-        const children = tokens[i + 1].children!;
-        let mediaMeta: MediaBlockMeta | null = null;
-        let onlyMedia = true;
-
-        for (let j = 0; j < children.length; j++) {
-          const child = children[j];
-          if (child.type === 'text' && child.content.trim().length === 0) {
-            continue;
-          }
-          if (mediaMeta === null && child.type === 'beread_wikilink') {
-            const parsed = child.meta as ParsedWikilink | undefined;
-            if (parsed?.isEmbed) {
-              const kind = classifyMediaKind(parsed.target);
-              if (kind === 'video' || kind === 'audio' || kind === 'pdf') {
-                mediaMeta = {
-                  mediaKind: kind,
-                  rawTarget: parsed.target,
-                  altOrAlias: parsed.alias,
-                  heading: parsed.heading,
-                  isWikilink: true,
-                };
-                continue;
-              }
-            }
-          } else if (mediaMeta === null && child.type === 'image') {
-            const src = child.attrGet('src') ?? '';
-            const kind = classifyMediaKind(src);
-            if (kind === 'video' || kind === 'audio' || kind === 'pdf') {
-              mediaMeta = {
-                mediaKind: kind,
-                rawTarget: src,
-                altOrAlias: extractInlinePlainText(child.children),
-                heading: '',
-                isWikilink: false,
-              };
-              continue;
-            }
-          }
-          onlyMedia = false;
-          break;
+// Promote standalone note/media-embed paragraphs to top-level block tokens.
+markdownItInstance.core.ruler.after('beread_strip_html_comments', 'beread_standalone_embed_blocks', (state) => {
+  const tokens = state.tokens;
+  let outTokens: typeof tokens | null = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (isSimpleParagraphAt(tokens, i)) {
+      let promoted: { type: string; tag: string; meta: unknown } | null = null;
+      let onlyPromoted = true;
+      for (const child of tokens[i + 1].children!) {
+        if (child.type === 'text' && !child.content.trim()) continue;
+        if (promoted === null) {
+          const candidate = matchStandaloneEmbedChild(child);
+          if (candidate) { promoted = candidate; continue; }
         }
-
-        if (onlyMedia && mediaMeta) {
-          if (!outTokens) {
-            outTokens = tokens.slice(0, i);
-          }
-          const blockToken = new state.Token('beread_media_block', 'figure', 0);
-          blockToken.block = true;
-          blockToken.level = token.level;
-          blockToken.map = token.map;
-          blockToken.meta = mediaMeta;
-          outTokens.push(blockToken);
-          i += 2;
-          continue;
-        }
+        onlyPromoted = false;
+        break;
       }
-
-      if (outTokens) {
-        outTokens.push(token);
+      if (onlyPromoted && promoted) {
+        outTokens ??= tokens.slice(0, i);
+        const blockToken = new state.Token(promoted.type, promoted.tag, 0);
+        blockToken.block = true;
+        blockToken.level = token.level;
+        blockToken.map = token.map;
+        blockToken.meta = promoted.meta;
+        outTokens.push(blockToken);
+        i += 2;
+        continue;
       }
     }
-
-    if (outTokens) {
-      state.tokens = outTokens;
-    }
+    outTokens?.push(token);
   }
-);
+  if (outTokens) state.tokens = outTokens;
+});
 
-function extractInlinePlainText(
-  children: MarkdownToken[] | null | undefined
-): string {
-  if (!children || children.length === 0) return '';
+const INLINE_TEXT_CONTENT_TYPES = new Set([
+  'text', 'code_inline', 'beread_math_inline', 'beread_wikilink',
+]);
+
+function extractInlinePlainText(children: MarkdownToken[] | null | undefined): string {
+  if (!children?.length) return '';
   let out = '';
-  for (let i = 0; i < children.length; i++) {
-    const child = children[i];
-    if (
-      child.type === 'text' ||
-      child.type === 'code_inline' ||
-      child.type === 'beread_math_inline' ||
-      child.type === 'beread_wikilink'
-    ) {
-      out += child.content;
-    } else if (child.type === 'softbreak' || child.type === 'hardbreak') {
-      out += ' ';
-    } else if (child.children && child.children.length > 0) {
-      out += extractInlinePlainText(child.children);
-    }
+  for (const child of children) {
+    if (INLINE_TEXT_CONTENT_TYPES.has(child.type)) out += child.content;
+    else if (isBreakToken(child)) out += ' ';
+    else if (child.children?.length) out += extractInlinePlainText(child.children);
   }
   return out;
 }
 
 // Stamp unique CJK-safe `id` anchors on h1-h6 for `#heading` navigation.
 markdownItInstance.core.ruler.after('inline', 'beread_heading_ids', (state) => {
-  const env = state.env as MarkdownRenderEnv | undefined;
-  const nextSlug = env?.headingSlugger ?? createHeadingSlugger();
+  const nextSlug = (state.env as MarkdownRenderEnv | undefined)?.headingSlugger ?? createHeadingSlugger();
   const tokens = state.tokens;
   for (let i = 0; i < tokens.length - 1; i++) {
     const open = tokens[i];
-    if (open.type !== 'heading_open') {
-      continue;
-    }
-    if (open.attrGet('id')) {
-      continue;
-    }
+    if (open.type !== 'heading_open' || open.attrGet('id')) continue;
     const inlineToken = tokens[i + 1];
-    const headingText =
-      inlineToken?.type === 'inline'
-        ? extractInlinePlainText(inlineToken.children)
-        : '';
-    open.attrSet('id', nextSlug(headingText));
+    open.attrSet('id', nextSlug(inlineToken?.type === 'inline' ? extractInlinePlainText(inlineToken.children) : ''));
   }
 });
 
-// Lightweight GFM task-list rendering without mutating raw `.md` source.
-// Task checkboxes remain strictly read-only (`disabled`) in reading mode.
+// Lightweight GFM task-list rendering (strictly read-only `disabled` checkboxes).
 markdownItInstance.core.ruler.after('inline', 'beread_task_lists', (state) => {
   const tokens = state.tokens;
   for (let i = 0; i < tokens.length - 2; i++) {
-    const listItemOpen = tokens[i];
-    const paragraphOpen = tokens[i + 1];
-    const inlineToken = tokens[i + 2];
-
+    const [listItemOpen, paragraphOpen, inlineToken] = [tokens[i], tokens[i + 1], tokens[i + 2]];
+    const firstChild = inlineToken.children?.[0];
     if (
       listItemOpen.type !== 'list_item_open' ||
       paragraphOpen.type !== 'paragraph_open' ||
       inlineToken.type !== 'inline' ||
-      !inlineToken.children ||
-      inlineToken.children.length === 0
+      firstChild?.type !== 'text'
     ) {
       continue;
     }
-
-    const firstChild = inlineToken.children[0];
-    if (firstChild.type !== 'text') {
-      continue;
-    }
-
-    const match = firstChild.content.match(/^\[([ xX])\](?:[ \t]+|$)/);
-    if (!match) {
-      continue;
-    }
+    const match = firstChild.content.match(TASK_LIST_PREFIX_RE);
+    if (!match) continue;
 
     const checked = match[1].toLowerCase() === 'x';
     firstChild.content = firstChild.content.slice(match[0].length);
-    if (firstChild.content.length === 0 && inlineToken.children.length > 1) {
-      inlineToken.children.shift();
-    }
+    if (!firstChild.content && inlineToken.children!.length > 1) inlineToken.children!.shift();
 
     const checkboxToken = new state.Token('beread_task_checkbox', 'input', 0);
     checkboxToken.meta = { checked };
     const labelOpen = new state.Token('beread_task_label_open', 'span', 1);
-    labelOpen.attrSet(
-      'class',
-      checked ? 'beread-task-label is-checked' : 'beread-task-label'
-    );
-    const labelClose = new state.Token('beread_task_label_close', 'span', -1);
+    labelOpen.attrSet('class', checked ? 'beread-task-label is-checked' : 'beread-task-label');
     inlineToken.children = [
       checkboxToken,
       labelOpen,
-      ...inlineToken.children,
-      labelClose,
+      ...inlineToken.children!,
+      new state.Token('beread_task_label_close', 'span', -1),
     ];
-
     listItemOpen.attrJoin('class', 'task-list-item');
-    if (checked) {
-      listItemOpen.attrJoin('class', 'is-checked');
+    if (checked) listItemOpen.attrJoin('class', 'is-checked');
+  }
+});
+
+// Single-pass O(N) annotation for foldable nested list items.
+markdownItInstance.core.ruler.after('beread_task_lists', 'beread_foldable_lists', (state) => {
+  const openItems: Array<{ token: MarkdownToken; level: number; inDirectList: boolean; childCount: number }> = [];
+  for (const token of state.tokens) {
+    const { type, level } = token;
+    const parent = openItems[openItems.length - 1];
+    if (type === 'bullet_list_open' || type === 'ordered_list_open') {
+      if (parent && level === parent.level + 1) parent.inDirectList = true;
+    } else if (type === 'bullet_list_close' || type === 'ordered_list_close') {
+      if (parent && level === parent.level + 1) parent.inDirectList = false;
+    } else if (type === 'list_item_open') {
+      if (parent?.inDirectList && level === parent.level + 2) parent.childCount++;
+      openItems.push({ token, level, inDirectList: false, childCount: 0 });
+    } else if (type === 'list_item_close' && parent?.level === level) {
+      openItems.pop();
+      if (parent.childCount > 0) {
+        parent.token.attrJoin('class', 'beread-li-foldable');
+        parent.token.attrSet('data-child-count', String(parent.childCount));
+      }
     }
   }
 });
 
-// Single-pass O(N) annotation for foldable nested list items without extra wrapper DOM.
-markdownItInstance.core.ruler.after(
-  'beread_task_lists',
-  'beread_foldable_lists',
-  (state) => {
-    const tokens = state.tokens;
-    const openItems: Array<{
-      token: (typeof tokens)[number];
-      level: number;
-      inDirectList: boolean;
-      childCount: number;
-    }> = [];
-
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      const type = token.type;
-
-      if (type === 'bullet_list_open' || type === 'ordered_list_open') {
-        const parent = openItems[openItems.length - 1];
-        if (parent && token.level === parent.level + 1) {
-          parent.inDirectList = true;
-        }
-        continue;
-      }
-
-      if (type === 'bullet_list_close' || type === 'ordered_list_close') {
-        const parent = openItems[openItems.length - 1];
-        if (parent && token.level === parent.level + 1) {
-          parent.inDirectList = false;
-        }
-        continue;
-      }
-
-      if (type === 'list_item_open') {
-        const parent = openItems[openItems.length - 1];
-        if (parent && parent.inDirectList && token.level === parent.level + 2) {
-          parent.childCount++;
-        }
-        openItems.push({
-          token,
-          level: token.level,
-          inDirectList: false,
-          childCount: 0,
-        });
-        continue;
-      }
-
-      if (type === 'list_item_close') {
-        const current = openItems[openItems.length - 1];
-        if (current && current.level === token.level) {
-          openItems.pop();
-          if (current.childCount > 0) {
-            current.token.attrJoin('class', 'beread-li-foldable');
-            current.token.attrSet('data-child-count', String(current.childCount));
-          }
-        }
-      }
+// Non-selectable custom bullet span for unordered list items (excluding task lists).
+markdownItInstance.core.ruler.after('beread_foldable_lists', 'beread_ul_bullets', (state) => {
+  const tokens = state.tokens;
+  const listStack: Array<'ul' | 'ol'> = [];
+  let outTokens: typeof tokens | null = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    outTokens?.push(token);
+    if (token.type === 'bullet_list_open') listStack.push('ul');
+    else if (token.type === 'ordered_list_open') listStack.push('ol');
+    else if (token.type === 'bullet_list_close' || token.type === 'ordered_list_close') listStack.pop();
+    else if (token.type === 'list_item_open' && listStack[listStack.length - 1] === 'ul') {
+      const classes = (token.attrGet('class') ?? '').split(WHITESPACE_SPLIT_RE);
+      if (classes.includes('task-list-item') || classes.includes('beread-li-custom-bullet')) continue;
+      token.attrJoin('class', 'beread-li-custom-bullet');
+      const bulletToken = new state.Token('beread_li_bullet', 'span', 0);
+      bulletToken.level = token.level + 1;
+      outTokens ??= tokens.slice(0, i + 1);
+      outTokens.push(bulletToken);
     }
   }
-);
+  if (outTokens) state.tokens = outTokens;
+});
 
-// Non-selectable custom bullet span for unordered list items (excluding task lists)
-// to avoid WKWebView RenderListMarker selection double-compositing.
-markdownItInstance.core.ruler.after(
-  'beread_foldable_lists',
-  'beread_ul_bullets',
-  (state) => {
-    const tokens = state.tokens;
-    const listStack: Array<'ul' | 'ol'> = [];
-    let outTokens: typeof tokens | null = null;
+type TokenCtor = new (type: string, tag: string, nesting: -1 | 0 | 1) => MarkdownToken;
 
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      const type = token.type;
+function hasVisibleInlineContent(children: MarkdownToken[]): boolean {
+  return children.some((ch) =>
+    ch.type === 'text' ? ch.content.trim().length > 0 : !isBreakToken(ch)
+  );
+}
 
-      if (outTokens) {
-        outTokens.push(token);
-      }
+function splitBlockquoteParagraphTokens(
+  tokens: MarkdownToken[],
+  Token: TokenCtor,
+  findSplitIndices: (children: MarkdownToken[]) => number[],
+  skipEmptySegments: boolean
+): MarkdownToken[] | null {
+  if (!tokens.some((t) => t.type === 'blockquote_open')) return null;
 
-      if (type === 'bullet_list_open') {
-        listStack.push('ul');
-        continue;
-      }
-      if (type === 'ordered_list_open') {
-        listStack.push('ol');
-        continue;
-      }
-      if (type === 'bullet_list_close' || type === 'ordered_list_close') {
-        listStack.pop();
-        continue;
-      }
-
-      if (type === 'list_item_open') {
-        if (listStack[listStack.length - 1] !== 'ul') {
-          continue;
-        }
-        const classAttr = token.attrGet('class') ?? '';
-        const classes = classAttr.split(/\s+/);
-        if (
-          classes.includes('task-list-item') ||
-          classes.includes('beread-li-custom-bullet')
-        ) {
-          continue;
-        }
-        token.attrJoin('class', 'beread-li-custom-bullet');
-        const bulletToken = new state.Token('beread_li_bullet', 'span', 0);
-        bulletToken.level = token.level + 1;
-        if (!outTokens) {
-          outTokens = tokens.slice(0, i + 1);
-        }
-        outTokens.push(bulletToken);
-      }
-    }
-
-    if (outTokens) {
-      state.tokens = outTokens;
-    }
-  }
-);
-
-function splitAdjacentCalloutsInTokens(
-  state: {
-    tokens: MarkdownToken[];
-    Token: new (type: string, tag: string, nesting: -1 | 0 | 1) => MarkdownToken;
-  }
-): void {
-  const initialTokens = state.tokens;
-  let hasBlockquote = false;
-  for (let i = 0; i < initialTokens.length; i++) {
-    if (initialTokens[i].type === 'blockquote_open') {
-      hasBlockquote = true;
-      break;
-    }
-  }
-  if (!hasBlockquote) return;
-
-  // Phase 1: Split paragraphs inside blockquotes whenever a line after
-  // softbreak/hardbreak begins with a callout header (`[!TYPE]`).
   const quoteLevels: number[] = [];
-  let splitParaTokens: MarkdownToken[] | null = null;
+  let outTokens: MarkdownToken[] | null = null;
 
-  for (let i = 0; i < initialTokens.length; i++) {
-    const token = initialTokens[i];
-
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
     if (token.type === 'blockquote_open') {
       quoteLevels.push(token.level);
-      if (splitParaTokens) splitParaTokens.push(token);
+      outTokens?.push(token);
       continue;
     }
     if (token.type === 'blockquote_close') {
       quoteLevels.pop();
-      if (splitParaTokens) splitParaTokens.push(token);
+      outTokens?.push(token);
       continue;
     }
 
-    const topQuoteLevel =
-      quoteLevels.length > 0 ? quoteLevels[quoteLevels.length - 1] : -1;
-
+    const topQuoteLevel = quoteLevels[quoteLevels.length - 1] ?? -1;
     if (
       topQuoteLevel !== -1 &&
-      token.type === 'paragraph_open' &&
       token.level === topQuoteLevel + 1 &&
-      i + 2 < initialTokens.length &&
-      initialTokens[i + 1].type === 'inline' &&
-      initialTokens[i + 2].type === 'paragraph_close' &&
-      initialTokens[i + 1].children &&
-      initialTokens[i + 1].children!.length > 1
+      isSimpleParagraphAt(tokens, i) &&
+      tokens[i + 1].children!.length > 1
     ) {
-      const inlineToken = initialTokens[i + 1];
+      const inlineToken = tokens[i + 1];
       const children = inlineToken.children!;
-      const splitIndices: number[] = [];
-
-      for (let j = 0; j < children.length - 1; j++) {
-        const ch = children[j];
-        if (ch.type === 'softbreak' || ch.type === 'hardbreak') {
-          const next = children[j + 1];
-          if (next.type === 'text' && CALLOUT_HEADER_RE.test(next.content)) {
-            splitIndices.push(j);
-          }
-        }
-      }
-
+      const splitIndices = findSplitIndices(children);
       if (splitIndices.length > 0) {
-        if (!splitParaTokens) {
-          splitParaTokens = initialTokens.slice(0, i);
-        }
+        outTokens ??= tokens.slice(0, i);
         const origMap = token.map;
         let segStartChild = 0;
         let curStartLine = origMap ? origMap[0] : -1;
@@ -2931,148 +1783,122 @@ function splitAdjacentCalloutsInTokens(
           const cutIdx = s < splitIndices.length ? splitIndices[s] : children.length;
           const segChildren = children.slice(segStartChild, cutIdx);
           let lineCount = 1;
-          for (let k = 0; k < segChildren.length; k++) {
-            if (
-              segChildren[k].type === 'softbreak' ||
-              segChildren[k].type === 'hardbreak'
-            ) {
-              lineCount++;
-            }
+          for (const c of segChildren) {
+            if (isBreakToken(c)) lineCount++;
           }
           const segEndLine =
             s === splitIndices.length
-              ? origMap
-                ? origMap[1]
-                : -1
+              ? (origMap ? origMap[1] : -1)
               : curStartLine !== -1
                 ? curStartLine + lineCount
                 : -1;
 
-          const pOpen = new state.Token('paragraph_open', 'p', 1);
-          pOpen.block = true;
-          pOpen.level = token.level;
-          if (curStartLine !== -1 && segEndLine !== -1) {
-            pOpen.map = [curStartLine, segEndLine];
+          if (!skipEmptySegments || hasVisibleInlineContent(segChildren)) {
+            const pOpen = new Token('paragraph_open', 'p', 1);
+            pOpen.block = true;
+            pOpen.level = token.level;
+            const inl = new Token('inline', '', 0);
+            inl.level = inlineToken.level;
+            inl.children = segChildren;
+            inl.content = extractInlinePlainText(segChildren);
+            if (curStartLine !== -1 && segEndLine !== -1) {
+              pOpen.map = [curStartLine, segEndLine];
+              inl.map = [curStartLine, segEndLine];
+            }
+            const pClose = new Token('paragraph_close', 'p', -1);
+            pClose.block = true;
+            pClose.level = token.level;
+            outTokens.push(pOpen, inl, pClose);
           }
-
-          const inl = new state.Token('inline', '', 0);
-          inl.level = inlineToken.level;
-          inl.children = segChildren;
-          inl.content = extractInlinePlainText(segChildren);
-          if (curStartLine !== -1 && segEndLine !== -1) {
-            inl.map = [curStartLine, segEndLine];
-          }
-
-          const pClose = new state.Token('paragraph_close', 'p', -1);
-          pClose.block = true;
-          pClose.level = token.level;
-
-          splitParaTokens.push(pOpen, inl, pClose);
 
           segStartChild = cutIdx + 1;
-          if (curStartLine !== -1) {
-            curStartLine = segEndLine;
-          }
+          if (curStartLine !== -1) curStartLine = segEndLine;
         }
-
         i += 2;
         continue;
       }
     }
-
-    if (splitParaTokens) {
-      splitParaTokens.push(token);
-    }
+    outTokens?.push(token);
   }
 
-  const phase1Tokens = splitParaTokens ?? initialTokens;
+  return outTokens;
+}
 
-  // Phase 2: Split a blockquote whenever a subsequent direct-child paragraph
-  // starts with a callout header (`[!TYPE]`), so adjacent callouts render as
-  // distinct `<blockquote class="beread-callout">` cards.
-  const quoteStack: Array<{
-    openToken: MarkdownToken;
-    origEndLine: number;
-    hasDirectChild: boolean;
-  }> = [];
+function splitAdjacentCalloutsInTokens(state: { tokens: MarkdownToken[]; Token: TokenCtor }): void {
+  const initialTokens = state.tokens;
+  if (!initialTokens.some((t) => t.type === 'blockquote_open')) return;
+
+  // Phase 1: Split blockquote paragraphs when a line after break starts with `[!TYPE]`.
+  const splitParaTokens = splitBlockquoteParagraphTokens(
+    initialTokens,
+    state.Token,
+    (children) => {
+      const splitIndices: number[] = [];
+      for (let j = 0; j < children.length - 1; j++) {
+        if (isBreakToken(children[j]) && children[j + 1].type === 'text' && CALLOUT_HEADER_RE.test(children[j + 1].content)) {
+          splitIndices.push(j);
+        }
+      }
+      return splitIndices;
+    },
+    false
+  );
+
+  // Phase 2: Split blockquote whenever a subsequent direct-child paragraph starts with `[!TYPE]`.
+  const phase1Tokens = splitParaTokens ?? initialTokens;
+  const quoteStack: Array<{ openToken: MarkdownToken; origEndLine: number; hasDirectChild: boolean }> = [];
   let splitQuoteTokens: MarkdownToken[] | null = null;
 
   for (let i = 0; i < phase1Tokens.length; i++) {
     const token = phase1Tokens[i];
-
     if (token.type === 'blockquote_open') {
-      quoteStack.push({
-        openToken: token,
-        origEndLine: token.map ? token.map[1] : -1,
-        hasDirectChild: false,
-      });
-      if (splitQuoteTokens) splitQuoteTokens.push(token);
+      quoteStack.push({ openToken: token, origEndLine: token.map ? token.map[1] : -1, hasDirectChild: false });
+      splitQuoteTokens?.push(token);
       continue;
     }
-
     if (token.type === 'blockquote_close') {
       quoteStack.pop();
-      if (splitQuoteTokens) splitQuoteTokens.push(token);
+      splitQuoteTokens?.push(token);
       continue;
     }
 
-    if (quoteStack.length > 0) {
-      const top = quoteStack[quoteStack.length - 1];
-      if (token.level === top.openToken.level + 1) {
-        if (
-          top.hasDirectChild &&
-          token.type === 'paragraph_open' &&
-          i + 2 < phase1Tokens.length &&
-          phase1Tokens[i + 1].type === 'inline' &&
-          phase1Tokens[i + 1].children &&
-          phase1Tokens[i + 1].children!.length > 0 &&
-          phase1Tokens[i + 1].children![0].type === 'text' &&
-          CALLOUT_HEADER_RE.test(phase1Tokens[i + 1].children![0].content)
-        ) {
-          if (!splitQuoteTokens) {
-            splitQuoteTokens = phase1Tokens.slice(0, i);
-          }
-          const splitLine = token.map ? token.map[0] : -1;
-          if (top.openToken.map && splitLine !== -1) {
-            top.openToken.map = [top.openToken.map[0], splitLine];
-          }
+    const top = quoteStack[quoteStack.length - 1];
+    if (top && token.level === top.openToken.level + 1) {
+      const firstChild = i + 2 < phase1Tokens.length && phase1Tokens[i + 1].type === 'inline'
+        ? phase1Tokens[i + 1].children?.[0]
+        : undefined;
+      if (
+        top.hasDirectChild &&
+        token.type === 'paragraph_open' &&
+        firstChild?.type === 'text' &&
+        CALLOUT_HEADER_RE.test(firstChild.content)
+      ) {
+        splitQuoteTokens ??= phase1Tokens.slice(0, i);
+        const splitLine = token.map ? token.map[0] : -1;
+        if (top.openToken.map && splitLine !== -1) top.openToken.map = [top.openToken.map[0], splitLine];
 
-          const closeTok = new state.Token('blockquote_close', 'blockquote', -1);
-          closeTok.block = true;
-          closeTok.level = top.openToken.level;
-          closeTok.markup = '>';
+        const closeTok = new state.Token('blockquote_close', 'blockquote', -1);
+        closeTok.block = true;
+        closeTok.level = top.openToken.level;
+        closeTok.markup = '>';
+        const newOpen = new state.Token('blockquote_open', 'blockquote', 1);
+        newOpen.block = true;
+        newOpen.level = top.openToken.level;
+        newOpen.markup = '>';
+        if (splitLine !== -1 && top.origEndLine !== -1) newOpen.map = [splitLine, top.origEndLine];
 
-          const newOpen = new state.Token('blockquote_open', 'blockquote', 1);
-          newOpen.block = true;
-          newOpen.level = top.openToken.level;
-          newOpen.markup = '>';
-          if (splitLine !== -1 && top.origEndLine !== -1) {
-            newOpen.map = [splitLine, top.origEndLine];
-          }
-
-          splitQuoteTokens.push(closeTok, newOpen);
-          top.openToken = newOpen;
-          top.hasDirectChild = true;
-          splitQuoteTokens.push(token);
-          continue;
-        }
-
-        if (token.nesting >= 0) {
-          top.hasDirectChild = true;
-        }
+        splitQuoteTokens.push(closeTok, newOpen, token);
+        top.openToken = newOpen;
+        top.hasDirectChild = true;
+        continue;
       }
+      if (token.nesting >= 0) top.hasDirectChild = true;
     }
-
-    if (splitQuoteTokens) {
-      splitQuoteTokens.push(token);
-    }
+    splitQuoteTokens?.push(token);
   }
 
-  if (splitQuoteTokens) {
-    state.tokens = splitQuoteTokens;
-  } else if (splitParaTokens) {
-    state.tokens = splitParaTokens;
-  }
+  if (splitQuoteTokens) state.tokens = splitQuoteTokens;
+  else if (splitParaTokens) state.tokens = splitParaTokens;
 }
 
 // Full GFM/Obsidian callouts with custom titles and foldable (`+` / `-`) headers.
@@ -3083,64 +1909,29 @@ markdownItInstance.core.ruler.after('inline', 'beread_callouts', (state) => {
 
   for (let i = 0; i < tokens.length; i++) {
     const quoteOpen = tokens[i];
-    if (outTokens) {
-      outTokens.push(quoteOpen);
-    }
+    outTokens?.push(quoteOpen);
+    if (i >= tokens.length - 2 || quoteOpen.type !== 'blockquote_open') continue;
 
-    if (i >= tokens.length - 2 || quoteOpen.type !== 'blockquote_open') {
-      continue;
-    }
-
-    const paragraphOpen = tokens[i + 1];
-    const inlineToken = tokens[i + 2];
-
-    if (
-      paragraphOpen.type !== 'paragraph_open' ||
-      inlineToken.type !== 'inline' ||
-      !inlineToken.children ||
-      inlineToken.children.length === 0
-    ) {
-      continue;
-    }
-
-    const firstChild = inlineToken.children[0];
-    if (firstChild.type !== 'text') {
+    const [paragraphOpen, inlineToken] = [tokens[i + 1], tokens[i + 2]];
+    const firstChild = inlineToken.children?.[0];
+    if (paragraphOpen.type !== 'paragraph_open' || inlineToken.type !== 'inline' || firstChild?.type !== 'text') {
       continue;
     }
 
     const match = firstChild.content.match(CALLOUT_HEADER_RE);
-    if (!match) {
-      continue;
-    }
-
+    if (!match) continue;
     const kind = match[1].toLowerCase();
-    const foldMarker = match[2]; // '+' | '-' | undefined
+    const foldMarker = match[2];
     const meta = CALLOUT_TYPES[kind];
-    if (!meta) {
-      continue;
-    }
+    if (!meta) continue;
 
-    // Consume `[!TYPE][+-]?` prefix from first text node
     firstChild.content = firstChild.content.slice(match[0].length);
-
-    // Collect any custom title tokens on the first line up to the first softbreak/hardbreak
-    const children = inlineToken.children;
-    let breakIdx = -1;
-    for (let j = 0; j < children.length; j++) {
-      if (children[j].type === 'softbreak' || children[j].type === 'hardbreak') {
-        breakIdx = j;
-        break;
-      }
-    }
-
-    const headerChildren =
-      breakIdx === -1 ? children.slice() : children.slice(0, breakIdx);
-    const customTitle = extractInlinePlainText(headerChildren).trim();
+    const children = inlineToken.children!;
+    const breakIdx = children.findIndex(isBreakToken);
+    const customTitle = extractInlinePlainText(breakIdx === -1 ? children : children.slice(0, breakIdx)).trim();
     const isDefaultTitle = customTitle.length === 0;
-    const label = isDefaultTitle ? meta.label : customTitle;
 
     if (breakIdx === -1) {
-      // Entire first paragraph was the header line — remove the now-empty paragraph
       inlineToken.children = [];
     } else {
       inlineToken.children = children.slice(breakIdx + 1);
@@ -3161,10 +1952,7 @@ markdownItInstance.core.ruler.after('inline', 'beread_callouts', (state) => {
     const foldable = foldMarker === '-' || foldMarker === '+';
     if (foldable) {
       quoteOpen.attrSet('data-callout-foldable', 'true');
-      quoteOpen.attrSet(
-        'data-callout-collapsed',
-        foldMarker === '-' ? 'true' : 'false'
-      );
+      quoteOpen.attrSet('data-callout-collapsed', foldMarker === '-' ? 'true' : 'false');
     }
 
     const titleToken = new state.Token('beread_callout_title', 'div', 0);
@@ -3173,868 +1961,365 @@ markdownItInstance.core.ruler.after('inline', 'beread_callouts', (state) => {
       kind,
       calloutType: kind,
       tone: meta.tone,
-      label,
+      label: isDefaultTitle ? meta.label : customTitle,
       isDefaultTitle,
       foldable,
     };
 
-    if (!outTokens) {
-      outTokens = tokens.slice(0, i + 1);
-    }
+    outTokens ??= tokens.slice(0, i + 1);
     outTokens.push(titleToken);
-
-    if (
-      inlineToken.children.length === 0 &&
-      tokens[i + 3]?.type === 'paragraph_close'
-    ) {
-      i += 3;
-    }
+    if (inlineToken.children.length === 0 && tokens[i + 3]?.type === 'paragraph_close') i += 3;
   }
 
-  if (outTokens) {
-    state.tokens = outTokens;
-  }
+  if (outTokens) state.tokens = outTokens;
 });
 
-function hasVisibleInlineContent(children: MarkdownToken[]): boolean {
-  for (let i = 0; i < children.length; i++) {
-    const ch = children[i];
-    if (ch.type === 'text') {
-      if (ch.content.trim().length > 0) return true;
-    } else if (ch.type !== 'softbreak' && ch.type !== 'hardbreak') {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Split consecutive `>` lines inside plain blockquotes and callout bodies
-// (parsed by markdown-it as a single paragraph separated by softbreak/hardbreak)
-// into distinct `<p>` tokens so paragraph spacing matches explicit blank `>` lines.
-markdownItInstance.core.ruler.after(
-  'beread_callouts',
-  'beread_blockquote_paragraphs',
-  (state) => {
-    const tokens = state.tokens;
-    let hasBlockquote = false;
-    for (let i = 0; i < tokens.length; i++) {
-      if (tokens[i].type === 'blockquote_open') {
-        hasBlockquote = true;
-        break;
+// Split consecutive `>` lines inside plain blockquotes and callout bodies into `<p>` tokens.
+markdownItInstance.core.ruler.after('beread_callouts', 'beread_blockquote_paragraphs', (state) => {
+  const outTokens = splitBlockquoteParagraphTokens(
+    state.tokens,
+    state.Token,
+    (children) => {
+      const splitIndices: number[] = [];
+      let inlineDepth = 0;
+      for (let j = 0; j < children.length; j++) {
+        const ch = children[j];
+        if (inlineDepth === 0 && ch.type === 'softbreak') splitIndices.push(j);
+        else if (ch.nesting !== 0) inlineDepth = Math.max(0, inlineDepth + ch.nesting);
       }
-    }
-    if (!hasBlockquote) return;
-
-    const quoteLevels: number[] = [];
-    let outTokens: MarkdownToken[] | null = null;
-
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-
-      if (token.type === 'blockquote_open') {
-        quoteLevels.push(token.level);
-        if (outTokens) outTokens.push(token);
-        continue;
-      }
-      if (token.type === 'blockquote_close') {
-        quoteLevels.pop();
-        if (outTokens) outTokens.push(token);
-        continue;
-      }
-
-      const topQuoteLevel =
-        quoteLevels.length > 0 ? quoteLevels[quoteLevels.length - 1] : -1;
-
-      if (
-        topQuoteLevel !== -1 &&
-        token.type === 'paragraph_open' &&
-        token.level === topQuoteLevel + 1 &&
-        i + 2 < tokens.length &&
-        tokens[i + 1].type === 'inline' &&
-        tokens[i + 2].type === 'paragraph_close' &&
-        tokens[i + 1].children &&
-        tokens[i + 1].children!.length > 1
-      ) {
-        const inlineToken = tokens[i + 1];
-        const children = inlineToken.children!;
-        const splitIndices: number[] = [];
-        let inlineDepth = 0;
-
-        for (let j = 0; j < children.length; j++) {
-          const ch = children[j];
-          if (inlineDepth === 0 && ch.type === 'softbreak') {
-            splitIndices.push(j);
-          } else if (ch.nesting !== 0) {
-            inlineDepth = Math.max(0, inlineDepth + ch.nesting);
-          }
-        }
-
-        if (splitIndices.length > 0) {
-          if (!outTokens) {
-            outTokens = tokens.slice(0, i);
-          }
-
-          const origMap = token.map;
-          let segStartChild = 0;
-          let curStartLine = origMap ? origMap[0] : -1;
-
-          for (let s = 0; s <= splitIndices.length; s++) {
-            const cutIdx =
-              s < splitIndices.length ? splitIndices[s] : children.length;
-            const segChildren = children.slice(segStartChild, cutIdx);
-            let lineCount = 1;
-            for (let k = 0; k < segChildren.length; k++) {
-              if (
-                segChildren[k].type === 'softbreak' ||
-                segChildren[k].type === 'hardbreak'
-              ) {
-                lineCount++;
-              }
-            }
-            const segEndLine =
-              s === splitIndices.length
-                ? origMap
-                  ? origMap[1]
-                  : -1
-                : curStartLine !== -1
-                  ? curStartLine + lineCount
-                  : -1;
-
-            if (hasVisibleInlineContent(segChildren)) {
-              const pOpen = new state.Token('paragraph_open', 'p', 1);
-              pOpen.block = true;
-              pOpen.level = token.level;
-              if (curStartLine !== -1 && segEndLine !== -1) {
-                pOpen.map = [curStartLine, segEndLine];
-              }
-
-              const inl = new state.Token('inline', '', 0);
-              inl.level = inlineToken.level;
-              inl.children = segChildren;
-              inl.content = extractInlinePlainText(segChildren);
-              if (curStartLine !== -1 && segEndLine !== -1) {
-                inl.map = [curStartLine, segEndLine];
-              }
-
-              const pClose = new state.Token('paragraph_close', 'p', -1);
-              pClose.block = true;
-              pClose.level = token.level;
-
-              outTokens.push(pOpen, inl, pClose);
-            }
-
-            segStartChild = cutIdx + 1;
-            if (curStartLine !== -1) {
-              curStartLine = segEndLine;
-            }
-          }
-
-          i += 2;
-          continue;
-        }
-      }
-
-      if (outTokens) {
-        outTokens.push(token);
-      }
-    }
-
-    if (outTokens) {
-      state.tokens = outTokens;
-    }
-  }
-);
+      return splitIndices;
+    },
+    true
+  );
+  if (outTokens) state.tokens = outTokens;
+});
 
 const TAG_PRECEDING_RE = /^[\s([{（【「『《〈，。；：！？、“‘]$/;
 const TAG_BODY_RE = /^([\p{L}\p{N}_-]+(?:\/[\p{L}\p{N}_-]+)*)/u;
 const TAG_HAS_NON_DIGIT_RE = /[\p{L}_]/u;
 const TAG_PRIORITY_RE = /^p[0-3]$/i;
-
 const LINE_INLINE_FIELD_RE =
   /^([ \t]*)([^:\s[\]()<>`,.;!?，。；！？、"'=/\\][^:\n[\]()<>`,.;!?，。；！？、"'=/\\]{0,63}?)::[ \t]+(.*)$/;
-const BRACKET_INLINE_FIELD_RE =
-  /^\[([^[\]\n:][^[\]\n]{0,63}?)::[ \t]*([^[\]\n]+?)\]/;
-const PAREN_INLINE_FIELD_RE =
-  /^\(([^()\n:][^()\n]{0,63}?)::[ \t]*([^()\n]+?)\)/;
+const BRACKET_INLINE_FIELD_RE = /^\[([^[\]\n:][^[\]\n]{0,63}?)::[ \t]*([^[\]\n]+?)\]/;
+const PAREN_INLINE_FIELD_RE = /^\(([^()\n:][^()\n]{0,63}?)::[ \t]*([^()\n]+?)\)/;
+
+const RESET_PREV_CHAR_TYPES = new Set([
+  'softbreak', 'hardbreak', 'beread_task_label_open', 'beread_inline_field_open',
+]);
+const TRANSPARENT_OPEN_TYPES = new Set([
+  'strong_open', 'em_open', 's_open', 'beread_mark_open',
+]);
+const TRANSPARENT_CLOSE_TYPES = new Set([
+  'strong_close', 'em_close', 's_close', 'beread_mark_close', 'beread_task_label_close', 'beread_inline_field_close',
+]);
 
 function isValidInlineFieldKey(rawKey: string): boolean {
   const key = rawKey.trim();
-  if (!key || key.length > 64) return false;
-  if (key.includes('://') || key.includes('::')) return false;
-  return true;
+  return Boolean(key) && key.length <= 64 && !key.includes('://') && !key.includes('::');
 }
 
-// E2 & E7: Parse hierarchical/priority Obsidian `#tags` and inline Dataview
-// fields (`[key:: value]`, `(key:: value)`, and line-leading `key:: value`)
-// strictly outside headings, links/URLs, code spans, math, wikilinks, and HTML.
-markdownItInstance.core.ruler.after(
-  'linkify',
-  'beread_tags_and_inline_fields',
-  (state) => {
-    const transformLineLeadingFields = (
-      children: MarkdownToken[]
-    ): MarkdownToken[] => {
-      // Preserve task-list wrapper (`[checkbox, labelOpen, ...inner, labelClose]`)
-      if (
-        children.length >= 3 &&
-        children[0].type === 'beread_task_checkbox' &&
-        children[1].type === 'beread_task_label_open' &&
-        children[children.length - 1].type === 'beread_task_label_close'
-      ) {
-        const inner = transformLineLeadingFields(children.slice(2, -1));
-        return [children[0], children[1], ...inner, children[children.length - 1]];
-      }
+// Parse hierarchical/priority Obsidian `#tags` and inline Dataview fields.
+markdownItInstance.core.ruler.after('linkify', 'beread_tags_and_inline_fields', (state) => {
+  const makeTextToken = (content: string): MarkdownToken => {
+    const t = new state.Token('text', '', 0);
+    t.content = content;
+    return t;
+  };
 
-      const out: MarkdownToken[] = [];
-      let lineStart = 0;
-
-      const processLineSegment = (seg: MarkdownToken[]): void => {
-        if (seg.length === 0) return;
-        const first = seg[0];
-        if (first.type === 'text') {
-          const match = first.content.match(LINE_INLINE_FIELD_RE);
-          if (match && isValidInlineFieldKey(match[2])) {
-            const lead = match[1];
-            const key = match[2].trim();
-            const rest = match[3];
-            const hasRemainingTokens = seg.length > 1;
-            if (rest.trim().length > 0 || hasRemainingTokens) {
-              if (lead) {
-                const leadToken = new state.Token('text', '', 0);
-                leadToken.content = lead;
-                out.push(leadToken);
-              }
-              const openToken = new state.Token(
-                'beread_inline_field_open',
-                'span',
-                1
-              );
-              openToken.meta = { key };
-              out.push(openToken);
-
-              if (rest.length > 0) {
-                const valToken = new state.Token('text', '', 0);
-                valToken.content = rest;
-                out.push(valToken);
-              }
-              for (let k = 1; k < seg.length; k++) {
-                out.push(seg[k]);
-              }
-
-              const closeToken = new state.Token(
-                'beread_inline_field_close',
-                'span',
-                -1
-              );
-              out.push(closeToken);
-              return;
-            }
-          }
-        }
-        for (let k = 0; k < seg.length; k++) {
-          out.push(seg[k]);
-        }
-      };
-
-      for (let i = 0; i < children.length; i++) {
-        const child = children[i];
-        if (child.type === 'softbreak' || child.type === 'hardbreak') {
-          processLineSegment(children.slice(lineStart, i));
-          out.push(child);
-          lineStart = i + 1;
-        }
-      }
-      processLineSegment(children.slice(lineStart));
-      return out;
-    };
-
-    const transformInlineTextTokens = (
-      children: MarkdownToken[]
-    ): MarkdownToken[] => {
-      const out: MarkdownToken[] = [];
-      let linkDepth = 0;
-      let prevChar = '';
-      let changed = false;
-
-      for (let i = 0; i < children.length; i++) {
-        const child = children[i];
-        const type = child.type;
-
-        if (type === 'link_open') {
-          linkDepth++;
-          prevChar = 'a';
-          out.push(child);
-          continue;
-        }
-        if (type === 'link_close') {
-          linkDepth = Math.max(0, linkDepth - 1);
-          prevChar = 'a';
-          out.push(child);
-          continue;
-        }
-
-        if (
-          type === 'softbreak' ||
-          type === 'hardbreak' ||
-          type === 'beread_task_label_open' ||
-          type === 'beread_inline_field_open'
-        ) {
-          prevChar = '';
-          out.push(child);
-          continue;
-        }
-
-        if (
-          type === 'strong_open' ||
-          type === 'em_open' ||
-          type === 's_open' ||
-          type === 'beread_mark_open'
-        ) {
-          out.push(child);
-          continue;
-        }
-
-        if (type !== 'text' || linkDepth > 0) {
-          if (type === 'text_special') {
-            prevChar = child.content
-              ? child.content[child.content.length - 1]
-              : 'a';
-          } else if (
-            type !== 'strong_close' &&
-            type !== 'em_close' &&
-            type !== 's_close' &&
-            type !== 'beread_mark_close' &&
-            type !== 'beread_task_label_close' &&
-            type !== 'beread_inline_field_close'
-          ) {
-            prevChar = 'a';
-          }
-          out.push(child);
-          continue;
-        }
-
-        const text = child.content;
-        if (
-          !text.includes('#') &&
-          !text.includes('::')
-        ) {
-          if (text.length > 0) {
-            prevChar = text[text.length - 1];
-          }
-          out.push(child);
-          continue;
-        }
-
-        let pos = 0;
-        let flushStart = 0;
-        let localChanged = false;
-        let curPrev = prevChar;
-
-        const flushText = (endIdx: number): void => {
-          if (endIdx <= flushStart) return;
-          const slice = text.slice(flushStart, endIdx);
-          const t = new state.Token('text', '', 0);
-          t.content = slice;
-          out.push(t);
-          curPrev = slice[slice.length - 1];
-        };
-
-        while (pos < text.length) {
-          const ch = text[pos];
-
-          // 1. Bracketed `[key:: value]` or parenthesized `(key:: value)` inline field
-          if (ch === '[' || ch === '(') {
-            const sub = text.slice(pos);
-            const fieldMatch =
-              ch === '['
-                ? sub.match(BRACKET_INLINE_FIELD_RE)
-                : sub.match(PAREN_INLINE_FIELD_RE);
-            if (fieldMatch && isValidInlineFieldKey(fieldMatch[1])) {
-              const key = fieldMatch[1].trim();
-              const value = fieldMatch[2].trim();
-              if (value.length > 0) {
-                flushText(pos);
-                const fieldToken = new state.Token(
-                  'beread_inline_field',
-                  'span',
-                  0
-                );
-                fieldToken.content = fieldMatch[0];
-                fieldToken.meta = { key, value };
-                out.push(fieldToken);
-                pos += fieldMatch[0].length;
-                flushStart = pos;
-                curPrev = ch === '[' ? ']' : ')';
-                localChanged = true;
-                continue;
-              }
-            }
-          }
-
-          // 2. Hierarchical & priority Obsidian `#tag`
-          if (
-            ch === '#' &&
-            (curPrev === '' || TAG_PRECEDING_RE.test(curPrev))
-          ) {
-            const tagMatch = text.slice(pos + 1).match(TAG_BODY_RE);
-            if (tagMatch) {
-              const tagBody = tagMatch[1];
-              const endPos = pos + 1 + tagBody.length;
-              const afterChar = endPos < text.length ? text[endPos] : '';
-              if (
-                TAG_HAS_NON_DIGIT_RE.test(tagBody) &&
-                afterChar !== '/' &&
-                afterChar !== '#'
-              ) {
-                flushText(pos);
-                const priority = TAG_PRIORITY_RE.test(tagBody)
-                  ? tagBody.toLowerCase()
-                  : '';
-                const tagToken = new state.Token('beread_tag', 'span', 0);
-                tagToken.content = `#${tagBody}`;
-                tagToken.meta = { tag: tagBody, priority };
-                out.push(tagToken);
-                pos = endPos;
-                flushStart = pos;
-                curPrev = tagBody[tagBody.length - 1];
-                localChanged = true;
-                continue;
-              }
-            }
-          }
-
-          curPrev = ch;
-          pos++;
-        }
-
-        if (localChanged) {
-          flushText(text.length);
-          changed = true;
-        } else {
-          out.push(child);
-        }
-        prevChar = curPrev;
-      }
-
-      return changed ? out : children;
-    };
-
-    const tokens = state.tokens;
-    let headingDepth = 0;
-
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (token.type === 'heading_open') {
-        headingDepth++;
-        continue;
-      }
-      if (token.type === 'heading_close') {
-        headingDepth = Math.max(0, headingDepth - 1);
-        continue;
-      }
-      if (headingDepth > 0 || token.type !== 'inline' || !token.children) {
-        continue;
-      }
-
-      const withLineFields = transformLineLeadingFields(token.children);
-      token.children = transformInlineTextTokens(withLineFields);
-    }
-  }
-);
-
-// Convert local `file:///` and relative Markdown links in AI prose into safe
-// interactive file chips without ever emitting raw `file:` URLs in `href`.
-markdownItInstance.core.ruler.after(
-  'beread_tags_and_inline_fields',
-  'beread_ai_file_links',
-  (state) => {
-    const env = state.env as MarkdownRenderEnv | undefined;
-    if (!env?.enableAiFileLinks) {
-      return;
-    }
-
-    for (let i = 0; i < state.tokens.length; i++) {
-      const token = state.tokens[i];
-      if (token.type !== 'inline' || !token.children || token.children.length === 0) {
-        continue;
-      }
-
-      const children = token.children;
-      let changed = false;
-      const out: MarkdownToken[] = [];
-
-      for (let j = 0; j < children.length; j++) {
-        const child = children[j];
-        if (child.type !== 'link_open') {
-          out.push(child);
-          continue;
-        }
-
-        const href = child.attrGet('href') ?? '';
-        const isCandidate = isSafeAiFileUrl(href) || isRelativeMarkdownLink(href);
-        if (!isCandidate) {
-          out.push(child);
-          continue;
-        }
-
-        let depth = 1;
-        let closeIdx = -1;
-        let textParts = '';
-        for (let k = j + 1; k < children.length; k++) {
-          const inner = children[k];
-          if (inner.type === 'link_open') {
-            depth++;
-          } else if (inner.type === 'link_close') {
-            depth--;
-            if (depth === 0) {
-              closeIdx = k;
-              break;
-            }
-          } else if (inner.type === 'text' || inner.type === 'code_inline') {
-            textParts += inner.content;
-          } else if (inner.type === 'softbreak' || inner.type === 'hardbreak') {
-            textParts += ' ';
-          }
-        }
-
-        if (closeIdx === -1) {
-          out.push(child);
-          continue;
-        }
-
-        const meta = buildAiFileChipMeta(href, textParts);
-        if (!meta) {
-          out.push(child);
-          continue;
-        }
-
-        const chipToken = new state.Token('beread_ai_file_chip', 'a', 0);
-        chipToken.meta = meta;
-        out.push(chipToken);
-        j = closeIdx;
-        changed = true;
-      }
-
-      if (changed) {
-        token.children = out;
-      }
-    }
-  }
-);
-
-// Append `<section class="beread-footnotes">` at the bottom when footnotes were referenced.
-markdownItInstance.core.ruler.after(
-  'beread_ai_file_links',
-  'beread_footnote_tail',
-  (state) => {
-    const env = state.env as MarkdownRenderEnv;
+  const transformLineLeadingFields = (children: MarkdownToken[]): MarkdownToken[] => {
     if (
-      env.isFootnoteContent ||
-      env.omitFootnoteTail ||
-      !env.footnotes ||
-      env.footnotes.list.length === 0
+      children.length >= 3 &&
+      children[0].type === 'beread_task_checkbox' &&
+      children[1].type === 'beread_task_label_open' &&
+      children[children.length - 1].type === 'beread_task_label_close'
     ) {
-      return;
+      return [children[0], children[1], ...transformLineLeadingFields(children.slice(2, -1)), children[children.length - 1]];
     }
 
-    const { defs, list } = env.footnotes;
-    const openSection = new state.Token('beread_footnotes_open', 'section', 1);
-    openSection.level = 0;
-    state.tokens.push(openSection);
+    const out: MarkdownToken[] = [];
+    const processLineSegment = (seg: MarkdownToken[]): void => {
+      if (seg.length === 0) return;
+      if (seg[0].type === 'text') {
+        const match = seg[0].content.match(LINE_INLINE_FIELD_RE);
+        if (match && isValidInlineFieldKey(match[2]) && (match[3].trim().length > 0 || seg.length > 1)) {
+          if (match[1]) out.push(makeTextToken(match[1]));
+          const openToken = new state.Token('beread_inline_field_open', 'span', 1);
+          openToken.meta = { key: match[2].trim() };
+          out.push(openToken);
+          if (match[3]) out.push(makeTextToken(match[3]));
+          for (let k = 1; k < seg.length; k++) out.push(seg[k]);
+          out.push(new state.Token('beread_inline_field_close', 'span', -1));
+          return;
+        }
+      }
+      out.push(...seg);
+    };
 
-    for (let i = 0; i < list.length; i++) {
-      const entry = list[i];
-      const def = defs[entry.label];
-      if (!def) continue;
+    let lineStart = 0;
+    for (let i = 0; i < children.length; i++) {
+      if (isBreakToken(children[i])) {
+        processLineSegment(children.slice(lineStart, i));
+        out.push(children[i]);
+        lineStart = i + 1;
+      }
+    }
+    processLineSegment(children.slice(lineStart));
+    return out;
+  };
 
-      const itemOpen = new state.Token('beread_footnote_item_open', 'li', 1);
-      itemOpen.level = 1;
-      itemOpen.meta = { targetId: `fn-${entry.slug}` };
-      state.tokens.push(itemOpen);
+  const transformInlineTextTokens = (children: MarkdownToken[]): MarkdownToken[] => {
+    const out: MarkdownToken[] = [];
+    let linkDepth = 0;
+    let prevChar = '';
+    let changed = false;
 
-      const subEnv: MarkdownRenderEnv = {
-        resolveAssetUrl: env.resolveAssetUrl,
-        resolveWikilinkAsset: env.resolveWikilinkAsset,
-        deferCodeHighlight: env.deferCodeHighlight,
-        isNoteResolved: env.isNoteResolved,
-        enableAiFileLinks: env.enableAiFileLinks,
-        references: env.references,
-        isFootnoteContent: true,
+    for (const child of children) {
+      const type = child.type;
+      if (type === 'link_open' || type === 'link_close') {
+        linkDepth = type === 'link_open' ? linkDepth + 1 : Math.max(0, linkDepth - 1);
+        prevChar = 'a';
+        out.push(child);
+        continue;
+      }
+      if (RESET_PREV_CHAR_TYPES.has(type)) {
+        prevChar = '';
+        out.push(child);
+        continue;
+      }
+      if (TRANSPARENT_OPEN_TYPES.has(type)) {
+        out.push(child);
+        continue;
+      }
+      if (type !== 'text' || linkDepth > 0) {
+        if (type === 'text_special') {
+          prevChar = child.content ? child.content[child.content.length - 1] : 'a';
+        } else if (!TRANSPARENT_CLOSE_TYPES.has(type)) {
+          prevChar = 'a';
+        }
+        out.push(child);
+        continue;
+      }
+
+      const text = child.content;
+      if (!text.includes('#') && !text.includes('::')) {
+        if (text.length > 0) prevChar = text[text.length - 1];
+        out.push(child);
+        continue;
+      }
+
+      let pos = 0;
+      let flushStart = 0;
+      let localChanged = false;
+      let curPrev = prevChar;
+
+      const flushText = (endIdx: number): void => {
+        if (endIdx <= flushStart) return;
+        const slice = text.slice(flushStart, endIdx);
+        out.push(makeTextToken(slice));
+        curPrev = slice[slice.length - 1];
       };
-      const innerTokens = def.content
-        ? state.md.parse(def.content, subEnv)
-        : [];
 
-      for (let j = 0; j < innerTokens.length; j++) {
-        innerTokens[j].level += 2;
-      }
-
-      // Attach back-link(s) into the last paragraph's inline token when available
-      const backrefTokens = entry.refIds.map((refId) => {
-        const t = new state.Token('beread_footnote_backref', 'a', 0);
-        t.meta = { refId };
-        return t;
-      });
-
-      let attached = false;
-      for (let j = innerTokens.length - 1; j >= 0; j--) {
-        if (innerTokens[j].type === 'inline' && innerTokens[j].children) {
-          innerTokens[j].children!.push(...backrefTokens);
-          attached = true;
-          break;
+      while (pos < text.length) {
+        const ch = text[pos];
+        if (ch === '[' || ch === '(') {
+          const fieldMatch = text.slice(pos).match(ch === '[' ? BRACKET_INLINE_FIELD_RE : PAREN_INLINE_FIELD_RE);
+          const value = fieldMatch?.[2].trim() ?? '';
+          if (fieldMatch && isValidInlineFieldKey(fieldMatch[1]) && value) {
+            flushText(pos);
+            const fieldToken = new state.Token('beread_inline_field', 'span', 0);
+            fieldToken.content = fieldMatch[0];
+            fieldToken.meta = { key: fieldMatch[1].trim(), value };
+            out.push(fieldToken);
+            pos += fieldMatch[0].length;
+            flushStart = pos;
+            curPrev = ch === '[' ? ']' : ')';
+            localChanged = true;
+            continue;
+          }
         }
-      }
 
-      state.tokens.push(...innerTokens);
-      if (!attached) {
-        for (const backref of backrefTokens) {
-          backref.level = 2;
-          state.tokens.push(backref);
+        if (ch === '#' && (curPrev === '' || TAG_PRECEDING_RE.test(curPrev))) {
+          const tagMatch = text.slice(pos + 1).match(TAG_BODY_RE);
+          if (tagMatch) {
+            const tagBody = tagMatch[1];
+            const endPos = pos + 1 + tagBody.length;
+            const afterChar = endPos < text.length ? text[endPos] : '';
+            if (TAG_HAS_NON_DIGIT_RE.test(tagBody) && afterChar !== '/' && afterChar !== '#') {
+              flushText(pos);
+              const tagToken = new state.Token('beread_tag', 'span', 0);
+              tagToken.content = `#${tagBody}`;
+              tagToken.meta = { tag: tagBody, priority: TAG_PRIORITY_RE.test(tagBody) ? tagBody.toLowerCase() : '' };
+              out.push(tagToken);
+              pos = endPos;
+              flushStart = pos;
+              curPrev = tagBody[tagBody.length - 1];
+              localChanged = true;
+              continue;
+            }
+          }
         }
+        curPrev = ch;
+        pos++;
       }
 
-      const itemClose = new state.Token('beread_footnote_item_close', 'li', -1);
-      itemClose.level = 1;
-      state.tokens.push(itemClose);
+      if (localChanged) {
+        flushText(text.length);
+        changed = true;
+      } else {
+        out.push(child);
+      }
+      prevChar = curPrev;
     }
 
-    const closeSection = new state.Token('beread_footnotes_close', 'section', -1);
-    closeSection.level = 0;
-    state.tokens.push(closeSection);
-  }
-);
+    return changed ? out : children;
+  };
 
-/**
- * Strip leading YAML frontmatter for clean reading presentation without
- * altering the underlying `.md` source bytes.
- */
+  let headingDepth = 0;
+  for (const token of state.tokens) {
+    if (token.type === 'heading_open') headingDepth++;
+    else if (token.type === 'heading_close') headingDepth = Math.max(0, headingDepth - 1);
+    else if (headingDepth === 0 && token.type === 'inline' && token.children) {
+      token.children = transformInlineTextTokens(transformLineLeadingFields(token.children));
+    }
+  }
+});
+
+// Convert local `file:///` and relative Markdown links in AI prose into safe interactive file chips.
+markdownItInstance.core.ruler.after('beread_tags_and_inline_fields', 'beread_ai_file_links', (state) => {
+  if (!(state.env as MarkdownRenderEnv | undefined)?.enableAiFileLinks) return;
+
+  for (const token of state.tokens) {
+    if (token.type !== 'inline' || !token.children?.length) continue;
+    const children = token.children;
+    let changed = false;
+    const out: MarkdownToken[] = [];
+
+    for (let j = 0; j < children.length; j++) {
+      const child = children[j];
+      const href = child.type === 'link_open' ? (child.attrGet('href') ?? '') : '';
+      if (!href || (!isSafeLocalFileUrl(href) && !isRelativeMarkdownLink(href))) {
+        out.push(child);
+        continue;
+      }
+
+      let depth = 1;
+      let closeIdx = -1;
+      let textParts = '';
+      for (let k = j + 1; k < children.length; k++) {
+        const inner = children[k];
+        if (inner.type === 'link_open') depth++;
+        else if (inner.type === 'link_close') {
+          if (--depth === 0) { closeIdx = k; break; }
+        } else if (inner.type === 'text' || inner.type === 'code_inline') textParts += inner.content;
+        else if (isBreakToken(inner)) textParts += ' ';
+      }
+
+      const meta = closeIdx !== -1 ? buildAiFileChipMeta(href, textParts) : null;
+      if (!meta) {
+        out.push(child);
+        continue;
+      }
+      const chipToken = new state.Token('beread_ai_file_chip', 'a', 0);
+      chipToken.meta = meta;
+      out.push(chipToken);
+      j = closeIdx;
+      changed = true;
+    }
+    if (changed) token.children = out;
+  }
+});
+
+interface FootnoteTailEntry { label: string; slug: string; refIds: readonly string[]; }
+
+function appendFootnoteSectionTokens(
+  state: { md: MarkdownIt; tokens: MarkdownToken[]; Token: TokenCtor },
+  defs: Record<string, FootnoteDef>,
+  entries: readonly FootnoteTailEntry[],
+  env: MarkdownRenderEnv
+): void {
+  const validEntries = entries.filter((entry) => hasOwn(defs, entry.label));
+  if (validEntries.length === 0) return;
+
+  const openSection = new state.Token('beread_footnotes_open', 'section', 1);
+  openSection.level = 0;
+  state.tokens.push(openSection);
+
+  for (const entry of validEntries) {
+    const itemOpen = new state.Token('beread_footnote_item_open', 'li', 1);
+    itemOpen.level = 1;
+    itemOpen.meta = { targetId: `fn-${entry.slug}` };
+    state.tokens.push(itemOpen);
+
+    const def = defs[entry.label];
+    const innerTokens = def.content
+      ? state.md.parse(def.content, {
+          resolveAssetUrl: env.resolveAssetUrl,
+          resolveWikilinkAsset: env.resolveWikilinkAsset,
+          deferCodeHighlight: env.deferCodeHighlight,
+          isNoteResolved: env.isNoteResolved,
+          enableAiFileLinks: env.enableAiFileLinks,
+          references: env.references,
+          isFootnoteContent: true,
+        } satisfies MarkdownRenderEnv)
+      : [];
+    for (const t of innerTokens) t.level += 2;
+
+    const backrefTokens = entry.refIds.map((refId) => {
+      const t = new state.Token('beread_footnote_backref', 'a', 0);
+      t.meta = { refId };
+      return t;
+    });
+
+    let attached = false;
+    for (let j = innerTokens.length - 1; j >= 0; j--) {
+      if (innerTokens[j].type === 'inline' && innerTokens[j].children) {
+        innerTokens[j].children!.push(...backrefTokens);
+        attached = true;
+        break;
+      }
+    }
+
+    state.tokens.push(...innerTokens);
+    if (!attached) {
+      for (const backref of backrefTokens) {
+        backref.level = 2;
+        state.tokens.push(backref);
+      }
+    }
+
+    const itemClose = new state.Token('beread_footnote_item_close', 'li', -1);
+    itemClose.level = 1;
+    state.tokens.push(itemClose);
+  }
+
+  const closeSection = new state.Token('beread_footnotes_close', 'section', -1);
+  closeSection.level = 0;
+  state.tokens.push(closeSection);
+}
+
+markdownItInstance.core.ruler.after('beread_ai_file_links', 'beread_footnote_tail', (state) => {
+  const env = state.env as MarkdownRenderEnv;
+  if (env.isFootnoteContent || env.omitFootnoteTail || !env.footnotes?.list.length) return;
+  appendFootnoteSectionTokens(state, env.footnotes.defs, env.footnotes.list, env);
+});
+
 export function stripLeadingFrontmatter(markdown: string): string {
   return markdown.replace(FRONTMATTER_RE, '');
 }
 
-function formatFrontmatterValue(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean') {
-    return String(value);
-  }
-  if (value instanceof Date) {
-    return value.toISOString();
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => formatFrontmatterValue(item)).filter(Boolean).join(', ');
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
-
-/**
- * Parse a YAML frontmatter segment into a compact summary for reading mode's
- * collapsible property bar.
- */
-export function parseFrontmatterSummary(rawFrontmatter: string): FrontmatterSummary {
-  const match = rawFrontmatter.match(FRONTMATTER_RE);
-  if (!match) {
-    return { entries: [], count: 0, previewText: 'YAML 属性' };
-  }
-  const body = match[1];
-  if (!body || body.trim().length === 0) {
-    return { entries: [], count: 0, previewText: '空属性' };
-  }
-  try {
-    const parsed: unknown = parseYaml(body);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      return { entries: [], count: 0, previewText: 'YAML 属性' };
-    }
-    const entries: FrontmatterSummaryEntry[] = Object.entries(
-      parsed as Record<string, unknown>
-    ).map(([key, val]) => ({
-      key,
-      value: formatFrontmatterValue(val),
-    }));
-    const count = entries.length;
-    if (count === 0) {
-      return { entries, count: 0, previewText: '空属性' };
-    }
-    const keyPreview = entries
-      .slice(0, 2)
-      .map((entry) => entry.key)
-      .join(' · ');
-    return {
-      entries,
-      count,
-      previewText: `${keyPreview} · ${count} 项属性`,
-    };
-  } catch {
-    return { entries: [], count: 0, previewText: 'YAML 属性' };
-  }
-}
-
 type MarkdownToken = ReturnType<MarkdownIt['parse']>[number];
-
-interface PreparedMarkdownTokens {
-  tokens: MarkdownToken[];
-  env: MarkdownRenderEnv;
-}
-
-interface TokenChunkSlice {
-  start: number;
-  end: number;
-  blockCount: number;
-}
+interface PreparedMarkdownTokens { tokens: MarkdownToken[]; env: MarkdownRenderEnv; }
+interface TokenChunkSlice { start: number; end: number; blockCount: number; }
 
 const DEFAULT_MAX_BLOCKS_PER_CHUNK = 25;
 
 const DOMPURIFY_CONFIG = {
-  ALLOWED_TAGS: [
-    'h1',
-    'h2',
-    'h3',
-    'h4',
-    'h5',
-    'h6',
-    'p',
-    'div',
-    'section',
-    'blockquote',
-    'pre',
-    'ul',
-    'ol',
-    'li',
-    'hr',
-    'table',
-    'colgroup',
-    'col',
-    'thead',
-    'tbody',
-    'tfoot',
-    'tr',
-    'th',
-    'td',
-    'dl',
-    'dt',
-    'dd',
-    'figure',
-    'figcaption',
-    'button',
-    'input',
-    'kbd',
-    'mark',
-    'u',
-    'br',
-    'sup',
-    'sub',
-    'details',
-    'summary',
-    'span',
-    'a',
-    'img',
-    'video',
-    'audio',
-    'del',
-    'ins',
-    'abbr',
-    'strong',
-    'em',
-    'code',
-    'small',
-    'b',
-    'i',
-    's',
-    'q',
-    'cite',
-    'time',
-    'wbr',
-    'svg',
-    'path',
-    'circle',
-    'line',
-    'polyline',
-    'rect',
-  ],
-  ALLOWED_ATTR: [
-    'class',
-    'id',
-    'href',
-    'src',
-    'alt',
-    'title',
-    'width',
-    'height',
-    'loading',
-    'decoding',
-    'controls',
-    'preload',
-    'playsinline',
-    'target',
-    'rel',
-    'open',
-    'start',
-    'colspan',
-    'rowspan',
-    'data-bk-start',
-    'data-bk-end',
-    'data-callout',
-    'data-callout-foldable',
-    'data-callout-collapsed',
-    'data-code-lang',
-    'data-beread-copy-code',
-    'data-beread-md-link',
-    'data-beread-file-link',
-    'data-beread-file-hash',
-    'data-beread-file-kind',
-    'data-wikilink-target',
-    'data-wikilink-heading',
-    'data-hljs-lang',
-    'data-math-src',
-    'data-math-display',
-    'data-mermaid-src',
-    'data-child-count',
-    'data-overflow',
-    'data-can-scroll-left',
-    'data-can-scroll-right',
-    'data-tag',
-    'data-tag-priority',
-    'data-embed-target',
-    'data-embed-heading',
-    'data-embed-alias',
-    'data-tooltip',
-    'data-dv-kind',
-    'data-field-key',
-    'data-media-kind',
-    'data-media-target',
-    'data-media-page',
-    'data-media-slot',
-    'tabindex',
-    'type',
-    'checked',
-    'disabled',
-    'aria-hidden',
-    'aria-label',
-    'role',
-    'viewBox',
-    'fill',
-    'stroke',
-    'stroke-width',
-    'stroke-linecap',
-    'stroke-linejoin',
-    'd',
-    'cx',
-    'cy',
-    'r',
-    'x1',
-    'y1',
-    'x2',
-    'y2',
-    'points',
-    'x',
-    'y',
-    'rx',
-    'ry',
-  ],
+  ALLOWED_TAGS: (
+    'h1 h2 h3 h4 h5 h6 p div section blockquote pre ul ol li hr table colgroup col thead tbody tfoot tr th td dl dt dd figure figcaption button input kbd mark u br sup sub details summary span a img video audio del ins abbr strong em code small b i s q cite time wbr svg path circle line polyline rect'
+  ).split(' '),
+  ALLOWED_ATTR: (
+    'class id href src alt title width height loading decoding controls preload playsinline target rel open start colspan rowspan data-bk-start data-bk-end data-callout data-callout-foldable data-callout-collapsed data-code-lang data-beread-copy-code data-beread-md-link data-beread-file-link data-beread-file-hash data-beread-file-kind data-wikilink-target data-wikilink-heading data-hljs-lang data-math-src data-math-display data-mermaid-src data-child-count data-overflow data-can-scroll-left data-can-scroll-right data-tag data-tag-priority data-embed-target data-embed-heading data-embed-alias data-tooltip data-dv-kind data-field-key data-media-kind data-media-target data-media-page data-media-slot tabindex type checked disabled aria-hidden aria-label role viewBox fill stroke stroke-width stroke-linecap stroke-linejoin d cx cy r x1 y1 x2 y2 points x y rx ry'
+  ).split(' '),
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
   FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style', 'form'],
@@ -4043,251 +2328,168 @@ const DOMPURIFY_CONFIG = {
     /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|asset|tauri):|file:\/\/(?:localhost)?\/|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
 };
 
-export function sanitizeMarkdownHtml(rawHtml: string): string {
-  return DOMPurify.sanitize(stripHtmlComments(rawHtml), DOMPURIFY_CONFIG);
+const SRC_FILE_URL_FORBID_TAGS = new Set(['img', 'video', 'audio', 'source', 'iframe', 'embed', 'object']);
+
+function stripFileSrcAttributeHook(
+  node: Element,
+  data: { attrName: string; attrValue: string; keepAttr: boolean }
+): void {
+  const attrName = data.attrName.toLowerCase();
+  if ((attrName !== 'src' && attrName !== 'data') || !node.tagName) return;
+  if (SRC_FILE_URL_FORBID_TAGS.has(node.tagName.toLowerCase()) && isFileSchemeUrl(data.attrValue)) {
+    data.keepAttr = false;
+  }
 }
 
-/**
- * Inspects a markdown-it token stream (including nested inline `token.children`)
- * to determine whether full DOMPurify sanitization is required.
- * Returns `true` whenever ANY raw HTML token (`html_block` / `html_inline`),
- * unsafe link/image/wikilink URL, or disallowed token attribute is present.
- */
-export function hasRawHtmlOrUnsafeUrl(
-  tokens: readonly MarkdownToken[]
-): boolean {
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i];
-    const type = token.type;
-    if (type === 'html_block' || type === 'html_inline') {
-      return true;
-    }
+export function sanitizeMarkdownHtml(rawHtml: string): string {
+  DOMPurify.addHook('uponSanitizeAttribute', stripFileSrcAttributeHook);
+  try {
+    return DOMPurify.sanitize(stripHtmlComments(rawHtml), DOMPURIFY_CONFIG);
+  } finally {
+    DOMPurify.removeHook('uponSanitizeAttribute');
+  }
+}
 
+export function hasRawHtmlOrUnsafeUrl(tokens: readonly MarkdownToken[]): boolean {
+  for (const token of tokens) {
+    const type = token.type;
+    if (type === 'html_block' || type === 'html_inline') return true;
     if (type === 'link_open') {
       const href = token.attrGet('href');
-      if (!href || !isSafeMarkdownUrl(href, false)) {
-        return true;
-      }
+      if (!href || !isSafeMarkdownUrl(href, false)) return true;
     } else if (type === 'image') {
       const src = token.attrGet('src');
-      if (!src || !isSafeMarkdownUrl(src, true)) {
-        return true;
-      }
+      if (!src || !isSafeMediaSrcUrl(src, true)) return true;
     } else if (type === 'beread_wikilink') {
       const parsed = token.meta as ParsedWikilink | undefined;
-      if (
-        parsed?.isEmbed &&
-        classifyMediaKind(parsed.target) !== null &&
-        !isSafeMarkdownUrl(parsed.target, true)
-      ) {
+      if (parsed?.isEmbed && classifyMediaKind(parsed.target) !== null && !isSafeMediaSrcUrl(parsed.target, true)) {
         return true;
       }
     } else if (type === 'beread_media_block') {
       const meta = token.meta as MediaBlockMeta | undefined;
-      if (!meta || !isSafeMarkdownUrl(meta.rawTarget, false)) {
-        return true;
-      }
+      if (!meta || !isSafeMediaSrcUrl(meta.rawTarget, false)) return true;
     }
 
     if (token.attrs) {
-      for (let j = 0; j < token.attrs.length; j++) {
-        const attrName = token.attrs[j][0].toLowerCase();
-        const attrVal = token.attrs[j][1];
-        if (attrName.startsWith('on')) {
-          return true;
-        }
-        if (
-          attrName === 'style' &&
-          !SAFE_TABLE_ALIGN_STYLE_RE.test(attrVal)
-        ) {
+      for (const [rawName, attrVal] of token.attrs) {
+        const attrName = rawName.toLowerCase();
+        if (attrName.startsWith('on') || (attrName === 'style' && !SAFE_TABLE_ALIGN_STYLE_RE.test(attrVal))) {
           return true;
         }
       }
     }
-
-    if (token.children && token.children.length > 0) {
-      if (hasRawHtmlOrUnsafeUrl(token.children)) {
-        return true;
-      }
-    }
+    if (token.children?.length && hasRawHtmlOrUnsafeUrl(token.children)) return true;
   }
   return false;
 }
 
-function sanitizeProseHtml(rawHtml: string): string {
-  return sanitizeMarkdownHtml(rawHtml);
-}
+const TRUSTED_PDF_SLOT_RE = /<div\b[^>]*\bdata-media-slot="([^"]+)"[^>]*>\s*<\/div>/gi;
 
 function restoreTrustedPdfSlots(
   html: string,
   slots: ReadonlyArray<{ slotId: string; html: string }> | undefined
 ): string {
-  if (!slots || slots.length === 0) {
-    return html;
-  }
-  let out = html;
-  for (let i = 0; i < slots.length; i++) {
-    const slot = slots[i];
-    const re = new RegExp(
-      `<div\\b[^>]*\\bdata-media-slot="${slot.slotId}"[^>]*>\\s*</div>`,
-      'i'
-    );
-    out = out.replace(re, slot.html);
-  }
-  return out;
+  if (!slots?.length) return html;
+  const slotMap = new Map<string, string>(slots.map((s): [string, string] => [s.slotId, s.html]));
+  return html.replace(TRUSTED_PDF_SLOT_RE, (full, slotId: string) => {
+    const replacement = slotMap.get(slotId);
+    if (replacement === undefined) return full;
+    slotMap.delete(slotId);
+    return replacement;
+  });
 }
 
-function renderAndSanitizeTokens(
-  tokens: MarkdownToken[],
-  env: MarkdownRenderEnv
-): string {
+function renderAndSanitizeTokens(tokens: MarkdownToken[], env: MarkdownRenderEnv): string {
+  const renderSanitized = (rawHtml: string): string => {
+    const slots = env.trustedPdfSlots;
+    env.usePdfSlots = false;
+    env.trustedPdfSlots = undefined;
+    return restoreTrustedPdfSlots(sanitizeMarkdownHtml(rawHtml), slots);
+  };
+
   const needsSanitizeBeforeRender = hasRawHtmlOrUnsafeUrl(tokens);
   env.hasUnsafeRenderedAttr = false;
   env.usePdfSlots = needsSanitizeBeforeRender;
   env.trustedPdfSlots = needsSanitizeBeforeRender ? [] : undefined;
 
-  let rawHtml = markdownItInstance.renderer.render(
-    tokens,
-    markdownItInstance.options,
-    env
-  );
-
-  if (needsSanitizeBeforeRender) {
-    const slots = env.trustedPdfSlots;
-    env.usePdfSlots = false;
-    env.trustedPdfSlots = undefined;
-    return restoreTrustedPdfSlots(sanitizeProseHtml(rawHtml), slots);
-  }
+  let rawHtml = markdownItInstance.renderer.render(tokens, markdownItInstance.options, env);
+  if (needsSanitizeBeforeRender) return renderSanitized(rawHtml);
 
   if (env.hasUnsafeRenderedAttr) {
     env.hasUnsafeRenderedAttr = false;
     env.usePdfSlots = true;
     env.trustedPdfSlots = [];
-    rawHtml = markdownItInstance.renderer.render(
-      tokens,
-      markdownItInstance.options,
-      env
-    );
-    const slots = env.trustedPdfSlots;
-    env.usePdfSlots = false;
-    env.trustedPdfSlots = undefined;
-    return restoreTrustedPdfSlots(sanitizeProseHtml(rawHtml), slots);
+    rawHtml = markdownItInstance.renderer.render(tokens, markdownItInstance.options, env);
+    return renderSanitized(rawHtml);
   }
-
   return rawHtml;
 }
 
 const CANDIDATE_LINK_REF_DEF_RE = /^ {0,3}\[(?!\^)[^\]\n]+\]:/m;
 const CANDIDATE_FOOTNOTE_DEF_RE = /^ {0,3}\[\^[^\]\s]+\]:/m;
 
-/**
- * Extracts document-wide `[^id]: ...` footnote definitions using markdown-it's
- * block parser so sliced/chunked rendering resolves cross-chunk footnotes with
- * first-definition-wins precedence.
- */
+function stripFrontmatterAndBom(
+  markdown: string,
+  stripFrontmatter: boolean
+): { text: string; lineOffset: number } {
+  let text = markdown;
+  let lineOffset = 0;
+  if (stripFrontmatter) {
+    const fmMatch = markdown.match(FRONTMATTER_RE);
+    if (fmMatch) {
+      const consumed = fmMatch[0];
+      text = markdown.slice(consumed.length);
+      for (let i = 0; i < consumed.length; i++) {
+        if (consumed.charCodeAt(i) === 10) lineOffset++;
+      }
+    }
+  }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  return { text, lineOffset };
+}
+
+function parseMarkdownBlockDefs<T extends Record<string, unknown>>(
+  markdown: string,
+  candidateRe: RegExp,
+  pick: (env: MarkdownRenderEnv) => T | undefined,
+  options?: { stripFrontmatter?: boolean }
+): T | undefined {
+  if (!markdown || !candidateRe.test(markdown)) return undefined;
+  const { text: cleaned } = stripFrontmatterAndBom(markdown, options?.stripFrontmatter !== false);
+  if (!candidateRe.test(cleaned)) return undefined;
+
+  const env: MarkdownRenderEnv = {};
+  markdownItInstance.block.parse(cleaned.replace(CRLF_RE, '\n').replace(/\0/g, '\ufffd'), markdownItInstance, env, []);
+  const result = pick(env);
+  return result && Object.keys(result).length > 0 ? result : undefined;
+}
+
 export function extractMarkdownFootnotes(
   markdown: string,
   options?: { stripFrontmatter?: boolean }
 ): MarkdownFootnoteMap | undefined {
-  if (!markdown || !CANDIDATE_FOOTNOTE_DEF_RE.test(markdown)) {
-    return undefined;
-  }
-
-  let cleaned = markdown;
-  if (options?.stripFrontmatter !== false) {
-    const fmMatch = markdown.match(FRONTMATTER_RE);
-    if (fmMatch) {
-      cleaned = markdown.slice(fmMatch[0].length);
-    }
-  }
-  if (cleaned.charCodeAt(0) === 0xfeff) {
-    cleaned = cleaned.slice(1);
-  }
-  if (!CANDIDATE_FOOTNOTE_DEF_RE.test(cleaned)) {
-    return undefined;
-  }
-
-  const normalized = cleaned.replace(/\r\n?/g, '\n').replace(/\0/g, '\ufffd');
-  const env: MarkdownRenderEnv = {};
-  markdownItInstance.block.parse(normalized, markdownItInstance, env, []);
-  const defs = env.footnotes?.defs;
-  if (!defs || Object.keys(defs).length === 0) {
-    return undefined;
-  }
-  return defs;
+  return parseMarkdownBlockDefs(markdown, CANDIDATE_FOOTNOTE_DEF_RE, (env) => env.footnotes?.defs, options);
 }
 
-/**
- * Extracts CommonMark-validated link reference definitions from a Markdown document
- * using markdown-it's own block parser so invalid lines (e.g. `[label]:` without a
- * destination) are ignored and document-wide first-definition-wins precedence is preserved.
- */
 export function extractMarkdownReferences(
   markdown: string,
   options?: { stripFrontmatter?: boolean }
 ): MarkdownReferenceMap | undefined {
-  if (!markdown || !CANDIDATE_LINK_REF_DEF_RE.test(markdown)) {
-    return undefined;
-  }
-
-  let cleaned = markdown;
-  if (options?.stripFrontmatter !== false) {
-    const fmMatch = markdown.match(FRONTMATTER_RE);
-    if (fmMatch) {
-      cleaned = markdown.slice(fmMatch[0].length);
-    }
-  }
-  if (cleaned.charCodeAt(0) === 0xfeff) {
-    cleaned = cleaned.slice(1);
-  }
-  if (!CANDIDATE_LINK_REF_DEF_RE.test(cleaned)) {
-    return undefined;
-  }
-
-  const normalized = cleaned.replace(/\r\n?/g, '\n').replace(/\0/g, '\ufffd');
-  const env: MarkdownRenderEnv = {};
-  markdownItInstance.block.parse(normalized, markdownItInstance, env, []);
-  const refs = env.references;
-  if (!refs || Object.keys(refs).length === 0) {
-    return undefined;
-  }
-  return refs;
+  return parseMarkdownBlockDefs(markdown, CANDIDATE_LINK_REF_DEF_RE, (env) => env.references, options);
 }
 
-function prepareMarkdownTokens(
-  markdown: string,
-  options?: RenderMarkdownProseOptions
-): PreparedMarkdownTokens | null {
-  if (!markdown || markdown.trim().length === 0) {
-    return null;
-  }
-
-  let cleaned = markdown;
-  let lineOffset = 0;
-
-  if (options?.stripFrontmatter !== false) {
-    const fmMatch = markdown.match(FRONTMATTER_RE);
-    if (fmMatch) {
-      const consumed = fmMatch[0];
-      cleaned = markdown.slice(consumed.length);
-      for (let i = 0; i < consumed.length; i++) {
-        if (consumed.charCodeAt(i) === 10) {
-          lineOffset++;
-        }
+function createMarkdownRenderEnv(options?: RenderMarkdownProseOptions): MarkdownRenderEnv {
+  let footnoteOrderIndex: Map<string, number> | undefined;
+  if (options?.footnoteOrder?.length) {
+    footnoteOrderIndex = new Map<string, number>();
+    for (let i = 0; i < options.footnoteOrder.length; i++) {
+      if (!footnoteOrderIndex.has(options.footnoteOrder[i])) {
+        footnoteOrderIndex.set(options.footnoteOrder[i], i);
       }
     }
   }
 
-  // Strip leading UTF-8 BOM without shifting line numbers.
-  if (cleaned.charCodeAt(0) === 0xfeff) {
-    cleaned = cleaned.slice(1);
-  }
-
-  if (cleaned.trim().length === 0) {
-    return null;
-  }
-
-  const env: MarkdownRenderEnv = {
+  return {
     resolveAssetUrl: options?.resolveAssetUrl,
     resolveWikilinkAsset: options?.resolveWikilinkAsset,
     headingSlugger: options?.headingSlugger,
@@ -4295,43 +2497,79 @@ function prepareMarkdownTokens(
     isNoteResolved: options?.isNoteResolved,
     enableAiFileLinks: options?.enableAiFileLinks,
     omitFootnoteTail: options?.omitFootnoteTail,
-    ...(options?.initialReferences
-      ? { references: { ...options.initialReferences } }
-      : {}),
+    footnoteOrder: options?.footnoteOrder,
+    footnoteOrderIndex,
+    ...(options?.initialReferences ? { references: { ...options.initialReferences } } : {}),
     ...(options?.initialFootnotes
-      ? {
-          footnotes: {
-            defs: { ...options.initialFootnotes },
-            list: [],
-            byLabel: {},
-          },
-        }
+      ? { footnotes: { defs: { ...options.initialFootnotes }, list: [], byLabel: {} } }
       : {}),
   };
+}
+
+export function collectMarkdownFootnoteRefs(
+  markdown: string,
+  footnotes: MarkdownFootnoteMap,
+  options?: { stripFrontmatter?: boolean }
+): Map<string, number> {
+  if (!markdown || !markdown.includes('[^') || !footnotes || Object.keys(footnotes).length === 0) {
+    return new Map();
+  }
+  const prepared = prepareMarkdownTokens(markdown, {
+    initialFootnotes: footnotes,
+    omitFootnoteTail: true,
+    stripFrontmatter: options?.stripFrontmatter,
+  });
+  const refs = new Map<string, number>();
+  for (const entry of prepared?.env.footnotes?.list ?? []) {
+    if (hasOwn(footnotes, entry.label)) refs.set(entry.label, entry.refIds.length);
+  }
+  return refs;
+}
+
+export function renderMarkdownFootnoteSection(
+  footnotes: MarkdownFootnoteMap,
+  refs: ReadonlyMap<string, number>,
+  options?: RenderMarkdownProseOptions
+): string {
+  const entries: FootnoteTailEntry[] = [];
+  for (const [label, count] of refs) {
+    if (!footnotes || !hasOwn(footnotes, label)) continue;
+    const slug = sanitizeFootnoteSlug(label);
+    entries.push({
+      label,
+      slug,
+      refIds: Array.from({ length: Math.max(1, count) }, (_, i) => footnoteRefId(slug, i)),
+    });
+  }
+  if (entries.length === 0) return '';
+
+  const env = createMarkdownRenderEnv(options);
+  const coreState = new markdownItInstance.core.State('', markdownItInstance, env);
+  appendFootnoteSectionTokens(coreState, footnotes, entries, env);
+  return coreState.tokens.length ? renderAndSanitizeTokens(coreState.tokens, env) : '';
+}
+
+function prepareMarkdownTokens(
+  markdown: string,
+  options?: RenderMarkdownProseOptions
+): PreparedMarkdownTokens | null {
+  if (!markdown?.trim()) return null;
+  const { text: cleaned, lineOffset } = stripFrontmatterAndBom(markdown, options?.stripFrontmatter !== false);
+  if (!cleaned.trim()) return null;
+
+  const env = createMarkdownRenderEnv(options);
   const tokens = markdownItInstance.parse(cleaned, env);
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i];
-    if (
-      token.level === 0 &&
-      token.map &&
-      TOP_LEVEL_BLOCK_TOKEN_TYPES.has(token.type)
-    ) {
+  for (const token of tokens) {
+    if (token.level === 0 && token.map && TOP_LEVEL_BLOCK_TOKEN_TYPES.has(token.type)) {
       token.attrSet('data-bk-start', String(token.map[0] + lineOffset));
       token.attrSet('data-bk-end', String(token.map[1] + lineOffset));
     }
   }
-
   return { tokens, env };
 }
 
-function sliceTokensIntoChunks(
-  tokens: MarkdownToken[],
-  maxBlocksPerChunk: number
-): TokenChunkSlice[] {
-  if (tokens.length === 0) {
-    return [];
-  }
-
+function sliceTokensIntoChunks(tokens: MarkdownToken[], maxBlocksPerChunk: number): TokenChunkSlice[] {
+  if (tokens.length === 0) return [];
   const limit = Math.max(1, Math.floor(maxBlocksPerChunk));
   const slices: TokenChunkSlice[] = [];
   let chunkStart = 0;
@@ -4339,33 +2577,16 @@ function sliceTokensIntoChunks(
   let depth = 0;
 
   for (let i = 0; i < tokens.length; i++) {
-    depth += tokens[i].nesting;
-    if (depth < 0) {
-      depth = 0;
-    }
-
-    if (depth === 0) {
-      blocksInChunk++;
-      if (blocksInChunk >= limit) {
-        slices.push({
-          start: chunkStart,
-          end: i + 1,
-          blockCount: blocksInChunk,
-        });
-        chunkStart = i + 1;
-        blocksInChunk = 0;
-      }
+    depth = Math.max(0, depth + tokens[i].nesting);
+    if (depth === 0 && ++blocksInChunk >= limit) {
+      slices.push({ start: chunkStart, end: i + 1, blockCount: blocksInChunk });
+      chunkStart = i + 1;
+      blocksInChunk = 0;
     }
   }
-
   if (chunkStart < tokens.length) {
-    slices.push({
-      start: chunkStart,
-      end: tokens.length,
-      blockCount: Math.max(1, blocksInChunk),
-    });
+    slices.push({ start: chunkStart, end: tokens.length, blockCount: Math.max(1, blocksInChunk) });
   }
-
   return slices;
 }
 
@@ -4376,162 +2597,72 @@ const EMPTY_CHUNK_RENDERER: MarkdownProseChunkRenderer = {
   renderChunk: () => ({ html: '', blockCount: 0 }),
 };
 
-/**
- * Parse a Markdown prose segment once, partition top-level tokens into balanced
- * chunks, and allow callers to render & sanitize each chunk lazily on demand
- * while preserving shared `env` (e.g., reference link definitions) and
- * segment-relative `data-bk-start` / `data-bk-end` line annotations.
- */
 export function createMarkdownProseChunkRenderer(
   markdown: string,
   options?: RenderMarkdownProseOptions,
   chunkOptions?: RenderMarkdownProseChunksOptions
 ): MarkdownProseChunkRenderer {
   const prepared = prepareMarkdownTokens(markdown, options);
-  if (!prepared) {
-    return EMPTY_CHUNK_RENDERER;
-  }
+  if (!prepared) return EMPTY_CHUNK_RENDERER;
 
   const { tokens, env } = prepared;
-  const maxBlocks = chunkOptions?.maxBlocksPerChunk ?? DEFAULT_MAX_BLOCKS_PER_CHUNK;
-  const slices = sliceTokensIntoChunks(tokens, maxBlocks);
-  if (slices.length === 0) {
-    return EMPTY_CHUNK_RENDERER;
-  }
+  const slices = sliceTokensIntoChunks(tokens, chunkOptions?.maxBlocksPerChunk ?? DEFAULT_MAX_BLOCKS_PER_CHUNK);
+  if (slices.length === 0) return EMPTY_CHUNK_RENDERER;
 
-  let totalBlocks = 0;
-  for (let i = 0; i < slices.length; i++) {
-    totalBlocks += slices[i].blockCount;
-  }
-
+  const totalBlocks = slices.reduce((sum, s) => sum + s.blockCount, 0);
   return {
     chunkCount: slices.length,
     totalBlocks,
-    getChunkBlockCount(chunkIndex: number): number {
-      return slices[chunkIndex]?.blockCount ?? 0;
-    },
+    getChunkBlockCount: (chunkIndex: number) => slices[chunkIndex]?.blockCount ?? 0,
     renderChunk(chunkIndex: number): ProseChunkDescriptor {
       const slice = slices[chunkIndex];
-      if (!slice) {
-        return { html: '', blockCount: 0 };
-      }
-      const chunkTokens = tokens.slice(slice.start, slice.end);
+      if (!slice) return { html: '', blockCount: 0 };
       return {
-        html: renderAndSanitizeTokens(chunkTokens, env),
+        html: renderAndSanitizeTokens(tokens.slice(slice.start, slice.end), env),
         blockCount: slice.blockCount,
       };
     },
   };
 }
 
-/**
- * Render a Markdown prose segment into an array of sanitized HTML chunks in a
- * single parse pass, splitting strictly on top-level block boundaries.
- */
-export function renderMarkdownProseChunks(
-  markdown: string,
-  options?: RenderMarkdownProseOptions,
-  chunkOptions?: RenderMarkdownProseChunksOptions
-): string[] {
-  const renderer = createMarkdownProseChunkRenderer(
-    markdown,
-    options,
-    chunkOptions
-  );
-  if (renderer.chunkCount === 0) {
-    return [];
-  }
-
-  const chunks: string[] = [];
-  for (let i = 0; i < renderer.chunkCount; i++) {
-    const { html } = renderer.renderChunk(i);
-    if (html.length > 0) {
-      chunks.push(html);
-    }
-  }
-  return chunks;
-}
-
-/**
- * Lazily highlight a `<pre data-hljs-lang="...">` element produced with
- * `deferCodeHighlight: true`. Highlight.js HTML-escapes all source text before
- * wrapping tokens in `<span class="hljs-...">` elements.
- */
 export function highlightCodeBlockElement(preEl: HTMLElement): boolean {
   const lang = preEl.getAttribute('data-hljs-lang');
-  if (!lang) {
-    return false;
-  }
-  preEl.removeAttribute('data-hljs-lang');
+  const codeEl = lang ? preEl.querySelector('code') : null;
+  const resolvedLang = lang && codeEl ? resolveHljsLang(lang) : null;
+  if (!codeEl || !resolvedLang) return false;
 
-  const codeEl = preEl.querySelector('code');
-  if (!codeEl) {
-    return false;
-  }
   const rawCode = codeEl.textContent ?? '';
-  const resolvedLang = hljs.getLanguage(lang)
-    ? lang
-    : normalizeHljsLanguage(lang);
-  if (!rawCode || !resolvedLang || !hljs.getLanguage(resolvedLang)) {
+  if (!rawCode) {
+    preEl.removeAttribute('data-hljs-lang');
     return false;
   }
-
   try {
-    const highlighted = hljs.highlight(rawCode, {
-      language: resolvedLang,
-      ignoreIllegals: true,
-    }).value;
-    codeEl.innerHTML = highlighted;
+    codeEl.innerHTML = hljs.highlight(rawCode, { language: resolvedLang, ignoreIllegals: true }).value;
+    preEl.removeAttribute('data-hljs-lang');
     return true;
   } catch {
+    preEl.removeAttribute('data-hljs-lang');
     return false;
   }
 }
 
-/**
- * Lazily loads the requested highlight.js grammar chunk (if not already
- * registered) and highlights a `<pre data-hljs-lang="...">` element safely.
- */
-export async function highlightCodeBlockElementAsync(
-  preEl: HTMLElement
-): Promise<boolean> {
+export async function highlightCodeBlockElementAsync(preEl: HTMLElement): Promise<boolean> {
   const lang = preEl.getAttribute('data-hljs-lang');
-  if (!lang) {
-    return false;
-  }
+  if (!lang) return false;
 
   const wasConnected = preEl.isConnected;
   const loaded = await ensureHljsLanguage(lang);
-
-  // Bail out if the element was detached from the live DOM while loading.
-  if (wasConnected && !preEl.isConnected) {
-    return false;
-  }
-  // Bail out if another call already highlighted or mutated this element.
-  if (preEl.getAttribute('data-hljs-lang') !== lang) {
+  if ((wasConnected && !preEl.isConnected) || preEl.getAttribute('data-hljs-lang') !== lang) {
     return false;
   }
   if (!loaded) {
     preEl.removeAttribute('data-hljs-lang');
     return false;
   }
-
   return highlightCodeBlockElement(preEl);
 }
 
-/**
- * Render a Markdown prose segment into sanitized HTML in a single parse pass,
- * annotating top-level block elements with 0-based `data-bk-start` / `data-bk-end`
- * line ranges relative to the segment content.
- */
-export function renderMarkdownProse(
-  markdown: string,
-  options?: RenderMarkdownProseOptions
-): string {
+export function renderMarkdownProse(markdown: string, options?: RenderMarkdownProseOptions): string {
   const prepared = prepareMarkdownTokens(markdown, options);
-  if (!prepared) {
-    return '';
-  }
-
-  return renderAndSanitizeTokens(prepared.tokens, prepared.env);
+  return prepared ? renderAndSanitizeTokens(prepared.tokens, prepared.env) : '';
 }

@@ -3,9 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as bridge from '../services/bridge';
 import {
   PANEL_OPACITY_DEFAULT,
+  SIDEBAR_WIDTH_DEFAULT,
   useVaultStore,
   type VaultState,
 } from '../stores/vaultStore';
+import { useAgentStore } from '../stores/agentStore';
 import { useAppMetaStore, type AppMetaState } from '../stores/appMetaStore';
 import type {
   AppUpdateSnapshot,
@@ -15,11 +17,25 @@ import type {
   VaultSyncMode,
 } from '../types';
 import {
+  SHORTCUT_DEFINITIONS,
+  formatShortcutForDisplay,
+  resolveShortcut,
+} from '../utils/shortcuts';
+import {
   AssetManagerModal,
   rewriteNoteAssetLinks,
   scanNoteReferences,
 } from './AssetManagerModal';
 import { SettingsView } from './SettingsView';
+import { renderQrSvgPath } from '../utils/qrCode';
+
+vi.mock('../utils/qrCode', () => ({
+  renderQrSvgPath: vi.fn((_text: string, quietZone = 2) => ({
+    viewBoxSize: 21 + quietZone * 2,
+    pathData: `M${quietZone},${quietZone}h1v1h-1z`,
+    moduleCount: 21,
+  })),
+}));
 
 vi.mock('../services/bridge', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../services/bridge')>();
@@ -95,6 +111,42 @@ vi.mock('../services/bridge', async (importOriginal) => {
     })),
     exportDiagnosticsLog: vi.fn(async () => '/tmp/beread-diagnostics.log'),
     logFrontendEvent: vi.fn(async () => undefined),
+    s3GetVaultConfig: vi.fn(async () => null),
+    s3SaveVaultConfig: vi.fn(async (_vaultPath: string, input: Record<string, unknown>) => ({
+      ...input,
+      hasSecret: true,
+    })),
+    s3UnlockE2eeVault: vi.fn(async () => null),
+    s3LockE2eeVault: vi.fn(async () => null),
+    s3ChangeE2eePassphrase: vi.fn(async () => null),
+    s3MigrateVaultToE2ee: vi.fn(async () => null),
+    s3DeleteVaultConfig: vi.fn(async () => undefined),
+    s3TestConnection: vi.fn(async () => ({
+      ok: true,
+      latencyMs: 95,
+      remoteFileCount: 12,
+      hasExistingVault: true,
+    })),
+    s3ListBuckets: vi.fn(async () => ['notes-bucket', 'backup-bucket']),
+    s3SyncVault: vi.fn(async () => ({
+      uploaded: 1,
+      downloaded: 0,
+      deletedLocal: 0,
+      deletedRemote: 0,
+      conflicts: [],
+      summary: '已同步 1 个文件',
+    })),
+    s3GetVaultStatus: vi.fn(async () => ({
+      configured: false,
+      provider: 'cloudflare-r2',
+      bucket: '',
+      prefix: '',
+      autoSyncEnabled: true,
+      lastSyncedAtMs: null,
+      trackedFileCount: 0,
+    })),
+    s3ExportSyncKey: vi.fn(async () => 'BRS1-PAIR-KEY-123'),
+    s3ParseSmartPaste: vi.fn(async () => ({})),
   };
 });
 
@@ -155,15 +207,23 @@ function resetStores() {
     pinnedVaults: [],
     vaultSummaries: {},
     vaultSyncConfigs: {},
+    s3Statuses: {},
     isSwitchingVault: false,
     tree: [],
     isDirty: false,
+    hasAnyDirtyTab: false,
+    dirtyTabPaths: [],
     tabDocs: {},
     colorMode: 'system',
     pageWidth: 'standard',
     topBarAutoHide: false,
+    sidebarWidth: SIDEBAR_WIDTH_DEFAULT,
     panelOpacity: PANEL_OPACITY_DEFAULT,
+    shortcutOverrides: {},
     refreshVaultSummaries: vi.fn(async () => undefined),
+    refreshS3VaultStatus: vi.fn(async () => null),
+    syncVaultS3: vi.fn(async () => null),
+    disconnectVaultS3: vi.fn(async () => true),
     getVaultSyncConfig: (targetPath?: string) => {
       const key = targetPath ?? useVaultStore.getState().vaultPath;
       return useVaultStore.getState().vaultSyncConfigs?.[key] ?? { mode: 'local' };
@@ -193,11 +253,17 @@ function resetStores() {
     hasPendingBlockEdit: false,
     initialized: false,
   } as Partial<AppMetaState>);
+
+  useAgentStore.setState({
+    defaultAssistantLayout: 'floating',
+    assistantLayout: 'floating',
+  });
 }
 
 describe('SettingsView left sidebar', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    delete document.body.dataset.bereadShortcutRecording;
     try {
       localStorage.clear();
     } catch {
@@ -208,6 +274,7 @@ describe('SettingsView left sidebar', () => {
 
   afterEach(() => {
     cleanup();
+    delete document.body.dataset.bereadShortcutRecording;
     resetStores();
     try {
       localStorage.clear();
@@ -548,11 +615,12 @@ describe('SettingsView left sidebar', () => {
     rerender(<SettingsView open={false} onClose={vi.fn()} />);
     rerender(<SettingsView open onClose={vi.fn()} />);
 
-    expect(within(tablist).getAllByRole('tab')).toHaveLength(5);
-    expect(within(tablist).queryByRole('tab', { name: '日志与诊断' })).toBeNull();
-    expect(within(tablist).getByRole('tab', { name: '外观' }).getAttribute('aria-selected')).toBe(
-      'true'
-    );
+    const reopenedTablist = screen.getByRole('tablist');
+    expect(within(reopenedTablist).getAllByRole('tab')).toHaveLength(5);
+    expect(within(reopenedTablist).queryByRole('tab', { name: '日志与诊断' })).toBeNull();
+    expect(
+      within(reopenedTablist).getByRole('tab', { name: '外观' }).getAttribute('aria-selected')
+    ).toBe('true');
   });
 
   it('shows 日志与诊断 when enableDevDiagnostics is explicitly opted in', async () => {
@@ -572,9 +640,9 @@ describe('SettingsView left sidebar', () => {
     await screen.findByRole('heading', { name: '日志与诊断' });
   });
 
-  it('renders Vault 管理 without 更换目录…, supports multi-vault switching, per-vault sync modes, disabled S3, and 管理附件…', async () => {
-    const activeVault = '/Users/reader/Notes';
-    const secondVault = '/Users/reader/WorkDocs';
+  it('renders Scheme 2A Vault 管理 without 更换目录…, supports header popover switching, per-vault sync modes including enabled S3, and 管理附件…', async () => {
+    const activeVault = '/vaults/alpha';
+    const secondVault = '/vaults/beta';
     const switchVaultMock = vi.fn(async () => true);
     const togglePinVaultMock = vi.fn();
     const removeRecentVaultMock = vi.fn();
@@ -583,7 +651,7 @@ describe('SettingsView left sidebar', () => {
       committed: true,
       pulled: true,
       pushed: true,
-      summary: '已同步 WorkDocs',
+      summary: '已同步 Beta',
     }));
     const setVaultSyncModeSpy = vi.fn((targetPath: string, mode: VaultSyncMode) => {
       useVaultStore.setState((state) => ({
@@ -604,7 +672,7 @@ describe('SettingsView left sidebar', () => {
 
     useVaultStore.setState({
       vaultPath: activeVault,
-      vaultName: 'Notes',
+      vaultName: 'Alpha',
       isIcloudDrive: true,
       gitStatus: null,
       recentPaths: [activeVault, secondVault],
@@ -613,7 +681,7 @@ describe('SettingsView left sidebar', () => {
         [activeVault]: {
           path: activeVault,
           rootPath: activeVault,
-          name: 'Notes',
+          name: 'Alpha',
           exists: true,
           isIcloudDrive: true,
           gitStatus: null,
@@ -621,7 +689,7 @@ describe('SettingsView left sidebar', () => {
         [secondVault]: {
           path: secondVault,
           rootPath: secondVault,
-          name: 'WorkDocs',
+          name: 'Beta',
           exists: true,
           isIcloudDrive: false,
           gitStatus: { isRepo: true, branch: 'docs-main', dirtyCount: 1, ahead: 2, behind: 0 },
@@ -642,39 +710,67 @@ describe('SettingsView left sidebar', () => {
     render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
 
     expect(screen.getByRole('heading', { name: 'Vault 管理' })).toBeTruthy();
+    expect(screen.getByText('共 2 个工作库 · 单卡专注配置，抬头右侧随时切换')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '更换目录…' })).toBeNull();
+    expect(screen.getByText('当前工作库')).toBeTruthy();
+    expect(screen.getByText('iCloud Drive 云盘目录')).toBeTruthy();
 
-    // Add Vault calls addVaultFromPicker({ switchTo: false })
-    fireEvent.click(screen.getByRole('button', { name: '添加 Vault…' }));
+    // Quick '+' Add Vault button calls addVaultFromPicker({ switchTo: false })
+    fireEvent.click(screen.getByRole('button', { name: '添加 Vault' }));
     await waitFor(() => {
       expect(addVaultFromPickerMock).toHaveBeenCalledWith({ switchTo: false });
     });
 
-    const vaultList = screen.getByRole('listbox', { name: '已添加的 Vault' });
+    // Asset management entry opens AssetManagerModal when viewing the current active vault
+    const assetsBtn = screen.getByRole('button', { name: '管理附件…' }) as HTMLButtonElement;
+    expect(assetsBtn.disabled).toBe(false);
+    fireEvent.click(assetsBtn);
+    const assetDialog = await screen.findByRole('dialog', { name: '管理附件资源' });
+    expect(assetDialog).toBeTruthy();
+    fireEvent.click(within(assetDialog).getByRole('button', { name: '关闭附件资源管理' }));
+
+    // Elevated sync engine radio pills include local, git, and enabled S3 without 即将支持
+    const syncGroup = screen.getByRole('radiogroup', { name: '同步引擎' });
+    const localRadio = within(syncGroup).getByRole('radio', { name: /本地 \/ 云盘/ });
+    const gitRadio = within(syncGroup).getByRole('radio', { name: /Git 仓库/ });
+    const s3Radio = within(syncGroup).getByRole('radio', { name: /S3 存储/ }) as HTMLButtonElement;
+    expect(localRadio.getAttribute('aria-checked')).toBe('true');
+    expect(s3Radio.disabled).toBe(false);
+    expect(s3Radio.textContent).not.toContain('即将支持');
+
+    // Open Header-Right Popover Switcher
+    const switcherTrigger = screen.getByRole('button', { name: /切换工作库 \(2\)/ });
+    expect(switcherTrigger.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(switcherTrigger.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(switcherTrigger);
+    expect(switcherTrigger.getAttribute('aria-expanded')).toBe('true');
+
+    const popover = screen.getByRole('dialog', { name: '全部工作库' });
+    const vaultList = within(popover).getByRole('listbox', { name: '已添加的 Vault' });
     const vaultOptions = within(vaultList).getAllByRole('option');
     expect(vaultOptions).toHaveLength(2);
-    expect(vaultOptions[0].textContent).toContain('Notes');
-    expect(vaultOptions[0].textContent).toContain('当前使用');
-    expect(vaultOptions[1].textContent).toContain('WorkDocs');
+    expect(vaultOptions[0].textContent).toContain('Alpha');
+    expect(vaultOptions[0].textContent).toContain('当前');
+    expect(vaultOptions[1].textContent).toContain('Beta');
 
-    // Sync radio cards include local, git, and disabled S3 with 即将支持
-    const syncGroup = screen.getByRole('radiogroup', { name: '同步方式' });
-    const localRadio = within(syncGroup).getByRole('radio', { name: /本地 \/ 系统云盘/ });
-    const gitRadio = within(syncGroup).getByRole('radio', { name: /Git 仓库同步/ });
-    const s3Radio = within(syncGroup).getByRole('radio', { name: /S3 对象存储/ }) as HTMLButtonElement;
-    expect(localRadio.getAttribute('aria-checked')).toBe('true');
-    expect(s3Radio.disabled).toBe(true);
-    expect(s3Radio.textContent).toContain('即将支持');
-
-    // Select second (non-active) vault to inspect its Git status via bridge.gitStatus(secondVault)
+    // Select second (non-active) vault in popover -> closes popover, keeps active badge accurate, shows 正在配置 & 切换至此库
     fireEvent.click(vaultOptions[1]);
+    expect(screen.queryByRole('dialog', { name: '全部工作库' })).toBeNull();
+    expect(screen.getByText('正在配置')).toBeTruthy();
+    expect(screen.queryByText('当前工作库')).toBeNull();
+
     await waitFor(() => {
       expect(bridge.gitStatus).toHaveBeenCalledWith(secondVault);
       expect(screen.getByText('docs-main')).toBeTruthy();
     });
     expect(gitRadio.getAttribute('aria-checked')).toBe('true');
 
-    // Trigger sync on selected non-active vault
+    // Assets button is disabled with clear tooltip when inspecting a non-active vault
+    const disabledAssetsBtn = screen.getByRole('button', { name: '管理附件…' }) as HTMLButtonElement;
+    expect(disabledAssetsBtn.disabled).toBe(true);
+    expect(disabledAssetsBtn.title).toBe('请先切换至此工作库后再管理附件');
+
+    // Trigger Git sync on selected non-active vault
     fireEvent.click(screen.getByRole('button', { name: '立即同步' }));
     await waitFor(() => {
       expect(syncVaultGitMock).toHaveBeenCalledWith(secondVault);
@@ -684,19 +780,20 @@ describe('SettingsView left sidebar', () => {
     fireEvent.click(localRadio);
     expect(setVaultSyncModeSpy).toHaveBeenCalledWith(secondVault, 'local');
 
-    // Vault row actions: switch, pin, remove
-    fireEvent.click(within(vaultOptions[1]).getByRole('button', { name: '切换至此库' }));
+    // Click primary capsule '切换至此库' in card header
+    fireEvent.click(screen.getByRole('button', { name: '切换至此库' }));
     expect(switchVaultMock).toHaveBeenCalledWith(secondVault);
 
-    fireEvent.click(within(vaultOptions[1]).getByRole('button', { name: '固定 WorkDocs' }));
+    // Reopen popover and verify row actions: pin & remove on non-active vault
+    fireEvent.click(screen.getByRole('button', { name: /切换工作库 \(2\)/ }));
+    const reopenedPopover = screen.getByRole('dialog', { name: '全部工作库' });
+    const reopenedOptions = within(reopenedPopover).getAllByRole('option');
+
+    fireEvent.click(within(reopenedOptions[1]).getByRole('button', { name: '固定 Beta' }));
     expect(togglePinVaultMock).toHaveBeenCalledWith(secondVault);
 
-    fireEvent.click(within(vaultOptions[1]).getByRole('button', { name: '从列表移除 WorkDocs' }));
+    fireEvent.click(within(reopenedOptions[1]).getByRole('button', { name: '移除 Beta' }));
     expect(removeRecentVaultMock).toHaveBeenCalledWith(secondVault);
-
-    // Asset management entry opens AssetManagerModal
-    fireEvent.click(screen.getByRole('button', { name: '管理附件…' }));
-    expect(await screen.findByRole('dialog', { name: '管理附件资源' })).toBeTruthy();
   });
 
   it('scans and rewrites reference-style Markdown asset definitions while skipping fenced code blocks', () => {
@@ -884,7 +981,7 @@ describe('SettingsView left sidebar', () => {
     expect(bridge.deleteVaultEntry).not.toHaveBeenCalled();
   });
 
-  it('renders Stable / Preview / Beta channel switcher, build badge, non-downgrade graduation notice, and disables switching during active download', async () => {
+  it('renders 正式版 / 预览版 / 测试版 channel switcher, build badge, non-downgrade graduation notice, and disables switching during active download', async () => {
     const betaSnapshot = createUpdateSnapshot({
       currentVersion: '0.2.0-beta.1',
       currentBuild: 42,
@@ -908,32 +1005,32 @@ describe('SettingsView left sidebar', () => {
 
     // Displays channel + build badge next to v<currentVersion>
     expect(screen.getByText('v0.2.0-beta.1')).toBeTruthy();
-    expect(screen.getByText('Beta · b42')).toBeTruthy();
+    expect(screen.getByText('测试版 · b42')).toBeTruthy();
 
     const channelGroup = screen.getByRole('radiogroup', { name: '更新渠道' });
-    const stableRadio = within(channelGroup).getByRole('radio', { name: 'Stable' }) as HTMLButtonElement;
-    const previewRadio = within(channelGroup).getByRole('radio', { name: 'Preview' }) as HTMLButtonElement;
-    const betaRadio = within(channelGroup).getByRole('radio', { name: 'Beta' }) as HTMLButtonElement;
+    const stableRadio = within(channelGroup).getByRole('radio', { name: '正式版' }) as HTMLButtonElement;
+    const previewRadio = within(channelGroup).getByRole('radio', { name: '预览版' }) as HTMLButtonElement;
+    const betaRadio = within(channelGroup).getByRole('radio', { name: '测试版' }) as HTMLButtonElement;
 
     expect(betaRadio.getAttribute('aria-checked')).toBe('true');
     expect(stableRadio.getAttribute('aria-checked')).toBe('false');
     expect(screen.queryByText(/BeRead 不会降级/)).toBeNull();
 
-    // Switching Beta -> Stable shows non-downgrade graduation notice
+    // Switching 测试版 -> 正式版 shows non-downgrade graduation notice
     fireEvent.click(stableRadio);
     await waitFor(() => {
       expect(bridge.setUpdateChannel).toHaveBeenCalledWith('stable');
       expect(stableRadio.getAttribute('aria-checked')).toBe('true');
     });
-    expect(screen.getByText(/当前运行 Beta 版本，已选择 Stable 渠道。BeRead 不会降级/)).toBeTruthy();
+    expect(screen.getByText(/当前运行\s*测试版\s*版本，已选择\s*正式版\s*渠道。BeRead 不会降级/)).toBeTruthy();
 
-    // Switching to Preview while running Beta also shows non-downgrade graduation notice
+    // Switching to 预览版 while running 测试版 also shows non-downgrade graduation notice
     fireEvent.click(previewRadio);
     await waitFor(() => {
       expect(bridge.setUpdateChannel).toHaveBeenCalledWith('preview');
       expect(previewRadio.getAttribute('aria-checked')).toBe('true');
     });
-    expect(screen.getByText(/当前运行 Beta 版本，已选择 Preview 渠道。BeRead 不会降级/)).toBeTruthy();
+    expect(screen.getByText(/当前运行\s*测试版\s*版本，已选择\s*预览版\s*渠道。BeRead 不会降级/)).toBeTruthy();
 
     // Active download disables all channel switcher radios
     act(() => {
@@ -959,6 +1056,291 @@ describe('SettingsView left sidebar', () => {
     expect(betaRadio.disabled).toBe(true);
   });
 
+  it('renders AI 助手 默认展示位置 segmented control and updates defaultAssistantLayout', () => {
+    render(<SettingsView open initialTab="ai" onClose={vi.fn()} />);
+
+    expect(screen.getByText('默认展示位置')).toBeTruthy();
+    expect(
+      screen.getByText(
+        '启动应用或恢复默认状态时 AI 助手的初始位置；当前会话中仍可在面板顶栏临时切换'
+      )
+    ).toBeTruthy();
+
+    const layoutGroup = screen.getByRole('radiogroup', { name: '默认展示位置' });
+    const floatingRadio = within(layoutGroup).getByRole('radio', { name: '悬浮窗' });
+    const sidebarRadio = within(layoutGroup).getByRole('radio', { name: '右侧边栏' });
+
+    expect(floatingRadio.getAttribute('aria-checked')).toBe('true');
+    expect(sidebarRadio.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(sidebarRadio);
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
+    expect(sidebarRadio.getAttribute('aria-checked')).toBe('true');
+    expect(floatingRadio.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(floatingRadio);
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('floating');
+    expect(floatingRadio.getAttribute('aria-checked')).toBe('true');
+    expect(sidebarRadio.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('renders 4 shortcut categories, supports click-to-record rebinding, Escape cancel, Backspace/清空 unbinding, per-item 恢复默认, and 恢复全部默认', () => {
+    const singles = SHORTCUT_DEFINITIONS.filter((def) => def.kind === 'single');
+    expect(singles.length).toBeGreaterThanOrEqual(2);
+    const [firstDef, secondDef] = singles;
+    const firstDefaultBinding = resolveShortcut(firstDef.id, {});
+    const secondDefaultBinding = resolveShortcut(secondDef.id, {});
+    expect(firstDefaultBinding).not.toBeNull();
+    expect(secondDefaultBinding).not.toBeNull();
+    const firstDefaultDisplay = formatShortcutForDisplay(firstDefaultBinding!);
+    const secondDefaultDisplay = formatShortcutForDisplay(secondDefaultBinding!);
+
+    render(<SettingsView open initialTab="shortcuts" onClose={vi.fn()} />);
+
+    for (const title of ['阅读与视图', '文档与页签', '导航与搜索', 'AI 与工作区']) {
+      expect(screen.getByRole('heading', { name: title })).toBeTruthy();
+    }
+
+    expect(screen.getByText('撤销')).toBeTruthy();
+    expect(screen.getByText('⌘Z')).toBeTruthy();
+    expect(screen.getByText('重做')).toBeTruthy();
+    expect(screen.getByText('⌘⇧Z')).toBeTruthy();
+    expect(screen.queryByText('系统默认')).toBeNull();
+    expect(screen.getByText('循环切换到下一个页签')).toBeTruthy();
+    expect(screen.getByText('⌃Tab')).toBeTruthy();
+
+    expect(screen.getByText('⌃1–9')).toBeTruthy();
+    expect(screen.getByText('⌥1–9')).toBeTruthy();
+
+    const resetAllBtn = screen.getByRole('button', {
+      name: '恢复全部默认',
+    }) as HTMLButtonElement;
+    expect(resetAllBtn.disabled).toBe(true);
+
+    const getFirstPill = () => {
+      const resolved = resolveShortcut(
+        firstDef.id,
+        useVaultStore.getState().shortcutOverrides
+      );
+      const display =
+        resolved === null
+          ? '未设置'
+          : formatShortcutForDisplay(resolved) || '未设置';
+      return screen.getByRole('button', {
+        name: `修改 ${firstDef.label} 快捷键，当前 ${display}`,
+      });
+    };
+
+    // Click to enter recording mode
+    fireEvent.click(getFirstPill());
+    expect(document.body.dataset.bereadShortcutRecording).toBe('true');
+    expect(getFirstPill().textContent).toBe('按下快捷键…');
+    expect(getFirstPill().classList.contains('is-recording')).toBe(true);
+
+    // Invalid bare key shows calm hint and keeps waiting
+    fireEvent.keyDown(window, { key: 'a', code: 'KeyA' });
+    expect(
+      screen.getByText('请配合 ⌘ / ⌃ / ⌥ / ⇧ 组合键，或按 Delete 留空、Esc 取消')
+    ).toBeTruthy();
+    expect(document.body.dataset.bereadShortcutRecording).toBe('true');
+
+    // Modifier-only key is ignored and keeps waiting
+    fireEvent.keyDown(window, { key: 'Meta', code: 'MetaLeft', metaKey: true });
+    expect(document.body.dataset.bereadShortcutRecording).toBe('true');
+
+    // Escape cancels recording and clears hint
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+    expect(document.body.dataset.bereadShortcutRecording).toBeUndefined();
+    expect(
+      screen.queryByText('请配合 ⌘ / ⌃ / ⌥ / ⇧ 组合键，或按 Delete 留空、Esc 取消')
+    ).toBeNull();
+    expect(getFirstPill().textContent).toBe(firstDefaultDisplay);
+
+    // Record a valid shortcut combo
+    fireEvent.click(getFirstPill());
+    fireEvent.keyDown(window, {
+      key: 'k',
+      code: 'KeyK',
+      metaKey: true,
+      altKey: true,
+      shiftKey: true,
+    });
+    expect(document.body.dataset.bereadShortcutRecording).toBeUndefined();
+    const reboundBinding = useVaultStore.getState().shortcutOverrides[firstDef.id];
+    expect(reboundBinding).toBeTruthy();
+    expect(getFirstPill().textContent).toBe(
+      formatShortcutForDisplay(reboundBinding!)
+    );
+    expect(resetAllBtn.disabled).toBe(false);
+
+    // Backspace during recording unbinds shortcut to 未设置
+    fireEvent.click(getFirstPill());
+    fireEvent.keyDown(window, { key: 'Backspace', code: 'Backspace' });
+    expect(document.body.dataset.bereadShortcutRecording).toBeUndefined();
+    expect(useVaultStore.getState().shortcutOverrides[firstDef.id]).toBeNull();
+    expect(getFirstPill().textContent).toBe('未设置');
+    expect(getFirstPill().classList.contains('is-unbound')).toBe(true);
+    expect(
+      screen.queryByRole('button', { name: `清空 ${firstDef.label} 快捷键` })
+    ).toBeNull();
+
+    // Clicking 清空 button sets secondDef to 未设置
+    fireEvent.click(
+      screen.getByRole('button', { name: `清空 ${secondDef.label} 快捷键` })
+    );
+    expect(useVaultStore.getState().shortcutOverrides[secondDef.id]).toBeNull();
+    const secondPillUnbound = screen.getByRole('button', {
+      name: `修改 ${secondDef.label} 快捷键，当前 未设置`,
+    });
+    expect(secondPillUnbound.textContent).toBe('未设置');
+    expect(secondPillUnbound.classList.contains('is-unbound')).toBe(true);
+
+    // Per-item 恢复默认 restores firstDef only
+    fireEvent.click(
+      screen.getByRole('button', { name: `恢复 ${firstDef.label} 默认快捷键` })
+    );
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        useVaultStore.getState().shortcutOverrides,
+        firstDef.id
+      )
+    ).toBe(false);
+    expect(getFirstPill().textContent).toBe(firstDefaultDisplay);
+    expect(useVaultStore.getState().shortcutOverrides[secondDef.id]).toBeNull();
+    expect(resetAllBtn.disabled).toBe(false);
+
+    // 恢复全部默认 resets remaining overrides and disables button
+    fireEvent.click(resetAllBtn);
+    expect(useVaultStore.getState().shortcutOverrides).toEqual({});
+    expect(resetAllBtn.disabled).toBe(true);
+    expect(
+      screen.getByRole('button', {
+        name: `修改 ${secondDef.label} 快捷键，当前 ${secondDefaultDisplay}`,
+      }).textContent
+    ).toBe(secondDefaultDisplay);
+  });
+
+  it('auto-unbinds conflicting shortcuts with an inline notice, supports family shortcut clear/reset, and cleans up recording flag on close', () => {
+    const singles = SHORTCUT_DEFINITIONS.filter((def) => def.kind === 'single');
+    const familyDef = SHORTCUT_DEFINITIONS.find(
+      (def) => def.id === 'switchTabByIndex'
+    );
+    expect(singles.length).toBeGreaterThanOrEqual(2);
+    expect(familyDef).toBeTruthy();
+    const [firstDef, secondDef] = singles;
+
+    const { rerender } = render(
+      <SettingsView open initialTab="shortcuts" onClose={vi.fn()} />
+    );
+
+    const secondInitialDisplay = formatShortcutForDisplay(
+      resolveShortcut(secondDef.id, {})!
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: `修改 ${secondDef.label} 快捷键，当前 ${secondInitialDisplay}`,
+      })
+    );
+    fireEvent.keyDown(window, {
+      key: 'j',
+      code: 'KeyJ',
+      metaKey: true,
+      altKey: true,
+      shiftKey: true,
+    });
+    const sharedBinding = useVaultStore.getState().shortcutOverrides[secondDef.id]!;
+    expect(sharedBinding).toBeTruthy();
+    const sharedDisplay = formatShortcutForDisplay(sharedBinding);
+
+    const firstInitialDisplay = formatShortcutForDisplay(
+      resolveShortcut(firstDef.id, useVaultStore.getState().shortcutOverrides)!
+    );
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: `修改 ${firstDef.label} 快捷键，当前 ${firstInitialDisplay}`,
+      })
+    );
+    fireEvent.keyDown(window, {
+      key: 'j',
+      code: 'KeyJ',
+      metaKey: true,
+      altKey: true,
+      shiftKey: true,
+    });
+
+    expect(useVaultStore.getState().shortcutOverrides[secondDef.id]).toBeNull();
+    expect(
+      screen.getByText(
+        `已绑定为 ${sharedDisplay}，原冲突项「${secondDef.label}」已自动设为未设置`
+      )
+    ).toBeTruthy();
+    expect(
+      screen.getByRole('button', {
+        name: `修改 ${secondDef.label} 快捷键，当前 未设置`,
+      })
+    ).toBeTruthy();
+
+    // Family shortcut rebinding, clear & reset
+    const familyPill = screen.getByRole('button', {
+      name: `修改 ${familyDef!.label} 快捷键，当前 ⌃1–9`,
+    });
+    fireEvent.click(familyPill);
+    expect(familyPill.textContent).toBe('按下修饰键 + 1–9…');
+    fireEvent.keyDown(window, {
+      key: '2',
+      code: 'Digit2',
+      metaKey: true,
+      shiftKey: true,
+    });
+    expect(useVaultStore.getState().shortcutOverrides[familyDef!.id]).toBe(
+      'Mod+Shift+Digit1-9'
+    );
+    expect(screen.getByText('⌘⇧1–9')).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: `清空 ${familyDef!.label} 快捷键` })
+    );
+    expect(useVaultStore.getState().shortcutOverrides[familyDef!.id]).toBeNull();
+    fireEvent.click(
+      screen.getByRole('button', { name: `恢复 ${familyDef!.label} 默认快捷键` })
+    );
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        useVaultStore.getState().shortcutOverrides,
+        familyDef!.id
+      )
+    ).toBe(false);
+    expect(screen.getByText('⌃1–9')).toBeTruthy();
+
+    // Editor formatting conflict notice when binding sendSelectionToAi to ⌘B
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: '修改 将当前选区发送到 AI 快捷键，当前 ⌘L',
+      })
+    );
+    fireEvent.keyDown(window, {
+      key: 'b',
+      code: 'KeyB',
+      metaKey: true,
+    });
+    expect(
+      screen.getByText(
+        '已绑定为 ⌘B，可视化编辑器内将优先执行此操作并覆盖「加粗」格式快捷键'
+      )
+    ).toBeTruthy();
+
+    // Closing Settings while recording removes body dataset flag
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: `修改 ${firstDef.label} 快捷键，当前 ${sharedDisplay}`,
+      })
+    );
+    expect(document.body.dataset.bereadShortcutRecording).toBe('true');
+
+    rerender(<SettingsView open={false} initialTab="shortcuts" onClose={vi.fn()} />);
+    expect(document.body.dataset.bereadShortcutRecording).toBeUndefined();
+  });
+
   it('shows 1 MB x 2 log storage subtitle and exports redacted diagnostics from 日志与诊断 tab', async () => {
     render(
       <SettingsView
@@ -979,7 +1361,1081 @@ describe('SettingsView left sidebar', () => {
 
     await waitFor(() => {
       expect(bridge.exportDiagnosticsLog).toHaveBeenCalledTimes(1);
+      expect(bridge.exportDiagnosticsLog).toHaveBeenCalledWith();
       expect(screen.getByText('已导出')).toBeTruthy();
     });
+  });
+
+  it('validates a new encrypted vault and shows its one-time recovery key', async () => {
+    const path = '/Users/reader/Notes';
+    useVaultStore.setState({
+      vaultPath: path,
+      vaultName: 'Notes',
+      recentPaths: [path],
+      vaultSyncConfigs: { [path]: { mode: 'local' } },
+    } as Partial<VaultState>);
+    vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(null as never);
+    vi.mocked(bridge.s3SaveVaultConfig).mockResolvedValueOnce({
+      provider: 'cloudflare-r2',
+      endpoint: 'https://example.com',
+      bucket: 'notes',
+      accessKeyId: 'access',
+      hasSecret: true,
+      encryptionMode: 'e2ee',
+      e2eeUnlocked: true,
+      generatedRecoveryKey: 'BRK2-TEST-KEY',
+    } as never);
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+    fireEvent.click(
+      within(screen.getByRole('radiogroup', { name: '同步引擎' })).getByRole('radio', {
+        name: /S3 存储/,
+      })
+    );
+    await screen.findByRole('button', { name: '智能粘贴配置或配对码' });
+    fireEvent.change(screen.getByLabelText('R2 Account ID 或 Endpoint'), {
+      target: { value: 'https://example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Access Key ID'), {
+      target: { value: 'access' },
+    });
+    fireEvent.change(screen.getByLabelText('Secret Access Key'), {
+      target: { value: 'secret' },
+    });
+    fireEvent.change(screen.getByLabelText('存储桶（Bucket）'), {
+      target: { value: 'notes' },
+    });
+    fireEvent.click(
+      within(screen.getByRole('radiogroup', { name: '同步加密模式' })).getByRole(
+        'radio',
+        { name: /端到端加密/ }
+      )
+    );
+    expect(
+      screen.getByText(
+        /文档与附件分块使用 ChaCha20-Poly1305 加密，路径清单与密钥信封使用 XChaCha20-Poly1305 加密后上传/
+      )
+    ).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('同步加密密码'), {
+      target: { value: 'short' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '验证并开启同步' }));
+    expect(screen.getByText('同步加密密码长度至少为 8 位')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('同步加密密码'), {
+      target: { value: 'password1' },
+    });
+    fireEvent.change(screen.getByLabelText('确认加密密码'), {
+      target: { value: 'password2' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '验证并开启同步' }));
+    expect(screen.getByText('两次输入的同步加密密码不一致')).toBeTruthy();
+    expect(bridge.s3SaveVaultConfig).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('确认加密密码'), {
+      target: { value: 'password1' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '验证并开启同步' }));
+    await waitFor(() =>
+      expect(bridge.s3SaveVaultConfig).toHaveBeenCalledWith(
+        path,
+        expect.objectContaining({
+          encryptionMode: 'e2ee',
+          e2eePassphrase: 'password1',
+        }),
+        true
+      )
+    );
+    const card = await screen.findByLabelText('恢复密钥备份');
+    expect(within(card).getByText('BRK2-TEST-KEY')).toBeTruthy();
+    fireEvent.click(within(card).getByRole('button', { name: '我已妥善保存' }));
+    expect(screen.queryByLabelText('恢复密钥备份')).toBeNull();
+  });
+
+  it('switches to encrypted unlock mode when a bereadsync2 pairing code is pasted', async () => {
+    const path = '/Users/reader/Notes';
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText: vi.fn(async () => 'bereadsync2:YWJj') },
+    });
+    try {
+      useVaultStore.setState({
+        vaultPath: path,
+        vaultName: 'Notes',
+        recentPaths: [path],
+        vaultSyncConfigs: { [path]: { mode: 'local' } },
+      } as Partial<VaultState>);
+      vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(null as never);
+      vi.mocked(bridge.s3ParseSmartPaste).mockResolvedValueOnce({} as never);
+      render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+      fireEvent.click(
+        within(screen.getByRole('radiogroup', { name: '同步引擎' })).getByRole(
+          'radio',
+          { name: /S3 存储/ }
+        )
+      );
+      fireEvent.click(
+        await screen.findByRole('button', { name: '智能粘贴配置或配对码' })
+      );
+      await waitFor(() =>
+        expect(
+          within(
+            screen.getByRole('radiogroup', { name: '加密库连接方式' })
+          )
+            .getByRole('radio', { name: '连接已有加密库' })
+            .getAttribute('aria-checked')
+        ).toBe('true')
+      );
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it('switches to existing encrypted vault credentials when probing an encrypted remote', async () => {
+    const path = '/Users/reader/Notes';
+    useVaultStore.setState({
+      vaultPath: path,
+      vaultName: 'Notes',
+      recentPaths: [path],
+      vaultSyncConfigs: { [path]: { mode: 'local' } },
+    } as Partial<VaultState>);
+    vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(null as never);
+    vi.mocked(bridge.s3TestConnection).mockResolvedValueOnce({
+      ok: true,
+      remoteEncryption: 'e2ee-v2',
+    } as never);
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+    fireEvent.click(
+      within(screen.getByRole('radiogroup', { name: '同步引擎' })).getByRole('radio', {
+        name: /S3 存储/,
+      })
+    );
+    await screen.findByRole('button', { name: '测试连接' });
+    fireEvent.change(screen.getByLabelText('R2 Account ID 或 Endpoint'), {
+      target: { value: 'https://example.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Access Key ID'), {
+      target: { value: 'access' },
+    });
+    fireEvent.change(screen.getByLabelText('Secret Access Key'), {
+      target: { value: 'secret' },
+    });
+    fireEvent.change(screen.getByLabelText('存储桶（Bucket）'), {
+      target: { value: 'notes' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('radiogroup', { name: '加密库连接方式' }))
+          .getByRole('radio', { name: '连接已有加密库' })
+          .getAttribute('aria-checked')
+      ).toBe('true')
+    );
+  });
+
+  it('unlocks a connected encrypted vault and starts a sync', async () => {
+    const path = '/Users/reader/Notes';
+    const config = {
+      provider: 'cloudflare-r2',
+      endpoint: 'https://example.com',
+      bucket: 'notes',
+      accessKeyId: 'access',
+      hasSecret: true,
+      encryptionMode: 'e2ee',
+      e2eeUnlocked: false,
+    };
+    const sync = vi.fn(async () => null);
+    useVaultStore.setState({
+      vaultPath: path,
+      vaultName: 'Notes',
+      recentPaths: [path],
+      vaultSyncConfigs: { [path]: { mode: 's3' } },
+      syncVaultS3: sync,
+    } as Partial<VaultState>);
+    vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(config as never);
+    vi.mocked(bridge.s3UnlockE2eeVault).mockResolvedValueOnce({
+      ...config,
+      e2eeUnlocked: true,
+    } as never);
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+    const unlock = await screen.findByRole('button', { name: '解锁并同步' });
+    fireEvent.change(screen.getByLabelText('加密密码'), {
+      target: { value: 'password1' },
+    });
+    fireEvent.click(unlock);
+    await waitFor(() => {
+      expect(bridge.s3UnlockE2eeVault).toHaveBeenCalledWith(
+        path,
+        expect.objectContaining({ passphrase: 'password1' })
+      );
+      expect(sync).toHaveBeenCalledWith(path);
+    });
+  });
+
+  it('changes the passphrase and locks a connected encrypted vault', async () => {
+    const path = '/Users/reader/Notes';
+    const config = {
+      provider: 'cloudflare-r2',
+      endpoint: 'https://example.com',
+      bucket: 'notes',
+      accessKeyId: 'access',
+      hasSecret: true,
+      encryptionMode: 'e2ee',
+      e2eeUnlocked: true,
+    };
+    useVaultStore.setState({
+      vaultPath: path,
+      vaultName: 'Notes',
+      recentPaths: [path],
+      vaultSyncConfigs: { [path]: { mode: 's3' } },
+    } as Partial<VaultState>);
+    vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(config as never);
+    vi.mocked(bridge.s3ChangeE2eePassphrase).mockResolvedValueOnce(config as never);
+    vi.mocked(bridge.s3LockE2eeVault).mockResolvedValueOnce({
+      ...config,
+      e2eeUnlocked: false,
+    } as never);
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: '修改加密密码' }));
+    const panel = screen.getByLabelText('修改加密密码');
+    fireEvent.change(within(panel).getByPlaceholderText('输入当前同步加密密码'), {
+      target: { value: 'password1' },
+    });
+    fireEvent.change(within(panel).getByPlaceholderText('至少 8 位字符'), {
+      target: { value: 'password2' },
+    });
+    fireEvent.change(within(panel).getByPlaceholderText('再次输入新加密密码'), {
+      target: { value: 'password2' },
+    });
+    fireEvent.click(within(panel).getByRole('button', { name: '保存新密码' }));
+    await waitFor(() =>
+      expect(bridge.s3ChangeE2eePassphrase).toHaveBeenCalledWith(path, {
+        currentPassphrase: 'password1',
+        newPassphrase: 'password2',
+      })
+    );
+    fireEvent.click(screen.getByRole('button', { name: '锁定密钥' }));
+    await waitFor(() => expect(bridge.s3LockE2eeVault).toHaveBeenCalledWith(path));
+    expect(await screen.findByRole('button', { name: '解锁并同步' })).toBeTruthy();
+  });
+
+  it('migrates a connected standard vault and displays its recovery key', async () => {
+    const path = '/Users/reader/Notes';
+    const config = {
+      provider: 'cloudflare-r2',
+      endpoint: 'https://example.com',
+      bucket: 'notes',
+      accessKeyId: 'access',
+      hasSecret: true,
+      encryptionMode: 'standard',
+    };
+    useVaultStore.setState({
+      vaultPath: path,
+      vaultName: 'Notes',
+      recentPaths: [path],
+      vaultSyncConfigs: { [path]: { mode: 's3' } },
+    } as Partial<VaultState>);
+    vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(config as never);
+    vi.mocked(bridge.s3MigrateVaultToE2ee).mockResolvedValueOnce({
+      config: { ...config, encryptionMode: 'e2ee', e2eeUnlocked: true },
+      recoveryKey: 'BRK2-MIGRATED',
+      newPrefix: 'notes-e2ee/',
+    } as never);
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: '升级为端到端加密' }));
+    const panel = screen.getByLabelText('升级为端到端加密');
+    fireEvent.change(within(panel).getByPlaceholderText('至少 8 位字符'), {
+      target: { value: 'password1' },
+    });
+    fireEvent.change(within(panel).getByPlaceholderText('再次输入加密密码'), {
+      target: { value: 'password1' },
+    });
+    fireEvent.click(within(panel).getByRole('button', { name: '确认升级并迁移' }));
+    await waitFor(() =>
+      expect(bridge.s3MigrateVaultToE2ee).toHaveBeenCalledWith(
+        path,
+        expect.objectContaining({ passphrase: 'password1' })
+      )
+    );
+    expect(
+      within(await screen.findByLabelText('恢复密钥备份')).getByText('BRK2-MIGRATED')
+    ).toBeTruthy();
+  });
+
+  it('enables S3 setup with smart-paste autofill, bucket discovery, connection test, and verify-and-save flow', async () => {
+    const activeVault = '/Users/reader/Notes';
+    const syncVaultS3Mock = vi.fn(async () => null);
+    const setVaultSyncModeSpy = vi.fn((targetPath: string, mode: VaultSyncMode) => {
+      useVaultStore.setState((state) => ({
+        vaultSyncConfigs: {
+          ...(state.vaultSyncConfigs ?? {}),
+          [targetPath]: { mode },
+        },
+      }));
+    });
+
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        readText: vi.fn(async () => 'beread://sync?key=BRS1-IMPORTED'),
+        writeText: vi.fn(async () => undefined),
+      },
+    });
+
+    try {
+      vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(null as never);
+      vi.mocked(bridge.s3ParseSmartPaste).mockResolvedValueOnce({
+        provider: 'cloudflare-r2',
+        endpoint: 'https://abc123.r2.cloudflarestorage.com',
+        region: 'auto',
+        bucket: 'my-r2-notes',
+        prefix: 'beread/notes/',
+        accessKeyId: 'AKIA-DEMO',
+        secretAccessKey: 'SECRET-DEMO',
+        addressingStyle: 'auto',
+        autoSyncEnabled: true,
+      } as never);
+      vi.mocked(bridge.s3ListBuckets).mockResolvedValueOnce([
+        'my-r2-notes',
+        'archive-bucket',
+      ] as never);
+      vi.mocked(bridge.s3TestConnection).mockResolvedValueOnce({
+        ok: true,
+        latencyMs: 84,
+        remoteFileCount: 7,
+        hasExistingVault: true,
+      } as never);
+      vi.mocked(bridge.s3SaveVaultConfig).mockResolvedValueOnce({
+        provider: 'cloudflare-r2',
+        endpoint: 'https://abc123.r2.cloudflarestorage.com',
+        region: 'auto',
+        bucket: 'archive-bucket',
+        prefix: 'beread/notes/',
+        accessKeyId: 'AKIA-DEMO',
+        addressingStyle: 'auto',
+        autoSyncEnabled: true,
+        hasSecret: true,
+      } as never);
+
+      useVaultStore.setState({
+        vaultPath: activeVault,
+        vaultName: 'Notes',
+        recentPaths: [activeVault],
+        vaultSyncConfigs: { [activeVault]: { mode: 'local' } },
+        setVaultSyncMode: setVaultSyncModeSpy,
+        syncVaultS3: syncVaultS3Mock,
+      } as Partial<VaultState>);
+
+      render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+
+      const syncGroup = screen.getByRole('radiogroup', { name: '同步引擎' });
+      const s3Radio = within(syncGroup).getByRole('radio', { name: /S3 存储/ });
+      fireEvent.click(s3Radio);
+
+      await waitFor(() => {
+        expect(bridge.s3GetVaultConfig).toHaveBeenCalledWith(activeVault);
+        expect(screen.getByRole('button', { name: '智能粘贴配置或配对码' })).toBeTruthy();
+      });
+
+      // Smart paste auto-populates fields from clipboard
+      fireEvent.click(screen.getByRole('button', { name: '智能粘贴配置或配对码' }));
+      await waitFor(() => {
+        expect(bridge.s3ParseSmartPaste).toHaveBeenCalledWith(
+          'beread://sync?key=BRS1-IMPORTED',
+          'Notes'
+        );
+      });
+      expect(
+        (screen.getByLabelText('R2 Account ID 或 Endpoint') as HTMLInputElement).value
+      ).toBe('https://abc123.r2.cloudflarestorage.com');
+      expect(
+        (screen.getByLabelText('Access Key ID') as HTMLInputElement).value
+      ).toBe('AKIA-DEMO');
+      expect(
+        (screen.getByLabelText('存储桶（Bucket）') as HTMLInputElement).value
+      ).toBe('my-r2-notes');
+
+      // Bucket discovery lists clickable chips
+      fireEvent.click(screen.getByRole('button', { name: '获取列表' }));
+      const bucketChip = await screen.findByRole('option', { name: 'archive-bucket' });
+      fireEvent.click(bucketChip);
+      expect(
+        (screen.getByLabelText('存储桶（Bucket）') as HTMLInputElement).value
+      ).toBe('archive-bucket');
+
+      // Test connection displays latency and remote file count
+      fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+      await waitFor(() => {
+        expect(bridge.s3TestConnection).toHaveBeenCalledWith(
+          activeVault,
+          expect.objectContaining({
+            provider: 'cloudflare-r2',
+            endpoint: 'https://abc123.r2.cloudflarestorage.com',
+            bucket: 'archive-bucket',
+            accessKeyId: 'AKIA-DEMO',
+            secretAccessKey: 'SECRET-DEMO',
+          })
+        );
+      });
+      expect(screen.getByText(/延迟 84 ms/)).toBeTruthy();
+      expect(screen.getByText(/远端 7 个文件/)).toBeTruthy();
+
+      // Verify and enable saves with verify=true, switches to Connected Summary Card, and triggers initial sync
+      fireEvent.click(screen.getByRole('button', { name: '验证并开启同步' }));
+      await waitFor(() => {
+        expect(bridge.s3SaveVaultConfig).toHaveBeenCalledWith(
+          activeVault,
+          expect.objectContaining({
+            bucket: 'archive-bucket',
+            accessKeyId: 'AKIA-DEMO',
+            secretAccessKey: 'SECRET-DEMO',
+            useExistingSecret: false,
+          }),
+          true
+        );
+        expect(syncVaultS3Mock).toHaveBeenCalledWith(activeVault);
+      });
+
+      expect(await screen.findByText('已连接')).toBeTruthy();
+      expect(screen.getByText('archive-bucket / beread/notes')).toBeTruthy();
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: originalClipboard,
+      });
+    }
+  });
+
+  it('renders S3 badge, footer status, connected summary actions, inline auto-sync toggle, QR pairing panel, edit secret preservation, and disconnect flow', async () => {
+    const activeVault = '/Users/reader/Notes';
+    const syncVaultS3Mock = vi.fn(async () => null);
+    const disconnectVaultS3Mock = vi.fn(async () => true);
+    const savedConfig = {
+      provider: 'cloudflare-r2' as const,
+      endpoint: 'https://acct123.r2.cloudflarestorage.com',
+      region: 'auto',
+      bucket: 'team-vault',
+      prefix: 'beread/notes/',
+      accessKeyId: 'AKIA-SAVED',
+      addressingStyle: 'auto' as const,
+      autoSyncEnabled: true,
+      hasSecret: true,
+    };
+
+    vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(savedConfig as never);
+    vi.mocked(bridge.s3ExportSyncKey).mockResolvedValueOnce('BRS1-PAIR-KEY-123' as never);
+    vi.mocked(bridge.s3SaveVaultConfig).mockResolvedValueOnce({
+      ...savedConfig,
+      autoSyncEnabled: false,
+    } as never);
+
+    useVaultStore.setState({
+      vaultPath: activeVault,
+      vaultName: 'Notes',
+      recentPaths: [activeVault],
+      vaultSyncConfigs: { [activeVault]: { mode: 's3' } },
+      s3Statuses: {
+        [activeVault]: {
+          configured: true,
+          provider: 'cloudflare-r2',
+          bucket: 'team-vault',
+          prefix: 'beread/notes/',
+          autoSyncEnabled: true,
+          phase: 'synced',
+          lastSyncedAtMs: Date.now() - 3 * 60_000,
+          trackedFileCount: 24,
+          lastSummary: '已同步',
+          lastError: null,
+        },
+      },
+      syncVaultS3: syncVaultS3Mock,
+      disconnectVaultS3: disconnectVaultS3Mock,
+    } as Partial<VaultState>);
+
+    const { container } = render(
+      <SettingsView open initialTab="vault" onClose={vi.fn()} />
+    );
+
+    // Vault list shows S3 badge and left-sidebar footer reflects S3 status
+    expect(container.querySelector('.beread-settings-vault-badge.is-s3')?.textContent).toBe('S3');
+    expect(container.querySelector('.beread-settings-tray-footer')?.textContent).toContain(
+      'Notes · S3 已连接'
+    );
+
+    // Connected Summary Card renders provider, status, bucket/prefix, relative time, and tracked count
+    expect(await screen.findByText('Cloudflare R2')).toBeTruthy();
+    expect(screen.getByText('已连接')).toBeTruthy();
+    expect(screen.getByText('team-vault / beread/notes')).toBeTruthy();
+    expect(screen.getByText(/3 分钟前/)).toBeTruthy();
+    expect(screen.getByText(/已追踪 24 个文件/)).toBeTruthy();
+
+    // Primary 立即同步 triggers syncVaultS3
+    fireEvent.click(screen.getByRole('button', { name: '立即同步' }));
+    await waitFor(() => {
+      expect(syncVaultS3Mock).toHaveBeenCalledWith(activeVault);
+    });
+
+    // Inline 自动同步 switch saves with useExistingSecret: true and verify: false
+    const autoSyncSwitch = screen.getByRole('switch', { name: '自动同步' });
+    fireEvent.click(autoSyncSwitch);
+    await waitFor(() => {
+      expect(bridge.s3SaveVaultConfig).toHaveBeenCalledWith(
+        activeVault,
+        expect.objectContaining({
+          useExistingSecret: true,
+          autoSyncEnabled: false,
+        }),
+        false
+      );
+    });
+
+    // Expand 跨端配对 panel -> fetches key on demand & renders QR SVG
+    fireEvent.click(screen.getByRole('button', { name: '跨端配对' }));
+    await waitFor(() => {
+      expect(bridge.s3ExportSyncKey).toHaveBeenCalledWith(activeVault);
+      expect(renderQrSvgPath).toHaveBeenCalledWith(
+        'beread://sync?key=BRS1-PAIR-KEY-123',
+        2
+      );
+    });
+    expect(screen.getByRole('img', { name: '跨端配对二维码' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '复制配对码' })).toBeTruthy();
+    expect(
+      screen.getByText(
+        '配对码包含此存储桶的访问密钥，仅在本人设备（Mac / iOS）间扫码或粘贴使用。'
+      )
+    ).toBeTruthy();
+
+    // Edit mode preserves existing secret placeholder on unchanged endpoint + accessKeyId
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    const secretInput = screen.getByLabelText('Secret Access Key') as HTMLInputElement;
+    expect(secretInput.placeholder).toBe('已保存密钥（留空保持不变）');
+
+    // Changing Access Key ID requires entering a new Secret Access Key
+    fireEvent.change(screen.getByLabelText('Access Key ID'), {
+      target: { value: 'AKIA-NEW' },
+    });
+    expect(secretInput.placeholder).toBe('请输入新的 Secret Access Key');
+
+    // Exit edit mode and test two-step disconnect confirmation
+    fireEvent.click(screen.getByRole('button', { name: '取消编辑' }));
+    fireEvent.click(screen.getByRole('button', { name: '断开' }));
+    fireEvent.click(screen.getByRole('button', { name: '确认断开' }));
+    await waitFor(() => {
+      expect(disconnectVaultS3Mock).toHaveBeenCalledWith(activeVault);
+    });
+  });
+
+  it('states plaintext bucket storage clearly and requires explicit confirmation when connecting to an occupied remote prefix', async () => {
+    const activeVault = '/Users/reader/SecondNotes';
+    const syncVaultS3Mock = vi.fn(async () => null);
+    vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(null as never);
+    vi.mocked(bridge.s3SaveVaultConfig)
+      .mockRejectedValueOnce({
+        code: 'EXISTING_REMOTE_VAULT_CONFIRM_REQUIRED',
+        message:
+          '远端前缀 "beread/shared/" 已存在知识库「TeamNotes」（含 12 个已同步文件）。',
+      })
+      .mockResolvedValueOnce({
+        configured: true,
+        provider: 'cloudflare-r2',
+        endpoint: 'https://abc123.r2.cloudflarestorage.com',
+        region: 'auto',
+        bucket: 'team-bucket',
+        prefix: 'beread/shared/',
+        addressingStyle: 'auto',
+        accessKeyId: 'AKIA-DEMO',
+        accessKeyIdPreview: 'AKIA...DEMO',
+        hasSecretKey: true,
+        autoSyncEnabled: true,
+        deviceId: 'dev-2',
+        deviceName: 'Mac',
+        lastSyncedAtMs: null,
+        trackedFileCount: 0,
+      });
+
+    useVaultStore.setState({
+      vaultPath: activeVault,
+      vaultName: 'SecondNotes',
+      recentPaths: [activeVault],
+      vaultSyncConfigs: { [activeVault]: { mode: 'local' } },
+      syncVaultS3: syncVaultS3Mock,
+    } as Partial<VaultState>);
+
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+
+    const syncGroup = screen.getByRole('radiogroup', { name: '同步引擎' });
+    fireEvent.click(within(syncGroup).getByRole('radio', { name: /S3 存储/ }));
+
+    expect(
+      screen.getByText(/HTTPS 传输，存储桶内明文存储/)
+    ).toBeTruthy();
+
+    await screen.findByLabelText('R2 Account ID 或 Endpoint');
+    expect(
+      screen.getByText(/传输经 HTTPS 保护，存储桶内按明文存放/)
+    ).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('R2 Account ID 或 Endpoint'), {
+      target: { value: 'https://abc123.r2.cloudflarestorage.com' },
+    });
+    fireEvent.change(screen.getByLabelText('Access Key ID'), {
+      target: { value: 'AKIA-DEMO' },
+    });
+    fireEvent.change(screen.getByLabelText('Secret Access Key'), {
+      target: { value: 'SECRET-DEMO' },
+    });
+    fireEvent.change(screen.getByLabelText('存储桶（Bucket）'), {
+      target: { value: 'team-bucket' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '验证并开启同步' }));
+
+    const confirmBtn = await screen.findByRole('button', {
+      name: '确认连接已有远端库',
+    });
+    expect(screen.getByText(/已存在知识库「TeamNotes」/)).toBeTruthy();
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(bridge.s3SaveVaultConfig).toHaveBeenLastCalledWith(
+        activeVault,
+        expect.objectContaining({
+          bucket: 'team-bucket',
+          allowExistingRemoteVault: true,
+        }),
+        true
+      );
+      expect(syncVaultS3Mock).toHaveBeenCalledWith(activeVault);
+    });
+  });
+
+  it('renders Scheme 2A empty state when no vaults exist and calls addVaultFromPicker on click', async () => {
+    const addVaultFromPickerMock = vi.fn(async () => null);
+    useVaultStore.setState({
+      vaultPath: '',
+      vaultName: '',
+      recentPaths: [],
+      pinnedVaults: [],
+      addVaultFromPicker: addVaultFromPickerMock,
+    } as Partial<VaultState>);
+
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+
+    expect(screen.getByRole('heading', { name: 'Vault 管理' })).toBeTruthy();
+    expect(screen.getByText('尚未添加工作库')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '添加 Vault…' }));
+    await waitFor(() => {
+      expect(addVaultFromPickerMock).toHaveBeenCalledWith({ switchTo: false });
+    });
+  });
+
+  it('closes only the Vault popover on Escape without closing Settings, and closes on outside pointerdown', async () => {
+    const onClose = vi.fn();
+    const alphaPath = '/vaults/alpha';
+    const betaPath = '/vaults/beta';
+    const gammaPath = '/vaults/gamma';
+    const addVaultFromPickerMock = vi.fn(async () => null);
+
+    useVaultStore.setState({
+      vaultPath: alphaPath,
+      vaultName: 'Alpha',
+      recentPaths: [alphaPath, betaPath, gammaPath],
+      pinnedVaults: [alphaPath],
+      vaultSummaries: {
+        [alphaPath]: {
+          path: alphaPath,
+          rootPath: alphaPath,
+          name: 'Alpha',
+          exists: true,
+          isIcloudDrive: false,
+          gitStatus: null,
+        },
+        [betaPath]: {
+          path: betaPath,
+          rootPath: betaPath,
+          name: 'Beta',
+          exists: true,
+          isIcloudDrive: false,
+          gitStatus: null,
+        },
+        [gammaPath]: {
+          path: gammaPath,
+          rootPath: gammaPath,
+          name: 'Gamma',
+          exists: true,
+          isIcloudDrive: false,
+          gitStatus: null,
+        },
+      },
+      vaultSyncConfigs: {
+        [alphaPath]: { mode: 'local' },
+        [betaPath]: { mode: 'local' },
+        [gammaPath]: { mode: 'local' },
+      },
+      addVaultFromPicker: addVaultFromPickerMock,
+    } as Partial<VaultState>);
+
+    // Mirror App.tsx global bubble Escape handler for Settings overlay
+    const handleAppEscape = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleAppEscape);
+
+    try {
+      const { container } = render(
+        <SettingsView open initialTab="vault" onClose={onClose} />
+      );
+
+      const trigger = screen.getByRole('button', { name: /切换工作库 \(3\)/ });
+      expect(trigger.querySelectorAll('.beread-v2a-mini-dot')).toHaveLength(3);
+
+      // Open popover
+      fireEvent.click(trigger);
+      const popover = screen.getByRole('dialog', { name: '全部工作库' });
+      expect(within(popover).getByText('全部工作库 · 3')).toBeTruthy();
+
+      // Escape closes ONLY the popover and does NOT propagate to Settings onClose
+      fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+      expect(screen.queryByRole('dialog', { name: '全部工作库' })).toBeNull();
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Second Escape (with popover closed) reaches Settings onClose
+      fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' });
+      expect(onClose).toHaveBeenCalledTimes(1);
+
+      // Reopen popover and dismiss via outside pointerdown
+      fireEvent.click(trigger);
+      expect(screen.getByRole('dialog', { name: '全部工作库' })).toBeTruthy();
+      const pageHeading = container.querySelector('.beread-settings-page-title') as HTMLElement;
+      fireEvent.pointerDown(pageHeading);
+      expect(screen.queryByRole('dialog', { name: '全部工作库' })).toBeNull();
+
+      // Reopen popover and trigger footer '+ 添加本地 Vault…'
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole('button', { name: '添加本地 Vault…' }));
+      expect(screen.queryByRole('dialog', { name: '全部工作库' })).toBeNull();
+      await waitFor(() => {
+        expect(addVaultFromPickerMock).toHaveBeenCalledWith({ switchTo: false });
+      });
+    } finally {
+      window.removeEventListener('keydown', handleAppEscape);
+    }
+  });
+
+  it('reflects dynamic pinnedVaultJump shortcut prefix and unbound fallback on pin toggle pills and popover header', () => {
+    const alphaPath = '/vaults/alpha';
+    const betaPath = '/vaults/beta';
+    const togglePinVaultMock = vi.fn();
+
+    useVaultStore.setState({
+      vaultPath: alphaPath,
+      vaultName: 'Alpha',
+      recentPaths: [alphaPath, betaPath],
+      pinnedVaults: [alphaPath, betaPath],
+      vaultSummaries: {
+        [alphaPath]: {
+          path: alphaPath,
+          rootPath: alphaPath,
+          name: 'Alpha',
+          exists: true,
+          isIcloudDrive: false,
+          gitStatus: null,
+        },
+        [betaPath]: {
+          path: betaPath,
+          rootPath: betaPath,
+          name: 'Beta',
+          exists: true,
+          isIcloudDrive: false,
+          gitStatus: null,
+        },
+      },
+      vaultSyncConfigs: {
+        [alphaPath]: { mode: 'local' },
+        [betaPath]: { mode: 'local' },
+      },
+      shortcutOverrides: {},
+      togglePinVault: togglePinVaultMock,
+    } as Partial<VaultState>);
+
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+
+    // Default Alt+Digit1-9 -> ⌥1 on header pin pill
+    const headerPinBtn = screen.getByRole('button', { name: '取消固定 Alpha' });
+    expect(headerPinBtn.getAttribute('aria-pressed')).toBe('true');
+    expect(headerPinBtn.textContent).toContain('⌥1');
+
+    fireEvent.click(headerPinBtn);
+    expect(togglePinVaultMock).toHaveBeenCalledWith(alphaPath);
+
+    // Custom override Ctrl+Shift+Digit1-9 -> ⌃⇧1 on header & ⌃⇧2 on second pinned row in popover
+    act(() => {
+      useVaultStore.setState({
+        shortcutOverrides: { pinnedVaultJump: 'Ctrl+Shift+Digit1-9' },
+      });
+    });
+    expect(screen.getByRole('button', { name: '取消固定 Alpha' }).textContent).toContain('⌃⇧1');
+
+    fireEvent.click(screen.getByRole('button', { name: /切换工作库 \(2\)/ }));
+    const popover = screen.getByRole('dialog', { name: '全部工作库' });
+    expect(within(popover).getByText(/⌃⇧1–9 快捷切换/)).toBeTruthy();
+    expect(within(popover).getByRole('button', { name: '取消固定 Beta' }).textContent).toContain(
+      '⌃⇧2'
+    );
+
+    // Pressing the advertised pinnedVaultJump shortcut while Settings & popover are open actually switches vault and closes popover
+    const switchSpy = vi.fn(async () => true);
+    act(() => {
+      useVaultStore.setState({ switchVault: switchSpy } as Partial<VaultState>);
+    });
+    fireEvent.keyDown(window, {
+      key: '2',
+      code: 'Digit2',
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(switchSpy).toHaveBeenCalledWith(betaPath);
+    expect(screen.queryByRole('dialog', { name: '全部工作库' })).toBeNull();
+
+    // Reopen popover and verify unbound pinnedVaultJump falls back to '已固定'
+    fireEvent.click(screen.getByRole('button', { name: /切换工作库 \(2\)/ }));
+    const reopenedPopover = screen.getByRole('dialog', { name: '全部工作库' });
+    act(() => {
+      useVaultStore.setState({
+        shortcutOverrides: { pinnedVaultJump: null },
+      });
+    });
+    expect(screen.getAllByRole('button', { name: '取消固定 Beta' })[0].textContent).toContain(
+      '已固定'
+    );
+    expect(
+      within(reopenedPopover).getByRole('button', { name: '取消固定 Beta' }).textContent
+    ).toContain('已固定');
+  });
+
+  it('supports elevated sync engine radio pills and compact popover activation (使用) for non-active vaults', () => {
+    const alphaPath = '/vaults/alpha';
+    const betaPath = '/vaults/beta';
+    const switchVaultMock = vi.fn(async () => true);
+    const setVaultSyncModeSpy = vi.fn((targetPath: string, mode: VaultSyncMode) => {
+      useVaultStore.setState((state) => ({
+        vaultSyncConfigs: {
+          ...(state.vaultSyncConfigs ?? {}),
+          [targetPath]: { mode },
+        },
+      }));
+    });
+
+    useVaultStore.setState({
+      vaultPath: alphaPath,
+      vaultName: 'Alpha',
+      isIcloudDrive: false,
+      recentPaths: [alphaPath, betaPath],
+      pinnedVaults: [],
+      vaultSummaries: {
+        [alphaPath]: {
+          path: alphaPath,
+          rootPath: alphaPath,
+          name: 'Alpha',
+          exists: true,
+          isIcloudDrive: false,
+          gitStatus: null,
+        },
+        [betaPath]: {
+          path: betaPath,
+          rootPath: betaPath,
+          name: 'Beta',
+          exists: true,
+          isIcloudDrive: false,
+          gitStatus: null,
+        },
+      },
+      vaultSyncConfigs: {
+        [alphaPath]: { mode: 'local' },
+        [betaPath]: { mode: 'local' },
+      },
+      switchVault: switchVaultMock,
+      setVaultSyncMode: setVaultSyncModeSpy,
+    } as Partial<VaultState>);
+
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+
+    // Neutral direct-read/write ticket for non-iCloud local or external-sync folders + Dropbox path recognition
+    expect(screen.getByText('文件系统直读写')).toBeTruthy();
+    expect(screen.getAllByText('直读写').length).toBeGreaterThanOrEqual(1);
+
+    const dropboxPath = '/Users/demo/Library/CloudStorage/Dropbox/Notes';
+    act(() => {
+      useVaultStore.setState({
+        vaultPath: dropboxPath,
+        vaultName: 'Notes',
+        recentPaths: [dropboxPath, alphaPath, betaPath],
+      });
+    });
+    expect(screen.getByText('Dropbox 云盘目录')).toBeTruthy();
+    expect(screen.getByText('系统同步中')).toBeTruthy();
+    act(() => {
+      useVaultStore.setState({
+        vaultPath: alphaPath,
+        vaultName: 'Alpha',
+        recentPaths: [alphaPath, betaPath],
+      });
+    });
+
+    // Unpinned header pin pill has accessible label '固定 Alpha'
+    const pinAlpha = screen.getByRole('button', { name: '固定 Alpha' });
+    expect(pinAlpha.getAttribute('aria-pressed')).toBe('false');
+
+    // Switch sync engine via elevated radio pills
+    const syncGroup = screen.getByRole('radiogroup', { name: '同步引擎' });
+    const gitRadio = within(syncGroup).getByRole('radio', { name: /Git 仓库/ });
+    expect(gitRadio.classList.contains('beread-v2a-choice-pill')).toBe(true);
+    fireEvent.click(gitRadio);
+    expect(setVaultSyncModeSpy).toHaveBeenCalledWith(alphaPath, 'git');
+    expect(gitRadio.getAttribute('aria-checked')).toBe('true');
+
+    // Open popover and click compact '使用' button on Beta row
+    fireEvent.click(screen.getByRole('button', { name: /切换工作库 \(2\)/ }));
+    const popover = screen.getByRole('dialog', { name: '全部工作库' });
+    const betaOption = within(popover).getAllByRole('option')[1];
+    fireEvent.click(within(betaOption).getByRole('button', { name: '使用' }));
+    expect(switchVaultMock).toHaveBeenCalledWith(betaPath);
+    expect(screen.queryByRole('dialog', { name: '全部工作库' })).toBeNull();
+  });
+
+  it('stays rendered while closing so the fade can play, and opens on 外观 again after unmounting', () => {
+    const { container, rerender, unmount } = render(
+      <SettingsView open initialTab="shortcuts" onClose={vi.fn()} />
+    );
+    const overlay = container.querySelector('.beread-settings-overlay');
+    expect(overlay?.classList.contains('is-open')).toBe(true);
+    expect(screen.getByRole('heading', { name: '快捷键' })).toBeTruthy();
+
+    rerender(<SettingsView open={false} initialTab="shortcuts" onClose={vi.fn()} />);
+    expect(container.querySelector('.beread-settings-overlay')).toBe(overlay);
+    expect(overlay?.classList.contains('is-open')).toBe(false);
+    expect(overlay?.getAttribute('aria-hidden')).toBe('true');
+
+    unmount();
+    render(<SettingsView open onClose={vi.fn()} />);
+    expect(
+      screen.getByRole('tab', { name: '外观' }).getAttribute('aria-selected')
+    ).toBe('true');
+  });
+
+  it('VersionSettingsTab derives unsaved-edit blocker from vaultStore.hasAnyDirtyTab instead of scanning tabDocs', async () => {
+    useAppMetaStore.setState({
+      updateState: createUpdateSnapshot({
+        allowsAppUpdates: true,
+        availableUpdate: MOCK_AVAILABLE_UPDATE,
+        checkStatus: 'updateAvailable',
+      }),
+    });
+
+    render(<SettingsView open initialTab="version" onClose={vi.fn()} />);
+    await screen.findByText('发现新版本');
+
+    const updateBtn = screen.getByRole('button', {
+      name: '更新并重启',
+    }) as HTMLButtonElement;
+    expect(updateBtn.disabled).toBe(false);
+    expect(
+      screen.queryByText('当前存在未保存的文档更改，保存后再重启安装')
+    ).toBeNull();
+
+    // Direct hasAnyDirtyTab=true blocks update installation
+    act(() => {
+      useVaultStore.setState({ hasAnyDirtyTab: true } as Partial<VaultState>);
+    });
+    expect(updateBtn.disabled).toBe(true);
+    expect(
+      screen.getByText('当前存在未保存的文档更改，保存后再重启安装')
+    ).toBeTruthy();
+
+    // Explicitly keeping hasAnyDirtyTab=false with a dirty tabDocs entry proves the selector reads s.hasAnyDirtyTab
+    act(() => {
+      useVaultStore.setState({
+        dirtyTabPaths: [],
+        hasAnyDirtyTab: false,
+        tabDocs: {
+          '/vault/other.md': {
+            path: '/vault/other.md',
+            content: 'edited',
+            savedContent: 'orig',
+            lastDiskContent: 'orig',
+            sha256: 'sha-1',
+            isDirty: true,
+            loaded: true,
+            externalConflict: null,
+            undoStack: [],
+            redoStack: [],
+            rev: 1,
+          },
+        },
+      } as unknown as Partial<VaultState>);
+    });
+    expect(updateBtn.disabled).toBe(false);
+    expect(
+      screen.queryByText('当前存在未保存的文档更改，保存后再重启安装')
+    ).toBeNull();
+  });
+
+  it('renders shared SettingsPrimitives with identical classes/roles and working appearance/AI controls', () => {
+    const { container } = render(<SettingsView open onClose={vi.fn()} />);
+
+    const sections = container.querySelectorAll('.beread-settings-section');
+    expect(sections).toHaveLength(2);
+    expect(
+      container.querySelectorAll('.beread-settings-section-title')
+    ).toHaveLength(2);
+    expect(container.querySelectorAll('.beread-settings-card')).toHaveLength(2);
+    expect(container.querySelectorAll('.beread-settings-row')).toHaveLength(4);
+
+    // Segmented control: 明暗模式
+    const colorGroup = screen.getByRole('radiogroup', { name: '明暗模式' });
+    expect(colorGroup.classList.contains('beread-mac-segmented')).toBe(true);
+    const darkRadio = within(colorGroup).getByRole('radio', { name: '暗' });
+    expect(darkRadio.classList.contains('beread-mac-segmented-btn')).toBe(true);
+    fireEvent.click(darkRadio);
+    expect(useVaultStore.getState().colorMode).toBe('dark');
+    expect(darkRadio.classList.contains('is-active')).toBe(true);
+
+    // Toggle switch: 顶栏自动隐藏
+    const autoHideSwitch = screen.getByRole('switch', { name: '顶栏自动隐藏' });
+    expect(autoHideSwitch.classList.contains('beread-mac-switch')).toBe(true);
+    expect(autoHideSwitch.querySelector('.beread-mac-switch-knob')).toBeTruthy();
+    expect(autoHideSwitch.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(autoHideSwitch);
+    expect(useVaultStore.getState().topBarAutoHide).toBe(true);
+    expect(autoHideSwitch.getAttribute('aria-checked')).toBe('true');
+
+    // Menu picker button in AI 助手 tab
+    fireEvent.click(screen.getByRole('tab', { name: 'AI 助手' }));
+    const providerBtn = screen.getByRole('button', { name: '默认助手' });
+    expect(providerBtn.classList.contains('beread-provider-picker-btn')).toBe(true);
+    expect(providerBtn.getAttribute('aria-haspopup')).toBe('menu');
+    expect(providerBtn.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('sets --sidebar-w on the settings overlay from the current sidebar width', () => {
+    useVaultStore.setState({ sidebarWidth: 320 });
+    const { container } = render(<SettingsView open onClose={vi.fn()} />);
+
+    const overlay = container.querySelector('.beread-settings-overlay') as HTMLElement;
+    expect(overlay).toBeTruthy();
+    expect(overlay.style.getPropertyValue('--sidebar-w')).toBe('320px');
+
+    act(() => {
+      useVaultStore.setState({ sidebarWidth: 240 });
+    });
+    expect(overlay.style.getPropertyValue('--sidebar-w')).toBe('240px');
   });
 });

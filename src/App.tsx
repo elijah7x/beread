@@ -1,8 +1,9 @@
-import React, { Suspense, lazy, memo, useCallback, useEffect, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { TopBar } from './components/TopBar';
 import { VaultSidebar } from './components/VaultSidebar';
 import { ReadingSurface } from './components/ReadingSurface';
-import { AiAssistant } from './components/AiAssistant';
+import { AiAssistant, preloadAiAssistantPanel } from './components/AiAssistant';
 import { WarningTriangleIcon } from './components/ChromeIcons';
 import type { SettingsTab } from './components/SettingsView';
 import {
@@ -26,51 +27,55 @@ import {
 import type { PageWidth, ViewMode } from './types';
 import { copyRichHtmlToClipboard } from './utils/clipboard';
 import { displayFileName } from './utils/fileName';
+import { lazyComponent } from './utils/lazyComponent';
+import { isComposingKeyboardEvent } from './utils/overlayUtils';
 import { applyPanelOpacity } from './utils/panelOpacity';
+import {
+  matchesIndexedFamilyShortcut,
+  matchesShortcut,
+  resolveShortcut,
+} from './utils/shortcuts';
 
 const MemoVaultSidebar = memo(VaultSidebar);
 const MemoAiAssistant = memo(AiAssistant);
 
-const SourceEditor = lazy(() =>
-  import('./components/SourceEditor').then((m) => ({ default: m.SourceEditor }))
-);
-const LivePreviewEditor = lazy(() =>
-  import('./components/LivePreviewEditor').then((m) => ({
-    default: m.LivePreviewEditor,
-  }))
-);
-const SettingsView = lazy(() =>
-  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
-);
-const QuickSwitcherModal = lazy(() =>
-  import('./components/QuickSwitcherModal').then((m) => ({
-    default: m.QuickSwitcherModal,
-  }))
-);
-const SearchModal = lazy(() =>
-  import('./components/SearchModal').then((m) => ({ default: m.SearchModal }))
-);
+const SourceEditor = lazyComponent(() => import('./components/SourceEditor').then((m) => m.SourceEditor));
+const LivePreviewEditor = lazyComponent(() => import('./components/LivePreviewEditor').then((m) => m.LivePreviewEditor));
+const SettingsView = lazyComponent(() => import('./components/SettingsView').then((m) => m.SettingsView));
+const QuickSwitcherModal = lazyComponent(() => import('./components/QuickSwitcherModal').then((m) => m.QuickSwitcherModal));
+const SearchModal = lazyComponent(() => import('./components/SearchModal').then((m) => m.SearchModal));
 
 // .beread-settings-overlay transition is 0.14s (140ms) + 50ms safety margin before unmounting
 const SETTINGS_CLOSE_UNMOUNT_MS = 190;
+const MD_FILE_RE = /\.(md|markdown|mdx)$/i;
+const FUNCTION_KEY_EVENT_RE = /^F([1-9]|1[0-2])$/i;
 
 function isInsideEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  if (target.closest('.cm-editor')) return true;
-  const tag = target.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
-  if (target.isContentEditable) return true;
+  if (target.closest('.cm-editor') || target.isContentEditable) return true;
+  if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return true;
   const root = target.getRootNode();
-  if (root instanceof ShadowRoot && root.activeElement instanceof HTMLElement) {
-    if (root.activeElement.isContentEditable) return true;
-  }
-  return false;
+  return root instanceof ShadowRoot && root.activeElement instanceof HTMLElement && root.activeElement.isContentEditable;
 }
 
 function isErrorStatusMessage(message: string): boolean {
-  return /失败|冲突|error|failed|cannot|CONFLICT|PATCH_MISMATCH|STALE_OFFSET/i.test(
-    message
-  );
+  return /失败|冲突|error|failed|cannot|CONFLICT|PATCH_MISMATCH|STALE_OFFSET/i.test(message);
+}
+
+function waitWithTimeout(promise: Promise<unknown>, ms: number, timers: Set<number>): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timerId);
+      timers.delete(timerId);
+      resolve();
+    };
+    const timerId = window.setTimeout(finish, ms);
+    timers.add(timerId);
+    promise.then(finish, finish);
+  });
 }
 
 async function printHtmlInHiddenIframe(html: string): Promise<void> {
@@ -78,68 +83,79 @@ async function printHtmlInHiddenIframe(html: string): Promise<void> {
     throw new Error('Document body unavailable for iframe printing');
   }
 
-  for (const stale of Array.from(
-    document.querySelectorAll('iframe[data-beread-print-frame="true"]')
-  )) {
-    stale.remove();
-  }
+  document.querySelectorAll('iframe[data-beread-print-frame="true"]').forEach((stale) => stale.remove());
 
   const iframe = document.createElement('iframe');
   iframe.setAttribute('aria-hidden', 'true');
   iframe.dataset.bereadPrintFrame = 'true';
-  iframe.style.position = 'fixed';
-  iframe.style.top = '-10000px';
-  iframe.style.left = '-10000px';
-  iframe.style.width = '800px';
-  iframe.style.height = '600px';
-  iframe.style.border = '0';
-  iframe.style.opacity = '0';
-  iframe.style.pointerEvents = 'none';
+  Object.assign(iframe.style, {
+    position: 'fixed',
+    top: '-10000px',
+    left: '-10000px',
+    width: '800px',
+    height: '600px',
+    border: '0',
+    opacity: '0',
+    pointerEvents: 'none',
+  });
 
-  let cleanedUp = false;
-  let fallbackTimer: number | null = null;
+  const activeTimers = new Set<number>();
+  let cleaned = false;
   let printWindowRef: Window | null = null;
-  let printMediaRef: MediaQueryList | null = null;
-  let afterPrintHandler: (() => void) | null = null;
-  let mediaHandler: ((ev: MediaQueryListEvent) => void) | null = null;
+  let onLoadRef: (() => void) | null = null;
+  let onErrorRef: (() => void) | null = null;
 
   const cleanup = () => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    if (fallbackTimer !== null) {
-      window.clearTimeout(fallbackTimer);
-      fallbackTimer = null;
+    if (cleaned) return;
+    cleaned = true;
+    for (const id of activeTimers) window.clearTimeout(id);
+    activeTimers.clear();
+    if (onLoadRef) iframe.removeEventListener('load', onLoadRef);
+    if (onErrorRef) iframe.removeEventListener('error', onErrorRef);
+    onLoadRef = null;
+    onErrorRef = null;
+    if (printWindowRef) {
+      try {
+        printWindowRef.removeEventListener('afterprint', cleanup);
+      } catch {
+        // Ignore detached print window errors
+      }
+      printWindowRef = null;
     }
-    if (printWindowRef && afterPrintHandler) {
-      printWindowRef.removeEventListener('afterprint', afterPrintHandler);
-    }
-    if (
-      printMediaRef &&
-      mediaHandler &&
-      typeof printMediaRef.removeEventListener === 'function'
-    ) {
-      printMediaRef.removeEventListener('change', mediaHandler);
+    window.removeEventListener('beforeunload', cleanup);
+    window.removeEventListener('pagehide', cleanup);
+    try {
+      iframe.srcdoc = '';
+    } catch {
+      // Ignore srcdoc reset errors on detached iframe
     }
     iframe.remove();
   };
 
+  window.addEventListener('beforeunload', cleanup, { once: true });
+  window.addEventListener('pagehide', cleanup, { once: true });
+
   try {
     await new Promise<void>((resolve, reject) => {
-      const loadTimeout = window.setTimeout(() => {
-        reject(new Error('Timed out loading print iframe'));
-      }, 15_000);
-
-      const handleLoad = () => {
+      let settled = false;
+      const settle = (err?: Error) => {
+        if (settled) return;
+        settled = true;
         window.clearTimeout(loadTimeout);
-        resolve();
+        activeTimers.delete(loadTimeout);
+        if (onLoadRef) iframe.removeEventListener('load', onLoadRef);
+        if (onErrorRef) iframe.removeEventListener('error', onErrorRef);
+        onLoadRef = null;
+        onErrorRef = null;
+        if (err) reject(err);
+        else resolve();
       };
-      const handleError = () => {
-        window.clearTimeout(loadTimeout);
-        reject(new Error('Failed to load print iframe'));
-      };
-
-      iframe.addEventListener('load', handleLoad, { once: true });
-      iframe.addEventListener('error', handleError, { once: true });
+      const loadTimeout = window.setTimeout(() => settle(new Error('Timed out loading print iframe')), 15_000);
+      activeTimers.add(loadTimeout);
+      onLoadRef = () => settle();
+      onErrorRef = () => settle(new Error('Failed to load print iframe'));
+      iframe.addEventListener('load', onLoadRef, { once: true });
+      iframe.addEventListener('error', onErrorRef, { once: true });
       iframe.srcdoc = html;
       document.body.appendChild(iframe);
     });
@@ -152,45 +168,31 @@ async function printHtmlInHiddenIframe(html: string): Promise<void> {
     printWindowRef = printWindow;
 
     if (printDoc) {
-      const images = Array.from(printDoc.images);
-      if (images.length > 0) {
-        await Promise.race([
+      const pendingImages = Array.from(printDoc.images).filter((img) => !img.complete);
+      if (pendingImages.length > 0) {
+        await waitWithTimeout(
           Promise.all(
-            images.map((img) =>
-              img.complete
-                ? Promise.resolve()
-                : new Promise<void>((res) => {
-                    img.addEventListener('load', () => res(), { once: true });
-                    img.addEventListener('error', () => res(), { once: true });
-                  })
+            pendingImages.map(
+              (img) =>
+                new Promise<void>((res) => {
+                  img.addEventListener('load', () => res(), { once: true });
+                  img.addEventListener('error', () => res(), { once: true });
+                })
             )
           ),
-          new Promise<void>((res) => window.setTimeout(res, 3000)),
-        ]);
+          3000,
+          activeTimers
+        );
       }
       if (printDoc.fonts && 'ready' in printDoc.fonts) {
-        await Promise.race([
-          printDoc.fonts.ready.catch(() => undefined),
-          new Promise<void>((res) => window.setTimeout(res, 1500)),
-        ]);
+        await waitWithTimeout(printDoc.fonts.ready.catch(() => undefined), 1500, activeTimers);
       }
     }
 
-    afterPrintHandler = () => cleanup();
-    printWindow.addEventListener('afterprint', afterPrintHandler, { once: true });
-    if (typeof printWindow.matchMedia === 'function') {
-      printMediaRef = printWindow.matchMedia('print');
-      if (typeof printMediaRef.addEventListener === 'function') {
-        mediaHandler = (ev: MediaQueryListEvent) => {
-          if (!ev.matches) {
-            cleanup();
-          }
-        };
-        printMediaRef.addEventListener('change', mediaHandler);
-      }
-    }
-    fallbackTimer = window.setTimeout(cleanup, 60_000);
-
+    if (cleaned) return;
+    printWindow.addEventListener('afterprint', cleanup, { once: true });
+    const fallbackTimer = window.setTimeout(cleanup, 60_000);
+    activeTimers.add(fallbackTimer);
     printWindow.focus();
     printWindow.print();
   } catch (err) {
@@ -205,10 +207,7 @@ function scheduleDeferredStartup(task: () => void): () => void {
     return () => clearTimeout(timer);
   }
   const win = window as Window & {
-    requestIdleCallback?: (
-      cb: IdleRequestCallback,
-      opts?: IdleRequestOptions
-    ) => number;
+    requestIdleCallback?: (cb: IdleRequestCallback, opts?: IdleRequestOptions) => number;
     cancelIdleCallback?: (id: number) => void;
   };
   if (typeof win.requestIdleCallback === 'function') {
@@ -219,61 +218,93 @@ function scheduleDeferredStartup(task: () => void): () => void {
   return () => window.clearTimeout(timer);
 }
 
+function extractDroppedMdPaths(dt: DataTransfer | null): string[] {
+  if (!dt) return [];
+  const out: string[] = [];
+  if (dt.files?.length) {
+    for (const file of Array.from(dt.files)) {
+      const fsPath = (file as File & { path?: unknown }).path;
+      if (typeof fsPath === 'string' && MD_FILE_RE.test(fsPath.trim())) {
+        out.push(fsPath.trim());
+      }
+    }
+  }
+  if (out.length === 0) {
+    const uriList = dt.getData('text/uri-list');
+    if (uriList) {
+      for (const rawLine of uriList.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith('#') || !/^file:\/\//i.test(trimmed)) continue;
+        try {
+          const decoded = decodeURIComponent(trimmed.replace(/^file:\/\//i, ''));
+          if (MD_FILE_RE.test(decoded)) out.push(decoded);
+        } catch {
+          // Ignore malformed file URI
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export const App: React.FC = () => {
-  const initVault = useVaultStore((s) => s.initVault);
-  const vaultPath = useVaultStore((s) => s.vaultPath);
-  const activePath = useVaultStore((s) => s.activePath);
-  const openTabs = useVaultStore((s) => s.openTabs);
-  const pinnedTabs = useVaultStore((s) => s.pinnedTabs);
-  const hasAnyDirtyTab = useVaultStore((s) => s.hasAnyDirtyTab);
-  const selectFile = useVaultStore((s) => s.selectFile);
-  const closeTab = useVaultStore((s) => s.closeTab);
-  const closeOtherTabs = useVaultStore((s) => s.closeOtherTabs);
-  const togglePinTab = useVaultStore((s) => s.togglePinTab);
-  const copyPath = useVaultStore((s) => s.copyPath);
-  const revealInFinder = useVaultStore((s) => s.revealInFinder);
-  const statusMessage = useVaultStore((s) => s.statusMessage);
-  const statusMessageSeq = useVaultStore((s) => s.statusMessageSeq);
-  const activateTabByIndex = useVaultStore((s) => s.activateTabByIndex);
-  const cycleTab = useVaultStore((s) => s.cycleTab);
-  const externalConflict = useVaultStore((s) => s.externalConflict);
-  const saveActiveDocument = useVaultStore((s) => s.saveActiveDocument);
-  const undo = useVaultStore((s) => s.undo);
-  const redo = useVaultStore((s) => s.redo);
-  const resolveExternalConflict = useVaultStore((s) => s.resolveExternalConflict);
-
-  const leftSidebarOpen = useVaultStore((s) => s.leftSidebarOpen);
-  const topBarAutoHide = useVaultStore((s) => s.topBarAutoHide);
-  const viewMode = useVaultStore((s) => s.viewMode);
-  const colorMode = useVaultStore((s) => s.colorMode);
-  const isVaultSwitcherOpen = useVaultStore((s) => s.isVaultSwitcherOpen);
-  const toggleVaultSwitcher = useVaultStore((s) => s.toggleVaultSwitcher);
-  const toggleLeftSidebar = useVaultStore((s) => s.toggleLeftSidebar);
-  const setViewMode = useVaultStore((s) => s.setViewMode);
-  const focusMode = useVaultStore((s) => s.focusMode);
-  const toggleFocusMode = useVaultStore((s) => s.toggleFocusMode);
-  const setFocusMode = useVaultStore((s) => s.setFocusMode);
-  const goBack = useVaultStore((s) => s.goBack);
-  const goForward = useVaultStore((s) => s.goForward);
-  const reorderTabs = useVaultStore((s) => s.reorderTabs);
-
-  const refreshProviders = useAgentStore((s) => s.refreshProviders);
-  const assistantOpen = useAgentStore((s) => s.assistantOpen);
-  const assistantLayout = useAgentStore((s) => s.assistantLayout);
-  const isAgentStreaming = useAgentStore((s) => s.isStreaming);
-  const updateState = useAppMetaStore((s) => s.updateState);
-  const hasPendingBlockEdit = useAppMetaStore((s) => s.hasPendingBlockEdit);
-  const hasUpdateAvailable = Boolean(
-    updateState?.availableUpdate && updateState?.allowsAppUpdates
+  const {
+    vaultPath,
+    activePath,
+    openTabs,
+    pinnedTabs,
+    hasAnyDirtyTab,
+    hasExternalConflict,
+    leftSidebarOpen,
+    topBarAutoHide,
+    viewMode,
+    colorMode,
+    isVaultSwitcherOpen,
+    focusMode,
+  } = useVaultStore(
+    useShallow((s) => ({
+      vaultPath: s.vaultPath,
+      activePath: s.activePath,
+      openTabs: s.openTabs,
+      pinnedTabs: s.pinnedTabs,
+      hasAnyDirtyTab: s.hasAnyDirtyTab,
+      hasExternalConflict: Boolean(s.externalConflict),
+      leftSidebarOpen: s.leftSidebarOpen,
+      topBarAutoHide: s.topBarAutoHide,
+      viewMode: s.viewMode,
+      colorMode: s.colorMode,
+      isVaultSwitcherOpen: s.isVaultSwitcherOpen,
+      focusMode: s.focusMode,
+    }))
   );
-  const hasActiveUpdate = Boolean(
-    updateState &&
-      (updateState.availableUpdate ||
-        updateState.stagedVersion ||
-        (updateState.installProgress.phase !== 'idle' &&
-          updateState.installProgress.phase !== 'failed' &&
-          updateState.installProgress.phase !== 'celebrating'))
+
+  const { assistantOpen, assistantLayout, isAgentStreaming } = useAgentStore(
+    useShallow((s) => ({
+      assistantOpen: s.assistantOpen,
+      assistantLayout: s.assistantLayout,
+      isAgentStreaming: s.isStreaming,
+    }))
   );
+
+  const { hasPendingBlockEdit, hasUpdateAvailable, hasActiveUpdate, openVersionPageOnLaunch } =
+    useAppMetaStore(
+      useShallow((s) => {
+        const u = s.updateState;
+        return {
+          hasPendingBlockEdit: s.hasPendingBlockEdit,
+          hasUpdateAvailable: Boolean(u?.availableUpdate && u?.allowsAppUpdates),
+          hasActiveUpdate: Boolean(
+            u &&
+              (u.availableUpdate ||
+                u.stagedVersion ||
+                (u.installProgress.phase !== 'idle' &&
+                  u.installProgress.phase !== 'failed' &&
+                  u.installProgress.phase !== 'celebrating'))
+          ),
+          openVersionPageOnLaunch: Boolean(u?.openVersionPageOnLaunch),
+        };
+      })
+    );
 
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const [quickSwitcherNewTab, setQuickSwitcherNewTab] = useState(false);
@@ -281,36 +312,25 @@ export const App: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsMounted, setSettingsMounted] = useState(false);
   const [settingsVisible, setSettingsVisible] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<
-    SettingsTab | undefined
-  >(undefined);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab | undefined>(undefined);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   // Top bar is visible at top of document and auto-hides on downward scroll when enabled.
   const [topBarHidden, setTopBarHidden] = useState(false);
   const [topBarContextMenuOpen, setTopBarContextMenuOpen] = useState(false);
   const [isScrolled, setIsScrolled] = useState(false);
-  const [sourceToast, setSourceToast] = useState<{
-    message: string;
-    tone: 'info' | 'error';
-  } | null>(null);
+  const [sourceToast, setSourceToast] = useState<{ message: string; tone: 'info' | 'error' } | null>(null);
   const sourceToastTimerRef = useRef<number | null>(null);
-  const prevSourceStatusRef = useRef<{
-    message: string | null;
-    seq: number;
-  }>({ message: statusMessage, seq: statusMessageSeq });
 
-  const [systemDark, setSystemDark] = useState<boolean>(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return false;
-    return window.matchMedia('(prefers-color-scheme: dark)').matches;
-  });
+  const [systemDark, setSystemDark] = useState<boolean>(
+    () => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches)
+  );
 
   const prevVaultPathRef = useRef<string | null>(null);
   const hookLoadedVaultPathRef = useRef<string | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const lastScrollTopByElRef = useRef(new WeakMap<HTMLElement, number>());
-  const beforeReadingModeChangeRef = useRef<(() => Promise<boolean>) | null>(
-    null
-  );
+  const beforeReadingModeChangeRef = useRef<(() => Promise<boolean>) | null>(null);
+  const pendingExitFlushRef = useRef<Promise<boolean> | null>(null);
   const topBarAutoHideRef = useRef(topBarAutoHide);
   const topBarHiddenRef = useRef(topBarHidden);
   const topBarHoveredRef = useRef(false);
@@ -321,29 +341,18 @@ export const App: React.FC = () => {
   const prevFocusModeRef = useRef<boolean>(focusMode);
   const handledLaunchVersionPageRef = useRef(false);
   const sentInstallBlockerRef = useRef(false);
+  const windowReadyInvokedRef = useRef(false);
+  const moveModalOpenRef = useRef(false);
+  const bodyOverlayOpenRef = useRef(false);
 
   useEffect(() => {
     topBarAutoHideRef.current = topBarAutoHide;
-    if (!topBarAutoHide) {
-      setTopBarHidden(false);
-    }
-  }, [topBarAutoHide]);
-
-  useEffect(() => {
     topBarHiddenRef.current = topBarHidden;
-  }, [topBarHidden]);
-
-  useEffect(() => {
     settingsOpenRef.current = settingsOpen;
-  }, [settingsOpen]);
-
-  useEffect(() => {
     quickSwitcherOpenRef.current = quickSwitcherOpen;
-  }, [quickSwitcherOpen]);
-
-  useEffect(() => {
     searchOpenRef.current = searchOpen;
-  }, [searchOpen]);
+    if (!topBarAutoHide && topBarHidden) setTopBarHidden(false);
+  }, [topBarAutoHide, topBarHidden, settingsOpen, quickSwitcherOpen, searchOpen]);
 
   // Sync Focus Mode with AI Assistant Sidebar (non-persisted so user preference is preserved)
   useEffect(() => {
@@ -352,12 +361,8 @@ export const App: React.FC = () => {
     if (!prev && focusMode) {
       const agentState = useAgentStore.getState();
       preFocusAiOpenRef.current = agentState.assistantOpen;
-      if (agentState.assistantOpen) {
-        agentState.setAssistantOpen(false, { persist: false });
-      }
-      if (agentState.capsuleOpen) {
-        agentState.setCapsuleOpen(false);
-      }
+      if (agentState.assistantOpen) agentState.setAssistantOpen(false, { persist: false });
+      if (agentState.capsuleOpen) agentState.setCapsuleOpen(false);
     } else if (prev && !focusMode) {
       if (preFocusAiOpenRef.current === true) {
         useAgentStore.getState().setAssistantOpen(true, { persist: false });
@@ -372,30 +377,17 @@ export const App: React.FC = () => {
         setSettingsMounted(true);
         return;
       }
-      const timer = window.setTimeout(() => {
-        setSettingsVisible(true);
-      }, 16);
-      return () => {
-        window.clearTimeout(timer);
-      };
+      const timer = window.setTimeout(() => setSettingsVisible(true), 16);
+      return () => window.clearTimeout(timer);
     }
-
     setSettingsVisible(false);
     if (!settingsMounted) return;
-    const timer = window.setTimeout(() => {
-      setSettingsMounted(false);
-    }, SETTINGS_CLOSE_UNMOUNT_MS);
-    return () => {
-      window.clearTimeout(timer);
-    };
+    const timer = window.setTimeout(() => setSettingsMounted(false), SETTINGS_CLOSE_UNMOUNT_MS);
+    return () => window.clearTimeout(timer);
   }, [settingsOpen, settingsMounted]);
 
   useEffect(() => {
     if (viewMode !== 'source' && viewMode !== 'edit') {
-      prevSourceStatusRef.current = {
-        message: statusMessage,
-        seq: statusMessageSeq,
-      };
       if (sourceToastTimerRef.current !== null) {
         window.clearTimeout(sourceToastTimerRef.current);
         sourceToastTimerRef.current = null;
@@ -403,53 +395,33 @@ export const App: React.FC = () => {
       setSourceToast(null);
       return;
     }
-    const prev = prevSourceStatusRef.current;
-    prevSourceStatusRef.current = {
-      message: statusMessage,
-      seq: statusMessageSeq,
-    };
-    if (
-      !statusMessage ||
-      (statusMessage === prev.message && statusMessageSeq === prev.seq)
-    ) {
-      return;
-    }
-    // Silent edit-is-save: only surface error/conflict toasts, never routine save flashes.
-    if (!isErrorStatusMessage(statusMessage)) {
-      return;
-    }
-    setSourceToast({ message: statusMessage, tone: 'error' });
-    if (sourceToastTimerRef.current !== null) {
-      window.clearTimeout(sourceToastTimerRef.current);
-    }
-    sourceToastTimerRef.current = window.setTimeout(() => {
-      setSourceToast(null);
-      sourceToastTimerRef.current = null;
-    }, 4500);
-  }, [viewMode, statusMessage, statusMessageSeq]);
-
-  useEffect(() => {
-    return () => {
-      if (sourceToastTimerRef.current !== null) {
-        window.clearTimeout(sourceToastTimerRef.current);
+    return useVaultStore.subscribe((state, prevState) => {
+      if (state.statusMessage === prevState.statusMessage && state.statusMessageSeq === prevState.statusMessageSeq) {
+        return;
       }
-    };
+      // Silent edit-is-save: only surface error/conflict toasts, never routine save flashes.
+      if (!state.statusMessage || !isErrorStatusMessage(state.statusMessage)) return;
+      setSourceToast({ message: state.statusMessage, tone: 'error' });
+      if (sourceToastTimerRef.current !== null) window.clearTimeout(sourceToastTimerRef.current);
+      sourceToastTimerRef.current = window.setTimeout(() => {
+        setSourceToast(null);
+        sourceToastTimerRef.current = null;
+      }, 4500);
+    });
+  }, [viewMode]);
+
+  useEffect(() => () => {
+    if (sourceToastTimerRef.current !== null) window.clearTimeout(sourceToastTimerRef.current);
   }, []);
 
-  const vaultName = vaultPath
-    ? vaultPath.split('/').filter(Boolean).pop() ?? vaultPath
-    : 'BeRead';
-
+  const vaultName = vaultPath ? vaultPath.split('/').filter(Boolean).pop() ?? vaultPath : 'BeRead';
   const resolvedColorMode: 'light' | 'dark' =
     colorMode === 'system' ? (systemDark ? 'dark' : 'light') : colorMode;
 
-  // Listen to macOS system dark/light preference changes
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const handleChange = (e: MediaQueryListEvent) => {
-      setSystemDark(e.matches);
-    };
+    const handleChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
     setSystemDark(mq.matches);
     mq.addEventListener('change', handleChange);
     return () => mq.removeEventListener('change', handleChange);
@@ -461,40 +433,26 @@ export const App: React.FC = () => {
     let cleanupAppMeta: (() => void) | null = null;
     const uninstallErrorLogging: unknown = installGlobalErrorLogging();
 
-    // In perf-probe mode skip the normal vault restore: it would auto-open the
-    // last file (possibly the probe target) and spoil the cold measurement.
-    if (!isTauriRuntime()) {
-      void initVault();
-    } else {
+    void useVaultStore.getState().initVault();
+
+    if (__ENABLE_PERF_PROBE__ && isTauriRuntime()) {
       void invoke<unknown>('perf_config')
         .catch(() => null)
         .then((probe) => {
-          if (disposed) return;
-          if (probe) {
-            void import('./perf/openProbe')
-              .then((m) => m.runOpenProbeIfConfigured())
-              .catch((err) => {
-                console.error('[perf] open probe failed:', err);
-              });
-          } else {
-            void initVault();
-          }
+          if (disposed || !probe) return;
+          void import('./perf/openProbe')
+            .then((m) => m.runOpenProbeIfConfigured())
+            .catch((err) => console.error('[perf] open probe failed:', err));
         });
     }
 
     const cancelDeferredStartup = scheduleDeferredStartup(() => {
       if (disposed) return;
-      void refreshProviders();
-      void Promise.resolve<unknown>(
-        useAppMetaStore.getState().initAppMeta()
-      ).then((cleanup) => {
-        if (typeof cleanup === 'function') {
-          if (disposed) {
-            (cleanup as () => void)();
-          } else {
-            cleanupAppMeta = cleanup as () => void;
-          }
-        }
+      void useAgentStore.getState().refreshProviders();
+      void Promise.resolve<unknown>(useAppMetaStore.getState().initAppMeta()).then((cleanup) => {
+        if (typeof cleanup !== 'function') return;
+        if (disposed) (cleanup as () => void)();
+        else cleanupAppMeta = cleanup as () => void;
       });
     });
 
@@ -502,23 +460,193 @@ export const App: React.FC = () => {
     return () => {
       disposed = true;
       cancelDeferredStartup();
-      if (typeof uninstallErrorLogging === 'function') {
-        (uninstallErrorLogging as () => void)();
-      }
-      if (cleanupAppMeta) {
-        cleanupAppMeta();
-        cleanupAppMeta = null;
-      }
+      if (typeof uninstallErrorLogging === 'function') (uninstallErrorLogging as () => void)();
+      cleanupAppMeta?.();
+      cleanupAppMeta = null;
       unlistenAgent();
     };
-  }, [initVault, refreshProviders]);
+  }, []);
+
+  // Load the common screens after startup, one at a time, so their first use is instant.
+  useEffect(() => {
+    let cancelled = false;
+    const pause = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
+    void (async () => {
+      await pause(1000);
+      for (const preload of [
+        LivePreviewEditor.preload,
+        preloadAiAssistantPanel,
+        QuickSwitcherModal.preload,
+        SearchModal.preload,
+        SettingsView.preload,
+        SourceEditor.preload,
+      ]) {
+        if (cancelled) return;
+        await preload().catch(() => undefined);
+        await pause(100);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Reveal the native window after first commit and two painted frames
+  useEffect(() => {
+    if (!isTauriRuntime() || windowReadyInvokedRef.current) return;
+    let cancelled = false;
+    let raf1: number | null = null;
+    let raf2: number | null = null;
+    raf1 = window.requestAnimationFrame(() => {
+      raf1 = null;
+      if (cancelled) return;
+      raf2 = window.requestAnimationFrame(() => {
+        raf2 = null;
+        if (cancelled || windowReadyInvokedRef.current) return;
+        windowReadyInvokedRef.current = true;
+        void invoke('app_window_ready').catch(() => undefined);
+      });
+    });
+    return () => {
+      cancelled = true;
+      if (raf1 !== null) window.cancelAnimationFrame(raf1);
+      if (raf2 !== null) window.cancelAnimationFrame(raf2);
+    };
+  }, []);
+
+  const flushFocusedBlockEditor = useCallback(async (): Promise<void> => {
+    if (beforeReadingModeChangeRef.current) {
+      await beforeReadingModeChangeRef.current();
+    }
+  }, []);
+
+  const flushAllPendingForExit = useCallback((): Promise<boolean> => {
+    if (pendingExitFlushRef.current) return pendingExitFlushRef.current;
+    let task: Promise<boolean> | null = null;
+    task = (async () => {
+      let ok = true;
+      try {
+        if (beforeReadingModeChangeRef.current) {
+          try {
+            const committed = await Promise.resolve(beforeReadingModeChangeRef.current());
+            if (committed === false) ok = false;
+          } catch (err) {
+            ok = false;
+            console.error('[quit] failed to flush active editor before exit:', err);
+          }
+        }
+        try {
+          await Promise.resolve(useVaultStore.getState().runBeforeFlushHooks());
+        } catch (err) {
+          ok = false;
+          console.error('[quit] failed to run beforeFlushHooks before exit:', err);
+        }
+        try {
+          await Promise.resolve(useVaultStore.getState().flushAllDirtyTabs());
+        } catch (err) {
+          ok = false;
+          console.error('[quit] failed to flush dirty tabs before exit:', err);
+        }
+        const vs = useVaultStore.getState();
+        const hasRemainingUnsaved =
+          vs.isDirty ||
+          vs.hasAnyDirtyTab ||
+          Object.values(vs.tabDocs).some((t) => Boolean(t?.isDirty || t?.externalConflict)) ||
+          useAppMetaStore.getState().hasPendingBlockEdit;
+        if (hasRemainingUnsaved) {
+          ok = false;
+        }
+        return ok;
+      } finally {
+        if (pendingExitFlushRef.current === task) {
+          pendingExitFlushRef.current = null;
+        }
+      }
+    })();
+    pendingExitFlushRef.current = task;
+    return task;
+  }, []);
+
+  // Flush dirty tabs and pending editor drafts reliably on beforeunload, pagehide, and native app quit
+  useEffect(() => {
+    let disposed = false;
+    let handlingQuit = false;
+    let unlisten: (() => void) | null = null;
+
+    const triggerUnloadFlush = () => {
+      const vs = useVaultStore.getState();
+      if (
+        vs.hasAnyDirtyTab ||
+        vs.isDirty ||
+        useAppMetaStore.getState().hasPendingBlockEdit ||
+        beforeReadingModeChangeRef.current !== null
+      ) {
+        void flushAllPendingForExit();
+      }
+    };
+
+    window.addEventListener('beforeunload', triggerUnloadFlush);
+    window.addEventListener('pagehide', triggerUnloadFlush);
+
+    if (isTauriRuntime()) {
+      void import('@tauri-apps/api/event')
+        .then(async ({ listen }) => {
+          if (disposed) return;
+          const stop = await listen('app://quit-requested', async () => {
+            if (handlingQuit) return;
+            handlingQuit = true;
+            let timeoutId: number | null = null;
+            let flushOutcome: boolean | 'timeout' = false;
+            try {
+              const timeoutPromise = new Promise<'timeout'>((resolve) => {
+                timeoutId = window.setTimeout(() => resolve('timeout'), 4000);
+              });
+              flushOutcome = await Promise.race([flushAllPendingForExit(), timeoutPromise]);
+            } finally {
+              if (timeoutId !== null) window.clearTimeout(timeoutId);
+            }
+            try {
+              if (flushOutcome === true) {
+                await invoke('confirm_app_exit');
+              } else {
+                await invoke('cancel_app_exit');
+                const vs = useVaultStore.getState();
+                const conflictedPath = Object.values(vs.tabDocs).find((t) => Boolean(t?.externalConflict))?.path;
+                if (conflictedPath && conflictedPath !== vs.activePath) {
+                  void vs.selectFile(conflictedPath);
+                }
+                vs.notifyStatus(
+                  conflictedPath
+                    ? '存在未解决的外部修改冲突，已取消退出，请先处理冲突'
+                    : '退出前保存未完成或失败，已保留窗口，请检查并保存未提交修改'
+                );
+              }
+            } catch (err) {
+              console.error('[quit] exit handshake command failed:', err);
+            } finally {
+              handlingQuit = false;
+            }
+          });
+          if (disposed) {
+            stop();
+            return;
+          }
+          unlisten = stop;
+        })
+        .catch(() => undefined);
+    }
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('beforeunload', triggerUnloadFlush);
+      window.removeEventListener('pagehide', triggerUnloadFlush);
+      unlisten?.();
+    };
+  }, [flushAllPendingForExit]);
 
   // Auto-open version settings page once on launch after a cross-version update
   useEffect(() => {
-    if (
-      updateState?.openVersionPageOnLaunch &&
-      !handledLaunchVersionPageRef.current
-    ) {
+    if (openVersionPageOnLaunch && !handledLaunchVersionPageRef.current) {
       handledLaunchVersionPageRef.current = true;
       setQuickSwitcherOpen(false);
       setQuickSwitcherNewTab(false);
@@ -526,13 +654,12 @@ export const App: React.FC = () => {
       setSettingsInitialTab('version');
       setSettingsOpen(true);
     }
-  }, [updateState?.openVersionPageOnLaunch]);
+  }, [openVersionPageOnLaunch]);
 
   // Listen to Finder-opened external .md files and window-level external .md drops
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];
-    const MD_FILE_RE = /\.(md|markdown|mdx)$/i;
 
     const handleExternalMdPaths = (rawPaths: unknown) => {
       const list = Array.isArray(rawPaths)
@@ -543,14 +670,9 @@ export const App: React.FC = () => {
             Array.isArray((rawPaths as { paths?: unknown }).paths)
           ? (rawPaths as { paths: unknown[] }).paths
           : [];
-      const mdPaths = list.filter(
-        (p): p is string => typeof p === 'string' && MD_FILE_RE.test(p.trim())
-      );
+      const mdPaths = list.filter((p): p is string => typeof p === 'string' && MD_FILE_RE.test(p.trim()));
       if (mdPaths.length > 0) {
-        void useVaultStore.getState().addScratchFiles(mdPaths, {
-          activateFirst: true,
-          openInTab: true,
-        });
+        void useVaultStore.getState().addScratchFiles(mdPaths, { activateFirst: true, openInTab: true });
       }
     };
 
@@ -558,85 +680,31 @@ export const App: React.FC = () => {
       void import('@tauri-apps/api/event')
         .then(async ({ listen }) => {
           if (disposed) return;
-          const unlistenOpen = await listen<string[]>(
-            'app:open-external-files',
-            (event) => {
+          for (const eventName of ['app:open-external-files', 'tauri://drag-drop'] as const) {
+            const stop = await listen<{ paths?: string[] } | string[]>(eventName, (event) => {
               handleExternalMdPaths(event.payload);
+            });
+            if (disposed) {
+              stop();
+              return;
             }
-          );
-          if (disposed) {
-            unlistenOpen();
-            return;
+            unlisteners.push(stop);
           }
-          unlisteners.push(unlistenOpen);
-
-          const unlistenDrop = await listen<
-            { paths?: string[] } | string[]
-          >('tauri://drag-drop', (event) => {
-            handleExternalMdPaths(event.payload);
-          });
-          if (disposed) {
-            unlistenDrop();
-            return;
-          }
-          unlisteners.push(unlistenDrop);
         })
-        .catch(() => {
-          // Non-fatal in environments without Tauri event plugin
-        });
+        .catch(() => undefined);
     }
 
-    const extractDroppedMdPaths = (dt: DataTransfer | null): string[] => {
-      if (!dt) return [];
-      const out: string[] = [];
-      if (dt.files && dt.files.length > 0) {
-        for (const file of Array.from(dt.files)) {
-          const fsPath = (file as File & { path?: unknown }).path;
-          if (typeof fsPath === 'string' && MD_FILE_RE.test(fsPath.trim())) {
-            out.push(fsPath.trim());
-          }
-        }
-      }
-      if (out.length === 0) {
-        const uriList = dt.getData('text/uri-list');
-        if (uriList) {
-          for (const rawLine of uriList.split(/\r?\n/)) {
-            const trimmed = rawLine.trim();
-            if (!trimmed || trimmed.startsWith('#')) continue;
-            if (/^file:\/\//i.test(trimmed)) {
-              try {
-                const decoded = decodeURIComponent(
-                  trimmed.replace(/^file:\/\//i, '')
-                );
-                if (MD_FILE_RE.test(decoded)) {
-                  out.push(decoded);
-                }
-              } catch {
-                // Ignore malformed file URI
-              }
-            }
-          }
-        }
-      }
-      return out;
-    };
-
     const handleWindowDragOver = (event: DragEvent) => {
-      if (event.defaultPrevented) return;
-      if (event.dataTransfer?.types?.includes('Files')) {
+      if (!event.defaultPrevented && event.dataTransfer?.types?.includes('Files')) {
         event.preventDefault();
       }
     };
-
     const handleWindowDrop = (event: DragEvent) => {
       if (event.defaultPrevented) return;
       const mdPaths = extractDroppedMdPaths(event.dataTransfer);
       if (mdPaths.length > 0) {
         event.preventDefault();
-        void useVaultStore.getState().addScratchFiles(mdPaths, {
-          activateFirst: true,
-          openInTab: true,
-        });
+        void useVaultStore.getState().addScratchFiles(mdPaths, { activateFirst: true, openInTab: true });
       }
     };
 
@@ -646,13 +714,11 @@ export const App: React.FC = () => {
       disposed = true;
       window.removeEventListener('dragover', handleWindowDragOver);
       window.removeEventListener('drop', handleWindowDrop);
-      for (const fn of unlisteners) {
-        fn();
-      }
+      for (const fn of unlisteners) fn();
     };
   }, []);
 
-  // Keep Rust updater aware of live unsaved edits (active, background tabs, or block editor drafts) and active AI turns during updates
+  // Keep Rust updater aware of live unsaved edits and active AI turns during updates
   const hasAnyUnsavedEdits = hasPendingBlockEdit || hasAnyDirtyTab;
   useEffect(() => {
     const hasBlocker = hasAnyUnsavedEdits || isAgentStreaming;
@@ -666,84 +732,46 @@ export const App: React.FC = () => {
     void syncInstallBlockers(hasAnyUnsavedEdits, isAgentStreaming);
   }, [hasActiveUpdate, hasAnyUnsavedEdits, isAgentStreaming]);
 
-  const flushFocusedBlockEditor = useCallback(async (): Promise<void> => {
-    const activeEl = document.activeElement;
-    if (
-      activeEl instanceof HTMLElement &&
-      activeEl.closest('.beread-block-editor')
-    ) {
-      activeEl.blur();
-    }
-    if (beforeReadingModeChangeRef.current) {
-      await beforeReadingModeChangeRef.current();
-    }
-  }, []);
-
-  // Commit active visual block editor drafts before switching vaults; abort switch if commit fails
+  // Commit active visual block editor drafts before switching vaults or moving/renaming open entries
   useEffect(() => {
-    const unregister = registerBeforeVaultLeaveGuard(async () => {
-      if (beforeReadingModeChangeRef.current) {
-        return await beforeReadingModeChangeRef.current();
-      }
+    const unregisterLeave = registerBeforeVaultLeaveGuard(async () => {
+      if (beforeReadingModeChangeRef.current) return await beforeReadingModeChangeRef.current();
       await flushFocusedBlockEditor();
       return true;
     });
-    return () => {
-      unregister();
-    };
-  }, [flushFocusedBlockEditor]);
-
-  // Commit active reading-mode visual block drafts before moving or renaming open entries
-  useEffect(() => {
-    const unregister: unknown = registerBeforeEntryRenameHook(async (matchesPath) => {
+    const unregisterRename: unknown = registerBeforeEntryRenameHook(async (matchesPath) => {
       const current = useVaultStore.getState();
       if (!current.activePath || !matchesPath(current.activePath)) return true;
       if (current.viewMode === 'read' || current.viewMode === 'split') {
         if (beforeReadingModeChangeRef.current) {
-          const ok = await beforeReadingModeChangeRef.current();
-          if (!ok) return false;
+          if (!(await beforeReadingModeChangeRef.current())) return false;
         } else {
           await flushFocusedBlockEditor();
         }
-        if (useAppMetaStore.getState().hasPendingBlockEdit) {
-          return false;
-        }
+        if (useAppMetaStore.getState().hasPendingBlockEdit) return false;
       }
       return true;
     });
     return () => {
-      if (typeof unregister === 'function') {
-        (unregister as () => void)();
-      }
+      unregisterLeave();
+      if (typeof unregisterRename === 'function') (unregisterRename as () => void)();
     };
   }, [flushFocusedBlockEditor]);
 
-  // Load vault-scoped agent conversations after target vault opens and before new vault state commits
+  // Keep vault-scoped agent conversations & document references synced on vault switch and entry rename/move
   useEffect(() => {
-    const unregister: unknown = registerBeforeVaultSwitchHook(async (_fromPath, toPath) => {
+    const unregisterSwitch: unknown = registerBeforeVaultSwitchHook(async (_fromPath, toPath) => {
       const targetVaultPath = toPath || useVaultStore.getState().vaultPath;
       if (!targetVaultPath) return;
       hookLoadedVaultPathRef.current = targetVaultPath;
       await useAgentStore.getState().loadVaultConversations(targetVaultPath);
     });
+    const unregisterPathChanged: unknown = registerEntryPathChangedHook((fromPath: string, toPath: string) => {
+      useAgentStore.getState().remapDocumentPaths(fromPath, toPath);
+    });
     return () => {
-      if (typeof unregister === 'function') {
-        (unregister as () => void)();
-      }
-    };
-  }, []);
-
-  // Keep agent conversation document references in sync when vault entries are renamed or moved
-  useEffect(() => {
-    const unregister: unknown = registerEntryPathChangedHook(
-      (fromPath: string, toPath: string) => {
-        useAgentStore.getState().remapDocumentPaths(fromPath, toPath);
-      }
-    );
-    return () => {
-      if (typeof unregister === 'function') {
-        (unregister as () => void)();
-      }
+      if (typeof unregisterSwitch === 'function') (unregisterSwitch as () => void)();
+      if (typeof unregisterPathChanged === 'function') (unregisterPathChanged as () => void)();
     };
   }, []);
 
@@ -764,25 +792,101 @@ export const App: React.FC = () => {
           useVaultStore.getState().vaultPath === targetVaultPath &&
           useAgentStore.getState().loadedVaultPath !== targetVaultPath
         ) {
-          void useAgentStore
-            .getState()
-            .loadVaultConversations(targetVaultPath, {
-              preserveLocalIfActive: true,
-            });
+          void useAgentStore.getState().loadVaultConversations(targetVaultPath, { preserveLocalIfActive: true });
         }
       });
     }
     void useAgentStore.getState().loadVaultConversations(vaultPath);
   }, [vaultPath]);
 
-  // Tag document root with runtime ('tauri' | 'browser') on mount
+  // Hydrate S3 vault status when needed and run background S3 auto-sync on focus/visibility and every 45s
   useEffect(() => {
-    document.documentElement.dataset.runtime = isTauriRuntime()
-      ? 'tauri'
-      : 'browser';
+    if (!vaultPath || typeof window === 'undefined') return;
+
+    const S3_AUTO_SYNC_INTERVAL_MS = 45_000;
+    const S3_AUTO_SYNC_MIN_AGE_MS = 8_000;
+    const TRIGGER_COOLDOWN_MS = 2_000;
+    let lastTriggeredAt = 0;
+
+    const getActiveS3SyncMode = (
+      state: ReturnType<typeof useVaultStore.getState>,
+      targetVault: string
+    ) =>
+      typeof state.getVaultSyncConfig === 'function'
+        ? state.getVaultSyncConfig(targetVault)?.mode
+        : state.vaultSyncConfigs?.[targetVault]?.mode;
+
+    const initialState = useVaultStore.getState();
+    if (getActiveS3SyncMode(initialState, vaultPath) === 's3') {
+      const trimmedInit = vaultPath.trim();
+      const normInit = trimmedInit.replace(/\/+$/, '') || trimmedInit;
+      const existingRuntime =
+        initialState.s3Statuses?.[normInit] ?? initialState.s3Statuses?.[trimmedInit];
+      if (!existingRuntime) {
+        void initialState.refreshS3VaultStatus?.(normInit);
+      }
+    }
+
+    const maybeAutoSyncS3 = () => {
+      const now = Date.now();
+      if (now - lastTriggeredAt < TRIGGER_COOLDOWN_MS) return;
+
+      const state = useVaultStore.getState();
+      const activeVault = state.vaultPath;
+      if (!activeVault) return;
+
+      if (getActiveS3SyncMode(state, activeVault) !== 's3') return;
+
+      const trimmed = activeVault.trim();
+      const normVault = trimmed.replace(/\/+$/, '') || trimmed;
+      const runtime =
+        state.s3Statuses?.[normVault] ?? state.s3Statuses?.[trimmed];
+      if (!runtime) {
+        void state.refreshS3VaultStatus?.(normVault);
+        return;
+      }
+      if (!runtime.configured || !runtime.autoSyncEnabled) return;
+      if (runtime.encryptionMode === 'e2ee' && runtime.e2eeUnlocked === false) return;
+      if (runtime.phase === 'syncing') return;
+
+      const lastSynced = runtime.lastSyncedAtMs ?? 0;
+      if (lastSynced > 0 && now - lastSynced <= S3_AUTO_SYNC_MIN_AGE_MS) return;
+
+      lastTriggeredAt = now;
+      void state.syncVaultS3?.(undefined, { silent: true });
+    };
+
+    const handleWindowFocus = () => {
+      maybeAutoSyncS3();
+    };
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        maybeAutoSyncS3();
+      }
+    };
+
+    window.addEventListener('focus', handleWindowFocus);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    const intervalId = window.setInterval(
+      maybeAutoSyncS3,
+      S3_AUTO_SYNC_INTERVAL_MS
+    );
+
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+      window.clearInterval(intervalId);
+    };
+  }, [vaultPath]);
+
+  useEffect(() => {
+    document.documentElement.dataset.runtime = isTauriRuntime() ? 'tauri' : 'browser';
   }, []);
 
-  // Apply resolved color mode attribute on document.documentElement
   useEffect(() => {
     document.documentElement.setAttribute('data-color-mode', resolvedColorMode);
   }, [resolvedColorMode]);
@@ -792,31 +896,16 @@ export const App: React.FC = () => {
     const root = document.documentElement;
     const applyPageWidth = (pw: PageWidth) => {
       root.dataset.pageWidth = pw;
-      if (pw === 'standard') {
-        root.style.removeProperty('--beread-active-page-width');
-      } else if (pw === 'wide') {
-        root.style.setProperty('--beread-active-page-width', '1020px');
-      } else {
-        root.style.setProperty('--beread-active-page-width', '100%');
-      }
+      if (pw === 'standard') root.style.removeProperty('--beread-active-page-width');
+      else root.style.setProperty('--beread-active-page-width', pw === 'wide' ? '1020px' : '100%');
     };
-
     const initial = useVaultStore.getState();
     root.removeAttribute('data-theme');
-    root.style.setProperty('--sidebar-w', `${initial.sidebarWidth}px`);
     applyPanelOpacity(root, initial.panelOpacity);
     applyPageWidth(initial.pageWidth);
-
     return useVaultStore.subscribe((state, prevState) => {
-      if (state.sidebarWidth !== prevState.sidebarWidth) {
-        root.style.setProperty('--sidebar-w', `${state.sidebarWidth}px`);
-      }
-      if (state.panelOpacity !== prevState.panelOpacity) {
-        applyPanelOpacity(root, state.panelOpacity);
-      }
-      if (state.pageWidth !== prevState.pageWidth) {
-        applyPageWidth(state.pageWidth);
-      }
+      if (state.panelOpacity !== prevState.panelOpacity) applyPanelOpacity(root, state.panelOpacity);
+      if (state.pageWidth !== prevState.pageWidth) applyPageWidth(state.pageWidth);
     });
   }, []);
 
@@ -831,27 +920,18 @@ export const App: React.FC = () => {
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
-
     const syncRestoredScrollChrome = () => {
-      const scrollers = viewport.querySelectorAll<HTMLElement>(
-        '.beread-reading-scroll, .cm-scroller'
-      );
+      const scrollers = viewport.querySelectorAll<HTMLElement>('.beread-reading-scroll, .cm-scroller');
       if (scrollers.length === 0) return;
       let primaryScrollTop = 0;
       for (let i = 0; i < scrollers.length; i += 1) {
-        const el = scrollers[i];
-        const st = Math.max(0, el.scrollTop);
-        lastScrollTopByElRef.current.set(el, st);
-        if (i === 0) {
-          primaryScrollTop = st;
-        }
+        const st = Math.max(0, scrollers[i].scrollTop);
+        lastScrollTopByElRef.current.set(scrollers[i], st);
+        if (i === 0) primaryScrollTop = st;
       }
       setIsScrolled(primaryScrollTop > 8);
-      if (primaryScrollTop <= 16) {
-        setTopBarHidden(false);
-      }
+      if (primaryScrollTop <= 16) setTopBarHidden(false);
     };
-
     syncRestoredScrollChrome();
     const rafId = window.requestAnimationFrame(syncRestoredScrollChrome);
     return () => window.cancelAnimationFrame(rafId);
@@ -861,69 +941,50 @@ export const App: React.FC = () => {
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
-
     let rafId: number | null = null;
     let latestTarget: HTMLElement | null = null;
 
     const handleScroll = (e: Event) => {
       const target = e.target;
-      if (!(target instanceof HTMLElement)) return;
       if (
-        !target.classList.contains('beread-reading-scroll') &&
-        !target.classList.contains('cm-scroller')
+        !(target instanceof HTMLElement) ||
+        (!target.classList.contains('beread-reading-scroll') && !target.classList.contains('cm-scroller'))
       ) {
         return;
       }
-
       latestTarget = target;
       if (rafId !== null) return;
-
       rafId = window.requestAnimationFrame(() => {
         rafId = null;
         const el = latestTarget;
         if (!el) return;
-
         const st = el.scrollTop;
         const prevScrollTop = lastScrollTopByElRef.current.get(el);
         setIsScrolled(st > 8);
-
         if (topBarAutoHideRef.current) {
-          if (st <= 16) {
-            setTopBarHidden(false);
-          } else if (
-            prevScrollTop !== undefined &&
-            !topBarHoveredRef.current &&
-            st > prevScrollTop + 4 &&
-            st > 36
-          ) {
+          if (st <= 16) setTopBarHidden(false);
+          else if (prevScrollTop !== undefined && !topBarHoveredRef.current && st > prevScrollTop + 4 && st > 36) {
             setTopBarHidden(true);
           } else if (prevScrollTop !== undefined && st < prevScrollTop - 4) {
             setTopBarHidden(false);
           }
         }
-
         lastScrollTopByElRef.current.set(el, Math.max(0, st));
       });
     };
 
-    viewport.addEventListener('scroll', handleScroll, {
-      capture: true,
-      passive: true,
-    });
-
+    viewport.addEventListener('scroll', handleScroll, { capture: true, passive: true });
     return () => {
       viewport.removeEventListener('scroll', handleScroll, { capture: true });
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-      }
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
   }, []);
 
   // Reveal auto-hidden TopBar when cursor enters top 12px of window
   useEffect(() => {
+    if (!topBarAutoHide) return;
     let rafId: number | null = null;
     let latestY = 999;
-
     const handleMouseMove = (e: MouseEvent) => {
       if (!topBarHiddenRef.current || settingsOpenRef.current) return;
       latestY = e.clientY;
@@ -935,177 +996,181 @@ export const App: React.FC = () => {
         }
       });
     };
-
     window.addEventListener('mousemove', handleMouseMove, { passive: true });
     return () => {
       window.removeEventListener('mousemove', handleMouseMove);
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-      }
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [topBarAutoHide]);
 
   const flushPendingDraft = useCallback(async (): Promise<boolean> => {
     await useVaultStore.getState().runBeforeFlushHooks();
     if (beforeReadingModeChangeRef.current) {
-      const ok = await beforeReadingModeChangeRef.current();
-      if (!ok) return false;
+      if (!(await beforeReadingModeChangeRef.current())) return false;
     } else {
       await flushFocusedBlockEditor();
     }
-    if (useAppMetaStore.getState().hasPendingBlockEdit) {
-      return false;
-    }
-    return true;
+    return !useAppMetaStore.getState().hasPendingBlockEdit;
   }, [flushFocusedBlockEditor]);
 
-  const readNoteContentForExport = useCallback(
-    async (absPath: string): Promise<string | null> => {
-      const st = useVaultStore.getState();
-      if (absPath === st.activePath) {
-        return st.content;
-      }
-      const bgTab = st.tabDocs[absPath];
-      if (bgTab?.loaded) {
-        return bgTab.content;
-      }
-      try {
-        const doc = await readDocument(absPath);
-        return doc.content;
-      } catch {
-        return null;
-      }
-    },
-    []
-  );
+  const readNoteContentForExport = useCallback(async (absPath: string): Promise<string | null> => {
+    const st = useVaultStore.getState();
+    if (absPath === st.activePath) return st.content;
+    const bgTab = st.tabDocs[absPath];
+    if (bgTab?.loaded) return bgTab.content;
+    try {
+      return (await readDocument(absPath)).content;
+    } catch {
+      return null;
+    }
+  }, []);
 
   const handleCopyRichText = useCallback(async () => {
     if (!(await flushPendingDraft())) {
-      useVaultStore
-        .getState()
-        .notifyStatus('当前存在未完成或保存失败的编辑，请先处理后再复制');
+      useVaultStore.getState().notifyStatus('当前存在未完成或保存失败的编辑，请先处理后再复制');
       return;
     }
     const state = useVaultStore.getState();
     if (!state.activePath) return;
-    const activeFilePath = state.activePath;
-    const { buildRichClipboardPayloadAsync } = await import(
-      './utils/documentExport'
-    );
+    const { buildRichClipboardPayloadAsync } = await import('./utils/documentExport');
     const payload = await buildRichClipboardPayloadAsync(state.content, {
-      filePath: activeFilePath,
+      filePath: state.activePath,
       vaultPath: state.vaultPath,
       tree: state.tree,
       readBinaryBase64: readVaultBinaryBase64,
       readNoteContent: readNoteContentForExport,
     });
     const ok = await copyRichHtmlToClipboard(payload.html, payload.plainText);
-    state.notifyStatus(
-      ok
-        ? '已复制富文本，可直接粘贴至飞书或 Notion'
-        : '复制富文本失败，请重试'
-    );
+    state.notifyStatus(ok ? '已复制富文本，可直接粘贴至飞书或 Notion' : '复制富文本失败，请重试');
   }, [flushPendingDraft, readNoteContentForExport]);
 
-  const handleExportHtml = useCallback(async () => {
-    if (!(await flushPendingDraft())) {
-      useVaultStore
-        .getState()
-        .notifyStatus('当前存在未完成或保存失败的编辑，请先处理后再导出');
-      return;
-    }
-    const state = useVaultStore.getState();
-    if (!state.activePath) return;
-    const title = displayFileName(
-      state.activePath.split('/').pop() ?? 'Untitled'
-    );
-    try {
-      const { buildStandaloneHtmlDocument } = await import(
-        './utils/documentExport'
-      );
+  const buildActiveStandaloneHtml = useCallback(
+    async (exportColorMode: 'light' | 'dark'): Promise<{ title: string; html: string } | null> => {
+      if (!(await flushPendingDraft())) {
+        useVaultStore.getState().notifyStatus('当前存在未完成或保存失败的编辑，请先处理后再导出');
+        return null;
+      }
+      const state = useVaultStore.getState();
+      if (!state.activePath) return null;
+      const title = displayFileName(state.activePath.split('/').pop() ?? 'Untitled');
+      const { buildStandaloneHtmlDocument } = await import('./utils/documentExport');
       const html = await buildStandaloneHtmlDocument({
         title,
         markdown: state.content,
         filePath: state.activePath,
         vaultPath: state.vaultPath,
         tree: state.tree,
-        colorMode: resolvedColorMode,
+        colorMode: exportColorMode,
         readBinaryBase64: readVaultBinaryBase64,
         readNoteContent: readNoteContentForExport,
       });
-      const saved = await exportHtmlDocument(`${title}.html`, html);
-      if (saved) {
-        state.notifyStatus(`已导出 HTML：${saved}`);
-      }
+      return { title, html };
+    },
+    [flushPendingDraft, readNoteContentForExport]
+  );
+
+  const handleExportHtml = useCallback(async () => {
+    try {
+      const built = await buildActiveStandaloneHtml(resolvedColorMode);
+      if (!built) return;
+      const saved = await exportHtmlDocument(`${built.title}.html`, built.html);
+      if (saved) useVaultStore.getState().notifyStatus(`已导出 HTML：${saved}`);
     } catch (err) {
       console.error('[export] failed to export HTML:', err);
-      state.notifyStatus('导出 HTML 失败');
+      useVaultStore.getState().notifyStatus('导出 HTML 失败');
     }
-  }, [flushPendingDraft, readNoteContentForExport, resolvedColorMode]);
+  }, [buildActiveStandaloneHtml, resolvedColorMode]);
 
   const handleExportPdf = useCallback(async () => {
-    if (!(await flushPendingDraft())) {
-      useVaultStore
-        .getState()
-        .notifyStatus('当前存在未完成或保存失败的编辑，请先处理后再导出');
-      return;
-    }
-    const state = useVaultStore.getState();
-    if (!state.activePath) return;
-    const title = displayFileName(
-      state.activePath.split('/').pop() ?? 'Untitled'
-    );
     try {
-      const { buildStandaloneHtmlDocument } = await import(
-        './utils/documentExport'
-      );
-      const html = await buildStandaloneHtmlDocument({
-        title,
-        markdown: state.content,
-        filePath: state.activePath,
-        vaultPath: state.vaultPath,
-        tree: state.tree,
-        colorMode: 'light',
-        readBinaryBase64: readVaultBinaryBase64,
-        readNoteContent: readNoteContentForExport,
-      });
-      await printHtmlInHiddenIframe(html);
+      const built = await buildActiveStandaloneHtml('light');
+      if (!built) return;
+      await printHtmlInHiddenIframe(built.html);
     } catch (err) {
-      console.error(
-        '[export] failed to print standalone document via iframe, falling back to window.print():',
-        err
-      );
+      console.error('[export] failed to print standalone document via iframe, falling back to window.print():', err);
+      const state = useVaultStore.getState();
       try {
-        if (typeof window !== 'undefined' && typeof window.print === 'function') {
-          window.print();
-        } else {
-          state.notifyStatus('打开打印 / PDF 导出失败');
-        }
+        if (typeof window !== 'undefined' && typeof window.print === 'function') window.print();
+        else state.notifyStatus('打开打印 / PDF 导出失败');
       } catch (fallbackErr) {
         console.error('[export] fallback window.print() failed:', fallbackErr);
         state.notifyStatus('打开打印 / PDF 导出失败');
       }
     }
-  }, [flushPendingDraft]);
+  }, [buildActiveStandaloneHtml]);
 
-  const requestViewModeChange = useCallback(
-    async (nextMode: ViewMode) => {
-      const currentMode = useVaultStore.getState().viewMode;
-      if (currentMode === nextMode) return;
-      if (currentMode === 'edit' && beforeReadingModeChangeRef.current) {
-        const canLeave = await beforeReadingModeChangeRef.current();
-        if (!canLeave) return;
-      }
-      setViewMode(nextMode);
-    },
-    [setViewMode]
-  );
+  const requestViewModeChange = useCallback(async (nextMode: ViewMode) => {
+    const store = useVaultStore.getState();
+    if (store.viewMode === nextMode) return;
+    await store.runBeforeFlushHooks();
+    if (beforeReadingModeChangeRef.current && !(await beforeReadingModeChangeRef.current())) return;
+    store.setViewMode(nextMode);
+  }, []);
 
-  // Global keyboard shortcuts
+  // Track portal-mounted modals and context menus via refs to avoid per-keydown DOM queries
   useEffect(() => {
+    if (typeof document === 'undefined' || !document.body) return;
+    const syncBodyOverlays = () => {
+      let hasMoveModal = false;
+      let hasBodyOverlay = false;
+      for (const child of Array.from(document.body.children)) {
+        const isBackdrop = child.classList.contains('beread-modal-backdrop');
+        if (
+          child.classList.contains('beread-move-modal') ||
+          (isBackdrop && child.firstElementChild?.classList.contains('beread-move-modal'))
+        ) {
+          hasMoveModal = true;
+          hasBodyOverlay = true;
+        } else if (
+          isBackdrop ||
+          child.classList.contains('beread-context-menu') ||
+          child.classList.contains('beread-outline-popover')
+        ) {
+          hasBodyOverlay = true;
+        }
+      }
+      moveModalOpenRef.current = hasMoveModal;
+      bodyOverlayOpenRef.current = hasBodyOverlay;
+    };
+    syncBodyOverlays();
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(syncBodyOverlays);
+    observer.observe(document.body, { childList: true });
+    return () => observer.disconnect();
+  }, []);
+
+  // Global customizable keyboard shortcuts (ordered by precedence)
+  useEffect(() => {
+    const flushAndRun = (fn: (store: ReturnType<typeof useVaultStore.getState>) => Promise<unknown>) => {
+      void (async () => {
+        await flushFocusedBlockEditor();
+        await fn(useVaultStore.getState());
+      })();
+    };
+
+    const allowsHistoryKeyInEditor = (binding: string | null) =>
+      binding !== 'Mod+BracketLeft' && binding !== 'Mod+BracketRight';
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
-      if (document.querySelector('.beread-move-modal')) return;
+      if (e.defaultPrevented || isComposingKeyboardEvent(e) || e.key === 'Process') return;
+      if (document.body?.dataset?.bereadShortcutRecording === 'true') return;
+      if (
+        e.key !== 'Escape' &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !FUNCTION_KEY_EVENT_RE.test(e.key) &&
+        !FUNCTION_KEY_EVENT_RE.test(e.code)
+      ) {
+        return;
+      }
+      if (
+        moveModalOpenRef.current ||
+        (e.target instanceof Element && e.target.closest('.beread-move-modal')) ||
+        document.querySelector('.beread-move-modal')
+      ) {
+        return;
+      }
 
       if (e.key === 'Escape' && settingsOpenRef.current) {
         e.preventDefault();
@@ -1121,52 +1186,29 @@ export const App: React.FC = () => {
         !e.altKey &&
         !e.shiftKey
       ) {
-        const vaultState = useVaultStore.getState();
-        const isAssistantOpen = useAgentStore.getState().assistantOpen;
+        const vs = useVaultStore.getState();
         if (
-          vaultState.focusMode &&
-          !isAssistantOpen &&
-          !vaultState.isVaultSwitcherOpen &&
+          vs.focusMode &&
+          !useAgentStore.getState().assistantOpen &&
+          !vs.isVaultSwitcherOpen &&
           !quickSwitcherOpenRef.current &&
           !searchOpenRef.current &&
           !settingsOpenRef.current &&
-          !vaultState.inPageFind.open &&
-          !document.querySelector(
-            '.beread-outline-popover, .beread-context-menu, .beread-modal-backdrop, .beread-move-modal'
-          )
+          !vs.inPageFind.open &&
+          !bodyOverlayOpenRef.current &&
+          !viewportRef.current?.querySelector('.beread-outline-popover')
         ) {
           e.preventDefault();
-          setFocusMode(false);
+          vs.setFocusMode(false);
           return;
         }
       }
 
-      if (
-        !settingsOpenRef.current &&
-        e.altKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.shiftKey &&
-        !isInsideEditableTarget(e.target)
-      ) {
-        const digitMatch = /^Digit([1-9])$/.exec(e.code);
-        if (digitMatch) {
-          const idx = Number(digitMatch[1]) - 1;
-          const targetPath = useVaultStore.getState().pinnedVaults[idx];
-          if (targetPath) {
-            e.preventDefault();
-            useVaultStore.getState().setVaultSwitcherOpen(false);
-            void useVaultStore.getState().switchVault(targetPath);
-          }
-          return;
-        }
-      }
+      let editableCached: boolean | undefined;
+      const isEditable = () => (editableCached ??= isInsideEditableTarget(e.target));
+      const overrides = useVaultStore.getState().shortcutOverrides;
 
-      if (!(e.metaKey || e.ctrlKey)) return;
-
-      const key = e.key.toLowerCase();
-
-      if (e.key === ',') {
+      if (matchesShortcut(e, resolveShortcut('toggleSettings', overrides))) {
         e.preventDefault();
         setQuickSwitcherOpen(false);
         setQuickSwitcherNewTab(false);
@@ -1177,40 +1219,70 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (!settingsOpenRef.current) {
+        const pinnedVaultBinding = resolveShortcut('pinnedVaultJump', overrides);
+        if (pinnedVaultBinding && !isEditable()) {
+          const pinnedDigit = matchesIndexedFamilyShortcut(e, pinnedVaultBinding);
+          if (pinnedDigit !== null) {
+            const targetPath = useVaultStore.getState().pinnedVaults[pinnedDigit - 1];
+            if (targetPath) {
+              e.preventDefault();
+              useVaultStore.getState().setVaultSwitcherOpen(false);
+              void useVaultStore.getState().switchVault(targetPath);
+              return;
+            }
+          }
+        }
+      }
+
       if (settingsOpenRef.current) return;
 
-      if (e.key === 'Enter' && e.shiftKey && !e.altKey) {
+      const switchTabByIndexBinding = resolveShortcut('switchTabByIndex', overrides);
+      const tabDigit = matchesIndexedFamilyShortcut(e, switchTabByIndexBinding);
+      if (tabDigit !== null) {
         e.preventDefault();
-        toggleFocusMode();
+        const tabIdx = tabDigit - 1;
+        flushAndRun((s) => s.activateTabByIndex(tabIdx));
         return;
       }
 
-      if (
-        (!e.shiftKey &&
-          !e.altKey &&
-          (e.code === 'BracketLeft' || e.code === 'BracketRight') &&
-          !isInsideEditableTarget(e.target)) ||
-        (e.altKey &&
-          !e.shiftKey &&
-          (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
-      ) {
+      if (matchesShortcut(e, resolveShortcut('toggleFocusMode', overrides))) {
         e.preventDefault();
-        const isBack = e.code === 'BracketLeft' || e.key === 'ArrowLeft';
-        void (async () => {
-          await flushFocusedBlockEditor();
-          await (isBack ? goBack() : goForward());
-        })();
+        useVaultStore.getState().toggleFocusMode();
         return;
       }
 
-      if (key === 'o' && e.shiftKey && !e.altKey) {
+      const navBackBinding = resolveShortcut('navBack', overrides);
+      const navForwardBinding = resolveShortcut('navForward', overrides);
+      const navBackAltBinding = resolveShortcut('navBackAlt', overrides);
+      const navForwardAltBinding = resolveShortcut('navForwardAlt', overrides);
+
+      const matchedNavBack =
+        (matchesShortcut(e, navBackBinding) &&
+          (allowsHistoryKeyInEditor(navBackBinding) || !isEditable())) ||
+        (matchesShortcut(e, navBackAltBinding) &&
+          (allowsHistoryKeyInEditor(navBackAltBinding) || !isEditable()));
+      const matchedNavForward =
+        (matchesShortcut(e, navForwardBinding) &&
+          (allowsHistoryKeyInEditor(navForwardBinding) || !isEditable())) ||
+        (matchesShortcut(e, navForwardAltBinding) &&
+          (allowsHistoryKeyInEditor(navForwardAltBinding) || !isEditable()));
+
+      if (matchedNavBack || matchedNavForward) {
+        e.preventDefault();
+        const isBack = matchedNavBack;
+        flushAndRun((s) => (isBack ? s.goBack() : s.goForward()));
+        return;
+      }
+
+      if (matchesShortcut(e, resolveShortcut('openFolderPicker', overrides))) {
         e.preventDefault();
         useVaultStore.getState().setVaultSwitcherOpen(false);
         void useVaultStore.getState().openFolderPicker();
         return;
       }
 
-      if (key === 'o' && !e.shiftKey && !e.altKey) {
+      if (matchesShortcut(e, resolveShortcut('toggleVaultSwitcher', overrides))) {
         e.preventDefault();
         setQuickSwitcherOpen(false);
         setQuickSwitcherNewTab(false);
@@ -1219,68 +1291,55 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (key === '1' && !e.shiftKey && !e.altKey && !e.ctrlKey) {
+      if (matchesShortcut(e, resolveShortcut('viewModeRead', overrides))) {
         e.preventDefault();
         void requestViewModeChange('read');
         return;
       }
 
-      if (key === '2' && !e.shiftKey && !e.altKey && !e.ctrlKey) {
+      if (matchesShortcut(e, resolveShortcut('viewModeEdit', overrides))) {
         e.preventDefault();
         void requestViewModeChange('edit');
         return;
       }
 
-      if (key === '3' && !e.shiftKey && !e.altKey && !e.ctrlKey) {
+      if (matchesShortcut(e, resolveShortcut('viewModeSource', overrides))) {
         e.preventDefault();
         void requestViewModeChange('source');
         return;
       }
 
-      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+      const prevTabBinding = resolveShortcut('prevTab', overrides);
+      const nextTabBinding = resolveShortcut('nextTab', overrides);
+      const prevTabCycleBinding = resolveShortcut('prevTabCycle', overrides);
+      const nextTabCycleBinding = resolveShortcut('nextTabCycle', overrides);
+
+      if (matchesShortcut(e, prevTabBinding) || matchesShortcut(e, prevTabCycleBinding)) {
         e.preventDefault();
-        const delta = e.shiftKey ? -1 : 1;
-        void (async () => {
-          await flushFocusedBlockEditor();
-          await cycleTab(delta);
-        })();
+        flushAndRun((s) => s.cycleTab(-1));
         return;
       }
 
-      if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
+      if (matchesShortcut(e, nextTabBinding) || matchesShortcut(e, nextTabCycleBinding)) {
         e.preventDefault();
-        const tabIdx = Number(e.key) - 1;
-        void (async () => {
-          await flushFocusedBlockEditor();
-          await activateTabByIndex(tabIdx);
-        })();
+        flushAndRun((s) => s.cycleTab(1));
         return;
       }
 
-      if (e.shiftKey && !e.altKey && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
-        e.preventDefault();
-        const delta = e.code === 'BracketLeft' ? -1 : 1;
-        void (async () => {
-          await flushFocusedBlockEditor();
-          await cycleTab(delta);
-        })();
-        return;
-      }
-
-      if (key === 'w' && !e.shiftKey && !e.altKey) {
+      if (matchesShortcut(e, resolveShortcut('closeTab', overrides))) {
         const state = useVaultStore.getState();
         if (state.openTabs.length > 0 && state.activePath) {
           e.preventDefault();
+          if (state.pinnedTabs.includes(state.activePath)) {
+            return;
+          }
           const pathToClose = state.activePath;
-          void (async () => {
-            await flushFocusedBlockEditor();
-            await closeTab(pathToClose);
-          })();
+          flushAndRun((s) => s.closeTab(pathToClose));
         }
         return;
       }
 
-      if (key === 't' && !e.shiftKey && !e.altKey) {
+      if (matchesShortcut(e, resolveShortcut('newTab', overrides))) {
         e.preventDefault();
         setSearchOpen(false);
         useVaultStore.getState().setVaultSwitcherOpen(false);
@@ -1289,42 +1348,38 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (key === '\\') {
+      if (matchesShortcut(e, resolveShortcut('toggleLeftSidebar', overrides))) {
         e.preventDefault();
-        toggleLeftSidebar();
+        useVaultStore.getState().toggleLeftSidebar();
         return;
       }
 
-      if (key === 'j') {
+      if (matchesShortcut(e, resolveShortcut('toggleAiAssistant', overrides))) {
         e.preventDefault();
         useAgentStore.getState().toggleAssistant();
         return;
       }
 
-      if (key === 'e' && e.shiftKey) {
-        // ⌘⇧E toggles split view (source + reading).
+      if (matchesShortcut(e, resolveShortcut('toggleSplitMode', overrides))) {
+        // Toggle split view (source + reading).
         e.preventDefault();
-        void requestViewModeChange(
-          useVaultStore.getState().viewMode === 'split' ? 'read' : 'split'
-        );
+        void requestViewModeChange(useVaultStore.getState().viewMode === 'split' ? 'read' : 'split');
         return;
       }
 
-      if (key === 'e') {
+      if (matchesShortcut(e, resolveShortcut('toggleReadSource', overrides))) {
         e.preventDefault();
-        void requestViewModeChange(
-          useVaultStore.getState().viewMode === 'read' ? 'source' : 'read'
-        );
+        void requestViewModeChange(useVaultStore.getState().viewMode === 'read' ? 'source' : 'read');
         return;
       }
 
-      if (key === 'p' && e.shiftKey && !e.altKey) {
+      if (matchesShortcut(e, resolveShortcut('exportPdf', overrides))) {
         e.preventDefault();
         void handleExportPdf();
         return;
       }
 
-      if (key === 'p' && !e.shiftKey) {
+      if (matchesShortcut(e, resolveShortcut('quickSwitcher', overrides))) {
         e.preventDefault();
         setSearchOpen(false);
         useVaultStore.getState().setVaultSwitcherOpen(false);
@@ -1333,35 +1388,28 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (key === 'c' && e.shiftKey && !e.altKey && !isInsideEditableTarget(e.target)) {
+      if (matchesShortcut(e, resolveShortcut('copyRichText', overrides)) && !isEditable()) {
         e.preventDefault();
         void handleCopyRichText();
         return;
       }
 
-      if ((key === 'f' || e.code === 'KeyF') && e.altKey && !e.shiftKey) {
+      if (matchesShortcut(e, resolveShortcut('findAndReplace', overrides))) {
         e.preventDefault();
         const store = useVaultStore.getState();
         store.openInPageFind({ showReplace: store.viewMode !== 'read' });
         return;
       }
 
-      if (key === 'f' && !e.shiftKey && !e.altKey) {
+      if (matchesShortcut(e, resolveShortcut('findInPage', overrides))) {
         e.preventDefault();
-        const selectionText = window.getSelection()?.toString().trim() ?? '';
-        const seed =
-          selectionText.length > 0 &&
-          selectionText.length <= 120 &&
-          !selectionText.includes('\n')
-            ? selectionText
-            : '';
-        useVaultStore
-          .getState()
-          .openInPageFind({ showReplace: false, ...(seed ? { seedQuery: seed } : {}) });
+        const sel = window.getSelection()?.toString().trim() ?? '';
+        const seed = sel.length > 0 && sel.length <= 120 && !sel.includes('\n') ? sel : '';
+        useVaultStore.getState().openInPageFind({ showReplace: false, ...(seed ? { seedQuery: seed } : {}) });
         return;
       }
 
-      if (key === 'f' && e.shiftKey && !e.altKey) {
+      if (matchesShortcut(e, resolveShortcut('searchVault', overrides))) {
         e.preventDefault();
         setQuickSwitcherOpen(false);
         setQuickSwitcherNewTab(false);
@@ -1370,126 +1418,65 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (key === 's' && !e.shiftKey && !e.altKey) {
+      if (matchesShortcut(e, resolveShortcut('saveDocument', overrides))) {
         e.preventDefault();
-        if (useVaultStore.getState().viewMode === 'read') {
-          return;
-        }
+        if (useVaultStore.getState().viewMode === 'read') return;
         void (async () => {
           const activeEl = document.activeElement;
-          if (
-            activeEl instanceof HTMLElement &&
-            activeEl.closest(
-              '.beread-lp-table-wrap, .beread-block-editor'
-            )
-          ) {
+          if (activeEl instanceof HTMLElement && activeEl.closest('.beread-lp-table-wrap')) {
             activeEl.blur();
           }
           await useVaultStore.getState().runBeforeFlushHooks();
-          await saveActiveDocument();
+          await useVaultStore.getState().saveActiveDocument();
         })();
         return;
       }
 
-      if (key === 'z' && !isInsideEditableTarget(e.target)) {
-        if (useVaultStore.getState().viewMode === 'read') {
-          return;
-        }
+      const redoBinding = resolveShortcut('redo', overrides);
+      if (matchesShortcut(e, redoBinding) && !isEditable()) {
+        if (useVaultStore.getState().viewMode === 'read') return;
         e.preventDefault();
-        if (e.shiftKey) {
-          void redo();
-        } else {
-          void undo();
-        }
+        void useVaultStore.getState().redo();
+        return;
+      }
+
+      const undoBinding = resolveShortcut('undo', overrides);
+      if (matchesShortcut(e, undoBinding) && !isEditable()) {
+        if (useVaultStore.getState().viewMode === 'read') return;
+        e.preventDefault();
+        void useVaultStore.getState().undo();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    saveActiveDocument,
-    undo,
-    redo,
-    toggleLeftSidebar,
-    requestViewModeChange,
-    closeTab,
-    activateTabByIndex,
-    cycleTab,
-    setFocusMode,
-    toggleFocusMode,
-    goBack,
-    goForward,
-    handleExportPdf,
-    handleCopyRichText,
-    flushFocusedBlockEditor,
-  ]);
+  }, [requestViewModeChange, handleExportPdf, handleCopyRichText, flushFocusedBlockEditor]);
 
-  const handleOpenAiAssistant = useCallback(() => {
-    useAgentStore.getState().openAssistant();
-  }, []);
-
-  const handleSelectTab = useCallback(
-    async (path: string) => {
-      await flushFocusedBlockEditor();
-      await selectFile(path);
-    },
-    [flushFocusedBlockEditor, selectFile]
-  );
-
-  const handleCloseTab = useCallback(
-    async (path: string) => {
-      await flushFocusedBlockEditor();
-      await closeTab(path);
-    },
-    [flushFocusedBlockEditor, closeTab]
-  );
-
-  const handleCloseOtherTabs = useCallback(
-    async (path: string) => {
-      await flushFocusedBlockEditor();
-      await closeOtherTabs(path);
-    },
-    [flushFocusedBlockEditor, closeOtherTabs]
-  );
-
-  const handleCopyPath = useCallback(
-    (path: string, mode: 'relative' | 'absolute') => {
-      void copyPath(path, mode);
-    },
-    [copyPath]
-  );
-
-  const handleRevealInFinder = useCallback(
-    (path: string) => {
-      void revealInFinder(path);
-    },
-    [revealInFinder]
-  );
-
-  const handleTopBarHoverChange = useCallback((hovered: boolean) => {
-    topBarHoveredRef.current = hovered;
-  }, []);
-
-  const handleSelectViewMode = useCallback(
-    (mode: ViewMode) => {
-      void requestViewModeChange(mode);
-    },
-    [requestViewModeChange]
-  );
-
+  const handleOpenAiAssistant = useCallback(() => useAgentStore.getState().openAssistant(), []);
+  const handleSelectTab = useCallback(async (path: string) => { await flushFocusedBlockEditor(); await useVaultStore.getState().selectFile(path); }, [flushFocusedBlockEditor]);
+  const handleCloseTab = useCallback(async (path: string) => { await flushFocusedBlockEditor(); await useVaultStore.getState().closeTab(path); }, [flushFocusedBlockEditor]);
+  const handleCloseOtherTabs = useCallback(async (path: string) => { await flushFocusedBlockEditor(); await useVaultStore.getState().closeOtherTabs(path); }, [flushFocusedBlockEditor]);
+  const handleCopyPath = useCallback((path: string, mode: 'relative' | 'absolute') => { void useVaultStore.getState().copyPath(path, mode); }, []);
+  const handleRevealInFinder = useCallback((path: string) => { void useVaultStore.getState().revealInFinder(path); }, []);
+  const handleTogglePinTab = useCallback((path: string) => useVaultStore.getState().togglePinTab(path), []);
+  const handleToggleLeftSidebar = useCallback(() => useVaultStore.getState().toggleLeftSidebar(), []);
+  const handleReorderTabs = useCallback((fromPath: string, toPath: string, placeAfter?: boolean) => useVaultStore.getState().reorderTabs(fromPath, toPath, placeAfter), []);
+  const handleToggleFocusMode = useCallback(() => useVaultStore.getState().toggleFocusMode(), []);
+  const handleTopBarHoverChange = useCallback((hovered: boolean) => { topBarHoveredRef.current = hovered; }, []);
+  const handleSelectViewMode = useCallback((mode: ViewMode) => { void requestViewModeChange(mode); }, [requestViewModeChange]);
+  const handleResizingSidebarChange = useCallback((resizing: boolean) => setIsResizingSidebar(resizing), []);
+  const handleCloseSearch = useCallback(() => setSearchOpen(false), []);
   const handleOpenQuickSwitcher = useCallback(() => {
     setSearchOpen(false);
     setQuickSwitcherNewTab(false);
     setQuickSwitcherOpen(true);
   }, []);
-
   const handleOpenNewTab = useCallback(() => {
     setSearchOpen(false);
     useVaultStore.getState().setVaultSwitcherOpen(false);
     setQuickSwitcherNewTab(true);
     setQuickSwitcherOpen(true);
   }, []);
-
   const handleOpenSettings = useCallback(() => {
     setQuickSwitcherOpen(false);
     setQuickSwitcherNewTab(false);
@@ -1497,24 +1484,15 @@ export const App: React.FC = () => {
     setSettingsInitialTab(undefined);
     setSettingsOpen(true);
   }, []);
-
   const handleCloseSettings = useCallback(() => {
     setSettingsOpen(false);
     setSettingsInitialTab(undefined);
   }, []);
-
   const handleCloseQuickSwitcher = useCallback(() => {
     setQuickSwitcherOpen(false);
     setQuickSwitcherNewTab(false);
   }, []);
 
-  const handleCloseSearch = useCallback(() => {
-    setSearchOpen(false);
-  }, []);
-
-  const handleResizingSidebarChange = useCallback((resizing: boolean) => {
-    setIsResizingSidebar(resizing);
-  }, []);
   const effectiveTopBarHidden =
     topBarAutoHide &&
     topBarHidden &&
@@ -1529,9 +1507,7 @@ export const App: React.FC = () => {
     !leftSidebarOpen ? 'is-sidebar-collapsed' : '',
     isResizingSidebar ? 'is-resizing' : '',
     assistantOpen ? 'is-assistant-open' : '',
-    assistantOpen && assistantLayout === 'sidebar'
-      ? 'is-assistant-sidebar'
-      : '',
+    assistantOpen && assistantLayout === 'sidebar' ? 'is-assistant-sidebar' : '',
     settingsOpen ? 'is-settings-open' : '',
     focusMode ? 'is-focus-mode' : '',
     effectiveTopBarHidden ? 'is-topbar-hidden' : '',
@@ -1542,10 +1518,7 @@ export const App: React.FC = () => {
   return (
     <div className={shellClassName}>
       <div className="beread-workspace">
-        <MemoVaultSidebar
-          open={leftSidebarOpen}
-          onResizingChange={handleResizingSidebarChange}
-        />
+        <MemoVaultSidebar open={leftSidebarOpen} onResizingChange={handleResizingSidebarChange} />
 
         <main className="beread-main-plane">
           <div
@@ -1559,7 +1532,6 @@ export const App: React.FC = () => {
             vaultPath={vaultPath}
             vaultName={vaultName}
             activeFilePath={activePath}
-            isDirty={false}
             openTabs={openTabs}
             pinnedTabs={pinnedTabs}
             leftSidebarOpen={leftSidebarOpen}
@@ -1567,24 +1539,23 @@ export const App: React.FC = () => {
             hidden={effectiveTopBarHidden}
             scrolled={isScrolled}
             isVaultSwitcherOpen={isVaultSwitcherOpen}
-            onToggleVaultSwitcher={toggleVaultSwitcher}
             onSelectTab={handleSelectTab}
             onCloseTab={handleCloseTab}
             onCopyPath={handleCopyPath}
             onRevealInFinder={handleRevealInFinder}
-            onTogglePinTab={togglePinTab}
+            onTogglePinTab={handleTogglePinTab}
             onCloseOtherTabs={handleCloseOtherTabs}
             onContextMenuOpenChange={setTopBarContextMenuOpen}
             onHoverChange={handleTopBarHoverChange}
             hasUpdateAvailable={hasUpdateAvailable}
-            onToggleLeftSidebar={toggleLeftSidebar}
+            onToggleLeftSidebar={handleToggleLeftSidebar}
             onSelectViewMode={handleSelectViewMode}
             onOpenQuickSwitcher={handleOpenQuickSwitcher}
             onOpenNewTab={handleOpenNewTab}
             onOpenSettings={handleOpenSettings}
-            onReorderTabs={reorderTabs}
+            onReorderTabs={handleReorderTabs}
             focusMode={focusMode}
-            onToggleFocusMode={toggleFocusMode}
+            onToggleFocusMode={handleToggleFocusMode}
             onCopyRichText={handleCopyRichText}
             onExportHtml={handleExportHtml}
             onExportPdf={handleExportPdf}
@@ -1594,14 +1565,14 @@ export const App: React.FC = () => {
             <button
               type="button"
               className="beread-focus-exit-pill"
-              onClick={() => setFocusMode(false)}
+              onClick={() => useVaultStore.getState().setFocusMode(false)}
               aria-label="退出专注模式"
             >
               退出专注 · Esc
             </button>
           )}
 
-          {externalConflict && (
+          {hasExternalConflict && (
             <div
               className={`beread-conflict-banner${effectiveTopBarHidden || focusMode ? ' is-topbar-hidden' : ''}`}
               role="alert"
@@ -1616,18 +1587,14 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   className="beread-conflict-btn"
-                  onClick={() => {
-                    void resolveExternalConflict('keep_local');
-                  }}
+                  onClick={() => { void useVaultStore.getState().resolveExternalConflict('keep_local'); }}
                 >
                   保留本地修改
                 </button>
                 <button
                   type="button"
                   className="beread-conflict-btn is-primary"
-                  onClick={() => {
-                    void resolveExternalConflict('reload');
-                  }}
+                  onClick={() => { void useVaultStore.getState().resolveExternalConflict('reload'); }}
                 >
                   重新加载磁盘版本
                 </button>
@@ -1638,32 +1605,23 @@ export const App: React.FC = () => {
           <div className="beread-editor-viewport" ref={viewportRef}>
             {viewMode === 'read' && (
               <ReadingSurface
-                surfaceMode="read"
                 beforeModeChangeRef={beforeReadingModeChangeRef}
                 onOpenAiSidebar={handleOpenAiAssistant}
               />
             )}
             {viewMode === 'edit' && (
-              <Suspense fallback={null}>
-                <LivePreviewEditor
-                  colorMode={resolvedColorMode}
-                  beforeModeChangeRef={beforeReadingModeChangeRef}
-                  onOpenAiSidebar={handleOpenAiAssistant}
-                />
-              </Suspense>
+              <LivePreviewEditor
+                colorMode={resolvedColorMode}
+                beforeModeChangeRef={beforeReadingModeChangeRef}
+                onOpenAiSidebar={handleOpenAiAssistant}
+              />
             )}
-            {viewMode === 'source' && (
-              <Suspense fallback={null}>
-                <SourceEditor colorMode={resolvedColorMode} />
-              </Suspense>
-            )}
+            {viewMode === 'source' && <SourceEditor colorMode={resolvedColorMode} />}
             {viewMode === 'split' && (
               <div className="beread-split-pane">
-                <Suspense fallback={null}>
-                  <SourceEditor colorMode={resolvedColorMode} />
-                </Suspense>
+                <SourceEditor colorMode={resolvedColorMode} />
                 <ReadingSurface
-                  surfaceMode="read"
+                  beforeModeChangeRef={beforeReadingModeChangeRef}
                   previewDebounceMs={200}
                   onOpenAiSidebar={handleOpenAiAssistant}
                 />
@@ -1686,32 +1644,20 @@ export const App: React.FC = () => {
       </div>
 
       {settingsMounted && (
-        <Suspense fallback={null}>
-          <SettingsView
-            open={settingsVisible}
-            initialTab={settingsInitialTab}
-            onClose={handleCloseSettings}
-          />
-        </Suspense>
+        <SettingsView
+          open={settingsVisible}
+          initialTab={settingsInitialTab}
+          onClose={handleCloseSettings}
+        />
       )}
-
       {quickSwitcherOpen && (
-        <Suspense fallback={null}>
-          <QuickSwitcherModal
-            open={quickSwitcherOpen}
-            openInNewTab={quickSwitcherNewTab}
-            onClose={handleCloseQuickSwitcher}
-          />
-        </Suspense>
+        <QuickSwitcherModal
+          open={quickSwitcherOpen}
+          openInNewTab={quickSwitcherNewTab}
+          onClose={handleCloseQuickSwitcher}
+        />
       )}
-      {searchOpen && (
-        <Suspense fallback={null}>
-          <SearchModal
-            open={searchOpen}
-            onClose={handleCloseSearch}
-          />
-        </Suspense>
-      )}
+      {searchOpen && <SearchModal open={searchOpen} onClose={handleCloseSearch} />}
     </div>
   );
 };

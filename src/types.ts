@@ -47,6 +47,11 @@ export interface ExternalFileEntry {
   modifiedMs?: number | null;
 }
 
+export interface LocalPickerSelection {
+  directories: string[];
+  files: string[];
+}
+
 export interface VaultAssetEntry {
   path: string;
   relPath: string;
@@ -103,16 +108,154 @@ export interface GitSyncResult {
   summary: string;
 }
 
-export interface DocumentFile {
-  path: string;
-  content: string;
-  sha256: string;
-  hasBom: boolean;
-  lineEnding: 'lf' | 'crlf';
+export type S3ProviderPreset =
+  | 'cloudflare-r2'
+  | 'aliyun-oss'
+  | 'tencent-cos'
+  | 'aws-s3'
+  | 'backblaze-b2'
+  | 'custom';
+
+export type S3AddressingStyle = 'auto' | 'path' | 'virtual-hosted';
+
+export type S3EncryptionMode = 'standard' | 'e2ee';
+
+export type S3RemoteEncryptionState = 'none' | 'standard-v1' | 'e2ee-v2';
+
+export interface S3VaultConfigInput {
+  provider: S3ProviderPreset;
+  endpoint: string;
+  region?: string;
+  bucket: string;
+  prefix?: string;
+  addressingStyle?: S3AddressingStyle;
+  accessKeyId: string;
+  secretAccessKey?: string;
+  useExistingSecret?: boolean;
+  autoSyncEnabled?: boolean;
+  allowExistingRemoteVault?: boolean;
+  encryptionMode?: S3EncryptionMode;
+  e2eePassphrase?: string;
+  e2eeRecoveryKey?: string;
+  rememberDeviceKey?: boolean;
 }
 
-export interface WriteResult {
-  sha256: string;
+export interface S3VaultConfigView {
+  configured: boolean;
+  provider: S3ProviderPreset;
+  endpoint: string;
+  region: string;
+  bucket: string;
+  prefix: string;
+  addressingStyle: S3AddressingStyle;
+  accessKeyId: string;
+  accessKeyIdPreview: string;
+  hasSecretKey: boolean;
+  autoSyncEnabled: boolean;
+  deviceId: string;
+  deviceName: string;
+  lastSyncedAtMs: number | null;
+  trackedFileCount: number;
+  encryptionMode?: S3EncryptionMode;
+  e2eeUnlocked?: boolean;
+  rememberDeviceKey?: boolean;
+  vaultId?: string;
+  generatedRecoveryKey?: string | null;
+}
+
+export interface S3BucketDiscoveryInput {
+  provider: S3ProviderPreset;
+  endpoint: string;
+  region?: string;
+  addressingStyle?: S3AddressingStyle;
+  accessKeyId: string;
+  secretAccessKey?: string;
+  vaultPath?: string;
+  useExistingSecret?: boolean;
+}
+
+export interface S3ConnectionProbeResult {
+  ok: boolean;
+  resolvedEndpoint: string;
+  resolvedRegion: string;
+  resolvedAddressingStyle: S3AddressingStyle;
+  bucket: string;
+  prefix: string;
+  latencyMs: number;
+  existingVaultId?: string | null;
+  existingVaultName: string | null;
+  remoteFileCount: number;
+  remoteEncryption?: S3RemoteEncryptionState;
+  passphraseVerified?: boolean | null;
+  message: string;
+}
+
+export interface S3ParsedPasteResult {
+  matched: boolean;
+  sourceKind: 'sync-key' | 'env-or-snippet' | 'url-only' | 'none';
+  provider?: S3ProviderPreset;
+  endpoint?: string;
+  region?: string;
+  bucket?: string;
+  prefix?: string;
+  addressingStyle?: S3AddressingStyle;
+  accessKeyId?: string;
+  secretAccessKey?: string;
+  autoSyncEnabled?: boolean;
+  encryptionMode?: S3EncryptionMode;
+  vaultId?: string;
+  summary: string;
+}
+
+export interface S3VaultStatusInfo {
+  configured: boolean;
+  provider: S3ProviderPreset | null;
+  bucket: string;
+  prefix: string;
+  autoSyncEnabled: boolean;
+  lastSyncedAtMs: number | null;
+  trackedFileCount: number;
+  encryptionMode?: S3EncryptionMode;
+  e2eeUnlocked?: boolean;
+}
+
+export interface S3SyncResult {
+  uploadedCount: number;
+  downloadedCount: number;
+  deletedLocalCount: number;
+  deletedRemoteCount: number;
+  conflictCount: number;
+  conflictPaths: string[];
+  modifiedLocalPaths: string[];
+  modifiedLocalShas?: Record<string, string>;
+  deletedLocalPaths: string[];
+  lastSyncedAtMs: number;
+  summary: string;
+}
+
+export interface S3E2eeMigrationResult {
+  config: S3VaultConfigView;
+  previousPrefix: string;
+  newPrefix: string;
+  recoveryKey: string;
+  syncResult: S3SyncResult;
+}
+
+export type S3SyncPhase = 'unconfigured' | 'idle' | 'syncing' | 'synced' | 'error';
+
+export interface S3VaultRuntimeState {
+  configured: boolean;
+  provider: S3ProviderPreset | null;
+  bucket: string;
+  prefix: string;
+  autoSyncEnabled: boolean;
+  encryptionMode?: S3EncryptionMode;
+  e2eeUnlocked?: boolean;
+  phase: S3SyncPhase;
+  lastSyncedAtMs: number | null;
+  trackedFileCount: number;
+  lastSummary: string | null;
+  lastError: string | null;
 }
 
 export interface SurgicalPatchRequest {
@@ -375,8 +518,6 @@ export interface UndoTransaction {
   startByte: number;
   oldUtf8: string;
   newUtf8: string;
-  beforeContent?: string;
-  afterContent?: string;
   beforeHash?: string;
   afterHash?: string;
   timestamp: number;
@@ -504,3 +645,50 @@ export interface AppUpdateSnapshot {
   changelogEntries: WhatsNewEntry[];
   openVersionPageOnLaunch: boolean;
 }
+
+export type ShortcutCategoryId =
+  | 'reading_view'
+  | 'document_tabs'
+  | 'nav_search'
+  | 'ai_workspace';
+
+export type CustomizableShortcutId =
+  | 'viewModeRead'
+  | 'viewModeEdit'
+  | 'viewModeSource'
+  | 'toggleReadSource'
+  | 'toggleSplitMode'
+  | 'toggleFocusMode'
+  | 'toggleLeftSidebar'
+  | 'saveDocument'
+  | 'undo'
+  | 'redo'
+  | 'copyRichText'
+  | 'exportPdf'
+  | 'newTab'
+  | 'closeTab'
+  | 'prevTab'
+  | 'nextTab'
+  | 'prevTabCycle'
+  | 'nextTabCycle'
+  | 'switchTabByIndex'
+  | 'quickSwitcher'
+  | 'findInPage'
+  | 'findAndReplace'
+  | 'searchVault'
+  | 'navBack'
+  | 'navForward'
+  | 'navBackAlt'
+  | 'navForwardAlt'
+  | 'toggleAiAssistant'
+  | 'sendSelectionToAi'
+  | 'toggleVaultSwitcher'
+  | 'openFolderPicker'
+  | 'pinnedVaultJump'
+  | 'toggleSettings';
+
+export type ShortcutBinding = string | null;
+
+export type ShortcutOverrides = Partial<
+  Record<CustomizableShortcutId, ShortcutBinding>
+>;

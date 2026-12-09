@@ -12,11 +12,13 @@ export interface FrontmatterSummaryMeta extends FrontmatterMeta {
 }
 
 export const FRONTMATTER_RE =
-  /^(?:\uFEFF)?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
+  /^(?:\uFEFF)?---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)??(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
 
 const ALLOWED_WIDTHS = new Set<PageWidth>(['standard', 'wide', 'full']);
 
 const YAML_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const YAML_BLOCK_SCALAR_HEADER_RE = /^[|>][+-]?\d*[ \t]*(?:#.*)?$/;
+const YAML_TOP_LEVEL_SEQ_RE = /^-(?:[ \t]|$)/;
 const YAML_NON_STRING_KEYWORDS = new Set([
   'null',
   '~',
@@ -40,24 +42,39 @@ function stripUnquotedInlineComment(raw: string): string {
   return raw.trimEnd();
 }
 
-function parseDoubleQuotedYamlString(raw: string): string | null {
-  let endIdx = -1;
-  let escaped = false;
-  for (let i = 1; i < raw.length; i++) {
-    const ch = raw.charCodeAt(i);
-    if (escaped) {
-      escaped = false;
-      continue;
+/** Returns the index of the closing quote matching `str[start]` (`"` or `'`), or -1. */
+function scanQuotedEnd(str: string, start: number): number {
+  const quote = str.charCodeAt(start);
+  if (quote === 34 /* " */) {
+    for (let i = start + 1; i < str.length; i++) {
+      const ch = str.charCodeAt(i);
+      if (ch === 92 /* \ */) {
+        i += 1;
+        continue;
+      }
+      if (ch === 34) {
+        return i;
+      }
     }
-    if (ch === 92 /* \ */) {
-      escaped = true;
-      continue;
-    }
-    if (ch === 34 /* " */) {
-      endIdx = i;
-      break;
-    }
+    return -1;
   }
+  if (quote === 39 /* ' */) {
+    for (let i = start + 1; i < str.length; i++) {
+      if (str.charCodeAt(i) === 39) {
+        if (i + 1 < str.length && str.charCodeAt(i + 1) === 39) {
+          i += 1;
+          continue;
+        }
+        return i;
+      }
+    }
+    return -1;
+  }
+  return -1;
+}
+
+function parseDoubleQuotedYamlString(raw: string): string | null {
+  const endIdx = scanQuotedEnd(raw, 0);
   if (endIdx === -1) {
     return null;
   }
@@ -92,20 +109,7 @@ function parseDoubleQuotedYamlString(raw: string): string | null {
 }
 
 function parseSingleQuotedYamlString(raw: string): string | null {
-  let out = '';
-  let endIdx = -1;
-  for (let i = 1; i < raw.length; i++) {
-    if (raw.charCodeAt(i) === 39 /* ' */) {
-      if (i + 1 < raw.length && raw.charCodeAt(i + 1) === 39) {
-        out += "'";
-        i += 1;
-        continue;
-      }
-      endIdx = i;
-      break;
-    }
-    out += raw[i];
-  }
+  const endIdx = scanQuotedEnd(raw, 0);
   if (endIdx === -1) {
     return null;
   }
@@ -113,7 +117,7 @@ function parseSingleQuotedYamlString(raw: string): string | null {
   if (trailing.length > 0 && !trailing.startsWith('#')) {
     return null;
   }
-  return out;
+  return raw.slice(1, endIdx).replace(/''/g, "'");
 }
 
 function parseYamlStringScalar(rawValue: string): string | null {
@@ -143,81 +147,48 @@ function parseYamlStringScalar(rawValue: string): string | null {
   return value;
 }
 
-/**
- * Minimal zero-dependency YAML parser for top-level string scalars in
- * frontmatter (`title`, `beread_width`) so store initialization does not pull
- * in `yaml`, `markdown-it`, `dompurify`, or `highlight.js`.
- */
-function parseMinimalFrontmatterScalars(body: string): Record<string, string> {
-  const lines = body.split(/\r?\n/);
-  const result: Record<string, string> = {};
-  let sawContent = false;
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) {
-      continue;
-    }
-    if (!sawContent) {
-      sawContent = true;
-      // Top-level YAML sequence is not a mapping object.
-      if (/^-(?:[ \t]|$)/.test(line)) {
-        return {};
-      }
-    }
-    // Only inspect top-level (unindented) mapping keys.
-    if (line.charCodeAt(0) === 32 || line.charCodeAt(0) === 9) {
-      continue;
-    }
-
-    const match = line.match(/^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/);
-    if (!match) {
-      continue;
-    }
-    const key = match[1];
-    const rawRest = match[2];
-
-    // Minimal support for block scalars (`|` / `>`).
-    if (/^[|>][+-]?\d*[ \t]*(?:#.*)?$/.test(rawRest.trim())) {
-      const folded = rawRest.trim().startsWith('>');
-      const blockLines: string[] = [];
-      let baseIndent = -1;
-      while (i + 1 < lines.length) {
-        const nextLine = lines[i + 1];
-        if (nextLine.trim().length === 0) {
-          blockLines.push('');
-          i += 1;
-          continue;
-        }
-        const indentMatch = nextLine.match(/^([ \t]+)/);
-        if (!indentMatch) {
-          break;
-        }
-        const indentLen = indentMatch[1].length;
-        if (baseIndent === -1) {
-          baseIndent = indentLen;
-        }
-        if (indentLen < baseIndent) {
-          break;
-        }
-        blockLines.push(nextLine.slice(baseIndent));
-        i += 1;
-      }
-      const joined = (folded ? blockLines.join(' ') : blockLines.join('\n')).trim();
-      if (joined.length > 0) {
-        result[key] = joined;
-      }
-      continue;
-    }
-
-    const parsed = parseYamlStringScalar(rawRest);
-    if (parsed !== null) {
-      result[key] = parsed;
-    }
+function consumeYamlBlockScalar(
+  lines: string[],
+  startIndex: number,
+  rawRest: string,
+  collectValue = true
+): { value: string; lastIndex: number } | null {
+  const header = rawRest.trim();
+  if (!YAML_BLOCK_SCALAR_HEADER_RE.test(header)) {
+    return null;
   }
 
-  return result;
+  const folded = header.startsWith('>');
+  const blockLines: string[] | null = collectValue ? [] : null;
+  let baseIndent = -1;
+  let idx = startIndex;
+
+  while (idx + 1 < lines.length) {
+    const nextLine = lines[idx + 1];
+    if (nextLine.trim().length === 0) {
+      blockLines?.push('');
+      idx += 1;
+      continue;
+    }
+    const indentMatch = nextLine.match(/^([ \t]+)/);
+    if (!indentMatch) {
+      break;
+    }
+    const indentLen = indentMatch[1].length;
+    if (baseIndent === -1) {
+      baseIndent = indentLen;
+    }
+    if (indentLen < baseIndent) {
+      break;
+    }
+    blockLines?.push(nextLine.slice(baseIndent));
+    idx += 1;
+  }
+
+  const value = blockLines
+    ? (folded ? blockLines.join(' ') : blockLines.join('\n')).trim()
+    : '';
+  return { value, lastIndex: idx };
 }
 
 /**
@@ -229,19 +200,14 @@ export function extractFrontmatterMeta(markdown: string): FrontmatterMeta {
     return {};
   }
 
-  const record = parseMinimalFrontmatterScalars(match[1]);
+  const { width, title } = parseFrontmatterBody(match[1], 'meta');
   const meta: FrontmatterMeta = {};
-
-  const rawWidth = record.beread_width;
-  if (rawWidth && ALLOWED_WIDTHS.has(rawWidth as PageWidth)) {
-    meta.width = rawWidth as PageWidth;
+  if (width) {
+    meta.width = width;
   }
-
-  const rawTitle = record.title;
-  if (rawTitle && rawTitle.trim().length > 0) {
-    meta.title = rawTitle.trim();
+  if (title) {
+    meta.title = title;
   }
-
   return meta;
 }
 
@@ -282,38 +248,19 @@ function parseYamlFlowStringArray(rawValue: string): string[] {
 
   // Locate the matching closing `]` outside single/double quotes and nested brackets.
   let closeIdx = -1;
-  let inDouble = false;
-  let inSingle = false;
-  let escaped = false;
   let depth = 0;
 
   for (let i = 0; i < trimmed.length; i++) {
     const ch = trimmed.charCodeAt(i);
-    if (inDouble) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === 92 /* \ */) {
-        escaped = true;
-      } else if (ch === 34 /* " */) {
-        inDouble = false;
+    if (ch === 34 /* " */ || ch === 39 /* ' */) {
+      const end = scanQuotedEnd(trimmed, i);
+      if (end === -1) {
+        return [];
       }
+      i = end;
       continue;
     }
-    if (inSingle) {
-      if (ch === 39 /* ' */) {
-        if (i + 1 < trimmed.length && trimmed.charCodeAt(i + 1) === 39) {
-          i += 1;
-        } else {
-          inSingle = false;
-        }
-      }
-      continue;
-    }
-    if (ch === 34 /* " */) {
-      inDouble = true;
-    } else if (ch === 39 /* ' */) {
-      inSingle = true;
-    } else if (ch === 91 /* [ */) {
+    if (ch === 91 /* [ */) {
       depth += 1;
     } else if (ch === 93 /* ] */) {
       depth -= 1;
@@ -336,9 +283,6 @@ function parseYamlFlowStringArray(rawValue: string): string[] {
   const inner = trimmed.slice(1, closeIdx);
   const items: string[] = [];
   let tokenStart = 0;
-  inDouble = false;
-  inSingle = false;
-  escaped = false;
   let nestedDepth = 0;
 
   const flushToken = (endIdx: number) => {
@@ -350,31 +294,15 @@ function parseYamlFlowStringArray(rawValue: string): string[] {
 
   for (let i = 0; i < inner.length; i++) {
     const ch = inner.charCodeAt(i);
-    if (inDouble) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === 92 /* \ */) {
-        escaped = true;
-      } else if (ch === 34 /* " */) {
-        inDouble = false;
+    if (ch === 34 /* " */ || ch === 39 /* ' */) {
+      const end = scanQuotedEnd(inner, i);
+      if (end === -1) {
+        break;
       }
+      i = end;
       continue;
     }
-    if (inSingle) {
-      if (ch === 39 /* ' */) {
-        if (i + 1 < inner.length && inner.charCodeAt(i + 1) === 39) {
-          i += 1;
-        } else {
-          inSingle = false;
-        }
-      }
-      continue;
-    }
-    if (ch === 34 /* " */) {
-      inDouble = true;
-    } else if (ch === 39 /* ' */) {
-      inSingle = true;
-    } else if (ch === 91 /* [ */ || ch === 123 /* { */) {
+    if (ch === 91 /* [ */ || ch === 123 /* { */) {
       nestedDepth += 1;
     } else if (ch === 93 /* ] */ || ch === 125 /* } */) {
       if (nestedDepth > 0) nestedDepth -= 1;
@@ -405,48 +333,21 @@ function matchTopLevelYamlKey(
     return null;
   }
 
-  if (firstCh === 34 /* " */) {
-    let escaped = false;
-    for (let i = 1; i < line.length; i++) {
-      const ch = line.charCodeAt(i);
-      if (escaped) {
-        escaped = false;
-        continue;
-      }
-      if (ch === 92 /* \ */) {
-        escaped = true;
-        continue;
-      }
-      if (ch === 34 /* " */) {
-        const after = line.slice(i + 1);
-        const colonMatch = after.match(/^[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/);
-        if (!colonMatch) return null;
-        const parsedKey = parseDoubleQuotedYamlString(line.slice(0, i + 1));
-        const trimmedKey = parsedKey?.trim();
-        if (!trimmedKey) return null;
-        return { key: trimmedKey, rest: colonMatch[1] ?? '' };
-      }
-    }
-    return null;
-  }
-
-  if (firstCh === 39 /* ' */) {
-    for (let i = 1; i < line.length; i++) {
-      if (line.charCodeAt(i) === 39 /* ' */) {
-        if (i + 1 < line.length && line.charCodeAt(i + 1) === 39) {
-          i += 1;
-          continue;
-        }
-        const after = line.slice(i + 1);
-        const colonMatch = after.match(/^[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/);
-        if (!colonMatch) return null;
-        const parsedKey = parseSingleQuotedYamlString(line.slice(0, i + 1));
-        const trimmedKey = parsedKey?.trim();
-        if (!trimmedKey) return null;
-        return { key: trimmedKey, rest: colonMatch[1] ?? '' };
-      }
-    }
-    return null;
+  if (firstCh === 34 /* " */ || firstCh === 39 /* ' */) {
+    const endIdx = scanQuotedEnd(line, 0);
+    if (endIdx === -1) return null;
+    const colonMatch = line
+      .slice(endIdx + 1)
+      .match(/^[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/);
+    if (!colonMatch) return null;
+    const quotedKey = line.slice(0, endIdx + 1);
+    const parsedKey =
+      firstCh === 34
+        ? parseDoubleQuotedYamlString(quotedKey)
+        : parseSingleQuotedYamlString(quotedKey);
+    const trimmedKey = parsedKey?.trim();
+    if (!trimmedKey) return null;
+    return { key: trimmedKey, rest: colonMatch[1] ?? '' };
   }
 
   // Unquoted YAML mapping key: find first `:` followed by whitespace or EOL.
@@ -469,95 +370,29 @@ function matchTopLevelYamlKey(
   return null;
 }
 
-/**
- * Extract ordered, unique top-level YAML key names from a frontmatter body
- * (excluding the opening and closing `---` lines).
- */
-export function extractFrontmatterKeys(yamlBody: string): string[] {
-  if (!yamlBody) {
-    return [];
-  }
-  const lines = yamlBody.split(/\r?\n/);
-  const keys: string[] = [];
-  const seen = new Set<string>();
-  let sawContent = false;
+type FrontmatterParseMode = 'keys' | 'meta' | 'summary';
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) {
-      continue;
-    }
-    if (!sawContent) {
-      sawContent = true;
-      if (/^-(?:[ \t]|$)/.test(line)) {
-        return [];
-      }
-    }
-    const matched = matchTopLevelYamlKey(line);
-    if (!matched) {
-      continue;
-    }
-    if (!seen.has(matched.key)) {
-      seen.add(matched.key);
-      keys.push(matched.key);
-    }
-    // Skip indented block scalar lines so nested content is not mistaken for keys.
-    if (/^[|>][+-]?\d*[ \t]*(?:#.*)?$/.test(matched.rest.trim())) {
-      let baseIndent = -1;
-      while (i + 1 < lines.length) {
-        const nextLine = lines[i + 1];
-        if (nextLine.trim().length === 0) {
-          i += 1;
-          continue;
-        }
-        const indentMatch = nextLine.match(/^([ \t]+)/);
-        if (!indentMatch) {
-          break;
-        }
-        const indentLen = indentMatch[1].length;
-        if (baseIndent === -1) {
-          baseIndent = indentLen;
-        }
-        if (indentLen < baseIndent) {
-          break;
-        }
-        i += 1;
-      }
-    }
-  }
-
-  return keys;
-}
-
-/**
- * Summarize leading YAML frontmatter metadata (`width`, `title`, ordered unique
- * top-level `keys`, and `aliases` parsed from `aliases` / `alias`) without
- * pulling in heavy YAML/Markdown dependencies.
- */
-export function summarizeFrontmatterMeta(
-  content: string
-): FrontmatterSummaryMeta {
-  const match = content.match(FRONTMATTER_RE);
-  if (!match) {
-    return { hasFrontmatter: false, keys: [], aliases: [] };
-  }
-  const body = match[1] ?? '';
+function parseFrontmatterBody(
+  body: string,
+  mode: FrontmatterParseMode
+): Omit<FrontmatterSummaryMeta, 'hasFrontmatter'> {
   if (!body) {
-    return { hasFrontmatter: true, keys: [], aliases: [] };
+    return { keys: [], aliases: [] };
   }
+
+  const collectKeys = mode !== 'meta';
+  const includeMeta = mode !== 'keys';
+  const includeAliases = mode === 'summary';
 
   const lines = body.split(/\r?\n/);
   const keys: string[] = [];
-  const seenKeys = new Set<string>();
+  const seenKeys = collectKeys ? new Set<string>() : null;
   const aliases: string[] = [];
-  const seenAliases = new Set<string>();
+  const seenAliases = includeAliases ? new Set<string>() : null;
   const addAlias = (candidate: string | null) => {
-    if (!candidate) return;
-    if (!seenAliases.has(candidate)) {
-      seenAliases.add(candidate);
-      aliases.push(candidate);
-    }
+    if (!candidate || !seenAliases || seenAliases.has(candidate)) return;
+    seenAliases.add(candidate);
+    aliases.push(candidate);
   };
 
   let sawContent = false;
@@ -572,8 +407,8 @@ export function summarizeFrontmatterMeta(
     }
     if (!sawContent) {
       sawContent = true;
-      if (/^-(?:[ \t]|$)/.test(line)) {
-        return { hasFrontmatter: true, keys: [], aliases: [] };
+      if (YAML_TOP_LEVEL_SEQ_RE.test(line)) {
+        return { keys: [], aliases: [] };
       }
     }
 
@@ -583,54 +418,47 @@ export function summarizeFrontmatterMeta(
     }
 
     const { key, rest } = matched;
-    if (!seenKeys.has(key)) {
+    if (seenKeys && !seenKeys.has(key)) {
       seenKeys.add(key);
       keys.push(key);
     }
 
     const restTrimmed = rest.trim();
-    const keyLower = key.toLowerCase();
+    const keyLower = includeAliases ? key.toLowerCase() : '';
+    const isAliasKey =
+      includeAliases && (keyLower === 'aliases' || keyLower === 'alias');
+    const isMetaKey = includeMeta && (key === 'beread_width' || key === 'title');
 
-    // Block scalar (`|` / `>`)
-    if (/^[|>][+-]?\d*[ \t]*(?:#.*)?$/.test(restTrimmed)) {
-      const folded = restTrimmed.startsWith('>');
-      const blockLines: string[] = [];
-      let baseIndent = -1;
-      while (i + 1 < lines.length) {
-        const nextLine = lines[i + 1];
-        if (nextLine.trim().length === 0) {
-          blockLines.push('');
-          i += 1;
-          continue;
-        }
-        const indentMatch = nextLine.match(/^([ \t]+)/);
-        if (!indentMatch) {
-          break;
-        }
-        const indentLen = indentMatch[1].length;
-        if (baseIndent === -1) {
-          baseIndent = indentLen;
-        }
-        if (indentLen < baseIndent) {
-          break;
-        }
-        blockLines.push(nextLine.slice(baseIndent));
-        i += 1;
-      }
-      const joined = (folded ? blockLines.join(' ') : blockLines.join('\n')).trim();
-      if (joined.length > 0) {
-        if (key === 'beread_width' && ALLOWED_WIDTHS.has(joined as PageWidth)) {
-          width = joined as PageWidth;
-        } else if (key === 'title') {
-          title = joined;
-        } else if (keyLower === 'aliases' || keyLower === 'alias') {
-          addAlias(joined);
+    // Skip indented block scalar lines so nested content is not mistaken for keys.
+    const blockScalar = consumeYamlBlockScalar(
+      lines,
+      i,
+      restTrimmed,
+      isMetaKey || isAliasKey
+    );
+    if (blockScalar !== null) {
+      i = blockScalar.lastIndex;
+      if (blockScalar.value.length > 0) {
+        if (
+          isMetaKey &&
+          key === 'beread_width' &&
+          ALLOWED_WIDTHS.has(blockScalar.value as PageWidth)
+        ) {
+          width = blockScalar.value as PageWidth;
+        } else if (isMetaKey && key === 'title') {
+          title = blockScalar.value;
+        } else if (isAliasKey) {
+          addAlias(blockScalar.value);
         }
       }
       continue;
     }
 
-    if (keyLower === 'aliases' || keyLower === 'alias') {
+    if (!includeMeta) {
+      continue;
+    }
+
+    if (isAliasKey) {
       if (restTrimmed.startsWith('[')) {
         for (const item of parseYamlFlowStringArray(restTrimmed)) {
           addAlias(item);
@@ -662,7 +490,7 @@ export function summarizeFrontmatterMeta(
       continue;
     }
 
-    if (key === 'beread_width' || key === 'title') {
+    if (isMetaKey) {
       const parsed = parseYamlStringScalar(rest);
       if (parsed !== null) {
         if (key === 'beread_width' && ALLOWED_WIDTHS.has(parsed as PageWidth)) {
@@ -674,8 +502,7 @@ export function summarizeFrontmatterMeta(
     }
   }
 
-  const meta: FrontmatterSummaryMeta = {
-    hasFrontmatter: true,
+  const meta: Omit<FrontmatterSummaryMeta, 'hasFrontmatter'> = {
     keys,
     aliases,
   };
@@ -686,4 +513,31 @@ export function summarizeFrontmatterMeta(
     meta.title = title;
   }
   return meta;
+}
+
+/**
+ * Extract ordered, unique top-level YAML key names from a frontmatter body
+ * (excluding the opening and closing `---` lines).
+ */
+export function extractFrontmatterKeys(yamlBody: string): string[] {
+  return parseFrontmatterBody(yamlBody, 'keys').keys;
+}
+
+/**
+ * Summarize leading YAML frontmatter metadata (`width`, `title`, ordered unique
+ * top-level `keys`, and `aliases` parsed from `aliases` / `alias`) without
+ * pulling in heavy YAML/Markdown dependencies.
+ */
+export function summarizeFrontmatterMeta(
+  content: string
+): FrontmatterSummaryMeta {
+  const match = content.match(FRONTMATTER_RE);
+  if (!match) {
+    return { hasFrontmatter: false, keys: [], aliases: [] };
+  }
+  const body = match[1] ?? '';
+  if (!body) {
+    return { hasFrontmatter: true, keys: [], aliases: [] };
+  }
+  return { hasFrontmatter: true, ...parseFrontmatterBody(body, 'summary') };
 }

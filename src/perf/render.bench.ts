@@ -2,24 +2,31 @@
  * Rendering pipeline performance benchmarks for BeRead (1k / 10k / 50k lines).
  *
  * How to run:
- *   pnpm exec vitest bench --run src/perf
+ *   pnpm run bench
+ *   # or: pnpm exec vitest bench --run src/perf
  *
  * Important caveats:
- * - These benchmarks measure JavaScript-side cost ONLY (document segmentation,
- *   UTF-8 line-byte table construction, markdown-it + highlight.js + DOMPurify
- *   prose rendering, and parse5 + DOMPurify HTML block binding extraction).
- * - They do NOT include macOS WKWebView / WebKit HTML parsing, Shadow DOM
- *   attachment, style recalculation, layout, paint, compositing, or React
- *   reconciliation / DOM mount time.
- * - Because Vitest runs in `jsdom`, DOMPurify uses jsdom's JS HTML parser
- *   rather than native WebKit DOM. Use these results for before/after
- *   regression comparisons on the same machine, not as absolute WebKit frame
- *   times.
+ * - These benchmarks measure JavaScript-side cost (document segmentation,
+ *   UTF-8 line-byte table construction via `computeLineByteSpans`,
+ *   markdown-it + highlight.js + DOMPurify prose rendering, parse5 + DOMPurify
+ *   HTML block binding extraction, React/Shadow DOM HTML block mount, and
+ *   CodeMirror inline-decoration single-character edit rebuilds).
+ * - They do NOT include macOS WKWebView / WebKit HTML parsing, style
+ *   recalculation, layout, paint, or compositing time.
+ * - Because Vitest runs in `jsdom`, DOMPurify, Shadow DOM, and CodeMirror use
+ *   jsdom's JS DOM implementation rather than native WebKit DOM. Use these
+ *   results for before/after regression comparisons on the same machine, not
+ *   as absolute WebKit frame times.
  */
 
+import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
+import { EditorSelection, EditorState } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
 import { bench, describe } from 'vitest';
+import { computeLineByteSpans } from '../editor/blockMap';
+import { createInlineLivePreviewExtension } from '../editor/livePreview/inlineDecorations';
 import { renderMarkdownProse } from '../editor/markdownRenderer';
-import { parseHtmlBlockBindings } from '../html_blocks/astParser';
+import { parseHtmlBlockBindings, sanitizeHtmlBlockForDisplay } from '../html_blocks/astParser';
 import { segmentMarkdownDocument } from '../html_blocks/detector';
 import type { HtmlBlockSlice } from '../types';
 import {
@@ -36,36 +43,9 @@ interface BenchTuning {
   readonly warmupIterations: number;
 }
 
-interface LineByteSpan {
-  startByte: number;
-  endByte: number;
-}
-
-const utf8Encoder = new TextEncoder();
-
-/**
- * Exact replica of the unexported `computeLineByteSpans` helper in
- * `src/components/ReadingSurface.tsx`. Kept identical so this benchmark tracks
- * the real line-byte table cost without modifying `ReadingSurface.tsx`.
- */
-function computeLineByteSpansReplica(content: string): {
-  bytes: Uint8Array;
-  lines: LineByteSpan[];
-} {
-  const bytes = utf8Encoder.encode(content);
-  const lines: LineByteSpan[] = [];
-  let lineStart = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    if (bytes[i] === 0x0a) {
-      lines.push({ startByte: lineStart, endByte: i + 1 });
-      lineStart = i + 1;
-    }
-  }
-  if (lineStart < bytes.length || lines.length === 0) {
-    lines.push({ startByte: lineStart, endByte: bytes.length });
-  }
-  return { bytes, lines };
-}
+const noop = (): void => {};
+const identity = (raw: string): string => raw;
+const getLightMode = (): 'light' | 'dark' => 'light';
 
 // Sink to prevent dead-code elimination while keeping TypeScript strict checks happy.
 const benchSink = { checksum: 0 };
@@ -111,9 +91,9 @@ function registerRenderSuite(
     );
 
     bench(
-      'computeLineByteSpans (ReadingSurface replica)',
+      'computeLineByteSpans',
       () => {
-        const { bytes, lines } = computeLineByteSpansReplica(source);
+        const { bytes, lines } = computeLineByteSpans(source);
         benchSink.checksum = (benchSink.checksum + bytes.byteLength + lines.length) | 0;
       },
       fastOpts
@@ -133,7 +113,18 @@ function registerRenderSuite(
 
     if (htmlSlices.length > 0) {
       bench(
-        'parseHtmlBlockBindings (all HTML blocks)',
+        'sanitizeHtmlBlockForDisplay (all HTML blocks, reading mode)',
+        () => {
+          let total = 0;
+          for (let i = 0; i < htmlSlices.length; i++) {
+            total += sanitizeHtmlBlockForDisplay(htmlSlices[i].rawHtml).length;
+          }
+          benchSink.checksum = (benchSink.checksum + total) | 0;
+        },
+        heavyOpts
+      );
+      bench(
+        'parseHtmlBlockBindings (all HTML blocks, edit mode)',
         () => {
           let totalBindings = 0;
           for (let i = 0; i < htmlSlices.length; i++) {
@@ -149,25 +140,20 @@ function registerRenderSuite(
       );
     }
 
-    // End-to-end JS cost of opening a document: segmentation + all markdown prose
-    // rendering + all HTML block binding extraction. (`computeLineByteSpans` is
-    // benchmarked separately above.)
+    // End-to-end JS cost of opening a document in reading mode: segmentation, all
+    // markdown prose, and read-only sanitizing of every HTML block (edit bindings
+    // are built only when a block becomes editable).
     bench(
-      'open document total',
+      'open document total (reading mode)',
       () => {
         const segments = segmentMarkdownDocument(source);
         let acc = 0;
         for (let i = 0; i < segments.length; i++) {
           const seg = segments[i];
-          if (seg.kind === 'markdown') {
-            acc += renderMarkdownProse(seg.content).length;
-          } else {
-            const parsed = parseHtmlBlockBindings(seg.slice);
-            acc +=
-              parsed.bindings.length +
-              parsed.checkboxBindings.length +
-              parsed.annotatedHtml.length;
-          }
+          acc +=
+            seg.kind === 'markdown'
+              ? renderMarkdownProse(seg.content).length
+              : sanitizeHtmlBlockForDisplay(seg.slice.rawHtml).length;
         }
         benchSink.checksum = (benchSink.checksum + acc) | 0;
       },
@@ -185,3 +171,110 @@ registerRenderSuite(
   TUNING.fast50k,
   TUNING.heavy50k
 );
+
+function findProseEditOffset(source: string): number {
+  const lines = source.split('\n');
+  let offset = 0;
+  let inFrontmatter = lines[0] === '---';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (i > 0 && inFrontmatter) {
+      if (line === '---') {
+        inFrontmatter = false;
+      }
+    } else if (
+      !inFrontmatter &&
+      line.length >= 20 &&
+      !line.startsWith('#') &&
+      !line.startsWith('>') &&
+      !line.startsWith('-') &&
+      !line.startsWith('|') &&
+      !line.startsWith('`') &&
+      !line.startsWith('<')
+    ) {
+      return offset + line.length;
+    }
+    offset += line.length + 1;
+  }
+  return Math.min(10, source.length);
+}
+
+function registerInlineDecorationEditSuite(
+  suiteLabel: string,
+  source: string,
+  opts: BenchTuning
+): void {
+  if (typeof document === 'undefined') {
+    return;
+  }
+
+  const editPos = findProseEditOffset(source);
+
+  describe(`live preview inline decoration single-char edit (${suiteLabel}, jsdom)`, () => {
+    let view: EditorView | null = null;
+    let host: HTMLDivElement | null = null;
+    let inserted = false;
+
+    const ensureView = (): EditorView => {
+      if (view) return view;
+      host = document.createElement('div');
+      document.body.appendChild(host);
+      const state = EditorState.create({
+        doc: source,
+        selection: EditorSelection.cursor(editPos),
+        extensions: [
+          markdown({ base: markdownLanguage }),
+          createInlineLivePreviewExtension({
+            resolveAssetUrl: identity,
+            onLinkClick: noop,
+            getColorMode: getLightMode,
+          }),
+        ],
+      });
+      view = new EditorView({ state, parent: host });
+      return view;
+    };
+
+    const teardownView = (): void => {
+      if (view) {
+        view.destroy();
+        view = null;
+      }
+      if (host) {
+        host.remove();
+        host = null;
+      }
+      inserted = false;
+    };
+
+    bench(
+      'single-character edit inline-decoration rebuild',
+      () => {
+        const v = ensureView();
+        if (inserted) {
+          v.dispatch({
+            changes: { from: editPos, to: editPos + 1, insert: '' },
+            selection: EditorSelection.cursor(editPos),
+          });
+        } else {
+          v.dispatch({
+            changes: { from: editPos, to: editPos, insert: 'x' },
+            selection: EditorSelection.cursor(editPos + 1),
+          });
+        }
+        inserted = !inserted;
+        benchSink.checksum = (benchSink.checksum + v.state.doc.length) | 0;
+      },
+      {
+        ...opts,
+        setup: () => {
+          ensureView();
+        },
+        teardown: teardownView,
+      }
+    );
+  });
+}
+
+registerInlineDecorationEditSuite('1k lines', FIXTURE_MIXED_1K, TUNING.fast1k);
+registerInlineDecorationEditSuite('10k lines', FIXTURE_MIXED_10K, TUNING.fast10k);

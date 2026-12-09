@@ -10,7 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "macOSPrivateApi": true,
     "windows": [
       {
@@ -42,6 +42,7 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -62,8 +63,12 @@
     }
   },
   "plugins": {
-    "fs": {
-      "requireLiteralLeadingDot": false
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDYwM0U0ODQ4NjM3NDQ0M0MKUldROFJIUmpTRWcrWUp2YjNWZHd1SWZGR2VlUHRVMk5mdVpmY05PUGNsenQ3WG8zczNlRUxOQysK",
+      "endpoints": [
+        "https://elijah7x.github.io/beread/latest.json",
+        "https://github.com/elijah7x/beread/releases/latest/download/latest.json"
+      ]
     }
   }
 }

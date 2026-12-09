@@ -114,7 +114,7 @@ beread/
 │           ├── mod.rs
 │           ├── icloud.rs               # V1: .icloud 占位符检测与冲突副本
 │           ├── git_sync.rs             # V2: git2/gix 后台自动提交与安全 rebase
-│           └── r2_e2ee.rs              # V3: S3/R2 内容寻址 + AES-256-GCM/Age
+│           └── r2_e2ee.rs              # V3: S3/R2 内容寻址 + Argon2id / ChaCha20-Poly1305 分块流式加密与 XChaCha20-Poly1305 清单信封
 │
 ├── src/                                # TypeScript 前端 (WKWebView)
 │   ├── main.ts

@@ -156,6 +156,283 @@ export function parseMediaEmbedMeta(
   };
 }
 
+export type RichMediaCardKind = 'video' | 'audio' | 'pdf';
+
+export interface MediaCardDomOptions {
+  variant: 'inline' | 'block';
+  mediaKind: RichMediaCardKind;
+  rawSrc: string;
+  resolvedUrl: string;
+  binaryTarget: string;
+  meta: ParsedMediaEmbedMeta;
+  onEditSource: () => void;
+  readBinaryBase64?: (
+    targetOrPath: string
+  ) => Promise<{ base64: string; mime: string } | null>;
+  onVideoLoadedMetadata?: (video: HTMLVideoElement) => void;
+}
+
+export interface MediaCardDomHandle {
+  card: HTMLElement;
+  destroy: () => void;
+}
+
+export function decodeBase64ToBlobUrl(base64: string, mime: string): string | null {
+  if (
+    !base64 ||
+    typeof atob !== 'function' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return null;
+  }
+  try {
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const blob = new Blob([bytes], {
+      type: mime || 'application/octet-stream',
+    });
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}
+
+export function createMediaCardDom(
+  options: MediaCardDomOptions
+): MediaCardDomHandle {
+  const {
+    variant,
+    mediaKind,
+    rawSrc,
+    resolvedUrl,
+    binaryTarget,
+    meta,
+    onEditSource,
+    readBinaryBase64,
+    onVideoLoadedMetadata,
+  } = options;
+  const isInline = variant === 'inline';
+
+  const card = document.createElement(isInline ? 'span' : 'figure');
+  card.className = isInline
+    ? `cm-lp-media-card beread-lp-media-card is-inline is-${mediaKind}`
+    : `cm-lp-media-card beread-lp-media-card is-${mediaKind}`;
+  card.dataset.mediaKind = mediaKind;
+  card.dataset.mediaTarget = rawSrc;
+  if (meta.page !== undefined) {
+    card.dataset.mediaPage = String(meta.page);
+  }
+
+  const blobUrls: string[] = [];
+  let destroyed = false;
+  let fallbackAttempted = false;
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'cm-lp-media-edit-btn';
+  editBtn.textContent = '编辑源码';
+  editBtn.title = '编辑源码';
+  editBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  editBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onEditSource();
+  });
+  card.appendChild(editBtn);
+
+  const triggerBlobFallback = (
+    defaultMime: string,
+    applyUrl: (blobUrl: string) => void
+  ) => {
+    if (
+      fallbackAttempted ||
+      destroyed ||
+      !readBinaryBase64 ||
+      !binaryTarget
+    ) {
+      return;
+    }
+    fallbackAttempted = true;
+    void readBinaryBase64(binaryTarget)
+      .then((res) => {
+        if (destroyed || !res || !res.base64) {
+          return;
+        }
+        const blobUrl = decodeBase64ToBlobUrl(
+          res.base64,
+          res.mime || defaultMime
+        );
+        if (!blobUrl) {
+          return;
+        }
+        if (destroyed) {
+          if (
+            typeof URL !== 'undefined' &&
+            typeof URL.revokeObjectURL === 'function'
+          ) {
+            URL.revokeObjectURL(blobUrl);
+          }
+          return;
+        }
+        blobUrls.push(blobUrl);
+        applyUrl(blobUrl);
+      })
+      .catch(() => {
+        // Ignore binary fallback errors; keep native fallback UI
+      });
+  };
+
+  const titleText = meta.caption || meta.filename || rawSrc;
+  const headerTag = isInline ? 'span' : 'div';
+
+  if (mediaKind === 'video') {
+    const video = document.createElement('video');
+    video.className = 'beread-media-video';
+    video.controls = true;
+    video.preload = 'metadata';
+    video.setAttribute('playsinline', '');
+    if (resolvedUrl) {
+      video.src = resolvedUrl;
+    }
+    if (meta.width) {
+      video.style.width = `${meta.width}px`;
+      video.style.maxWidth = '100%';
+    }
+    if (meta.height) {
+      video.style.height = `${meta.height}px`;
+    }
+    if (onVideoLoadedMetadata) {
+      video.addEventListener('loadedmetadata', () => {
+        onVideoLoadedMetadata(video);
+      });
+    }
+    video.addEventListener('error', () => {
+      triggerBlobFallback('video/mp4', (blobUrl) => {
+        video.src = blobUrl;
+      });
+    });
+    if (!resolvedUrl) {
+      triggerBlobFallback('video/mp4', (blobUrl) => {
+        video.src = blobUrl;
+      });
+    }
+    card.appendChild(video);
+
+    if (meta.caption) {
+      const captionEl = document.createElement(isInline ? 'span' : 'figcaption');
+      captionEl.className = 'beread-media-caption';
+      captionEl.textContent = meta.caption;
+      card.appendChild(captionEl);
+    }
+  } else if (mediaKind === 'audio') {
+    if (meta.width) {
+      card.style.maxWidth = `${meta.width}px`;
+    }
+    const header = document.createElement(headerTag);
+    header.className = 'beread-media-header';
+    const badge = document.createElement('span');
+    badge.className = 'beread-media-badge';
+    badge.textContent = 'AUDIO';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'beread-media-title';
+    titleEl.textContent = titleText;
+    header.appendChild(badge);
+    header.appendChild(titleEl);
+    card.appendChild(header);
+
+    const audio = document.createElement('audio');
+    audio.className = 'beread-media-audio';
+    audio.controls = true;
+    audio.preload = 'metadata';
+    if (resolvedUrl) {
+      audio.src = resolvedUrl;
+    }
+    audio.addEventListener('error', () => {
+      triggerBlobFallback('audio/mpeg', (blobUrl) => {
+        audio.src = blobUrl;
+      });
+    });
+    if (!resolvedUrl) {
+      triggerBlobFallback('audio/mpeg', (blobUrl) => {
+        audio.src = blobUrl;
+      });
+    }
+    card.appendChild(audio);
+  } else {
+    if (meta.width) {
+      card.style.maxWidth = `${meta.width}px`;
+    }
+    const header = document.createElement(headerTag);
+    header.className = 'beread-media-header';
+    const badge = document.createElement('span');
+    badge.className = 'beread-media-badge';
+    badge.textContent = 'PDF';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'beread-media-title';
+    titleEl.textContent = titleText;
+    header.appendChild(badge);
+    header.appendChild(titleEl);
+    if (meta.page !== undefined) {
+      const pageBadge = document.createElement('span');
+      pageBadge.className = 'beread-media-page-badge';
+      pageBadge.textContent = `P.${meta.page}`;
+      header.appendChild(pageBadge);
+    }
+    card.appendChild(header);
+
+    const frameHeight = meta.height ?? 520;
+    const iframe = document.createElement('iframe');
+    iframe.className = 'beread-media-pdf-frame';
+    iframe.title = titleText;
+    iframe.height = String(frameHeight);
+    iframe.style.height = `${frameHeight}px`;
+    iframe.loading = 'lazy';
+
+    const applyPdfBlob = (blobUrl: string) => {
+      iframe.src = appendPdfPageHash(blobUrl, meta.page);
+    };
+
+    const shouldPreferBlobForPdf =
+      Boolean(readBinaryBase64) &&
+      (!resolvedUrl || /^(?:asset|tauri):\/\//i.test(resolvedUrl));
+
+    if (shouldPreferBlobForPdf) {
+      if (resolvedUrl) {
+        iframe.src = appendPdfPageHash(resolvedUrl, meta.page);
+      }
+      triggerBlobFallback('application/pdf', applyPdfBlob);
+    } else if (resolvedUrl) {
+      iframe.src = appendPdfPageHash(resolvedUrl, meta.page);
+      iframe.addEventListener('error', () => {
+        triggerBlobFallback('application/pdf', applyPdfBlob);
+      });
+    }
+    card.appendChild(iframe);
+  }
+
+  const destroy = () => {
+    destroyed = true;
+    if (
+      typeof URL !== 'undefined' &&
+      typeof URL.revokeObjectURL === 'function'
+    ) {
+      for (const url of blobUrls) {
+        URL.revokeObjectURL(url);
+      }
+    }
+    blobUrls.length = 0;
+  };
+
+  return { card, destroy };
+}
+
 export interface KatexRenderResult {
   html: string;
   error?: string;
@@ -166,7 +443,7 @@ export interface MermaidRenderResult {
   error?: string;
 }
 
-class LruCache<K, V> {
+export class LruCache<K, V> {
   private readonly maxEntries: number;
   private readonly map = new Map<K, V>();
 
@@ -229,7 +506,301 @@ let katexLoaderPromise: Promise<KatexLike> | null = null;
 let mermaidLoaderPromise: Promise<MermaidLike> | null = null;
 let lastMermaidTheme: 'dark' | 'default' | null = null;
 let mermaidRenderSeq = 0;
+let mermaidInstanceSeq = 0;
 let mermaidQueue: Promise<unknown> = Promise.resolve();
+
+const SVG_IDREF_ATTRS = new Set([
+  'aria-labelledby',
+  'aria-describedby',
+  'aria-controls',
+  'aria-owns',
+  'aria-flowto',
+  'aria-activedescendant',
+  'for',
+  'headers',
+]);
+
+const SVG_HREF_ATTRS = new Set(['href', 'xlink:href']);
+
+const SVG_TOKEN_RE =
+  /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|(<style\b(?:[^>"']|"[^"]*"|'[^']*')*>)([\s\S]*?)(<\/style>)|<[a-zA-Z](?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+
+const SVG_ATTR_RE =
+  /(\s+)([a-zA-Z_:][\w:.-]*)(\s*=\s*)(?:"([^"]*)"|'([^']*)')/g;
+
+const CSS_URL_REF_RE =
+  /url\(\s*(&quot;|&#34;|&#39;|&apos;|["'])?#([^)'"\s]+?)\1\s*\)/gi;
+
+const AT_GROUP_RULE_RE =
+  /^@(?:media|supports|layer|container|document|scope|keyframes|-webkit-keyframes|-moz-keyframes)\b/i;
+
+function replaceUrlRefs(
+  input: string,
+  definedIds: ReadonlySet<string>,
+  prefix: string
+): string {
+  return input.replace(
+    CSS_URL_REF_RE,
+    (match, quote: string | undefined, id: string) => {
+      if (!definedIds.has(id)) {
+        return match;
+      }
+      const q = quote ?? '';
+      return `url(${q}#${prefix}${id}${q})`;
+    }
+  );
+}
+
+function rewriteStyleCss(
+  css: string,
+  definedIds: ReadonlySet<string>,
+  prefix: string
+): string {
+  const withUrls = replaceUrlRefs(css, definedIds, prefix);
+  let out = '';
+  let i = 0;
+  const len = withUrls.length;
+  const blockStack: Array<'group' | 'decl'> = [];
+  let prelude = '';
+
+  const inDecl = (): boolean =>
+    blockStack.length > 0 && blockStack[blockStack.length - 1] === 'decl';
+
+  while (i < len) {
+    const ch = withUrls[i];
+
+    if (ch === '/' && withUrls[i + 1] === '*') {
+      const end = withUrls.indexOf('*/', i + 2);
+      const next = end === -1 ? len : end + 2;
+      out += withUrls.slice(i, next);
+      i = next;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let j = i + 1;
+      while (j < len) {
+        if (withUrls[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (withUrls[j] === quote) {
+          j++;
+          break;
+        }
+        j++;
+      }
+      const rawStr = withUrls.slice(i, j);
+      if (!inDecl() && /\[\s*id\s*=\s*$/i.test(prelude)) {
+        const inner = rawStr.slice(1, -1);
+        if (definedIds.has(inner)) {
+          const replaced = `${quote}${prefix}${inner}${quote}`;
+          out += replaced;
+          prelude += replaced;
+          i = j;
+          continue;
+        }
+      }
+      out += rawStr;
+      if (!inDecl()) {
+        prelude += rawStr;
+      }
+      i = j;
+      continue;
+    }
+
+    if (ch === '{') {
+      const trimmedPrelude = prelude.trim();
+      blockStack.push(AT_GROUP_RULE_RE.test(trimmedPrelude) ? 'group' : 'decl');
+      prelude = '';
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '}') {
+      blockStack.pop();
+      prelude = '';
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === ';') {
+      if (!inDecl()) {
+        prelude = '';
+      }
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === '#' && !inDecl()) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_-]/.test(withUrls[j])) {
+        j++;
+      }
+      const id = withUrls.slice(i + 1, j);
+      if (id && definedIds.has(id)) {
+        const replaced = `#${prefix}${id}`;
+        out += replaced;
+        prelude += replaced;
+        i = j;
+        continue;
+      }
+    }
+
+    out += ch;
+    if (!inDecl()) {
+      prelude += ch;
+    }
+    i++;
+  }
+
+  return out;
+}
+
+function rewriteTagAttrs(
+  tag: string,
+  definedIds: ReadonlySet<string>,
+  prefix: string
+): string {
+  return tag.replace(
+    SVG_ATTR_RE,
+    (
+      match,
+      ws: string,
+      attrName: string,
+      eq: string,
+      doubleVal: string | undefined,
+      singleVal: string | undefined
+    ) => {
+      const quote = doubleVal !== undefined ? '"' : "'";
+      const rawVal = doubleVal ?? singleVal ?? '';
+      const lowerName = attrName.toLowerCase();
+
+      if (lowerName === 'id') {
+        if (rawVal && definedIds.has(rawVal)) {
+          return `${ws}${attrName}${eq}${quote}${prefix}${rawVal}${quote}`;
+        }
+        return match;
+      }
+
+      if (SVG_HREF_ATTRS.has(lowerName)) {
+        const trimmed = rawVal.trim();
+        if (trimmed.startsWith('#')) {
+          const refId = trimmed.slice(1);
+          if (definedIds.has(refId)) {
+            return `${ws}${attrName}${eq}${quote}#${prefix}${refId}${quote}`;
+          }
+        }
+        return match;
+      }
+
+      if (SVG_IDREF_ATTRS.has(lowerName)) {
+        let changed = false;
+        const rewritten = rawVal.replace(/\S+/g, (token) => {
+          if (definedIds.has(token)) {
+            changed = true;
+            return `${prefix}${token}`;
+          }
+          return token;
+        });
+        return changed
+          ? `${ws}${attrName}${eq}${quote}${rewritten}${quote}`
+          : match;
+      }
+
+      if (rawVal.includes('#')) {
+        const rewritten = replaceUrlRefs(rawVal, definedIds, prefix);
+        if (rewritten !== rawVal) {
+          return `${ws}${attrName}${eq}${quote}${rewritten}${quote}`;
+        }
+      }
+
+      return match;
+    }
+  );
+}
+
+/**
+ * Re-prefixes every internal SVG `id` attribute and every reference to it
+ * (`url(#...)`, `href`/`xlink:href`, `aria-labelledby`/`aria-describedby`,
+ * marker/clip-path/gradient/filter/mask refs, and `<style>` `#id` selectors)
+ * so cached SVGs inserted multiple times into the same document never collide.
+ */
+export function scopeSvgIds(svg: string, prefix: string): string {
+  if (!svg || !prefix) {
+    return svg;
+  }
+
+  const definedIds = new Set<string>();
+  const collectIds = (tag: string) => {
+    SVG_ATTR_RE.lastIndex = 0;
+    let attrMatch: RegExpExecArray | null;
+    while ((attrMatch = SVG_ATTR_RE.exec(tag)) !== null) {
+      if (attrMatch[2].toLowerCase() === 'id') {
+        const idVal = attrMatch[4] ?? attrMatch[5] ?? '';
+        if (idVal) {
+          definedIds.add(idVal);
+        }
+      }
+    }
+  };
+
+  SVG_TOKEN_RE.lastIndex = 0;
+  let tokenMatch: RegExpExecArray | null;
+  while ((tokenMatch = SVG_TOKEN_RE.exec(svg)) !== null) {
+    const token = tokenMatch[0];
+    if (token.startsWith('<!--') || token.startsWith('<![CDATA[')) {
+      continue;
+    }
+    const styleOpen = tokenMatch[1];
+    collectIds(styleOpen ?? token);
+  }
+
+  if (definedIds.size === 0) {
+    return svg;
+  }
+
+  SVG_TOKEN_RE.lastIndex = 0;
+  return svg.replace(
+    SVG_TOKEN_RE,
+    (
+      token,
+      styleOpen: string | undefined,
+      styleBody: string | undefined,
+      styleClose: string | undefined
+    ) => {
+      if (token.startsWith('<!--') || token.startsWith('<![CDATA[')) {
+        return token;
+      }
+      if (
+        styleOpen !== undefined &&
+        styleBody !== undefined &&
+        styleClose !== undefined
+      ) {
+        return `${rewriteTagAttrs(styleOpen, definedIds, prefix)}${rewriteStyleCss(styleBody, definedIds, prefix)}${styleClose}`;
+      }
+      return rewriteTagAttrs(token, definedIds, prefix);
+    }
+  );
+}
+
+function nextMermaidSvgPrefix(): string {
+  return `bm${++mermaidInstanceSeq}-`;
+}
+
+function instantiateCachedMermaid(result: MermaidRenderResult): MermaidRenderResult {
+  if (!result.svg) {
+    return result;
+  }
+  return {
+    ...result,
+    svg: scopeSvgIds(result.svg, nextMermaidSvgPrefix()),
+  };
+}
 
 function loadKatex(): Promise<KatexLike> {
   if (!katexLoaderPromise) {
@@ -316,22 +887,23 @@ export async function renderMermaidToSvg(
   code: string,
   colorMode: RichMediaColorMode
 ): Promise<MermaidRenderResult> {
-  const cacheKey = `${colorMode}:${code}`;
+  const resolvedMode: RichMediaColorMode = colorMode === 'dark' ? 'dark' : 'light';
+  const cacheKey = `${resolvedMode}:${code}`;
   const cached = mermaidCache.get(cacheKey);
   if (cached) {
-    return cached;
+    return instantiateCachedMermaid(cached);
   }
 
   return enqueueMermaid(async () => {
     const queuedCached = mermaidCache.get(cacheKey);
     if (queuedCached) {
-      return queuedCached;
+      return instantiateCachedMermaid(queuedCached);
     }
 
     const renderId = `beread-mermaid-${++mermaidRenderSeq}`;
     try {
       const mermaid = await loadMermaid();
-      const targetTheme = colorMode === 'dark' ? 'dark' : 'default';
+      const targetTheme = resolvedMode === 'dark' ? 'dark' : 'default';
       if (lastMermaidTheme !== targetTheme) {
         mermaid.initialize({
           securityLevel: 'strict',
@@ -346,9 +918,9 @@ export async function renderMermaidToSvg(
         USE_PROFILES: { svg: true, svgFilters: true },
         ADD_TAGS: ['foreignObject'],
       });
-      const result: MermaidRenderResult = { svg: sanitizedSvg };
-      mermaidCache.set(cacheKey, result);
-      return result;
+      const baseResult: MermaidRenderResult = { svg: sanitizedSvg };
+      mermaidCache.set(cacheKey, baseResult);
+      return instantiateCachedMermaid(baseResult);
     } catch (err) {
       return { svg: '', error: formatError(err) };
     } finally {
@@ -435,6 +1007,7 @@ async function hydrateMermaidElement(
   if (result.error || !result.svg) {
     el.classList.remove('beread-mermaid-rendered');
     el.classList.add('beread-mermaid-error');
+    el.setAttribute('data-mermaid-theme', colorMode);
     const pre = document.createElement('pre');
     pre.className = 'beread-mermaid-error-source';
     pre.textContent = src;
@@ -474,7 +1047,9 @@ export async function hydrateRichMediaElement(
   if (
     el.hasAttribute('data-mermaid-src') &&
     (el.classList.contains('beread-mermaid-pending') ||
-      el.hasAttribute('data-mermaid-stale'))
+      el.hasAttribute('data-mermaid-stale') ||
+      (el.classList.contains('beread-mermaid-rendered') &&
+        el.getAttribute('data-mermaid-theme') !== colorMode))
   ) {
     await hydrateMermaidElement(el, colorMode);
   }
@@ -494,8 +1069,13 @@ export async function hydrateRichMediaInContainer(
   );
   const mermaidNodes = Array.from(
     container.querySelectorAll<HTMLElement>(
-      '.beread-mermaid-pending[data-mermaid-src], .beread-mermaid-block[data-mermaid-stale][data-mermaid-src]'
+      '.beread-mermaid-pending[data-mermaid-src], .beread-mermaid-block[data-mermaid-stale][data-mermaid-src], .beread-mermaid-rendered[data-mermaid-src]'
     )
+  ).filter(
+    (el) =>
+      el.classList.contains('beread-mermaid-pending') ||
+      el.hasAttribute('data-mermaid-stale') ||
+      el.getAttribute('data-mermaid-theme') !== colorMode
   );
 
   if (mathNodes.length === 0 && mermaidNodes.length === 0) {

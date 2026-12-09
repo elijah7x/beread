@@ -23,7 +23,12 @@ function stripKatexLegacyFonts(): Plugin {
   };
 }
 
-export default defineConfig(() => ({
+export default defineConfig(({ command }) => ({
+  define: {
+    __ENABLE_PERF_PROBE__: JSON.stringify(
+      command === "serve" || process.env.BEREAD_PERF_PROBE === "1"
+    ),
+  },
   plugins: [stripKatexLegacyFonts(), react()],
   clearScreen: false,
   resolve: {
@@ -63,6 +68,9 @@ export default defineConfig(() => ({
             /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/.test(id)
           ) {
             return "vendor-react";
+          }
+          if (/[\\/]node_modules[\\/]yaml[\\/]/.test(id)) {
+            return "yaml";
           }
         },
       },

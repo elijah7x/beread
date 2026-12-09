@@ -39,6 +39,7 @@ function createReferenceParser(): MarkdownIt {
     breaks: true,
   });
   md.linkify.set({ fuzzyLink: false });
+  md.disable('lheading');
   return md;
 }
 
@@ -398,5 +399,202 @@ describe('blockMap & reading-mode block localization', () => {
     )!;
     expect(pRange.rawText).toBe('第二段正文');
     expect(findLineNumberForByte(index.lines, pRange.startByte)).toBe(3);
+  });
+
+  it('treats CR-only line endings identically to markdown-it normalization with exact UTF-8 byte spans', () => {
+    const crLines = [
+      '\uFEFF# 旧 Mac 标题 🚀',
+      '',
+      '第一段含中文与 **粗体**',
+      '同一段第二行续写',
+      '',
+      '- 列表项 A',
+      '- 列表项 B 🎯',
+      '',
+      '末尾无尾随回车',
+    ];
+    const crDoc = crLines.join('\r');
+    const index = computeLineByteSpans(crDoc);
+
+    expect(index.hasBom).toBe(true);
+    expect(index.lines).toHaveLength(crLines.length);
+
+    // Every line's [startByte, contentEndByte) slices to the exact source line,
+    // and [contentEndByte, endByte) is the exact CR terminator (or empty at EOF).
+    for (let i = 0; i < crLines.length; i++) {
+      const span = index.lines[i];
+      expect(sliceUtf8Bytes(crDoc, span.startByte, span.contentEndByte)).toBe(
+        crLines[i]
+      );
+      const term = sliceUtf8Bytes(crDoc, span.contentEndByte, span.endByte);
+      expect(term).toBe(i < crLines.length - 1 ? '\r' : '');
+      if (i > 0) {
+        expect(span.startByte).toBe(index.lines[i - 1].endByte);
+      }
+    }
+    expect(index.lines[index.lines.length - 1].endByte).toBe(index.bytes.length);
+
+    // Aligns every top-level block from markdown-it / renderMarkdownProse with exact CR byte spans
+    const refMd = createReferenceParser();
+    const refTokens = refMd
+      .parse(crDoc.replace(/^\uFEFF/, ''), {})
+      .filter(
+        (t) =>
+          t.level === 0 &&
+          t.map !== null &&
+          TOP_LEVEL_BLOCK_TOKENS.has(t.type)
+      );
+
+    const html = renderMarkdownProse(crDoc, { stripFrontmatter: false });
+    const container = document.createElement('div');
+    container.innerHTML = html;
+    const blockEls = Array.from(container.children).filter((el) =>
+      el.hasAttribute('data-bk-start')
+    );
+
+    expect(blockEls).toHaveLength(refTokens.length);
+    expect(blockEls.map((el) => el.tagName.toLowerCase())).toEqual([
+      'h1',
+      'p',
+      'ul',
+      'p',
+    ]);
+
+    // Heading skips leading 3-byte BOM and preserves trailing \r
+    const h1Range = resolveBlockByteRange(
+      crDoc,
+      1,
+      Number(blockEls[0].getAttribute('data-bk-start')),
+      Number(blockEls[0].getAttribute('data-bk-end')),
+      { index }
+    )!;
+    expect(h1Range.startByte).toBe(3);
+    expect(h1Range.rawText).toBe('# 旧 Mac 标题 🚀');
+    expect(sliceUtf8Bytes(crDoc, h1Range.startByte, h1Range.endByte)).toBe(
+      '# 旧 Mac 标题 🚀'
+    );
+
+    // Multi-line paragraph preserves internal \r verbatim
+    const p1Range = resolveBlockByteRange(
+      crDoc,
+      1,
+      Number(blockEls[1].getAttribute('data-bk-start')),
+      Number(blockEls[1].getAttribute('data-bk-end')),
+      { index }
+    )!;
+    expect(p1Range.rawText).toBe('第一段含中文与 **粗体**\r同一段第二行续写');
+    expect(findLineNumberForByte(index.lines, p1Range.startByte)).toBe(3);
+
+    // Surgical edit on list preserves every CR byte outside [startByte, endByte)
+    const listRange = resolveBlockByteRange(
+      crDoc,
+      1,
+      Number(blockEls[2].getAttribute('data-bk-start')),
+      Number(blockEls[2].getAttribute('data-bk-end')),
+      { index }
+    )!;
+    expect(listRange.rawText).toBe('- 列表项 A\r- 列表项 B 🎯');
+
+    const { nextSource } = applySurgicalPatchInMemory(crDoc, {
+      filePath: 'cr-only.md',
+      startByte: listRange.startByte,
+      endByte: listRange.endByte,
+      expectedOldUtf8: listRange.rawText,
+      newUtf8: '- 列表项 A（已改）\r- 列表项 B 🎯',
+    });
+    expect(nextSource).toBe(
+      crDoc.replace('- 列表项 A\r- 列表项 B 🎯', '- 列表项 A（已改）\r- 列表项 B 🎯')
+    );
+
+    // Frontmatter range works on CR-only docs too
+    const crFrontmatterDoc = '---\rtitle: CR\r---\r\rBody\r';
+    const crFmIdx = computeLineByteSpans(crFrontmatterDoc);
+    expect(crFmIdx.lines).toHaveLength(5);
+    const crFmRange = resolveFrontmatterByteRange(crFrontmatterDoc, 1, 3, crFmIdx)!;
+    expect(crFmRange.rawText).toBe('---\rtitle: CR\r---');
+  });
+
+  it('keeps exact byte spans for mixed CRLF, CR, LF, consecutive CR+CRLF, and trailing CR', () => {
+    const mixed = 'a\r\nb\rc\nd\r\r\ne\n\rf\r';
+    const index = computeLineByteSpans(mixed);
+
+    // Matches markdown-it normalization `/\r\n?|\n/g` -> '\n'
+    const normalizedLineCount = mixed.replace(/\r\n?|\n/g, '\n').split('\n').length - 1;
+    expect(index.lines).toHaveLength(normalizedLineCount);
+
+    const decodedContents = index.lines.map((span) =>
+      sliceUtf8Bytes(mixed, span.startByte, span.contentEndByte)
+    );
+    expect(decodedContents).toEqual(['a', 'b', 'c', 'd', '', 'e', '', 'f']);
+
+    const decodedTerms = index.lines.map((span) =>
+      sliceUtf8Bytes(mixed, span.contentEndByte, span.endByte)
+    );
+    expect(decodedTerms).toEqual(['\r\n', '\r', '\n', '\r', '\r\n', '\n', '\r', '\r']);
+
+    // Contiguous byte coverage from 0 to EOF
+    expect(index.lines[0].startByte).toBe(0);
+    for (let i = 1; i < index.lines.length; i++) {
+      expect(index.lines[i].startByte).toBe(index.lines[i - 1].endByte);
+    }
+    expect(index.lines[index.lines.length - 1].endByte).toBe(index.bytes.length);
+  });
+
+  it('keeps block boundaries consistent with disabled Setext headings across paragraphs, <hr>, ATX headings, and frontmatter', () => {
+    const doc = [
+      '---',
+      'title: "No Setext"',
+      '---',
+      '',
+      '# ATX Heading',
+      '',
+      '手机端：',
+      '-',
+      '',
+      'Title',
+      '===',
+      '',
+      '段落',
+      '---',
+    ].join('\n');
+
+    const segments = segmentMarkdownDocument(doc);
+    const index = computeLineByteSpans(doc);
+
+    expect(segments).toHaveLength(2);
+    expect(isFrontmatterSegment(segments[0])).toBe(true);
+    const bodySeg = segments[1];
+    expect(bodySeg.kind).toBe('markdown');
+    if (bodySeg.kind !== 'markdown') return;
+
+    const html = renderMarkdownProse(bodySeg.content, { stripFrontmatter: false });
+    const container = document.createElement('div');
+    container.innerHTML = html;
+
+    const blocks = Array.from(container.children).filter((el) =>
+      el.hasAttribute('data-bk-start')
+    );
+
+    const resolved = blocks.map((el) => {
+      const range = resolveBlockByteRange(
+        doc,
+        bodySeg.startLine,
+        Number(el.getAttribute('data-bk-start')),
+        Number(el.getAttribute('data-bk-end')),
+        { index }
+      );
+      return {
+        tag: el.tagName.toLowerCase(),
+        rawText: range?.rawText ?? null,
+      };
+    });
+
+    expect(resolved).toEqual([
+      { tag: 'h1', rawText: '# ATX Heading' },
+      { tag: 'p', rawText: '手机端：\n-' },
+      { tag: 'p', rawText: 'Title\n===' },
+      { tag: 'p', rawText: '段落' },
+      { tag: 'hr', rawText: '---' },
+    ]);
   });
 });

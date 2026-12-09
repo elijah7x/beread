@@ -1,5 +1,10 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useLayoutEffect, useRef } from 'react';
 import { ChevronDownIcon, CloseIcon } from './ChromeIcons';
+import {
+  HIGHER_OVERLAY_SELECTORS,
+  isComposingKeyboardEvent,
+  useOverlayDismiss,
+} from '../utils/overlayUtils';
 import '../styles/outlineAndFind.css';
 
 export interface TextMatchSpan {
@@ -9,6 +14,24 @@ export interface TextMatchSpan {
 }
 
 export const MAX_TEXT_MATCHES = 5000;
+
+function collectDirectMatches(
+  haystack: string,
+  needle: string,
+  maxMatches: number
+): Array<{ from: number; to: number }> {
+  const needleLen = needle.length;
+  const out: Array<{ from: number; to: number }> = [];
+  let pos = 0;
+  while (pos <= haystack.length - needleLen && out.length < maxMatches) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx === -1) break;
+    const to = idx + needleLen;
+    out.push({ from: idx, to });
+    pos = to;
+  }
+  return out;
+}
 
 /**
  * Finds non-overlapping substring matches in `rawText` (without CRLF normalization),
@@ -24,17 +47,7 @@ export function findRawUtf16Matches(
   if (!rawQuery || !rawText || maxMatches <= 0) return [];
 
   if (caseSensitive) {
-    const qLen = rawQuery.length;
-    const out: Array<{ from: number; to: number }> = [];
-    let pos = 0;
-    while (pos <= rawText.length - qLen && out.length < maxMatches) {
-      const idx = rawText.indexOf(rawQuery, pos);
-      if (idx === -1) break;
-      const to = idx + qLen;
-      out.push({ from: idx, to });
-      pos = to;
-    }
-    return out;
+    return collectDirectMatches(rawText, rawQuery, maxMatches);
   }
 
   const needle = rawQuery.toLowerCase();
@@ -43,16 +56,7 @@ export function findRawUtf16Matches(
 
   const haystack = rawText.toLowerCase();
   if (haystack.length === rawText.length) {
-    const out: Array<{ from: number; to: number }> = [];
-    let pos = 0;
-    while (pos <= haystack.length - needleLen && out.length < maxMatches) {
-      const idx = haystack.indexOf(needle, pos);
-      if (idx === -1) break;
-      const to = idx + needleLen;
-      out.push({ from: idx, to });
-      pos = to;
-    }
-    return out;
+    return collectDirectMatches(haystack, needle, maxMatches);
   }
 
   const foldedChunks: string[] = [];
@@ -112,12 +116,7 @@ export function findTextMatches(
   const normalizedQuery = query.replace(/\r\n?/g, '\n');
   if (!normalizedQuery) return [];
 
-  const rawSpans = findRawUtf16Matches(
-    normalizedText,
-    normalizedQuery,
-    caseSensitive,
-    maxMatches
-  );
+  const rawSpans = findRawUtf16Matches(normalizedText, normalizedQuery, caseSensitive, maxMatches);
   if (rawSpans.length === 0) return [];
 
   const matches: TextMatchSpan[] = [];
@@ -127,16 +126,10 @@ export function findTextMatches(
   for (let i = 0; i < rawSpans.length; i++) {
     const span = rawSpans[i];
     while (lineScanPos < span.from) {
-      if (normalizedText.charCodeAt(lineScanPos) === 10) {
-        currentLine += 1;
-      }
+      if (normalizedText.charCodeAt(lineScanPos) === 10) currentLine += 1;
       lineScanPos += 1;
     }
-    matches.push({
-      from: span.from,
-      to: span.to,
-      line: currentLine,
-    });
+    matches.push({ from: span.from, to: span.to, line: currentLine });
   }
 
   return matches;
@@ -144,44 +137,36 @@ export function findTextMatches(
 
 export interface InPageFindBarProps {
   open: boolean;
-  showReplace: boolean;
+  showReplace?: boolean;
   seedQuery?: string;
   openSeq?: number;
-  canReplace: boolean;
+  canReplace?: boolean;
   matchCount: number;
   activeMatchIndex: number; // 0-based, or -1 when none
   query: string;
-  replaceText: string;
+  replaceText?: string;
   caseSensitive: boolean;
   onQueryChange: (q: string) => void;
-  onReplaceTextChange: (r: string) => void;
+  onReplaceTextChange?: (r: string) => void;
   onToggleCaseSensitive: () => void;
-  onToggleReplace: () => void;
+  onToggleReplace?: () => void;
   onFindNext: () => void;
   onFindPrev: () => void;
-  onReplaceCurrent: () => void;
-  onReplaceAll: () => void;
+  onReplaceCurrent?: () => void;
+  onReplaceAll?: () => void;
   onClose: () => void;
 }
 
-const HIGHER_OVERLAY_SELECTOR = [
-  '.beread-context-menu',
-  '.beread-popover-menu',
-  '.beread-modal-backdrop',
-  '.beread-vault-switcher',
-  '.beread-settings-overlay.is-open',
-].join(', ');
-
 export const InPageFindBar: React.FC<InPageFindBarProps> = ({
   open,
-  showReplace,
+  showReplace = false,
   seedQuery,
   openSeq,
-  canReplace,
+  canReplace = false,
   matchCount,
   activeMatchIndex,
   query,
-  replaceText,
+  replaceText = '',
   caseSensitive,
   onQueryChange,
   onReplaceTextChange,
@@ -193,58 +178,94 @@ export const InPageFindBar: React.FC<InPageFindBarProps> = ({
   onReplaceAll,
   onClose,
 }) => {
+  const barRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const lastSeedSeqRef = useRef<number | undefined>(undefined);
+  const userEditedSinceOpenRef = useRef(false);
+  const pendingSeedSelectRef = useRef<string | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onQueryChangeRef = useRef(onQueryChange);
+  onQueryChangeRef.current = onQueryChange;
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const seedQueryRef = useRef(seedQuery);
+  seedQueryRef.current = seedQuery;
 
-  useEffect(() => {
-    if (!open) return;
-    const handleWindowKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
-      if (e.key !== 'Escape') return;
-      if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-      if (document.querySelector(HIGHER_OVERLAY_SELECTOR)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      onCloseRef.current();
-    };
-    window.addEventListener('keydown', handleWindowKeyDown, true);
-    return () => window.removeEventListener('keydown', handleWindowKeyDown, true);
-  }, [open]);
+  const focusFindInput = (selectText: boolean) => {
+    const input = findInputRef.current;
+    if (!input) return;
+    input.focus();
+    if (selectText && input.value.length > 0) {
+      input.select();
+    }
+  };
 
-  useEffect(() => {
-    if (!open) return;
+  useOverlayDismiss({
+    enabled: open,
+    onDismiss: () => onCloseRef.current(),
+    dismissOnOutsidePointerDown: false,
+    dismissOnEscape: true,
+    escapeCapture: true,
+    stopImmediateEscapePropagation: true,
+    requirePlainEscape: true,
+    ignoreDefaultPreventedEscape: true,
+    higherOverlaySelector: HIGHER_OVERLAY_SELECTORS.findBar,
+    dismissOnBlur: false,
+    dismissOnResize: false,
+  });
 
-    if (
+  useLayoutEffect(() => {
+    if (!open) {
+      userEditedSinceOpenRef.current = false;
+      pendingSeedSelectRef.current = null;
+      return;
+    }
+
+    userEditedSinceOpenRef.current = false;
+
+    const currentSeed = seedQueryRef.current;
+    const nextSeed =
       openSeq !== undefined &&
       openSeq !== lastSeedSeqRef.current &&
-      typeof seedQuery === 'string' &&
-      seedQuery.length > 0 &&
-      seedQuery !== query
-    ) {
-      lastSeedSeqRef.current = openSeq;
-      onQueryChange(seedQuery);
-    } else if (openSeq !== undefined) {
+      typeof currentSeed === 'string' &&
+      currentSeed.length > 0 &&
+      currentSeed !== queryRef.current
+        ? currentSeed
+        : null;
+
+    if (openSeq !== undefined) {
       lastSeedSeqRef.current = openSeq;
     }
 
-    const focusAndSelect = () => {
-      const input = findInputRef.current;
-      if (!input) return;
-      input.focus();
-      input.select();
-    };
+    if (nextSeed !== null) {
+      pendingSeedSelectRef.current = nextSeed;
+      onQueryChangeRef.current(nextSeed);
+    } else {
+      pendingSeedSelectRef.current = null;
+    }
 
-    focusAndSelect();
-    const frame = window.requestAnimationFrame(focusAndSelect);
+    focusFindInput(nextSeed === null);
+
+    const frame = window.requestAnimationFrame(() => {
+      if (userEditedSinceOpenRef.current) return;
+      if (barRef.current?.contains(document.activeElement)) return;
+      focusFindInput(pendingSeedSelectRef.current === null);
+    });
     return () => window.cancelAnimationFrame(frame);
-  }, [open, openSeq]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, openSeq]);
 
-  if (!open) {
-    return null;
-  }
+  useLayoutEffect(() => {
+    if (!open) return;
+    const pendingSeed = pendingSeedSelectRef.current;
+    if (pendingSeed === null || query !== pendingSeed) return;
+    pendingSeedSelectRef.current = null;
+    if (!userEditedSinceOpenRef.current) {
+      focusFindInput(true);
+    }
+  }, [open, query]);
+
+  if (!open) return null;
 
   const isReplaceExpanded = showReplace && canReplace;
   const hasMatches = matchCount > 0;
@@ -255,30 +276,16 @@ export const InPageFindBar: React.FC<InPageFindBarProps> = ({
         ? '0 结果'
         : '';
 
-  const handleFindKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229 || e.nativeEvent.keyCode === 229) {
-      return;
-    }
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-      return;
-    }
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      if (e.shiftKey) {
-        onFindPrev();
-      } else {
-        onFindNext();
-      }
-    }
+  const markUserEdited = () => {
+    userEditedSinceOpenRef.current = true;
+    pendingSeedSelectRef.current = null;
   };
 
-  const handleReplaceKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229 || e.nativeEvent.keyCode === 229) {
-      return;
-    }
+  const handleInputKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    onEnter: (ev: React.KeyboardEvent<HTMLInputElement>) => void
+  ) => {
+    if (isComposingKeyboardEvent(e)) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
@@ -287,16 +294,13 @@ export const InPageFindBar: React.FC<InPageFindBarProps> = ({
     }
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (e.metaKey || e.ctrlKey) {
-        onReplaceAll();
-      } else {
-        onReplaceCurrent();
-      }
+      onEnter(e);
     }
   };
 
   return (
     <div
+      ref={barRef}
       className={`beread-find-bar${isReplaceExpanded ? ' has-replace' : ''}`}
       role="search"
       aria-label="文档内查找与替换"
@@ -320,8 +324,14 @@ export const InPageFindBar: React.FC<InPageFindBarProps> = ({
             type="text"
             className="beread-find-input"
             value={query}
-            onChange={(e) => onQueryChange(e.target.value)}
-            onKeyDown={handleFindKeyDown}
+            onChange={(e) => {
+              markUserEdited();
+              onQueryChange(e.target.value);
+            }}
+            onCompositionStart={markUserEdited}
+            onKeyDown={(e) =>
+              handleInputKeyDown(e, (ev) => (ev.shiftKey ? onFindPrev() : onFindNext()))
+            }
             placeholder="查找…"
             aria-label="查找文本"
             spellCheck={false}
@@ -389,8 +399,12 @@ export const InPageFindBar: React.FC<InPageFindBarProps> = ({
               type="text"
               className="beread-find-input"
               value={replaceText}
-              onChange={(e) => onReplaceTextChange(e.target.value)}
-              onKeyDown={handleReplaceKeyDown}
+              onChange={(e) => onReplaceTextChange?.(e.target.value)}
+              onKeyDown={(e) =>
+                handleInputKeyDown(e, (ev) =>
+                  ev.metaKey || ev.ctrlKey ? onReplaceAll?.() : onReplaceCurrent?.()
+                )
+              }
               placeholder="替换为…"
               aria-label="替换为"
               spellCheck={false}

@@ -24,6 +24,8 @@ export type ListKind = 'bullet' | 'ordered' | 'task';
 export interface LivePreviewKeymapHandlers {
   onOpenLinkPopover?: (view: EditorView) => void;
   onSendToAi?: (view: EditorView) => void;
+  sendToAiKey?: string | null;
+  suppressedFormattingKeys?: ReadonlySet<string>;
 }
 
 function countCharsLeft(docText: string, pos: number, char: string): number {
@@ -193,6 +195,17 @@ function dispatchLineChanges(
 
 const HEADING_PREFIX_RE = /^([ \t]{0,3})(#{1,6})([ \t]+|$)/;
 
+function stripLineBom(line: { number: number; text: string; from: number }): {
+  cleanText: string;
+  contentFrom: number;
+} {
+  const bomLen = line.number === 1 && line.text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  return {
+    cleanText: bomLen > 0 ? line.text.slice(bomLen) : line.text,
+    contentFrom: line.from + bomLen,
+  };
+}
+
 /**
  * Sets or toggles ATX heading level (1..6) on selected lines, or clears heading
  * syntax when `level === 0`.
@@ -206,29 +219,29 @@ export function toggleHeadingLevel(
 
   for (const ln of lineNumbers) {
     const line = view.state.doc.line(ln);
-    const match = line.text.match(HEADING_PREFIX_RE);
+    const { cleanText, contentFrom } = stripLineBom(line);
+    const match = cleanText.match(HEADING_PREFIX_RE);
     if (level === 0) {
       if (match) {
-        const prefixStart = line.from + match[1].length;
-        const prefixEnd = line.from + match[0].length;
-        changes.push({ from: prefixStart, to: prefixEnd, insert: '' });
+        changes.push({
+          from: contentFrom + match[1].length,
+          to: contentFrom + match[0].length,
+          insert: '',
+        });
       }
       continue;
     }
 
     const desired = `${'#'.repeat(level)} `;
     if (match) {
-      const existingLevel = match[2].length;
-      const prefixStart = line.from + match[1].length;
-      const prefixEnd = line.from + match[0].length;
-      if (existingLevel === level) {
-        changes.push({ from: prefixStart, to: prefixEnd, insert: '' });
-      } else {
-        changes.push({ from: prefixStart, to: prefixEnd, insert: desired });
-      }
+      changes.push({
+        from: contentFrom + match[1].length,
+        to: contentFrom + match[0].length,
+        insert: match[2].length === level ? '' : desired,
+      });
     } else {
-      const indent = line.text.match(/^[ \t]{0,3}/)?.[0] ?? '';
-      const insertPos = line.from + indent.length;
+      const indent = cleanText.match(/^[ \t]{0,3}/)?.[0] ?? '';
+      const insertPos = contentFrom + indent.length;
       changes.push({ from: insertPos, to: insertPos, insert: desired });
     }
   }
@@ -236,36 +249,20 @@ export function toggleHeadingLevel(
   return dispatchLineChanges(view, changes, 'input');
 }
 
-const TASK_LIST_PREFIX_RE = /^([ \t]*)([-*+])[ \t]+\[[ xX]\](?:[ \t]+|$)/;
-const BULLET_LIST_PREFIX_RE = /^([ \t]*)([-*+])(?:[ \t]+|$)/;
-const ORDERED_LIST_PREFIX_RE = /^([ \t]*)(\d+)([.)])(?:[ \t]+|$)/;
+const LIST_PREFIX_PATTERNS: ReadonlyArray<readonly [ListKind, RegExp]> = [
+  ['task', /^([ \t]*)([-*+])[ \t]+\[[ xX]\](?:[ \t]+|$)/],
+  ['bullet', /^([ \t]*)([-*+])(?:[ \t]+|$)/],
+  ['ordered', /^([ \t]*)(\d+)([.)])(?:[ \t]+|$)/],
+];
 
 function detectLineListPrefix(
   lineText: string
 ): { kind: ListKind; indent: string; prefixLen: number } | null {
-  const taskMatch = lineText.match(TASK_LIST_PREFIX_RE);
-  if (taskMatch) {
-    return {
-      kind: 'task',
-      indent: taskMatch[1],
-      prefixLen: taskMatch[0].length,
-    };
-  }
-  const bulletMatch = lineText.match(BULLET_LIST_PREFIX_RE);
-  if (bulletMatch) {
-    return {
-      kind: 'bullet',
-      indent: bulletMatch[1],
-      prefixLen: bulletMatch[0].length,
-    };
-  }
-  const orderedMatch = lineText.match(ORDERED_LIST_PREFIX_RE);
-  if (orderedMatch) {
-    return {
-      kind: 'ordered',
-      indent: orderedMatch[1],
-      prefixLen: orderedMatch[0].length,
-    };
+  for (const [kind, re] of LIST_PREFIX_PATTERNS) {
+    const match = lineText.match(re);
+    if (match) {
+      return { kind, indent: match[1], prefixLen: match[0].length };
+    }
   }
   return null;
 }
@@ -282,18 +279,19 @@ export function toggleListType(view: EditorView, kind: ListKind): boolean {
   if (targetLines.length === 0) return true;
 
   const allMatchKind = targetLines.every(
-    (line) => detectLineListPrefix(line.text)?.kind === kind
+    (line) => detectLineListPrefix(stripLineBom(line).cleanText)?.kind === kind
   );
 
   const changes: ChangeSpec[] = [];
   let orderedCounter = 1;
 
   for (const line of targetLines) {
-    const existing = detectLineListPrefix(line.text);
+    const { cleanText, contentFrom } = stripLineBom(line);
+    const existing = detectLineListPrefix(cleanText);
     if (allMatchKind && existing) {
       changes.push({
-        from: line.from + existing.indent.length,
-        to: line.from + existing.prefixLen,
+        from: contentFrom + existing.indent.length,
+        to: contentFrom + existing.prefixLen,
         insert: '',
       });
       continue;
@@ -301,19 +299,15 @@ export function toggleListType(view: EditorView, kind: ListKind): boolean {
 
     const indent = existing
       ? existing.indent
-      : (line.text.match(/^[ \t]*/)?.[0] ?? '');
-    const replaceFrom = line.from + indent.length;
-    const replaceTo = existing ? line.from + existing.prefixLen : replaceFrom;
-
-    let marker: string;
-    if (kind === 'bullet') {
-      marker = '- ';
-    } else if (kind === 'task') {
-      marker = '- [ ] ';
-    } else {
-      marker = `${orderedCounter}. `;
-      orderedCounter += 1;
-    }
+      : (cleanText.match(/^[ \t]*/)?.[0] ?? '');
+    const replaceFrom = contentFrom + indent.length;
+    const replaceTo = existing ? contentFrom + existing.prefixLen : replaceFrom;
+    const marker =
+      kind === 'bullet'
+        ? '- '
+        : kind === 'task'
+          ? '- [ ] '
+          : `${orderedCounter++}. `;
 
     changes.push({ from: replaceFrom, to: replaceTo, insert: marker });
   }
@@ -331,22 +325,25 @@ export function toggleBlockquote(view: EditorView): boolean {
   const lines = lineNumbers.map((ln) => view.state.doc.line(ln));
   if (lines.length === 0) return true;
 
-  const allQuoted = lines.every((line) => BLOCKQUOTE_PREFIX_RE.test(line.text));
+  const allQuoted = lines.every((line) =>
+    BLOCKQUOTE_PREFIX_RE.test(stripLineBom(line).cleanText)
+  );
   const changes: ChangeSpec[] = [];
 
   for (const line of lines) {
+    const { cleanText, contentFrom } = stripLineBom(line);
     if (allQuoted) {
-      const match = line.text.match(BLOCKQUOTE_PREFIX_RE);
+      const match = cleanText.match(BLOCKQUOTE_PREFIX_RE);
       if (match) {
         changes.push({
-          from: line.from + match[1].length,
-          to: line.from + match[0].length,
+          from: contentFrom + match[1].length,
+          to: contentFrom + match[0].length,
           insert: '',
         });
       }
     } else {
-      const indent = line.text.match(/^[ \t]*/)?.[0] ?? '';
-      const pos = line.from + indent.length;
+      const indent = cleanText.match(/^[ \t]*/)?.[0] ?? '';
+      const pos = contentFrom + indent.length;
       changes.push({ from: pos, to: pos, insert: '> ' });
     }
   }
@@ -354,34 +351,32 @@ export function toggleBlockquote(view: EditorView): boolean {
   return dispatchLineChanges(view, changes, 'input');
 }
 
-/**
- * Inserts a Markdown snippet at the current selection and places the cursor at
- * `from + cursorOffset` (or at the end of the inserted snippet if omitted).
- */
-export function insertMarkdownSnippet(
-  view: EditorView,
-  snippet: string,
-  cursorOffset?: number
-): boolean {
-  const offset =
-    cursorOffset === undefined
-      ? snippet.length
-      : Math.max(0, Math.min(snippet.length, cursorOffset));
-
-  const tr = view.state.changeByRange((range) => ({
-    changes: { from: range.from, to: range.to, insert: snippet },
-    range: EditorSelection.cursor(range.from + offset),
-  }));
-
-  view.dispatch({ ...tr, scrollIntoView: true, userEvent: 'input' });
-  return true;
-}
-
 const MAX_FRONTMATTER_SCAN_LINES = 200;
 const FRONTMATTER_OPEN_RE = /^(?:\uFEFF)?---[ \t]*$/;
 const FRONTMATTER_CLOSE_RE = /^(?:---|\.\.\.)[ \t]*$/;
 const CODE_FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const CODE_FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+function hasClosingDisplayMathDelimiter(doc: Text, fromLine: number): boolean {
+  for (let ln = fromLine; ln <= doc.lines; ln++) {
+    if (doc.line(ln).text.trim() === '$$') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSingleLineDisplayMathText(trimmed: string): boolean {
+  if (
+    trimmed.length < 5 ||
+    !trimmed.startsWith('$$') ||
+    !trimmed.endsWith('$$')
+  ) {
+    return false;
+  }
+  const inner = trimmed.slice(2, -2).trim();
+  return inner.length > 0 && !inner.includes('$$');
+}
 
 function isLineInFrontmatterOrCodeFence(doc: Text, lineNumber: number): boolean {
   if (lineNumber < 1 || lineNumber > doc.lines) return false;
@@ -403,21 +398,11 @@ function isLineInFrontmatterOrCodeFence(doc: Text, lineNumber: number): boolean 
 
   let openFenceChar: '`' | '~' | null = null;
   let openFenceLen = 0;
+  let inMathBlock = false;
   for (let ln = frontmatterEndLine + 1; ln <= lineNumber; ln++) {
-    const text = doc.line(ln).text;
-    if (openFenceChar === null) {
-      const openMatch = text.match(CODE_FENCE_OPEN_RE);
-      if (openMatch) {
-        const fence = openMatch[1];
-        const ch = fence[0] as '`' | '~';
-        const info = openMatch[2] ?? '';
-        if (ch === '~' || !info.includes('`')) {
-          openFenceChar = ch;
-          openFenceLen = fence.length;
-          if (ln === lineNumber) return true;
-        }
-      }
-    } else {
+    const text = stripLineBom(doc.line(ln)).cleanText;
+
+    if (openFenceChar !== null) {
       if (ln === lineNumber) return true;
       const closeMatch = text.match(CODE_FENCE_CLOSE_RE);
       if (
@@ -427,6 +412,41 @@ function isLineInFrontmatterOrCodeFence(doc: Text, lineNumber: number): boolean 
       ) {
         openFenceChar = null;
         openFenceLen = 0;
+      }
+      continue;
+    }
+
+    if (inMathBlock) {
+      if (ln === lineNumber) {
+        return text.trim() === '$$' || hasClosingDisplayMathDelimiter(doc, ln + 1);
+      }
+      if (text.trim() === '$$') {
+        inMathBlock = false;
+      }
+      continue;
+    }
+
+    const trimmed = text.trim();
+    if (trimmed === '$$') {
+      if (hasClosingDisplayMathDelimiter(doc, ln + 1)) {
+        inMathBlock = true;
+        if (ln === lineNumber) return true;
+      }
+      continue;
+    }
+    if (ln === lineNumber && isSingleLineDisplayMathText(trimmed)) {
+      return true;
+    }
+
+    const openMatch = text.match(CODE_FENCE_OPEN_RE);
+    if (openMatch) {
+      const fence = openMatch[1];
+      const ch = fence[0] as '`' | '~';
+      const info = openMatch[2] ?? '';
+      if (ch === '~' || !info.includes('`')) {
+        openFenceChar = ch;
+        openFenceLen = fence.length;
+        if (ln === lineNumber) return true;
       }
     }
   }
@@ -459,16 +479,12 @@ function isLineInFrontmatterOrCodeFenceViaBlocks(
     } else if (line.from > block.to) {
       lo = mid + 1;
     } else {
-      if (block.kind === 'frontmatter' || block.kind === 'code') {
-        return true;
-      }
-      if (block.kind === 'diagram' && block.diagramKind === 'mermaid') {
-        return true;
-      }
-      if (block.kind === 'html' && block.slice.isFencedRender) {
-        return true;
-      }
-      return false;
+      return (
+        block.kind === 'frontmatter' ||
+        block.kind === 'code' ||
+        block.kind === 'diagram' ||
+        (block.kind === 'html' && block.slice.isFencedRender === true)
+      );
     }
   }
   return false;
@@ -496,115 +512,72 @@ export function handleSmartEnter(view: EditorView): boolean {
   if (isLineInFrontmatterOrCodeFenceViaBlocks(view.state, line)) {
     return false;
   }
-  const col = pos - line.from;
-  const text = line.text;
+  const { cleanText: text, contentFrom } = stripLineBom(line);
+  const col = pos - contentFrom;
+  if (col < 0) return false;
+
+  const clearLine = () => {
+    view.dispatch({
+      changes: { from: contentFrom, to: line.to, insert: '' },
+      selection: EditorSelection.cursor(contentFrom),
+      userEvent: 'input',
+    });
+    return true;
+  };
+  const continueLine = (insert: string, replaceTo = pos) => {
+    view.dispatch({
+      changes: { from: pos, to: replaceTo, insert },
+      selection: EditorSelection.cursor(pos + insert.length),
+      scrollIntoView: true,
+      userEvent: 'input',
+    });
+    return true;
+  };
 
   // 1. Task list (unordered, ordered, and quoted; must precede bullet/ordered/quote)
   const taskMatch = text.match(SMART_ENTER_TASK_RE);
   if (taskMatch) {
     const trailingSpaceLen = taskMatch[6]?.length ?? 0;
     const fullPrefixEnd = taskMatch[0].length;
-    const bracketEnd = fullPrefixEnd - trailingSpaceLen;
-    if (col >= bracketEnd) {
-      const rest = text.slice(fullPrefixEnd);
-      if (rest.trim().length === 0) {
-        view.dispatch({
-          changes: { from: line.from, to: line.to, insert: '' },
-          selection: EditorSelection.cursor(line.from),
-          userEvent: 'input',
-        });
-        return true;
-      }
-      const quotePrefix = taskMatch[1];
-      const indent = taskMatch[2];
+    if (col >= fullPrefixEnd - trailingSpaceLen) {
+      if (text.slice(fullPrefixEnd).trim().length === 0) return clearLine();
       const nextMarker = taskMatch[3]
         ? taskMatch[3]
         : `${parseInt(taskMatch[4], 10) + 1}${taskMatch[5]}`;
-      const insert = `\n${quotePrefix}${indent}${nextMarker} [ ] `;
-      const replaceTo =
-        col < fullPrefixEnd ? line.from + fullPrefixEnd : pos;
-      view.dispatch({
-        changes: { from: pos, to: replaceTo, insert },
-        selection: EditorSelection.cursor(pos + insert.length),
-        scrollIntoView: true,
-        userEvent: 'input',
-      });
-      return true;
+      const replaceTo = col < fullPrefixEnd ? contentFrom + fullPrefixEnd : pos;
+      return continueLine(
+        `\n${taskMatch[1]}${taskMatch[2]}${nextMarker} [ ] `,
+        replaceTo
+      );
     }
   }
 
   // 2. Bullet list
   const bulletMatch = text.match(SMART_ENTER_BULLET_RE);
   if (bulletMatch && col >= bulletMatch[0].length) {
+    if (text.slice(bulletMatch[0].length).trim().length === 0) return clearLine();
     const indent = bulletMatch[1] ?? bulletMatch[4] ?? '';
     const marker = bulletMatch[2] ?? bulletMatch[5] ?? '-';
-    const rest = text.slice(bulletMatch[0].length);
-    if (rest.trim().length === 0) {
-      view.dispatch({
-        changes: { from: line.from, to: line.to, insert: '' },
-        selection: EditorSelection.cursor(line.from),
-        userEvent: 'input',
-      });
-      return true;
-    }
-    const insert = `\n${indent}${marker} `;
-    view.dispatch({
-      changes: { from: pos, to: pos, insert },
-      selection: EditorSelection.cursor(pos + insert.length),
-      scrollIntoView: true,
-      userEvent: 'input',
-    });
-    return true;
+    return continueLine(`\n${indent}${marker} `);
   }
 
   // 3. Ordered list
   const orderedMatch = text.match(SMART_ENTER_ORDERED_RE);
   if (orderedMatch && col >= orderedMatch[0].length) {
-    const indent = orderedMatch[1];
-    const num = parseInt(orderedMatch[2], 10);
-    const delim = orderedMatch[3];
-    const rest = text.slice(orderedMatch[0].length);
-    if (rest.trim().length === 0) {
-      view.dispatch({
-        changes: { from: line.from, to: line.to, insert: '' },
-        selection: EditorSelection.cursor(line.from),
-        userEvent: 'input',
-      });
-      return true;
-    }
-    const insert = `\n${indent}${num + 1}${delim} `;
-    view.dispatch({
-      changes: { from: pos, to: pos, insert },
-      selection: EditorSelection.cursor(pos + insert.length),
-      scrollIntoView: true,
-      userEvent: 'input',
-    });
-    return true;
+    if (text.slice(orderedMatch[0].length).trim().length === 0) return clearLine();
+    return continueLine(
+      `\n${orderedMatch[1]}${parseInt(orderedMatch[2], 10) + 1}${orderedMatch[3]} `
+    );
   }
 
   // 4. Blockquote
   const quoteMatch = text.match(SMART_ENTER_QUOTE_RE);
   if (quoteMatch && col >= quoteMatch[0].length) {
-    const rest = text.slice(quoteMatch[0].length);
-    if (rest.trim().length === 0) {
-      view.dispatch({
-        changes: { from: line.from, to: line.to, insert: '' },
-        selection: EditorSelection.cursor(line.from),
-        userEvent: 'input',
-      });
-      return true;
-    }
+    if (text.slice(quoteMatch[0].length).trim().length === 0) return clearLine();
     const prefix = quoteMatch[1].endsWith(' ')
       ? quoteMatch[1]
       : `${quoteMatch[1]} `;
-    const insert = `\n${prefix}`;
-    view.dispatch({
-      changes: { from: pos, to: pos, insert },
-      selection: EditorSelection.cursor(pos + insert.length),
-      scrollIntoView: true,
-      userEvent: 'input',
-    });
-    return true;
+    return continueLine(`\n${prefix}`);
   }
 
   return false;
@@ -662,21 +635,22 @@ export function handleSmartBackspace(view: EditorView): boolean {
 
   const pos = range.head;
   const line = view.state.doc.lineAt(pos);
-  const col = pos - line.from;
-  if (col === 0) return false;
+  const { cleanText, contentFrom } = stripLineBom(line);
+  const col = pos - contentFrom;
+  if (col <= 0) return false;
   if (isLineInFrontmatterOrCodeFenceViaBlocks(view.state, line)) {
     return false;
   }
 
-  const before = line.text.slice(0, col);
-  const after = line.text.slice(col);
+  const before = cleanText.slice(0, col);
+  const after = cleanText.slice(col);
 
   const taskMatch = before.match(BACKSPACE_TASK_RE);
   if (taskMatch) {
     const hasTrailingWsInBefore = /[ \t]$/.test(taskMatch[2]);
     const hasLeadingWsInAfter = /^[ \t]/.test(after);
     if (hasTrailingWsInBefore || after.length === 0 || hasLeadingWsInAfter) {
-      const removeFrom = line.from + taskMatch[1].length;
+      const removeFrom = contentFrom + taskMatch[1].length;
       const removeTo =
         !hasTrailingWsInBefore && hasLeadingWsInAfter ? pos + 1 : pos;
       view.dispatch({
@@ -696,7 +670,7 @@ export function handleSmartBackspace(view: EditorView): boolean {
 
   if (!match) return false;
 
-  const removeFrom = line.from + match[1].length;
+  const removeFrom = contentFrom + match[1].length;
   view.dispatch({
     changes: { from: removeFrom, to: pos, insert: '' },
     selection: EditorSelection.cursor(removeFrom),
@@ -730,48 +704,26 @@ export function isLikelyUrl(text: string): boolean {
 }
 
 const SKIPPED_HTML_TAGS = new Set([
-  'SCRIPT',
-  'STYLE',
-  'NOSCRIPT',
-  'META',
-  'LINK',
-  'TITLE',
-  'HEAD',
-  'TEMPLATE',
+  'SCRIPT', 'STYLE', 'NOSCRIPT', 'META', 'LINK', 'TITLE', 'HEAD', 'TEMPLATE', 'INPUT',
 ]);
 
 const BLOCK_HTML_TAGS = new Set([
-  'ADDRESS',
-  'ARTICLE',
-  'ASIDE',
-  'BLOCKQUOTE',
-  'DIV',
-  'DL',
-  'DT',
-  'DD',
-  'FIELDSET',
-  'FIGCAPTION',
-  'FIGURE',
-  'FOOTER',
-  'FORM',
-  'H1',
-  'H2',
-  'H3',
-  'H4',
-  'H5',
-  'H6',
-  'HEADER',
-  'HR',
-  'LI',
-  'MAIN',
-  'NAV',
-  'OL',
-  'P',
-  'PRE',
-  'SECTION',
-  'TABLE',
-  'UL',
+  'ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DIV', 'DL', 'DT', 'DD',
+  'FIELDSET', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'FORM',
+  'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+  'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'UL',
 ]);
+
+const INLINE_WRAP_MARKERS: Record<string, string> = {
+  STRONG: '**',
+  B: '**',
+  EM: '*',
+  I: '*',
+  DEL: '~~',
+  S: '~~',
+  STRIKE: '~~',
+  MARK: '==',
+};
 
 function wrapInlineMarker(content: string, marker: string): string {
   const trimmed = content.trim();
@@ -781,19 +733,14 @@ function wrapInlineMarker(content: string, marker: string): string {
   return `${leadSpace}${marker}${trimmed}${marker}${trailSpace}`;
 }
 
+function maxBacktickRun(text: string): number {
+  const runs = text.match(/`+/g);
+  return runs ? Math.max(...runs.map((r) => r.length)) : 0;
+}
+
 function formatInlineCode(codeText: string): string {
   if (!codeText) return '';
-  let maxTicks = 0;
-  let current = 0;
-  for (let i = 0; i < codeText.length; i++) {
-    if (codeText[i] === '`') {
-      current += 1;
-      if (current > maxTicks) maxTicks = current;
-    } else {
-      current = 0;
-    }
-  }
-  const fence = '`'.repeat(maxTicks + 1);
+  const fence = '`'.repeat(maxBacktickRun(codeText) + 1);
   const needsSpace =
     codeText.startsWith('`') ||
     codeText.endsWith('`') ||
@@ -803,73 +750,48 @@ function formatInlineCode(codeText: string): string {
 
 function detectCodeLanguage(codeEl: Element | null, preEl: Element): string {
   const className = `${codeEl?.getAttribute('class') ?? ''} ${preEl.getAttribute('class') ?? ''}`;
-  const match = className.match(/(?:^|\s)(?:language-|lang-)([a-zA-Z0-9_+#.-]+)/);
-  return match ? match[1] : '';
+  return className.match(/(?:^|\s)(?:language-|lang-)([a-zA-Z0-9_+#.-]+)/)?.[1] ?? '';
 }
 
 function formatFencedCode(codeText: string, language: string): string {
   const cleaned = codeText.replace(/\r\n/g, '\n').replace(/\n$/, '');
-  const backtickMatches = cleaned.match(/`{3,}/g);
-  const fenceLen = backtickMatches
-    ? Math.max(...backtickMatches.map((m) => m.length)) + 1
-    : 3;
-  const fence = '`'.repeat(fenceLen);
+  const fence = '`'.repeat(Math.max(3, maxBacktickRun(cleaned) + 1));
   return `${fence}${language}\n${cleaned}\n${fence}`;
 }
 
+function cleanInlineBlock(text: string): string {
+  return text.replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').trim();
+}
+
 function extractAlignmentFromCell(cell: Element): TableAlignment {
-  const alignAttr = cell.getAttribute('align')?.toLowerCase().trim();
-  const styleAttr = cell.getAttribute('style')?.toLowerCase() ?? '';
-  const styleMatch = styleAttr.match(/text-align\s*:\s*(left|center|right)/);
-  const value = styleMatch?.[1] ?? alignAttr;
-  if (value === 'left' || value === 'center' || value === 'right') {
-    return value;
-  }
-  return null;
+  const value =
+    cell.getAttribute('style')?.toLowerCase().match(/text-align\s*:\s*(left|center|right)/)?.[1] ??
+    cell.getAttribute('align')?.toLowerCase().trim();
+  return value === 'left' || value === 'center' || value === 'right' ? value : null;
 }
 
 function convertTableElement(tableEl: Element): string {
-  const trElements = Array.from(tableEl.querySelectorAll('tr')).filter(
-    (tr) => tr.closest('table') === tableEl
-  );
-  if (trElements.length === 0) return '';
-
   const rowsData: { cells: string[]; alignments: TableAlignment[] }[] = [];
-  for (const tr of trElements) {
+  for (const tr of Array.from(tableEl.querySelectorAll('tr'))) {
+    if (tr.closest('table') !== tableEl) continue;
     const cellEls = Array.from(tr.children).filter(
       (el) => el.tagName === 'TH' || el.tagName === 'TD'
     );
     if (cellEls.length === 0) continue;
     rowsData.push({
-      cells: cellEls.map((cell) =>
-        convertInlineNodes(cell).replace(/\s*\n\s*/g, '<br>').trim()
-      ),
-      alignments: cellEls.map((cell) => extractAlignmentFromCell(cell)),
+      cells: cellEls.map((c) => convertInlineNodes(c).replace(/\s*\n\s*/g, '<br>').trim()),
+      alignments: cellEls.map(extractAlignmentFromCell),
     });
   }
-
   if (rowsData.length === 0) return '';
 
   const colCount = Math.max(...rowsData.map((r) => r.cells.length));
-  if (colCount === 0) return '';
-
-  const headerRow = rowsData[0];
-  const headers = Array.from({ length: colCount }, (_, c) => headerRow.cells[c] ?? '');
-  const alignments = Array.from(
-    { length: colCount },
-    (_, c) => headerRow.alignments[c] ?? null
-  );
-  const bodyRows = rowsData.slice(1).map((r) =>
-    Array.from({ length: colCount }, (_, c) => r.cells[c] ?? '')
-  );
-
   const parsed: ParsedGfmTable = {
-    headers,
-    alignments,
-    rows: bodyRows,
+    headers: Array.from({ length: colCount }, (_, c) => rowsData[0].cells[c] ?? ''),
+    alignments: rowsData[0].alignments,
+    rows: rowsData.slice(1).map((r) => r.cells),
     leadingIndent: '',
   };
-
   return serializeGfmTable(parsed);
 }
 
@@ -885,48 +807,26 @@ function convertInlineNode(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) {
     return (node.textContent ?? '').replace(/[ \t\r\n]+/g, ' ');
   }
-  if (node.nodeType !== Node.ELEMENT_NODE) {
-    return '';
-  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
 
   const el = node as Element;
   const tag = el.tagName;
   if (SKIPPED_HTML_TAGS.has(tag)) return '';
 
-  switch (tag) {
-    case 'BR':
-      return '\n';
-    case 'STRONG':
-    case 'B':
-      return wrapInlineMarker(convertInlineNodes(el), '**');
-    case 'EM':
-    case 'I':
-      return wrapInlineMarker(convertInlineNodes(el), '*');
-    case 'DEL':
-    case 'S':
-    case 'STRIKE':
-      return wrapInlineMarker(convertInlineNodes(el), '~~');
-    case 'MARK':
-      return wrapInlineMarker(convertInlineNodes(el), '==');
-    case 'CODE':
-      return formatInlineCode(el.textContent ?? '');
-    case 'A': {
-      const href = el.getAttribute('href')?.trim() ?? '';
-      const label = convertInlineNodes(el).trim();
-      if (!href) return label;
-      return `[${label || href}](${href})`;
-    }
-    case 'IMG': {
-      const src = el.getAttribute('src')?.trim() ?? '';
-      if (!src) return '';
-      const alt = el.getAttribute('alt')?.trim() ?? '';
-      return `![${alt}](${src})`;
-    }
-    case 'INPUT':
-      return '';
-    default:
-      return convertInlineNodes(el);
+  const marker = INLINE_WRAP_MARKERS[tag];
+  if (marker) return wrapInlineMarker(convertInlineNodes(el), marker);
+  if (tag === 'BR') return '\n';
+  if (tag === 'CODE') return formatInlineCode(el.textContent ?? '');
+  if (tag === 'A') {
+    const href = el.getAttribute('href')?.trim() ?? '';
+    const label = convertInlineNodes(el).trim();
+    return href ? `[${label || href}](${href})` : label;
   }
+  if (tag === 'IMG') {
+    const src = el.getAttribute('src')?.trim() ?? '';
+    return src ? `![${el.getAttribute('alt')?.trim() ?? ''}](${src})` : '';
+  }
+  return convertInlineNodes(el);
 }
 
 function findLeadingCheckbox(liEl: Element): HTMLInputElement | null {
@@ -937,16 +837,10 @@ function findLeadingCheckbox(liEl: Element): HTMLInputElement | null {
     }
     if (child.nodeType === Node.ELEMENT_NODE) {
       const el = child as Element;
-      if (
-        el.tagName === 'INPUT' &&
-        el.getAttribute('type')?.toLowerCase() === 'checkbox'
-      ) {
+      if (el.tagName === 'INPUT' && el.getAttribute('type')?.toLowerCase() === 'checkbox') {
         return el as HTMLInputElement;
       }
-      if (el.tagName === 'P') {
-        return findLeadingCheckbox(el);
-      }
-      return null;
+      return el.tagName === 'P' ? findLeadingCheckbox(el) : null;
     }
   }
   return null;
@@ -963,38 +857,32 @@ function convertListElement(listEl: Element, depth: number): string {
     if (child.tagName !== 'LI') continue;
 
     const checkbox = !isOrdered ? findLeadingCheckbox(child) : null;
-    let marker: string;
-    if (checkbox) {
-      const isChecked =
-        checkbox.checked || checkbox.hasAttribute('checked');
-      marker = isChecked ? '- [x] ' : '- [ ] ';
-    } else if (isOrdered) {
-      marker = `${index}. `;
-      index += 1;
-    } else {
-      marker = '- ';
-    }
+    const marker = checkbox
+      ? checkbox.checked || checkbox.hasAttribute('checked')
+        ? '- [x] '
+        : '- [ ] '
+      : isOrdered
+        ? `${index++}. `
+        : '- ';
 
     const inlineParts: string[] = [];
     const nestedLists: string[] = [];
 
     for (const liChild of Array.from(child.childNodes)) {
-      if (
-        liChild.nodeType === Node.ELEMENT_NODE &&
-        ((liChild as Element).tagName === 'UL' ||
-          (liChild as Element).tagName === 'OL')
-      ) {
-        const nested = convertListElement(liChild as Element, depth + 1);
-        if (nested) nestedLists.push(nested);
-      } else if (
-        liChild.nodeType === Node.ELEMENT_NODE &&
-        (liChild as Element).tagName === 'P'
-      ) {
-        const text = convertInlineNodes(liChild).trim();
-        if (text) inlineParts.push(text);
-      } else {
-        inlineParts.push(convertInlineNode(liChild));
+      if (liChild.nodeType === Node.ELEMENT_NODE) {
+        const childEl = liChild as Element;
+        if (childEl.tagName === 'UL' || childEl.tagName === 'OL') {
+          const nested = convertListElement(childEl, depth + 1);
+          if (nested) nestedLists.push(nested);
+          continue;
+        }
+        if (childEl.tagName === 'P') {
+          const text = convertInlineNodes(childEl).trim();
+          if (text) inlineParts.push(text);
+          continue;
+        }
       }
+      inlineParts.push(convertInlineNode(liChild));
     }
 
     const itemText = inlineParts
@@ -1003,28 +891,45 @@ function convertListElement(listEl: Element, depth: number): string {
       .replace(/\n /g, '\n')
       .trim();
 
-    const firstLine = `${indent}${marker}${itemText}`.trimEnd();
-    itemLines.push(firstLine);
-    for (const nested of nestedLists) {
-      itemLines.push(nested);
-    }
+    itemLines.push(`${indent}${marker}${itemText}`.trimEnd(), ...nestedLists);
   }
 
   return itemLines.join('\n');
 }
 
-function convertBlockChildren(container: Node, listDepth = 0): string {
+function convertBlockElement(el: Element): string {
+  const tag = el.tagName;
+  if (/^H[1-6]$/.test(tag)) {
+    const text = convertInlineNodes(el).replace(/\s*\n\s*/g, ' ').trim();
+    return text ? `${'#'.repeat(Number(tag[1]))} ${text}` : '';
+  }
+  if (tag === 'P') return cleanInlineBlock(convertInlineNodes(el));
+  if (tag === 'HR') return '---';
+  if (tag === 'PRE') {
+    const codeEl = el.querySelector('code');
+    return formatFencedCode((codeEl ?? el).textContent ?? '', detectCodeLanguage(codeEl, el));
+  }
+  if (tag === 'BLOCKQUOTE') {
+    const inner = convertBlockChildren(el);
+    return inner
+      ? inner
+          .split('\n')
+          .map((line) => (line.length > 0 ? `> ${line}` : '>'))
+          .join('\n')
+      : '';
+  }
+  if (tag === 'UL' || tag === 'OL') return convertListElement(el, 0);
+  if (tag === 'TABLE') return convertTableElement(el);
+  return convertBlockChildren(el);
+}
+
+function convertBlockChildren(container: Node): string {
   const blocks: string[] = [];
   let inlineBuffer = '';
 
   const flushInline = () => {
-    const cleaned = inlineBuffer
-      .replace(/[ \t]+\n/g, '\n')
-      .replace(/\n[ \t]+/g, '\n')
-      .trim();
-    if (cleaned) {
-      blocks.push(cleaned);
-    }
+    const cleaned = cleanInlineBlock(inlineBuffer);
+    if (cleaned) blocks.push(cleaned);
     inlineBuffer = '';
   };
 
@@ -1036,73 +941,16 @@ function convertBlockChildren(container: Node, listDepth = 0): string {
     if (node.nodeType !== Node.ELEMENT_NODE) continue;
 
     const el = node as Element;
-    const tag = el.tagName;
-    if (SKIPPED_HTML_TAGS.has(tag)) continue;
+    if (SKIPPED_HTML_TAGS.has(el.tagName)) continue;
 
-    if (!BLOCK_HTML_TAGS.has(tag)) {
+    if (!BLOCK_HTML_TAGS.has(el.tagName)) {
       inlineBuffer += convertInlineNode(el);
       continue;
     }
 
     flushInline();
-
-    if (/^H[1-6]$/.test(tag)) {
-      const level = parseInt(tag[1], 10);
-      const text = convertInlineNodes(el).replace(/\s*\n\s*/g, ' ').trim();
-      if (text) {
-        blocks.push(`${'#'.repeat(level)} ${text}`);
-      }
-      continue;
-    }
-
-    if (tag === 'P') {
-      const text = convertInlineNodes(el)
-        .replace(/[ \t]+\n/g, '\n')
-        .replace(/\n[ \t]+/g, '\n')
-        .trim();
-      if (text) blocks.push(text);
-      continue;
-    }
-
-    if (tag === 'HR') {
-      blocks.push('---');
-      continue;
-    }
-
-    if (tag === 'PRE') {
-      const codeEl = el.querySelector('code');
-      const rawCode = (codeEl ?? el).textContent ?? '';
-      const lang = detectCodeLanguage(codeEl, el);
-      blocks.push(formatFencedCode(rawCode, lang));
-      continue;
-    }
-
-    if (tag === 'BLOCKQUOTE') {
-      const inner = convertBlockChildren(el, listDepth);
-      if (inner) {
-        const quoted = inner
-          .split('\n')
-          .map((line) => (line.length > 0 ? `> ${line}` : '>'))
-          .join('\n');
-        blocks.push(quoted);
-      }
-      continue;
-    }
-
-    if (tag === 'UL' || tag === 'OL') {
-      const listMd = convertListElement(el, listDepth);
-      if (listMd) blocks.push(listMd);
-      continue;
-    }
-
-    if (tag === 'TABLE') {
-      const tableMd = convertTableElement(el);
-      if (tableMd) blocks.push(tableMd);
-      continue;
-    }
-
-    const nested = convertBlockChildren(el, listDepth);
-    if (nested) blocks.push(nested);
+    const md = convertBlockElement(el);
+    if (md) blocks.push(md);
   }
 
   flushInline();
@@ -1158,44 +1006,76 @@ function defaultInsertLink(view: EditorView): boolean {
  * heading, list, smart Enter/Tab/Backspace, link popover, and AI sidebar hooks.
  */
 export function createLivePreviewKeymap(
-  handlers: LivePreviewKeymapHandlers = {}
+  handlers: LivePreviewKeymapHandlers = {},
+  sendToAiKey: string | null = handlers.sendToAiKey === undefined
+    ? 'Mod-l'
+    : handlers.sendToAiKey
 ): Extension {
+  const suppressed = handlers.suppressedFormattingKeys;
+  const isSuppressed = (key: string): boolean =>
+    Boolean(sendToAiKey && sendToAiKey === key) || Boolean(suppressed?.has(key));
+
+  const formattingBindings: KeyBinding[] = (
+    [
+      { key: 'Mod-b', run: (view: EditorView) => toggleInlineWrap(view, '**') },
+      { key: 'Mod-i', run: (view: EditorView) => toggleInlineWrap(view, '*') },
+      {
+        key: 'Mod-Shift-x',
+        run: (view: EditorView) => toggleInlineWrap(view, '~~'),
+      },
+      { key: 'Mod-e', run: (view: EditorView) => toggleInlineWrap(view, '`') },
+      {
+        key: 'Mod-Shift-h',
+        run: (view: EditorView) => toggleInlineWrap(view, '=='),
+      },
+      {
+        key: 'Mod-k',
+        run: (view: EditorView) => {
+          if (handlers.onOpenLinkPopover) {
+            handlers.onOpenLinkPopover(view);
+            return true;
+          }
+          return defaultInsertLink(view);
+        },
+      },
+      { key: 'Mod-Alt-0', run: (view: EditorView) => toggleHeadingLevel(view, 0) },
+      { key: 'Mod-Alt-1', run: (view: EditorView) => toggleHeadingLevel(view, 1) },
+      { key: 'Mod-Alt-2', run: (view: EditorView) => toggleHeadingLevel(view, 2) },
+      { key: 'Mod-Alt-3', run: (view: EditorView) => toggleHeadingLevel(view, 3) },
+      { key: 'Mod-Alt-4', run: (view: EditorView) => toggleHeadingLevel(view, 4) },
+      { key: 'Mod-Alt-5', run: (view: EditorView) => toggleHeadingLevel(view, 5) },
+      { key: 'Mod-Alt-6', run: (view: EditorView) => toggleHeadingLevel(view, 6) },
+      {
+        key: 'Mod-Shift-7',
+        run: (view: EditorView) => toggleListType(view, 'ordered'),
+      },
+      {
+        key: 'Mod-Shift-8',
+        run: (view: EditorView) => toggleListType(view, 'bullet'),
+      },
+      {
+        key: 'Mod-Shift-9',
+        run: (view: EditorView) => toggleListType(view, 'task'),
+      },
+    ] satisfies KeyBinding[]
+  ).filter((b) => !b.key || !isSuppressed(b.key));
+
   const bindings: KeyBinding[] = [
-    { key: 'Mod-b', run: (view) => toggleInlineWrap(view, '**') },
-    { key: 'Mod-i', run: (view) => toggleInlineWrap(view, '*') },
-    { key: 'Mod-Shift-x', run: (view) => toggleInlineWrap(view, '~~') },
-    { key: 'Mod-e', run: (view) => toggleInlineWrap(view, '`') },
-    { key: 'Mod-Shift-h', run: (view) => toggleInlineWrap(view, '==') },
-    {
-      key: 'Mod-k',
-      run: (view) => {
-        if (handlers.onOpenLinkPopover) {
-          handlers.onOpenLinkPopover(view);
-          return true;
-        }
-        return defaultInsertLink(view);
-      },
-    },
-    {
-      key: 'Mod-l',
-      run: (view) => {
-        if (handlers.onSendToAi) {
-          handlers.onSendToAi(view);
-          return true;
-        }
-        return false;
-      },
-    },
-    { key: 'Mod-Alt-0', run: (view) => toggleHeadingLevel(view, 0) },
-    { key: 'Mod-Alt-1', run: (view) => toggleHeadingLevel(view, 1) },
-    { key: 'Mod-Alt-2', run: (view) => toggleHeadingLevel(view, 2) },
-    { key: 'Mod-Alt-3', run: (view) => toggleHeadingLevel(view, 3) },
-    { key: 'Mod-Alt-4', run: (view) => toggleHeadingLevel(view, 4) },
-    { key: 'Mod-Alt-5', run: (view) => toggleHeadingLevel(view, 5) },
-    { key: 'Mod-Alt-6', run: (view) => toggleHeadingLevel(view, 6) },
-    { key: 'Mod-Shift-7', run: (view) => toggleListType(view, 'ordered') },
-    { key: 'Mod-Shift-8', run: (view) => toggleListType(view, 'bullet') },
-    { key: 'Mod-Shift-9', run: (view) => toggleListType(view, 'task') },
+    ...(sendToAiKey
+      ? [
+          {
+            key: sendToAiKey,
+            run: (view: EditorView) => {
+              if (handlers.onSendToAi) {
+                handlers.onSendToAi(view);
+                return true;
+              }
+              return false;
+            },
+          },
+        ]
+      : []),
+    ...formattingBindings,
     { key: 'Enter', run: (view) => handleSmartEnter(view) },
     { key: 'Tab', run: (view) => handleTabIndent(view, 'indent') },
     { key: 'Shift-Tab', run: (view) => handleTabIndent(view, 'outdent') },

@@ -102,8 +102,9 @@
 
 - 阅读排版启用 `text-autospace: normal`，处理 WKWebView 支持的中西文自动间距。
 - `h1` 为 `28px / 1.28`，`h2` 为 `25px / 1.32`，`h3` 为 `21px / 1.36`；后续标题继续通过 `--beread-doc-*` token 递减。
-- 段落间距基准为 `18px`（`--beread-doc-p-gap: 18px`），确保段间距明显大于行内行距；段落紧邻列表时（`p:has(+ ul)` / `p:has(+ ol)`）下间距收紧至 `8px`。
-- 列表项间距为 `8px`（`li > p` 下间距 `8px`，嵌套子列表 `li > ul` / `li > ol` 上间距 `6px`），自定义圆点竖向偏移为 `0.825em`，与 `1.65` 行高中心对齐。
+- **双层垂直节奏契约（Two-Tier Vertical Rhythm）**：
+  - **Tier 1 · 顶层块间间距（`--beread-doc-p-gap: 18px`）**：作用于顶层段落与块级正文之间，确保块间分隔明显大于行内行距；段落紧邻列表时（`p:has(+ ul)` / `p:has(+ ol)`）由 `--beread-doc-lead-in-gap: 8px` 收紧引导距离。
+  - **Tier 2 · 块内子元素间距（`--beread-doc-subblock-gap: 8px`）**：统一约束块容器内部的同级子块间距，包括列表项之间（`--beread-doc-li-gap` 作为向后兼容别名指向 `--beread-doc-subblock-gap`）、紧凑与多段落列表项内段落（`li`、`li > p`，末项清零）、以及普通引用块与 Callout 卡片内的同级段落与列表（`blockquote > :is(p, ul, ol)`，末项清零，`.beread-callout-title` 标题间距保持独立）。嵌套子列表 `li > ul` / `li > ol` 上间距为 `6px`，自定义圆点竖向偏移为 `0.825em`（与 `1.65` 行高中心对齐）。Live Preview 对 Callout 行的上下 `2px` 内边距做精确补偿，确保阅读模式、Live Preview、Shadow DOM 基线与独立 HTML 导出呈现一致的 `8px` 块内视觉节奏。
 - 标题上下外边距依次为 `h1 42px / 16px`、`h2 36px / 14px`、`h3 28px / 12px`、`h4 22px / 10px`、`h5 18px / 8px`、`h6 16px / 8px`，首个块级节点清除顶部外边距；引用、代码块、Callout、表格、折叠块与公式/图表等块级元素统一采用 `20px` 上下外边距。
 - Callout 卡片覆盖全部 27 个 GFM 与 Obsidian 官方类型及别名（含 `summary`、`tldr`、`hint`、`check`、`done`、`attention`、`fail`、`missing`、`cite`、`faq` 等），采用中性卡片底色（`--beread-bg-card`）、`1px` 内描边（`--beread-rim-subtle`）与 `12px` 圆角，取消大面积高饱和着色底板；内边距为 `13px 18px 13px 27px`，左侧通过 `::before` 绘制悬浮圆角竖条（`left: 11px; top: 11px; bottom: 11px; width: 4px; border-radius: 999px`），在亮暗模式下以 11 组语义色区分竖条与标题色。
 - Shadow DOM 中表格数字使用 `font-variant-numeric: tabular-nums`，HTML 块宿主的上下间距为 `24px`。
@@ -150,7 +151,7 @@
 - **文字**：`--beread-text-primary`、`--beread-text-secondary`、`--beread-text-tertiary`，以及侧栏和代码的专用文字 token。
 - **边框与交互**：`--beread-border-subtle`、`--beread-border-default`、`--beread-bg-hover`、`--beread-bg-selected`、`--beread-switch-track`、`--beread-switch-knob`。
 - **强调与状态**：链接、图标和选中态使用 `--beread-accent-primary`、`--beread-accent-soft`；主操作实色按钮统一使用 `--beread-action-bg`、`--beread-action-hover`、`--beread-on-action`；危险操作实色按钮统一使用 `--beread-danger-bg`、`--beread-danger-hover`、`--beread-on-danger`（白字对比度不低于 `4.83:1`）；文档与状态反馈使用 `--beread-status-added`、`--beread-status-modified`、`--beread-status-danger` 及对应柔底/边框 token。
-- **文档排版与 V2 扩展语义**：`--beread-doc-text`、`--beread-doc-muted`、`--beread-doc-font-size`、标题、代码、引用与表格等 `--beread-doc-*` token；V2 新增 `--beread-quote-line` / `--beread-quote-glyph`（Q3）、`--beread-hr-dot-color`（D2）、`--beread-mark-bg` / `--beread-mark-rim` / `--beread-mark-text`（M3）、`--beread-table-fade-bg` 与 `--beread-xbar-*`（宽表渐隐与底置滑条）、`--beread-diff-*`（E5 Diff 轨道）、`--beread-dv-*`（E7 Dataview 语法）以及 11 组 C1 Callout 竖条与 WCAG AA 标题语义 token。
+- **文档排版与 V2 扩展语义**：`--beread-doc-text`、`--beread-doc-muted`、`--beread-doc-font-size`、`--beread-doc-p-gap`（Tier 1 块间间距）、`--beread-doc-subblock-gap`（Tier 2 块内子元素间距，含 `--beread-doc-li-gap` 别名）、标题、代码、引用与表格等 `--beread-doc-*` token；V2 新增 `--beread-quote-line` / `--beread-quote-glyph`（Q3）、`--beread-hr-dot-color`（D2）、`--beread-mark-bg` / `--beread-mark-rim` / `--beread-mark-text`（M3）、`--beread-table-fade-bg` 与 `--beread-xbar-*`（宽表渐隐与底置滑条）、`--beread-diff-*`（E5 Diff 轨道）、`--beread-dv-*`（E7 Dataview 语法）以及 11 组 C1 Callout 竖条与 WCAG AA 标题语义 token。
 - **几何与动效**：`--beread-radius-*`（含 `--beread-radius-card: 16px`）、`--beread-shadow-*`、`--beread-ease`、`--beread-duration`。
 
 ### 4.1 卡片、头部与半透明表面规范

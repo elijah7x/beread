@@ -4,7 +4,9 @@ import {
   type Extension,
   type Range,
   StateEffect,
+  StateField,
   type Text,
+  type Transaction,
 } from '@codemirror/state';
 import {
   Decoration,
@@ -22,8 +24,9 @@ import hljs, {
   normalizeHljsLanguage,
 } from '../hljs';
 import {
-  appendPdfPageHash,
+  LruCache,
   classifyMediaKind,
+  createMediaCardDom,
   parseMediaEmbedMeta,
   renderKatexToHtml,
   stripMediaUrlHash,
@@ -42,14 +45,28 @@ import {
 import { readDocument, resolveLocalAssetUrl } from '../../services/bridge';
 import { useVaultStore } from '../../stores/vaultStore';
 import {
+  attachPointerFreezeListeners,
   blockWidgetsBlocksFacet,
+  clampPos,
+  createActionButton,
+  createBacktickCloseFinder,
+  dispatchEffectsWithScrollAnchor,
+  el,
+  findBalancedParenEnd,
+  hasOddLeadingBackslashes,
+  parseMarkdownLinkTarget,
   pointerSelectingField,
+  resolveDomPos,
+  resolveLivePreviewMediaSource,
+  selectionOverlaps,
   setPointerSelectingEffect,
+  stopMouseDown,
+  trimTrailingBareUrlPunctuation,
   type BlockDescriptor,
 } from './blockWidgets';
 
 export const forceRefreshInlineEffect = StateEffect.define<null>();
-export const settleInlineSelectionEffect = StateEffect.define<null>();
+const settleInlineSelectionEffect = StateEffect.define<null>();
 
 export interface LivePreviewLinkHit {
   from: number;
@@ -75,7 +92,7 @@ export interface LivePreviewWikilinkHit {
   rect: DOMRect;
 }
 
-export interface InlineLivePreviewConfig {
+interface InlineLivePreviewConfig {
   resolveAssetUrl: (rawSrc: string) => string;
   resolveWikilinkAsset?: (target: string) => string;
   readBinaryBase64?: (
@@ -86,8 +103,6 @@ export interface InlineLivePreviewConfig {
   onWikilinkClick?: (hit: LivePreviewWikilinkHit, event: MouseEvent) => void;
   getColorMode: () => 'light' | 'dark';
 }
-
-export type LivePreviewInlineConfig = InlineLivePreviewConfig;
 
 type CalloutTone =
   | 'note'
@@ -125,22 +140,25 @@ interface CalloutMeta {
   icon: CalloutIconId;
 }
 
+const svgIcon = (body: string, sw = '1.5'): string =>
+  `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+
 const CALLOUT_ICON_SVGS: Record<CalloutIconId, string> = {
-  note: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.5 2.5a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.9-7.7Z"/></svg>',
-  info: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 7.5v3.5"/><circle cx="8" cy="5.2" r="0.6" fill="currentColor" stroke="none"/></svg>',
-  todo: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2.5"/><path d="M5.2 8.2 7.1 10.1 11 6"/></svg>',
-  abstract: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.25" width="11" height="11.5" rx="2"/><path d="M5.25 5.5h5.5M5.25 8h5.5M5.25 10.5h3.5"/></svg>',
-  tip: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.25a4 4 0 0 0-2.25 7.3V11a1 1 0 0 0 1 1h2.5a1 1 0 0 0 1-1V9.55A4 4 0 0 0 8 2.25Z"/><path d="M6.25 13.75h3.5"/></svg>',
-  success: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M5.25 8.2 7.1 10.1 11 6"/></svg>',
-  question: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M6.2 6.2a1.85 1.85 0 0 1 3.55.7c0 1.25-1.75 1.5-1.75 2.5"/><circle cx="8" cy="11.5" r="0.6" fill="currentColor" stroke="none"/></svg>',
-  warning: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.15 2.75a1 1 0 0 1 1.7 0l5.15 9a1 1 0 0 1-.85 1.5H2.85a1 1 0 0 1-.85-1.5l5.15-9Z"/><path d="M8 6.25v3.25"/><circle cx="8" cy="11.25" r="0.6" fill="currentColor" stroke="none"/></svg>',
-  important: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v4"/><circle cx="8" cy="11.1" r="0.65" fill="currentColor" stroke="none"/></svg>',
-  caution: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.6 2.25h4.8L13.75 5.6v4.8L10.4 13.75H5.6L2.25 10.4V5.6L5.6 2.25Z"/><path d="M8 5.25v3.5"/><circle cx="8" cy="11" r="0.6" fill="currentColor" stroke="none"/></svg>',
-  failure: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M5.75 5.75l4.5 4.5M10.25 5.75l-4.5 4.5"/></svg>',
-  danger: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 1.75 3.75 9h4L7 14.25 12.25 7h-4L9 1.75Z"/></svg>',
-  bug: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="6" height="7.5" rx="3"/><path d="M6.25 5V3.75a1.75 1.75 0 0 1 3.5 0V5M2.5 8h2.5M11 8h2.5M3.25 5.5 5 6.5M12.75 5.5 11 6.5M3.25 11.25 5 10.25M12.75 11.25 11 10.25"/></svg>',
-  example: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M3 8h10M3 11.5h6.5"/></svg>',
-  quote: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 6.5H3.75a1 1 0 0 0-1 1v2.25a1 1 0 0 0 1 1h1.75a1 1 0 0 0 1-1V6.5Zm0 0c0-1.65-.9-2.75-2.5-3.25M13.25 6.5H10.5a1 1 0 0 0-1 1v2.25a1 1 0 0 0 1 1h1.75a1 1 0 0 0 1-1V6.5Zm0 0c0-1.65-.9-2.75-2.5-3.25"/></svg>',
+  note: svgIcon('<path d="M11.5 2.5a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.9-7.7Z"/>'),
+  info: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M8 7.5v3.5"/><circle cx="8" cy="5.2" r="0.6" fill="currentColor" stroke="none"/>'),
+  todo: svgIcon('<rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2.5"/><path d="M5.2 8.2 7.1 10.1 11 6"/>'),
+  abstract: svgIcon('<rect x="2.5" y="2.25" width="11" height="11.5" rx="2"/><path d="M5.25 5.5h5.5M5.25 8h5.5M5.25 10.5h3.5"/>'),
+  tip: svgIcon('<path d="M8 2.25a4 4 0 0 0-2.25 7.3V11a1 1 0 0 0 1 1h2.5a1 1 0 0 0 1-1V9.55A4 4 0 0 0 8 2.25Z"/><path d="M6.25 13.75h3.5"/>'),
+  success: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M5.25 8.2 7.1 10.1 11 6"/>', '1.6'),
+  question: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M6.2 6.2a1.85 1.85 0 0 1 3.55.7c0 1.25-1.75 1.5-1.75 2.5"/><circle cx="8" cy="11.5" r="0.6" fill="currentColor" stroke="none"/>'),
+  warning: svgIcon('<path d="M7.15 2.75a1 1 0 0 1 1.7 0l5.15 9a1 1 0 0 1-.85 1.5H2.85a1 1 0 0 1-.85-1.5l5.15-9Z"/><path d="M8 6.25v3.25"/><circle cx="8" cy="11.25" r="0.6" fill="currentColor" stroke="none"/>'),
+  important: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v4"/><circle cx="8" cy="11.1" r="0.65" fill="currentColor" stroke="none"/>'),
+  caution: svgIcon('<path d="M5.6 2.25h4.8L13.75 5.6v4.8L10.4 13.75H5.6L2.25 10.4V5.6L5.6 2.25Z"/><path d="M8 5.25v3.5"/><circle cx="8" cy="11" r="0.6" fill="currentColor" stroke="none"/>'),
+  failure: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M5.75 5.75l4.5 4.5M10.25 5.75l-4.5 4.5"/>', '1.6'),
+  danger: svgIcon('<path d="M9 1.75 3.75 9h4L7 14.25 12.25 7h-4L9 1.75Z"/>'),
+  bug: svgIcon('<rect x="5" y="5" width="6" height="7.5" rx="3"/><path d="M6.25 5V3.75a1.75 1.75 0 0 1 3.5 0V5M2.5 8h2.5M11 8h2.5M3.25 5.5 5 6.5M12.75 5.5 11 6.5M3.25 11.25 5 10.25M12.75 11.25 11 10.25"/>', '1.45'),
+  example: svgIcon('<path d="M3 4.5h10M3 8h10M3 11.5h6.5"/>'),
+  quote: svgIcon('<path d="M6.5 6.5H3.75a1 1 0 0 0-1 1v2.25a1 1 0 0 0 1 1h1.75a1 1 0 0 0 1-1V6.5Zm0 0c0-1.65-.9-2.75-2.5-3.25M13.25 6.5H10.5a1 1 0 0 0-1 1v2.25a1 1 0 0 0 1 1h1.75a1 1 0 0 0 1-1V6.5Zm0 0c0-1.65-.9-2.75-2.5-3.25"/>'),
 };
 
 const CALLOUT_TYPES: Record<string, CalloutMeta> = {
@@ -184,20 +202,8 @@ const HEADING_LINE_CLASSES: Record<string, string> = {
   ATXHeading6: 'beread-lp-h6',
 };
 
-const BLOCK_WIDGET_FENCE_LANGS = new Set([
-  'mermaid',
-  'math',
-  'latex',
-  'tex',
-  'katex',
-]);
-
-const RICH_WIDGET_FENCE_LANGS = new Set([
-  'diff',
-  'patch',
-  'dataview',
-  'dataviewjs',
-]);
+const BLOCK_WIDGET_FENCE_LANGS = new Set(['mermaid', 'math', 'latex', 'tex', 'katex']);
+const RICH_WIDGET_FENCE_LANGS = new Set(['diff', 'patch', 'dataview', 'dataviewjs']);
 
 const MAX_HLJS_CHARS = 50_000;
 const LARGE_CODE_DEBOUNCE_CHARS = 2048;
@@ -215,32 +221,35 @@ const TASK_REST_RE =
 const UNORDERED_BULLET_RE = /^([ \t]*)([-*+])([ \t]+)/;
 const ORDERED_LIST_RE = /^([ \t]*)(\d+[.)])([ \t]+)/;
 const HARD_LINE_BREAK_TAIL_RE = /(?: {2,}|(?:^|[^\\])(?:\\\\)*\\)$/;
+const HORIZONTAL_RULE_RE =
+  /^ {0,3}(?:(-[ \t]*){3,}|(\*[ \t]*){3,}|(_[ \t]*){3,})$/;
+const SAFE_INLINE_HTML_RE =
+  /<(?:(kbd|mark|u|sup|sub|abbr)(?:\s+[^>]*)?>.*?<\/\1>|br\s*\/?>)/gi;
+const FOOTNOTE_REF_RE = /\[\^([^\]\s]+)\]/g;
+const TAG_PRECEDING_RE = /^[\s([{*_=~>（【「『《〈，。；：！？、“‘]$/;
+const TAG_BODY_RE = /([\p{L}\p{N}_-]+(?:\/[\p{L}\p{N}_-]+)*)/yu;
+const TAG_HAS_NON_DIGIT_RE = /[\p{L}_]/u;
+const TAG_PRIORITY_RE = /^p[0-3]$/i;
+const BARE_URL_RE =
+  /https?:\/\/[^\s<>[\]"`\u3000\u3001\uff08\uff09\u3010\u3011\u300a\u300b\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+/gi;
+const LEADING_BARE_URL_RE =
+  /^https?:\/\/[^\s<>[\]"`\u3000\u3001\uff08\uff09\u3010\u3011\u300a\u300b\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+/i;
+const ANGLE_AUTOLINK_RE =
+  /<((?:https?:\/\/|mailto:|file:\/\/\/|file:\/\/localhost\/)[^\s<>]+|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)>/gi;
+const LINK_REF_DEF_LINE_RE =
+  /^[ ]{0,3}\[([^\]\r\n]+)\]:[ \t]*(?:<([^<>\r\n]+)>|([^\s<>]+))?/;
+const LINK_REF_FENCE_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
+const LINE_INLINE_FIELD_RE =
+  /^([ \t]*)([^:\s[\]()<>`,.;!?，。；！？、"'=/\\][^:\n[\]()<>`,.;!?，。；！？、"'=/\\]{0,63}?)::[ \t]+(.*)$/;
+const BRACKET_INLINE_FIELD_RE =
+  /\[([^[\]\n:][^[\]\n]{0,63}?)::[ \t]*([^[\]\n]+?)\]/y;
+const PAREN_INLINE_FIELD_RE =
+  /\(([^()\n:][^()\n]{0,63}?)::[ \t]*([^()\n]+?)\)/y;
+const FENCE_LINE_START_RE = /^ {0,3}(?:`{3,}|~{3,})/;
+const FRONTMATTER_DELIM_RE = /^(?:\uFEFF)?(?:---|\.\.\.)[ \t]*$/;
+const CALLOUT_HEADER_START_RE = /^[ \t]*>[ \t]*\[!/;
+const OBS_COMMENT_FENCE_RE = /^ {0,3}%%/;
 
-function isQuoteBodyPosInsideMarkdownList(
-  tree: ReturnType<typeof syntaxTree>,
-  lineFrom: number,
-  prefixLen: number,
-  bodyText: string
-): boolean {
-  const firstNonWs = bodyText.search(/\S/);
-  const probePos =
-    firstNonWs >= 0 ? lineFrom + prefixLen + firstNonWs : lineFrom + prefixLen;
-  let cur: { name: string; parent: { name: string; parent: any } | null } | null =
-    tree.resolveInner(probePos, 1);
-  while (cur) {
-    const name = cur.name;
-    if (
-      name === 'ListItem' ||
-      name === 'BulletList' ||
-      name === 'OrderedList'
-    ) {
-      return true;
-    }
-    if (name === 'Document') break;
-    cur = cur.parent;
-  }
-  return false;
-}
 const LIST_INDENT_STEP_PX = 24;
 const BULLET_HANG_PX = 23;
 const CHECKBOX_HANG_PX = 23;
@@ -249,18 +258,40 @@ const QUOTE_NESTED_STEP_PX = 26;
 const CALLOUT_INDENT_PX = 26;
 const BULLET_SYMBOLS = ['•', '◦', '▪'] as const;
 
+function stripLeadingBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+function lineTextWithoutBom(doc: Text, ln: number): string {
+  const text = doc.line(ln).text;
+  return ln === 1 && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+function isQuoteBodyPosInsideMarkdownList(
+  tree: ReturnType<typeof syntaxTree>,
+  lineFrom: number,
+  prefixLen: number,
+  bodyText: string
+): boolean {
+  const firstNonWs = bodyText.search(/\S/);
+  const probePos = lineFrom + prefixLen + (firstNonWs >= 0 ? firstNonWs : 0);
+  let cur: { name: string; parent: { name: string; parent: any } | null } | null =
+    tree.resolveInner(probePos, 1);
+  while (cur) {
+    const name = cur.name;
+    if (name === 'ListItem' || name === 'BulletList' || name === 'OrderedList') return true;
+    if (name === 'Document') break;
+    cur = cur.parent;
+  }
+  return false;
+}
+
 export function isCalloutLastLine(doc: Text, ln: number): boolean {
   if (ln >= doc.lines) return true;
   const nextText = doc.line(ln + 1).text;
   if (!QUOTE_PREFIX_RE.test(nextText)) return true;
-  const nextCalloutMatch = nextText.match(CALLOUT_LINE_RE);
-  if (
-    nextCalloutMatch &&
-    CALLOUT_TYPES[nextCalloutMatch[3].toLowerCase()]
-  ) {
-    return true;
-  }
-  return false;
+  const m = nextText.match(CALLOUT_LINE_RE);
+  return Boolean(m && CALLOUT_TYPES[m[3].toLowerCase()]);
 }
 
 export function isPlainQuoteFirstLine(
@@ -269,31 +300,13 @@ export function isPlainQuoteFirstLine(
   frontmatterEndLine = 0
 ): boolean {
   if (ln <= 1 || ln <= frontmatterEndLine + 1) return true;
-  const prevText = doc.line(ln - 1).text;
+  const prevText = lineTextWithoutBom(doc, ln - 1);
   if (!QUOTE_PREFIX_RE.test(prevText)) return true;
-  const prevCalloutMatch = prevText.match(CALLOUT_LINE_RE);
-  if (
-    prevCalloutMatch &&
-    CALLOUT_TYPES[prevCalloutMatch[3].toLowerCase()]
-  ) {
-    return true;
-  }
-  return false;
+  const m = prevText.match(CALLOUT_LINE_RE);
+  return Boolean(m && CALLOUT_TYPES[m[3].toLowerCase()]);
 }
 
-export function isPlainQuoteLastLine(doc: Text, ln: number): boolean {
-  if (ln >= doc.lines) return true;
-  const nextText = doc.line(ln + 1).text;
-  if (!QUOTE_PREFIX_RE.test(nextText)) return true;
-  const nextCalloutMatch = nextText.match(CALLOUT_LINE_RE);
-  if (
-    nextCalloutMatch &&
-    CALLOUT_TYPES[nextCalloutMatch[3].toLowerCase()]
-  ) {
-    return true;
-  }
-  return false;
-}
+export const isPlainQuoteLastLine = isCalloutLastLine;
 
 export function computeListIndentLevel(indent: string): number {
   let spaces = 0;
@@ -304,8 +317,7 @@ export function computeListIndentLevel(indent: string): number {
 }
 
 function computeOrderedMarkerHangPx(olMarker: string): number {
-  const digits = Math.max(1, olMarker.length - 1);
-  return Math.max(23, digits * 9 + 14);
+  return Math.max(23, Math.max(1, olMarker.length - 1) * 9 + 14);
 }
 
 function isLineInsideBlockWidget(
@@ -326,47 +338,43 @@ function isLineInsideBlockWidget(
       hi = mid - 1;
     }
   }
-  if (candidateIdx === -1) return false;
-  return blocks[candidateIdx].to >= lineFrom;
+  return candidateIdx !== -1 && blocks[candidateIdx].to >= lineFrom;
 }
-const HORIZONTAL_RULE_RE =
-  /^ {0,3}(?:(-[ \t]*){3,}|(\*[ \t]*){3,}|(_[ \t]*){3,})$/;
-const SAFE_INLINE_HTML_RE =
-  /<(?:(kbd|mark|u|sup|sub|abbr)(?:\s+[^>]*)?>.*?<\/\1>|br\s*\/?>)/gi;
-const FOOTNOTE_REF_RE = /\[\^([^\]\s]+)\]/g;
 
-const TAG_PRECEDING_RE = /^[\s([{*_=~>（【「『《〈，。；：！？、“‘]$/;
-const TAG_BODY_RE = /^([\p{L}\p{N}_-]+(?:\/[\p{L}\p{N}_-]+)*)/u;
-const TAG_HAS_NON_DIGIT_RE = /[\p{L}_]/u;
-const TAG_PRIORITY_RE = /^p[0-3]$/i;
-const BARE_URL_RE =
-  /https?:\/\/[^\s<>[\]"`\u3000\u3001\uff08\uff09\u3010\u3011\u300a\u300b\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+/gi;
-const LEADING_BARE_URL_RE =
-  /^https?:\/\/[^\s<>[\]"`\u3000\u3001\uff08\uff09\u3010\u3011\u300a\u300b\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+/i;
-const ANGLE_AUTOLINK_RE =
-  /<((?:https?:\/\/|mailto:|file:\/\/\/|file:\/\/localhost\/)[^\s<>]+|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)>/gi;
-const LINK_REF_DEF_LINE_RE =
-  /^[ ]{0,3}\[([^\]\r\n]+)\]:[ \t]*(?:<([^<>\r\n]+)>|([^\s<>]+))?/;
-const LINK_REF_FENCE_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
-
-const docLinkRefCache = new WeakMap<Text, Map<string, string>>();
+// ---------------------------------------------------------------------------
+// Document link references StateField & cached decorations
+// ---------------------------------------------------------------------------
 
 function normalizeLinkRefLabel(raw: string): string {
   return raw.trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
-function getDocumentLinkReferences(
+function linesCouldAffectLinkRefs(doc: Text, startLine: number, endLine: number): boolean {
+  if (startLine > 1) {
+    const prevText = lineTextWithoutBom(doc, startLine - 1);
+    if (prevText.includes(']:')) {
+      const m = prevText.match(LINK_REF_DEF_LINE_RE);
+      if (m && !(m[2] ?? m[3] ?? '').trim()) return true;
+    }
+  }
+  for (let ln = startLine; ln <= endLine; ln++) {
+    const text = lineTextWithoutBom(doc, ln);
+    if (LINK_REF_FENCE_RE.test(text) || (text.includes(']:') && LINK_REF_DEF_LINE_RE.test(text))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function computeDocumentLinkReferences(
   doc: Text,
   frontmatterEndLine: number
 ): Map<string, string> {
-  const cached = docLinkRefCache.get(doc);
-  if (cached) return cached;
-
   const refs = new Map<string, string>();
   let openFence: { char: string; len: number } | null = null;
 
   for (let ln = frontmatterEndLine + 1; ln <= doc.lines; ln++) {
-    const text = doc.line(ln).text;
+    const text = lineTextWithoutBom(doc, ln);
     const fenceMatch = text.match(LINK_REF_FENCE_RE);
     if (fenceMatch) {
       const marker = fenceMatch[1];
@@ -381,9 +389,7 @@ function getDocumentLinkReferences(
       }
       continue;
     }
-    if (openFence) continue;
-
-    if (!text.includes(']:')) continue;
+    if (openFence || !text.includes(']:')) continue;
     const defMatch = text.match(LINK_REF_DEF_LINE_RE);
     if (!defMatch) continue;
     const rawLabel = defMatch[1];
@@ -391,341 +397,125 @@ function getDocumentLinkReferences(
 
     let href = (defMatch[2] ?? defMatch[3] ?? '').trim();
     if (!href && ln < doc.lines) {
-      const nextText = doc.line(ln + 1).text.trim();
-      const nextMatch = nextText.match(/^(?:<([^<>\r\n]+)>|([^\s<>]+))/);
-      if (nextMatch) {
-        href = (nextMatch[1] ?? nextMatch[2] ?? '').trim();
-      }
+      const nextMatch = doc.line(ln + 1).text.trim().match(/^(?:<([^<>\r\n]+)>|([^\s<>]+))/);
+      if (nextMatch) href = (nextMatch[1] ?? nextMatch[2] ?? '').trim();
     }
     if (!href || /^\s*(?:javascript|vbscript):/i.test(href)) continue;
 
     const key = normalizeLinkRefLabel(rawLabel);
-    if (key && !refs.has(key)) {
-      refs.set(key, href);
-    }
+    if (key && !refs.has(key)) refs.set(key, href);
   }
-
-  docLinkRefCache.set(doc, refs);
   return refs;
 }
 
-function trimTrailingBareUrlPunctuation(raw: string): string {
-  let end = raw.length;
-  while (end > 0) {
-    const ch = raw[end - 1];
-    if (
-      ch === '.' ||
-      ch === ',' ||
-      ch === ';' ||
-      ch === ':' ||
-      ch === '!' ||
-      ch === '?' ||
-      ch === "'" ||
-      ch === '"'
-    ) {
-      end -= 1;
-      continue;
-    }
-    if (ch === ')') {
-      let opens = 0;
-      let closes = 0;
-      for (let k = 0; k < end; k++) {
-        if (raw[k] === '(') opens += 1;
-        else if (raw[k] === ')') closes += 1;
-      }
-      if (closes > opens) {
-        end -= 1;
-        continue;
-      }
-    }
-    break;
-  }
-  return raw.slice(0, end);
-}
-
-function scanAutolinksAndBareUrlsOnLine(
-  lineText: string,
-  lineFrom: number,
-  lineNum: number,
-  state: EditorState,
-  excludedSpans: LineSpanIndex,
-  linkSpans: LineSpanIndex,
-  ranges: Range<Decoration>[],
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
-): void {
-  if (LINK_REF_DEF_LINE_RE.test(lineText) && lineText.includes(']:')) {
-    return;
-  }
-
-  // 1. Angle-bracket autolinks `<https://...>`, `<mailto:...>`, `<file:///...>`, `<user@domain>`
-  if (lineText.includes('<')) {
-    ANGLE_AUTOLINK_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = ANGLE_AUTOLINK_RE.exec(lineText)) !== null) {
-      const absFrom = lineFrom + match.index;
-      const absTo = absFrom + match[0].length;
-      if (
-        excludedSpans.overlaps(lineNum, absFrom, absTo) ||
-        linkSpans.overlaps(lineNum, absFrom, absTo)
-      ) {
-        continue;
-      }
-      const rawInner = match[1];
-      const href = /^(?:https?:\/\/|mailto:|file:\/\/\/|file:\/\/localhost\/)/i.test(
-        rawInner
-      )
-        ? rawInner
-        : `mailto:${rawInner}`;
-      linkSpans.add(lineNum, absFrom, absTo);
-      excludedSpans.add(lineNum, absFrom, absTo);
-      if (!selectionOverlapsRange(state, absFrom, absTo)) {
-        addReplace(lineNum, absFrom, absFrom + 1, EMPTY_REPLACE_DECO);
-        addReplace(lineNum, absTo - 1, absTo, EMPTY_REPLACE_DECO);
-        ranges.push(
-          Decoration.mark({
-            class: 'beread-lp-link',
-            attributes: {
-              'data-lp-link': 'true',
-              'data-lp-href': href,
-              'data-lp-label': rawInner,
-              'data-lp-link-kind': 'autolink',
-            },
-          }).range(absFrom + 1, absTo - 1)
-        );
-      }
-    }
-  }
-
-  // 2. Bare `http(s)://...` URLs outside inline code, wikilinks, and markdown links
-  if (lineText.includes('://')) {
-    BARE_URL_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = BARE_URL_RE.exec(lineText)) !== null) {
-      const startIdx = match.index;
-      if (startIdx > 0 && /[A-Za-z0-9_]/.test(lineText[startIdx - 1])) {
-        continue;
-      }
-      const cleaned = trimTrailingBareUrlPunctuation(match[0]);
-      if (!/^https?:\/\/\S+/i.test(cleaned)) continue;
-      const absFrom = lineFrom + startIdx;
-      const absTo = absFrom + cleaned.length;
-      if (
-        excludedSpans.overlaps(lineNum, absFrom, absTo) ||
-        linkSpans.overlaps(lineNum, absFrom, absTo)
-      ) {
-        continue;
-      }
-      linkSpans.add(lineNum, absFrom, absTo);
-      excludedSpans.add(lineNum, absFrom, absTo);
-      ranges.push(
-        Decoration.mark({
-          class: 'beread-lp-link',
-          attributes: {
-            'data-lp-link': 'true',
-            'data-lp-href': cleaned,
-            'data-lp-label': cleaned,
-            'data-lp-link-kind': 'bare-url',
-          },
-        }).range(absFrom, absTo)
-      );
-    }
-  }
-}
-
-function scanReferenceLinksOnLine(
-  lineText: string,
-  lineFrom: number,
-  lineNum: number,
-  state: EditorState,
-  docLinkRefs: Map<string, string>,
-  excludedSpans: LineSpanIndex,
-  linkSpans: LineSpanIndex,
-  ranges: Range<Decoration>[],
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
-): void {
-  if (docLinkRefs.size === 0 || !lineText.includes('[')) return;
-  if (LINK_REF_DEF_LINE_RE.test(lineText) && lineText.includes(']:')) return;
-
-  const len = lineText.length;
-  let i = 0;
-  while (i < len) {
-    const start = lineText.indexOf('[', i);
-    if (start === -1) break;
-    if (
-      hasOddLeadingBackslashes(lineText, start) ||
-      (start > 0 && (lineText[start - 1] === '!' || lineText[start - 1] === '[')) ||
-      (start + 1 < len && (lineText[start + 1] === '[' || lineText[start + 1] === '^'))
-    ) {
-      i = start + 1;
-      continue;
-    }
-    const closeBracket = lineText.indexOf(']', start + 1);
-    if (closeBracket === -1) break;
-    if (closeBracket + 1 >= len || lineText[closeBracket + 1] !== '[') {
-      i = start + 1;
-      continue;
-    }
-    const refClose = lineText.indexOf(']', closeBracket + 2);
-    if (refClose === -1) {
-      i = start + 1;
-      continue;
-    }
-    const label = lineText.slice(start + 1, closeBracket);
-    const refRaw = lineText.slice(closeBracket + 2, refClose);
-    const absFrom = lineFrom + start;
-    const absTo = lineFrom + refClose + 1;
-    i = refClose + 1;
-
-    if (
-      !label ||
-      excludedSpans.overlaps(lineNum, absFrom, absTo) ||
-      linkSpans.overlaps(lineNum, absFrom, absTo)
-    ) {
-      continue;
-    }
-    const refKey = normalizeLinkRefLabel(refRaw.trim().length > 0 ? refRaw : label);
-    const resolvedHref = refKey ? docLinkRefs.get(refKey) : undefined;
-    if (!resolvedHref) continue;
-
-    linkSpans.add(lineNum, absFrom, absTo);
-    excludedSpans.add(lineNum, lineFrom + closeBracket, absTo);
-    if (!selectionOverlapsRange(state, absFrom, absTo)) {
-      addReplace(lineNum, absFrom, absFrom + 1, EMPTY_REPLACE_DECO);
-      addReplace(lineNum, lineFrom + closeBracket, absTo, EMPTY_REPLACE_DECO);
-      ranges.push(
-        Decoration.mark({
-          class: 'beread-lp-link',
-          attributes: {
-            'data-lp-link': 'true',
-            'data-lp-href': resolvedHref,
-            'data-lp-label': label,
-            'data-lp-link-kind': 'reference',
-          },
-        }).range(absFrom + 1, lineFrom + closeBracket)
-      );
-    }
-  }
-}
-
-const LINE_INLINE_FIELD_RE =
-  /^([ \t]*)([^:\s[\]()<>`,.;!?，。；！？、"'=/\\][^:\n[\]()<>`,.;!?，。；！？、"'=/\\]{0,63}?)::[ \t]+(.*)$/;
-const BRACKET_INLINE_FIELD_RE =
-  /^\[([^[\]\n:][^[\]\n]{0,63}?)::[ \t]*([^[\]\n]+?)\]/;
-const PAREN_INLINE_FIELD_RE =
-  /^\(([^()\n:][^()\n]{0,63}?)::[ \t]*([^()\n]+?)\)/;
-
-const SAFE_INLINE_HTML_PURIFY_CONFIG = {
-  ALLOWED_TAGS: [
-    'kbd',
-    'mark',
-    'u',
-    'sup',
-    'sub',
-    'abbr',
-    'br',
-    'b',
-    'i',
-    'em',
-    'strong',
-    'code',
-    'span',
-  ],
-  ALLOWED_ATTR: ['class', 'title', 'data-tooltip', 'aria-label', 'tabindex'],
-};
-
-// Lightweight synchronous cache mirroring resolved inline KaTeX HTML so
-// repeated plugin rebuilds render immediately without flashing raw TeX.
-const inlineKatexSyncCache = new Map<string, string>();
-const INLINE_KATEX_SYNC_CACHE_MAX = 400;
-
-function cacheInlineKatex(tex: string, html: string): void {
-  if (inlineKatexSyncCache.has(tex)) {
-    inlineKatexSyncCache.delete(tex);
-  }
-  inlineKatexSyncCache.set(tex, html);
-  if (inlineKatexSyncCache.size > INLINE_KATEX_SYNC_CACHE_MAX) {
-    const oldest = inlineKatexSyncCache.keys().next().value;
-    if (oldest !== undefined) {
-      inlineKatexSyncCache.delete(oldest);
-    }
-  }
-}
-
-function selectionOverlapsRange(
-  state: EditorState,
-  from: number,
-  to: number
-): boolean {
-  for (const range of state.selection.ranges) {
-    if (range.from <= to && range.to >= from) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function selectionOverlapsLine(
-  state: EditorState,
-  lineFrom: number,
-  lineTo: number
-): boolean {
-  return selectionOverlapsRange(state, lineFrom, lineTo);
-}
-
-function selectionStrictlyInside(
-  state: EditorState,
-  from: number,
-  to: number
-): boolean {
-  for (const range of state.selection.ranges) {
-    if (range.empty) {
-      if (range.from > from && range.from < to) {
-        return true;
-      }
-    } else if (range.from < to && range.to > from) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function selectionTouchesPrefix(
-  state: EditorState,
-  from: number,
-  to: number
-): boolean {
-  for (const range of state.selection.ranges) {
-    if (range.empty) {
-      if (range.from >= from && range.from < to) {
-        return true;
-      }
-    } else if (range.from < to && range.to > from) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function findFrontmatterEndLine(state: EditorState): number {
-  const doc = state.doc;
-  if (doc.lines < 2) return 0;
-  const first = doc.line(1);
-  if (!/^(?:\uFEFF)?---[ \t]*$/.test(first.text)) {
-    return 0;
-  }
+function findFrontmatterEndLineFromDoc(doc: Text): number {
+  if (doc.lines < 2 || !/^(?:\uFEFF)?---[ \t]*$/.test(doc.line(1).text)) return 0;
   const limit = Math.min(doc.lines, MAX_FRONTMATTER_SCAN_LINES);
   for (let ln = 2; ln <= limit; ln++) {
-    if (/^(?:---|\.\.\.)[ \t]*$/.test(doc.line(ln).text)) {
-      return ln;
-    }
+    if (/^(?:---|\.\.\.)[ \t]*$/.test(doc.line(ln).text)) return ln;
   }
   return 0;
 }
 
+export const documentLinkRefsField = StateField.define<Map<string, string>>({
+  create: (state) =>
+    computeDocumentLinkReferences(state.doc, findFrontmatterEndLineFromDoc(state.doc)),
+  update(value, tr) {
+    if (!tr.docChanged) return value;
+    const oldDoc = tr.startState.doc;
+    const newDoc = tr.state.doc;
+    const oldFmEnd = findFrontmatterEndLineFromDoc(oldDoc);
+    const newFmEnd = findFrontmatterEndLineFromDoc(newDoc);
+    if (oldFmEnd !== newFmEnd) return computeDocumentLinkReferences(newDoc, newFmEnd);
+    let needsRecompute = false;
+    tr.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+      if (needsRecompute) return;
+      if (
+        linesCouldAffectLinkRefs(oldDoc, oldDoc.lineAt(fromA).number, oldDoc.lineAt(toA).number) ||
+        linesCouldAffectLinkRefs(newDoc, newDoc.lineAt(fromB).number, newDoc.lineAt(toB).number)
+      ) {
+        needsRecompute = true;
+      }
+    });
+    return needsRecompute ? computeDocumentLinkReferences(newDoc, newFmEnd) : value;
+  },
+});
+
+const markDecorationCache = new Map<string, Decoration>();
+const lineDecorationCache = new Map<string, Decoration>();
+const EMPTY_REPLACE_DECO = Decoration.replace({});
+
+function getCachedMarkDecoration(className: string): Decoration {
+  let deco = markDecorationCache.get(className);
+  if (!deco) {
+    deco = Decoration.mark({ class: className });
+    markDecorationCache.set(className, deco);
+  }
+  return deco;
+}
+
+function getCachedLineDecoration(className: string): Decoration {
+  let deco = lineDecorationCache.get(className);
+  if (!deco) {
+    deco = Decoration.line({ class: className });
+    lineDecorationCache.set(className, deco);
+  }
+  return deco;
+}
+
+function createLinkMark(href: string, label: string, kind?: string): Decoration {
+  const attributes: Record<string, string> = {
+    'data-lp-link': 'true',
+    'data-lp-href': href,
+    'data-lp-label': label,
+  };
+  if (kind) attributes['data-lp-link-kind'] = kind;
+  return Decoration.mark({ class: 'beread-lp-link', attributes });
+}
+
+function selectionOverlapsRange(state: EditorState, from: number, to: number): boolean {
+  return selectionOverlaps(state.selection, from, to);
+}
+
+function selectionStrictlyInside(state: EditorState, from: number, to: number): boolean {
+  for (const r of state.selection.ranges) {
+    if (r.empty ? r.from > from && r.from < to : r.from < to && r.to > from) return true;
+  }
+  return false;
+}
+
+function selectionTouchesPrefix(state: EditorState, from: number, to: number): boolean {
+  for (const r of state.selection.ranges) {
+    if (r.empty ? r.from >= from && r.from < to : r.from < to && r.to > from) return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Inline caches (KaTeX, safe inline HTML, highlight.js spans, note embeds)
+// ---------------------------------------------------------------------------
+
+const SAFE_INLINE_HTML_PURIFY_CONFIG = {
+  ALLOWED_TAGS: [
+    'kbd', 'mark', 'u', 'sup', 'sub', 'abbr', 'br', 'b', 'i', 'em', 'strong', 'code', 'span',
+  ],
+  ALLOWED_ATTR: ['class', 'title', 'data-tooltip', 'aria-label', 'tabindex'],
+};
+
+const inlineKatexSyncCache = new LruCache<string, string>(400);
+const inlineHtmlSanitizeCache = new LruCache<string, string>(256);
+
+interface HljsTokenSpan {
+  from: number;
+  to: number;
+  className: string;
+}
+const hljsSpanCache = new LruCache<string, HljsTokenSpan[]>(128);
+const mediaNaturalSizeCache = new LruCache<string, { width: number; height: number }>(256);
+
 function decodedEntityLength(str: string, start: number, end: number): number {
   let len = 0;
-  let i = start;
-  while (i < end) {
+  for (let i = start; i < end; ) {
     if (str.charCodeAt(i) === 38 /* & */) {
       const semi = str.indexOf(';', i + 1);
       if (semi !== -1 && semi < end && semi - i <= 12) {
@@ -749,36 +539,12 @@ function decodedEntityLength(str: string, start: number, end: number): number {
   return len;
 }
 
-function lastNonEmpty(stack: string[]): string {
-  for (let i = stack.length - 1; i >= 0; i--) {
-    if (stack[i]) return stack[i];
-  }
-  return '';
-}
-
-interface HljsTokenSpan {
-  from: number;
-  to: number;
-  className: string;
-}
-
-const hljsSpanCache = new Map<string, HljsTokenSpan[]>();
-const HLJS_SPAN_CACHE_MAX = 128;
-
-const inlineHtmlSanitizeCache = new Map<string, string>();
-const INLINE_HTML_SANITIZE_CACHE_MAX = 256;
-
 function enhanceInlineAbbrHtml(rawHtml: string): string {
-  if (!/<abbr\b/i.test(rawHtml)) {
-    return rawHtml;
-  }
+  if (!/<abbr\b/i.test(rawHtml)) return rawHtml;
   return rawHtml.replace(/<abbr\b([^>]*)>/gi, (full, attrsRaw: string) => {
     const titleMatch = attrsRaw.match(/\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-    if (!titleMatch) {
-      return full;
-    }
-    const rawTitle = titleMatch[1] ?? titleMatch[2] ?? '';
-    const escapedTooltip = rawTitle.replace(/"/g, '&quot;');
+    if (!titleMatch) return full;
+    const escapedTooltip = (titleMatch[1] ?? titleMatch[2] ?? '').replace(/"/g, '&quot;');
     let attrs = attrsRaw;
 
     const classMatch = attrs.match(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
@@ -796,55 +562,32 @@ function enhanceInlineAbbrHtml(rawHtml: string): string {
       attrs += ' class="beread-abbr"';
     }
 
-    if (!/\bdata-tooltip\s*=/i.test(attrs)) {
-      attrs += ` data-tooltip="${escapedTooltip}"`;
-    }
-    if (!/\baria-label\s*=/i.test(attrs)) {
-      attrs += ` aria-label="${escapedTooltip}"`;
-    }
-    if (!/\btabindex\s*=/i.test(attrs)) {
-      attrs += ' tabindex="0"';
-    }
+    if (!/\bdata-tooltip\s*=/i.test(attrs)) attrs += ` data-tooltip="${escapedTooltip}"`;
+    if (!/\baria-label\s*=/i.test(attrs)) attrs += ` aria-label="${escapedTooltip}"`;
+    if (!/\btabindex\s*=/i.test(attrs)) attrs += ' tabindex="0"';
     return `<abbr${attrs}>`;
   });
 }
 
 function sanitizeSafeInlineHtml(rawHtml: string): string {
   const cached = inlineHtmlSanitizeCache.get(rawHtml);
-  if (cached !== undefined) {
-    inlineHtmlSanitizeCache.delete(rawHtml);
-    inlineHtmlSanitizeCache.set(rawHtml, cached);
-    return cached;
-  }
+  if (cached !== undefined) return cached;
   const sanitized = DOMPurify.sanitize(
     enhanceInlineAbbrHtml(rawHtml),
     SAFE_INLINE_HTML_PURIFY_CONFIG
   );
   inlineHtmlSanitizeCache.set(rawHtml, sanitized);
-  if (inlineHtmlSanitizeCache.size > INLINE_HTML_SANITIZE_CACHE_MAX) {
-    const oldest = inlineHtmlSanitizeCache.keys().next().value;
-    if (oldest !== undefined) {
-      inlineHtmlSanitizeCache.delete(oldest);
-    }
-  }
   return sanitized;
 }
 
 function getHljsTokenSpans(code: string, language: string): HljsTokenSpan[] {
   const cacheKey = `${language}\0${code}`;
   const cached = hljsSpanCache.get(cacheKey);
-  if (cached !== undefined) {
-    hljsSpanCache.delete(cacheKey);
-    hljsSpanCache.set(cacheKey, cached);
-    return cached;
-  }
+  if (cached !== undefined) return cached;
 
   const spans: HljsTokenSpan[] = [];
   try {
-    const highlighted = hljs.highlight(code, {
-      language,
-      ignoreIllegals: true,
-    }).value;
+    const highlighted = hljs.highlight(code, { language, ignoreIllegals: true }).value;
     const classStack: string[] = [];
     let pos = 0;
     let relOffset = 0;
@@ -855,7 +598,7 @@ function getHljsTokenSpans(code: string, language: string): HljsTokenSpan[] {
         if (gt === -1) break;
         const tag = highlighted.slice(pos + 1, gt);
         if (tag.startsWith('/')) {
-          if (classStack.length > 0) classStack.pop();
+          classStack.pop();
         } else {
           const clsMatch = tag.match(/class="([^"]+)"/);
           classStack.push(clsMatch ? clsMatch[1] : '');
@@ -865,43 +608,27 @@ function getHljsTokenSpans(code: string, language: string): HljsTokenSpan[] {
         const nextLt = highlighted.indexOf('<', pos);
         const end = nextLt === -1 ? highlighted.length : nextLt;
         const decodedLen = decodedEntityLength(highlighted, pos, end);
-        const activeClass = lastNonEmpty(classStack);
-        if (activeClass && decodedLen > 0) {
-          const from = relOffset;
-          const to = Math.min(code.length, relOffset + decodedLen);
-          if (to > from) {
-            spans.push({ from, to, className: activeClass });
+        let activeClass = '';
+        for (let i = classStack.length - 1; i >= 0; i--) {
+          if (classStack[i]) {
+            activeClass = classStack[i];
+            break;
           }
+        }
+        if (activeClass && decodedLen > 0) {
+          const to = Math.min(code.length, relOffset + decodedLen);
+          if (to > relOffset) spans.push({ from: relOffset, to, className: activeClass });
         }
         relOffset += decodedLen;
         pos = end;
       }
     }
   } catch {
-    // Gracefully skip highlighting on malformed snippets
     return spans;
   }
 
   hljsSpanCache.set(cacheKey, spans);
-  if (hljsSpanCache.size > HLJS_SPAN_CACHE_MAX) {
-    const oldest = hljsSpanCache.keys().next().value;
-    if (oldest !== undefined) {
-      hljsSpanCache.delete(oldest);
-    }
-  }
   return spans;
-}
-
-const markDecorationCache = new Map<string, Decoration>();
-const EMPTY_REPLACE_DECO = Decoration.replace({});
-
-function getCachedMarkDecoration(className: string): Decoration {
-  let deco = markDecorationCache.get(className);
-  if (!deco) {
-    deco = Decoration.mark({ class: className });
-    markDecorationCache.set(className, deco);
-  }
-  return deco;
 }
 
 function collectHljsDecorations(
@@ -914,24 +641,14 @@ function collectHljsDecorations(
   out: Range<Decoration>[],
   onMissingLanguage?: (lang: string) => void
 ): void {
-  if (!code || code.length > MAX_HLJS_CHARS) {
-    return;
-  }
-  const resolvedLang = hljs.getLanguage(language)
-    ? language
-    : normalizeHljsLanguage(language);
-  if (!resolvedLang) {
-    return;
-  }
+  if (!code || code.length > MAX_HLJS_CHARS) return;
+  const resolvedLang = hljs.getLanguage(language) ? language : normalizeHljsLanguage(language);
+  if (!resolvedLang) return;
   if (!hljs.getLanguage(resolvedLang)) {
-    if (isSupportedHljsLanguage(language)) {
-      onMissingLanguage?.(resolvedLang);
-    }
+    if (isSupportedHljsLanguage(language)) onMissingLanguage?.(resolvedLang);
     return;
   }
-  const spans = getHljsTokenSpans(code, resolvedLang);
-  for (let i = 0; i < spans.length; i++) {
-    const span = spans[i];
+  for (const span of getHljsTokenSpans(code, resolvedLang)) {
     const from = baseOffset + span.from;
     if (from >= maxOffset) break;
     const to = Math.min(maxOffset, baseOffset + span.to);
@@ -941,52 +658,14 @@ function collectHljsDecorations(
   }
 }
 
-const FENCE_LINE_START_RE = /^ {0,3}(?:`{3,}|~{3,})/;
-const FRONTMATTER_DELIM_RE = /^(?:\uFEFF)?(?:---|\.\.\.)[ \t]*$/;
-const CALLOUT_HEADER_START_RE = /^[ \t]*>[ \t]*\[!/;
-const SETEXT_UNDERLINE_RE = /^ {0,3}(?:=+|-+)[ \t]*$/;
-const OBS_COMMENT_FENCE_RE = /^ {0,3}%%/;
-
 function isStructuralBoundaryLine(text: string): boolean {
+  const clean = stripLeadingBom(text);
   return (
-    FENCE_LINE_START_RE.test(text) ||
-    FRONTMATTER_DELIM_RE.test(text) ||
-    CALLOUT_HEADER_START_RE.test(text) ||
-    SETEXT_UNDERLINE_RE.test(text) ||
-    OBS_COMMENT_FENCE_RE.test(text)
+    FENCE_LINE_START_RE.test(clean) ||
+    FRONTMATTER_DELIM_RE.test(clean) ||
+    CALLOUT_HEADER_START_RE.test(clean) ||
+    OBS_COMMENT_FENCE_RE.test(clean)
   );
-}
-
-function findMatchingCloseParen(text: string, openParenIdx: number): number {
-  let i = openParenIdx + 1;
-  let depth = 1;
-  let inAngle = false;
-  let quote: string | null = null;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '\\' && i + 1 < text.length) {
-      i += 2;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-    } else if (inAngle) {
-      if (ch === '>') inAngle = false;
-    } else if (ch === '<' && i === openParenIdx + 1) {
-      inAngle = true;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '(') {
-      depth++;
-    } else if (ch === ')') {
-      depth--;
-      if (depth === 0) {
-        return i;
-      }
-    }
-    i++;
-  }
-  return -1;
 }
 
 function parseImageToken(raw: string): { alt: string; src: string } | null {
@@ -994,24 +673,32 @@ function parseImageToken(raw: string): { alt: string; src: string } | null {
   const closeBracket = raw.indexOf('](');
   if (closeBracket === -1) return null;
   const alt = raw.slice(2, closeBracket);
-  let target = raw.slice(closeBracket + 2, -1).trim();
-  if (!target) return null;
+  const { href: src } = parseMarkdownLinkTarget(raw.slice(closeBracket + 2, -1));
+  return src ? { alt, src } : null;
+}
 
-  if (target.startsWith('<')) {
-    const closeAngle = target.indexOf('>');
-    if (closeAngle !== -1) {
-      target = target.slice(1, closeAngle).trim();
-    }
-  } else {
-    // Strip optional quoted title after URL: `path/img.png "title"`
-    const titleMatch = target.match(/^(\S+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?$/);
-    if (titleMatch) {
-      target = titleMatch[1];
+function pickClosestMatch(
+  matches: ReadonlyArray<{ from: number; to: number }>,
+  pos: number
+): { from: number; to: number } | null {
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0];
+  let best = matches[0];
+  let bestDist = Infinity;
+  for (const m of matches) {
+    if (pos >= m.from && pos <= m.to) return m;
+    const dist = Math.min(Math.abs(pos - m.from), Math.abs(pos - m.to));
+    if (dist < bestDist) {
+      best = m;
+      bestDist = dist;
     }
   }
-
-  return target ? { alt, src: target } : null;
+  return best;
 }
+
+// ---------------------------------------------------------------------------
+// Inline Widgets
+// ---------------------------------------------------------------------------
 
 class MathInlineWidget extends WidgetType {
   constructor(private readonly tex: string) {
@@ -1036,24 +723,19 @@ class MathInlineWidget extends WidgetType {
     const tex = this.tex;
 
     void renderKatexToHtml(tex, false).then((result) => {
-      if (result.html && !result.error) {
-        cacheInlineKatex(tex, result.html);
-      }
+      if (result.html && !result.error) inlineKatexSyncCache.set(tex, result.html);
       if (!span.isConnected) return;
       span.classList.remove('beread-math-pending');
       if (result.error || !result.html) {
         span.classList.add('beread-math-error');
         span.textContent = `$${tex}$`;
-        if (result.error) {
-          span.setAttribute('title', result.error);
-        }
+        if (result.error) span.setAttribute('title', result.error);
       } else {
         span.classList.add('beread-math-rendered');
         span.innerHTML = result.html;
       }
       view.requestMeasure();
     });
-
     return span;
   }
 
@@ -1072,8 +754,7 @@ class InlineHtmlWidget extends WidgetType {
   }
 
   toDOM(): HTMLElement {
-    const span = document.createElement('span');
-    span.className = 'beread-lp-inline-html';
+    const span = el('span', 'beread-lp-inline-html');
     span.innerHTML = sanitizeSafeInlineHtml(this.rawHtml);
     return span;
   }
@@ -1086,39 +767,41 @@ class InlineHtmlWidget extends WidgetType {
 const NOTE_EMBED_MAX_LINES = 8;
 const NOTE_EMBED_MAX_CHARS = 480;
 const NOTE_EMBED_CACHE_MAX = 64;
-const noteEmbedContentCache = new Map<string, string>();
-let noteEmbedCacheRevSeq = -1;
 
-function syncNoteEmbedCacheRevision(revSeq: number): void {
-  if (noteEmbedCacheRevSeq !== revSeq) {
-    noteEmbedCacheRevSeq = revSeq;
-    noteEmbedContentCache.clear();
-  }
+const noteEmbedContentCache = new Map<string, { revision: number; content: string }>();
+
+function getFileRevisionForPath(
+  vaultState: ReturnType<typeof useVaultStore.getState>,
+  absolutePath: string | null
+): number {
+  return absolutePath ? (vaultState.fileRevisionByPath?.[absolutePath] ?? 0) : 0;
 }
 
-function cacheNoteEmbedContent(path: string, content: string): void {
-  if (noteEmbedContentCache.has(path)) {
+function getCachedNoteEmbedContent(path: string, revision: number): string | undefined {
+  const entry = noteEmbedContentCache.get(path);
+  if (!entry) return undefined;
+  if (entry.revision !== revision) {
     noteEmbedContentCache.delete(path);
+    return undefined;
   }
-  noteEmbedContentCache.set(path, content);
+  return entry.content;
+}
+
+function cacheNoteEmbedContent(path: string, revision: number, content: string): void {
+  noteEmbedContentCache.delete(path);
+  noteEmbedContentCache.set(path, { revision, content });
   if (noteEmbedContentCache.size > NOTE_EMBED_CACHE_MAX) {
     const oldest = noteEmbedContentCache.keys().next().value;
-    if (oldest !== undefined) {
-      noteEmbedContentCache.delete(oldest);
-    }
+    if (oldest !== undefined) noteEmbedContentCache.delete(oldest);
   }
 }
 
 function extractNoteEmbedTitle(parsed: ParsedWikilink): string {
-  if (parsed.alias) {
-    return parsed.alias;
-  }
+  if (parsed.alias) return parsed.alias;
   if (parsed.target) {
     const normalized = parsed.target.replace(/\\/g, '/').replace(/\/+$/, '');
-    const slash = normalized.lastIndexOf('/');
-    const base = slash === -1 ? normalized : normalized.slice(slash + 1);
-    const stripped = base.replace(/\.(?:md|markdown|mdx)$/i, '');
-    return stripped || base;
+    const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+    return base.replace(/\.(?:md|markdown|mdx)$/i, '') || base;
   }
   return parsed.heading ? `#${parsed.heading}` : parsed.displayText;
 }
@@ -1127,39 +810,27 @@ function extractNoteEmbedExcerptMarkdown(
   rawContent: string,
   heading: string
 ): { markdown: string; missingHeading: boolean } {
-  let body = rawContent.replace(/^\uFEFF/, '');
-  body = body.replace(
-    /^---[ \t]*\r?\n(?:[\s\S]*?\r?\n)??(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/,
-    ''
-  );
+  let body = rawContent
+    .replace(/^\uFEFF/, '')
+    .replace(/^---[ \t]*\r?\n(?:[\s\S]*?\r?\n)??(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/, '');
 
   let sectionText = body.replace(/\r\n?/g, '\n');
   const trimmedHeading = heading.trim();
   if (trimmedHeading.length > 0) {
     const sliced = sliceEmbedHeadingSection(sectionText, trimmedHeading);
-    if (sliced === null) {
-      return { markdown: '', missingHeading: true };
-    }
+    if (sliced === null) return { markdown: '', missingHeading: true };
     sectionText = sliced;
   }
 
-  // Convert nested note embeds (`![[OtherNote]]` -> `[[OtherNote]]`) while
-  // preserving image and media embeds (`![[diagram.png]]`) intact.
-  const flattened = flattenNestedNoteEmbeds(sectionText);
-  const sectionLines = flattened.split('\n');
-
+  const sectionLines = flattenNestedNoteEmbeds(sectionText).split('\n');
   const outLines: string[] = [];
   let charCount = 0;
   let nonEmptyCount = 0;
   let truncated = false;
 
-  for (let i = 0; i < sectionLines.length; i++) {
-    const rawLine = sectionLines[i];
-    const trimmed = rawLine.trim();
-    if (trimmed.length === 0) {
-      if (outLines.length > 0 && outLines[outLines.length - 1] !== '') {
-        outLines.push('');
-      }
+  for (const rawLine of sectionLines) {
+    if (rawLine.trim().length === 0) {
+      if (outLines.length > 0 && outLines[outLines.length - 1] !== '') outLines.push('');
       continue;
     }
     if (nonEmptyCount >= NOTE_EMBED_MAX_LINES || charCount >= NOTE_EMBED_MAX_CHARS) {
@@ -1174,69 +845,35 @@ function extractNoteEmbedExcerptMarkdown(
     }
     outLines.push(rawLine);
     charCount += rawLine.length;
-    nonEmptyCount++;
+    nonEmptyCount += 1;
   }
 
-  while (outLines.length > 0 && outLines[outLines.length - 1] === '') {
-    outLines.pop();
-  }
+  while (outLines.length > 0 && outLines[outLines.length - 1] === '') outLines.pop();
   if (truncated && outLines.length > 0 && !outLines[outLines.length - 1].endsWith('…')) {
-    outLines[outLines.length - 1] = `${outLines[outLines.length - 1]}…`;
+    outLines[outLines.length - 1] += '…';
   }
   return { markdown: outLines.join('\n').trim(), missingHeading: false };
 }
 
 function resolveLiveWikilinkRange(
   view: EditorView,
-  el: HTMLElement,
+  targetEl: HTMLElement,
   raw: string
 ): { from: number; to: number } | null {
   const doc = view.state.doc;
   try {
-    const rawPos = view.posAtDOM(el);
-    const pos = Math.max(0, Math.min(rawPos, doc.length));
+    const pos = clampPos(view.posAtDOM(targetEl), doc.length);
     const line = doc.lineAt(pos);
-    const links = findWikilinksInLine(line.text);
-    const matches: Array<{ from: number; to: number }> = [];
-
-    for (let i = 0; i < links.length; i++) {
-      const wl = links[i];
-      if (wl.raw === raw) {
-        matches.push({
-          from: line.from + wl.from,
-          to: line.from + wl.to,
-        });
-      }
-    }
-
-    if (matches.length === 1) {
-      return matches[0];
-    }
-    if (matches.length > 1) {
-      let best = matches[0];
-      let bestDist = Infinity;
-      for (let k = 0; k < matches.length; k++) {
-        const m = matches[k];
-        if (pos >= m.from && pos <= m.to) {
-          return m;
-        }
-        const dist = Math.min(Math.abs(pos - m.from), Math.abs(pos - m.to));
-        if (dist < bestDist) {
-          best = m;
-          bestDist = dist;
-        }
-      }
-      return best;
-    }
-
-    if (
-      pos + raw.length <= doc.length &&
-      doc.sliceString(pos, pos + raw.length) === raw
-    ) {
+    const matches = findWikilinksInLine(line.text)
+      .filter((wl) => wl.raw === raw)
+      .map((wl) => ({ from: line.from + wl.from, to: line.from + wl.to }));
+    const picked = pickClosestMatch(matches, pos);
+    if (picked) return picked;
+    if (pos + raw.length <= doc.length && doc.sliceString(pos, pos + raw.length) === raw) {
       return { from: pos, to: pos + raw.length };
     }
   } catch {
-    // Ignore if widget is no longer attached to view
+    // Ignore if widget is no longer attached
   }
   return null;
 }
@@ -1244,10 +881,7 @@ function resolveLiveWikilinkRange(
 class WikilinkWidget extends WidgetType {
   constructor(
     private readonly wikilink: ParsedWikilink,
-    private readonly onWikilinkClick?: (
-      hit: LivePreviewWikilinkHit,
-      event: MouseEvent
-    ) => void,
+    private readonly onWikilinkClick?: (hit: LivePreviewWikilinkHit, event: MouseEvent) => void,
     private readonly isUnresolved = false
   ) {
     super();
@@ -1265,61 +899,50 @@ class WikilinkWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const mediaKind = this.wikilink.target
-      ? classifyMediaKind(this.wikilink.target)
-      : null;
+    const mediaKind = this.wikilink.target ? classifyMediaKind(this.wikilink.target) : null;
     const isMediaLink = mediaKind !== null;
 
-    const span = document.createElement('span');
     let cls = 'beread-lp-wikilink';
     if (this.wikilink.isEmbed) cls += ' is-embed';
     if (this.isUnresolved && !isMediaLink) cls += ' is-unresolved';
     if (isMediaLink) cls += ' is-media';
-    span.className = cls;
-    if (!isMediaLink) {
-      span.setAttribute('role', 'link');
-      span.setAttribute('data-wikilink-target', this.wikilink.target);
-      span.setAttribute('data-wikilink-heading', this.wikilink.heading);
-    } else {
-      span.setAttribute('data-media-kind', mediaKind);
-      span.setAttribute('data-media-target', this.wikilink.target);
-    }
-    span.setAttribute('data-wikilink-raw', this.wikilink.raw);
+
     const targetHint = `${this.wikilink.target}${this.wikilink.heading ? `#${this.wikilink.heading}` : ''}`;
-    span.setAttribute(
-      'title',
-      isMediaLink
+    const attrs: Record<string, string> = {
+      'data-wikilink-raw': this.wikilink.raw,
+      title: isMediaLink
         ? `${targetHint}（点击编辑源码）`
         : targetHint
           ? `${targetHint}（Alt+点击编辑）`
-          : 'Alt+点击编辑'
-    );
-    span.textContent = this.wikilink.displayText;
+          : 'Alt+点击编辑',
+      ...(isMediaLink
+        ? { 'data-media-kind': mediaKind, 'data-media-target': this.wikilink.target }
+        : {
+            role: 'link',
+            'data-wikilink-target': this.wikilink.target,
+            'data-wikilink-heading': this.wikilink.heading,
+          }),
+    };
+    const span = el('span', cls, this.wikilink.displayText, attrs);
 
     let downPos: { x: number; y: number } | null = null;
-
     span.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
-      e.preventDefault();
-      e.stopPropagation();
-
+      stopMouseDown(e);
       if (e.altKey || isMediaLink) {
         downPos = null;
         const range = resolveLiveWikilinkRange(view, span, this.wikilink.raw);
         if (range) {
-          const innerPos = Math.min(
-            range.to,
-            range.from + (this.wikilink.isEmbed ? 3 : 2)
-          );
           view.dispatch({
-            selection: EditorSelection.cursor(innerPos),
+            selection: EditorSelection.cursor(
+              Math.min(range.to, range.from + (this.wikilink.isEmbed ? 3 : 2))
+            ),
             effects: forceRefreshInlineEffect.of(null),
           });
           view.focus();
         }
         return;
       }
-
       downPos = { x: e.clientX, y: e.clientY };
     });
 
@@ -1327,11 +950,8 @@ class WikilinkWidget extends WidgetType {
       if (e.button !== 0 || e.altKey || isMediaLink) return;
       const start = downPos;
       downPos = null;
-      if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) {
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
+      if (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) return;
+      stopMouseDown(e);
       const range = resolveLiveWikilinkRange(view, span, this.wikilink.raw);
       if (!range) return;
       this.onWikilinkClick?.(
@@ -1344,19 +964,15 @@ class WikilinkWidget extends WidgetType {
         e
       );
     });
-
     return span;
   }
 
   ignoreEvent(event: Event): boolean {
-    if (
+    return (
       event instanceof MouseEvent &&
       (event.type === 'mousedown' || event.type === 'click') &&
       event.button === 0
-    ) {
-      return true;
-    }
-    return false;
+    );
   }
 }
 
@@ -1373,31 +989,18 @@ class TagWidget extends WidgetType {
   }
 
   toDOM(): HTMLElement {
-    const span = document.createElement('span');
-    span.className = 'beread-tag beread-lp-tag';
-    span.setAttribute('data-tag', this.tag);
-    span.setAttribute('data-tag-priority', this.priority);
-
-    const hash = document.createElement('span');
-    hash.className = 'beread-tag-hash';
-    hash.textContent = '#';
-    span.appendChild(hash);
-
+    const span = el('span', 'beread-tag beread-lp-tag', undefined, {
+      'data-tag': this.tag,
+      'data-tag-priority': this.priority,
+    });
+    span.appendChild(el('span', 'beread-tag-hash', '#'));
     const segments = this.tag.split('/');
     for (let i = 0; i < segments.length; i++) {
-      if (i > 0) {
-        const sep = document.createElement('span');
-        sep.className = 'beread-tag-sep';
-        sep.textContent = '/';
-        span.appendChild(sep);
-      }
-      const seg = document.createElement('span');
-      seg.className =
-        i < segments.length - 1 ? 'beread-tag-parent' : 'beread-tag-leaf';
-      seg.textContent = segments[i];
-      span.appendChild(seg);
+      if (i > 0) span.appendChild(el('span', 'beread-tag-sep', '/'));
+      span.appendChild(
+        el('span', i < segments.length - 1 ? 'beread-tag-parent' : 'beread-tag-leaf', segments[i])
+      );
     }
-
     return span;
   }
 
@@ -1419,19 +1022,13 @@ class InlineFieldWidget extends WidgetType {
   }
 
   toDOM(): HTMLElement {
-    const wrap = document.createElement('span');
-    wrap.className = 'beread-inline-field beread-lp-inline-field';
-    wrap.setAttribute('data-field-key', this.key);
-
-    const keyEl = document.createElement('span');
-    keyEl.className = 'beread-inline-field-key';
-    keyEl.textContent = this.key;
-
-    const valEl = document.createElement('span');
-    valEl.className = 'beread-inline-field-val';
-    valEl.textContent = this.value;
-
-    wrap.append(keyEl, valEl);
+    const wrap = el('span', 'beread-inline-field beread-lp-inline-field', undefined, {
+      'data-field-key': this.key,
+    });
+    wrap.append(
+      el('span', 'beread-inline-field-key', this.key),
+      el('span', 'beread-inline-field-val', this.value)
+    );
     return wrap;
   }
 
@@ -1440,16 +1037,16 @@ class InlineFieldWidget extends WidgetType {
   }
 }
 
+const NOTE_EMBED_ICON_SVG =
+  '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.25h5.25L12.5 5.5v8.25a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1Z"/><path d="M9 2.25V5.75h3.5"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>';
+
 class NoteEmbedCardWidget extends WidgetType {
   constructor(
     private readonly wikilink: ParsedWikilink,
     private readonly resolvedPath: string | null,
     private readonly isResolved: boolean,
-    private readonly fileRevisionSeq: number,
-    private readonly onWikilinkClick?: (
-      hit: LivePreviewWikilinkHit,
-      event: MouseEvent
-    ) => void
+    private readonly fileRevision: number,
+    private readonly onWikilinkClick?: (hit: LivePreviewWikilinkHit, event: MouseEvent) => void
   ) {
     super();
   }
@@ -1463,164 +1060,128 @@ class NoteEmbedCardWidget extends WidgetType {
       other.wikilink.displayText === this.wikilink.displayText &&
       other.resolvedPath === this.resolvedPath &&
       other.isResolved === this.isResolved &&
-      other.fileRevisionSeq === this.fileRevisionSeq
+      other.fileRevision === this.fileRevision
     );
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const card = document.createElement('div');
-    card.className = this.isResolved
-      ? 'beread-embed-card beread-lp-embed-card'
-      : 'beread-embed-card beread-lp-embed-card is-missing';
-    card.setAttribute('data-embed-target', this.wikilink.target);
-    card.setAttribute('data-embed-heading', this.wikilink.heading);
-    card.setAttribute('data-embed-alias', this.wikilink.alias);
-    card.setAttribute('data-wikilink-raw', this.wikilink.raw);
+    const wrap = el('div', 'beread-lp-embed-wrap');
+    const card = el(
+      'div',
+      this.isResolved
+        ? 'beread-embed-card beread-lp-embed-card'
+        : 'beread-embed-card beread-lp-embed-card is-missing',
+      undefined,
+      {
+        'data-embed-target': this.wikilink.target,
+        'data-embed-heading': this.wikilink.heading,
+        'data-embed-alias': this.wikilink.alias,
+        'data-wikilink-raw': this.wikilink.raw,
+        ...(this.resolvedPath ? { 'data-embed-path': this.resolvedPath } : {}),
+      }
+    );
 
-    const header = document.createElement('div');
-    header.className = 'beread-embed-header';
-
-    const icon = document.createElement('span');
-    icon.className = 'beread-embed-icon';
-    icon.setAttribute('aria-hidden', 'true');
-    icon.innerHTML =
-      '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.25h5.25L12.5 5.5v8.25a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10.5a1 1 0 0 1 1-1Z"/><path d="M9 2.25V5.75h3.5"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>';
-    header.appendChild(icon);
-
-    const titleEl = document.createElement('span');
-    titleEl.className = 'beread-embed-title';
-    titleEl.textContent = extractNoteEmbedTitle(this.wikilink);
-    header.appendChild(titleEl);
-
+    const header = el('div', 'beread-embed-header');
+    const icon = el('span', 'beread-embed-icon', undefined, { 'aria-hidden': 'true' });
+    icon.innerHTML = NOTE_EMBED_ICON_SVG;
+    header.append(icon, el('span', 'beread-embed-title', extractNoteEmbedTitle(this.wikilink)));
     if (this.wikilink.heading && this.wikilink.target) {
-      const headingBadge = document.createElement('span');
-      headingBadge.className = 'beread-embed-heading';
-      headingBadge.textContent = `#${this.wikilink.heading}`;
-      header.appendChild(headingBadge);
+      header.appendChild(el('span', 'beread-embed-heading', `#${this.wikilink.heading}`));
     }
 
-    const openBtn = document.createElement('button');
-    openBtn.type = 'button';
-    openBtn.className = 'beread-embed-open-btn';
-    openBtn.setAttribute('data-wikilink-target', this.wikilink.target);
-    openBtn.setAttribute('data-wikilink-heading', this.wikilink.heading);
-    openBtn.textContent = '打开笔记';
-    openBtn.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      e.stopPropagation();
-    });
-    openBtn.addEventListener('click', (e) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const range = resolveLiveWikilinkRange(view, card, this.wikilink.raw);
-      const docLen = view.state.doc.length;
-      const from = range ? range.from : 0;
-      const to = range ? range.to : Math.min(docLen, this.wikilink.raw.length);
-      this.onWikilinkClick?.(
-        {
-          from,
-          to,
-          wikilink: this.wikilink,
-          rect: card.getBoundingClientRect(),
+    const openBtn = createActionButton(
+      'beread-embed-open-btn',
+      '打开笔记',
+      (e) => {
+        if (e.button !== 0) return;
+        const range = resolveLiveWikilinkRange(view, wrap, this.wikilink.raw);
+        this.onWikilinkClick?.(
+          {
+            from: range ? range.from : 0,
+            to: range ? range.to : Math.min(view.state.doc.length, this.wikilink.raw.length),
+            wikilink: this.wikilink,
+            rect: card.getBoundingClientRect(),
+          },
+          e
+        );
+      },
+      {
+        attrs: {
+          'data-wikilink-target': this.wikilink.target,
+          'data-wikilink-heading': this.wikilink.heading,
         },
-        e
-      );
+      }
+    );
+    openBtn.addEventListener('mousedown', (e) => {
+      if (e.button === 0) stopMouseDown(e);
     });
     header.appendChild(openBtn);
     card.appendChild(header);
 
-    const body = document.createElement('div');
-    body.className = 'beread-embed-body';
-
+    const body = el('div', 'beread-embed-body');
     const renderExcerptContent = (rawContent: string, targetPath: string) => {
-      const excerpt = extractNoteEmbedExcerptMarkdown(
-        rawContent,
-        this.wikilink.heading
-      );
+      const excerpt = extractNoteEmbedExcerptMarkdown(rawContent, this.wikilink.heading);
       if (excerpt.missingHeading) {
         card.classList.add('is-missing');
-        const missing = document.createElement('div');
-        missing.className = 'beread-embed-missing';
-        missing.textContent = `未找到章节「#${this.wikilink.heading}」`;
-        body.replaceChildren(missing);
-        return;
-      }
-      if (!excerpt.markdown) {
-        card.classList.remove('is-missing');
-        body.innerHTML = '<p class="beread-embed-empty">空笔记</p>';
+        body.replaceChildren(
+          el('div', 'beread-embed-missing', `未找到章节「#${this.wikilink.heading}」`)
+        );
         return;
       }
       card.classList.remove('is-missing');
-      const currentVault = useVaultStore.getState();
-      const vPath = currentVault.vaultPath;
-      const vTree = currentVault.tree;
+      if (!excerpt.markdown) {
+        body.innerHTML = '<p class="beread-embed-empty">空笔记</p>';
+        return;
+      }
+      const { vaultPath: vPath, tree: vTree } = useVaultStore.getState();
       body.innerHTML = renderMarkdownProse(excerpt.markdown, {
         stripFrontmatter: true,
-        resolveAssetUrl: (rawSrc: string) =>
-          resolveLocalAssetUrl(rawSrc, targetPath, vPath),
+        resolveAssetUrl: (rawSrc: string) => resolveLocalAssetUrl(rawSrc, targetPath, vPath),
         resolveWikilinkAsset: (rawTarget: string) => {
           if (vTree.length > 0) {
-            const resolvedAsset = resolveWikilinkTarget(
-              rawTarget,
-              '',
-              vTree,
-              targetPath,
-              vPath
-            );
+            const resolvedAsset = resolveWikilinkTarget(rawTarget, '', vTree, targetPath, vPath);
             if (resolvedAsset.exists && resolvedAsset.path) {
-              return resolveLocalAssetUrl(
-                resolvedAsset.path,
-                targetPath,
-                vPath
-              );
+              return resolveLocalAssetUrl(resolvedAsset.path, targetPath, vPath);
             }
           }
           return resolveLocalAssetUrl(rawTarget, targetPath, vPath);
         },
         isNoteResolved: (rawTarget: string) => {
           const trimmedTarget = rawTarget.trim();
-          if (!trimmedTarget) return true;
-          return resolveWikilinkTarget(
-            trimmedTarget,
-            '',
-            vTree,
-            targetPath,
-            vPath
-          ).exists;
+          return (
+            !trimmedTarget ||
+            resolveWikilinkTarget(trimmedTarget, '', vTree, targetPath, vPath).exists
+          );
         },
       });
     };
 
     if (!this.isResolved || !this.resolvedPath) {
-      const missing = document.createElement('div');
-      missing.className = 'beread-embed-missing';
-      const label = this.wikilink.target || this.wikilink.displayText;
-      missing.textContent = `未找到嵌入笔记「${label}」`;
-      body.appendChild(missing);
+      body.appendChild(
+        el(
+          'div',
+          'beread-embed-missing',
+          `未找到嵌入笔记「${this.wikilink.target || this.wikilink.displayText}」`
+        )
+      );
     } else {
       const vaultState = useVaultStore.getState();
-      syncNoteEmbedCacheRevision(vaultState.fileRevisionSeq);
       const targetPath = this.resolvedPath;
+      const targetRevision = this.fileRevision;
       const immediateContent =
         targetPath === vaultState.activePath
           ? vaultState.content
           : vaultState.tabDocs[targetPath]?.loaded
             ? vaultState.tabDocs[targetPath].content
-            : noteEmbedContentCache.get(targetPath);
+            : getCachedNoteEmbedContent(targetPath, targetRevision);
 
       if (immediateContent !== undefined) {
         renderExcerptContent(immediateContent, targetPath);
       } else {
-        const loading = document.createElement('div');
-        loading.className = 'beread-embed-loading';
-        loading.textContent = '正在加载嵌入预览…';
-        body.appendChild(loading);
-
+        body.appendChild(el('div', 'beread-embed-loading', '正在加载嵌入预览…'));
         void readDocument(targetPath)
           .then((result) => {
-            cacheNoteEmbedContent(targetPath, result.content);
+            cacheNoteEmbedContent(targetPath, targetRevision, result.content);
             if (!card.isConnected) return;
             renderExcerptContent(result.content, targetPath);
             view.requestMeasure();
@@ -1628,25 +1189,24 @@ class NoteEmbedCardWidget extends WidgetType {
           .catch(() => {
             if (!card.isConnected) return;
             card.classList.add('is-missing');
-            const errEl = document.createElement('div');
-            errEl.className = 'beread-embed-missing';
-            errEl.textContent = `无法读取嵌入笔记「${extractNoteEmbedTitle(this.wikilink)}」`;
-            body.replaceChildren(errEl);
+            body.replaceChildren(
+              el(
+                'div',
+                'beread-embed-missing',
+                `无法读取嵌入笔记「${extractNoteEmbedTitle(this.wikilink)}」`
+              )
+            );
             view.requestMeasure();
           });
       }
     }
 
     card.appendChild(body);
-
-    // Clicking card outside the open button moves caret onto raw `![[...]]` line
     card.addEventListener('mousedown', (e) => {
       if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('button, a')) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const range = resolveLiveWikilinkRange(view, card, this.wikilink.raw);
+      if ((e.target as HTMLElement | null)?.closest('button, a')) return;
+      stopMouseDown(e);
+      const range = resolveLiveWikilinkRange(view, wrap, this.wikilink.raw);
       if (range) {
         view.dispatch({
           selection: EditorSelection.cursor(Math.min(range.to, range.from + 3)),
@@ -1656,7 +1216,8 @@ class NoteEmbedCardWidget extends WidgetType {
       }
     });
 
-    return card;
+    wrap.appendChild(card);
+    return wrap;
   }
 
   ignoreEvent(event: Event): boolean {
@@ -1665,33 +1226,42 @@ class NoteEmbedCardWidget extends WidgetType {
       (event.type === 'mousedown' || event.type === 'click') &&
       event.button === 0
     ) {
-      return true;
+      return Boolean((event.target as HTMLElement | null)?.closest('.beread-lp-embed-card'));
     }
     return false;
   }
 }
 
+const DEFAULT_MEDIA_MAX_WIDTH_PX = 720;
+
+function cacheMediaNaturalSize(url: string, width: number, height: number): void {
+  if (url && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    mediaNaturalSizeCache.set(url, { width, height });
+  }
+}
+
 function resolveLiveImageRange(
   view: EditorView,
-  card: HTMLElement,
-  alt: string,
+  widgetRoot: HTMLElement,
+  rawAlt: string,
   src: string,
   fallbackFrom: number,
   fallbackTo: number,
   wikilinkRaw?: string
 ): { from: number; to: number } {
   if (wikilinkRaw) {
-    const resolved = resolveLiveWikilinkRange(view, card, wikilinkRaw);
-    if (resolved) return resolved;
-    return { from: fallbackFrom, to: fallbackTo };
+    return resolveLiveWikilinkRange(view, widgetRoot, wikilinkRaw) ?? {
+      from: fallbackFrom,
+      to: fallbackTo,
+    };
   }
   const doc = view.state.doc;
   try {
-    const rawPos = view.posAtDOM(card);
-    const pos = Math.max(0, Math.min(rawPos, doc.length));
+    const pos = clampPos(view.posAtDOM(widgetRoot), doc.length);
     const line = doc.lineAt(pos);
     const text = line.text;
     const matches: Array<{ from: number; to: number }> = [];
+    const parenCache = new Map<number, number>();
 
     let searchFrom = 0;
     while (searchFrom < text.length) {
@@ -1699,49 +1269,28 @@ function resolveLiveImageRange(
       if (start === -1) break;
       const closeBracket = text.indexOf('](', start + 2);
       if (closeBracket === -1) break;
-
-      const endParen = findMatchingCloseParen(text, closeBracket + 1);
+      const endParen = findBalancedParenEnd(text, closeBracket + 1, true, parenCache);
       if (endParen !== -1) {
-        const raw = text.slice(start, endParen + 1);
-        const parsed = parseImageToken(raw);
-        if (parsed && parsed.alt === alt && parsed.src === src) {
-          matches.push({
-            from: line.from + start,
-            to: line.from + endParen + 1,
-          });
+        const parsed = parseImageToken(text.slice(start, endParen + 1));
+        if (parsed && parsed.alt === rawAlt && parsed.src === src) {
+          matches.push({ from: line.from + start, to: line.from + endParen + 1 });
         }
         searchFrom = endParen + 1;
       } else {
-        searchFrom = start + 2;
+        searchFrom = closeBracket + 2;
       }
     }
-
-    if (matches.length === 1) {
-      return matches[0];
-    }
-    if (matches.length > 1) {
-      let best = matches[0];
-      let bestDist = Infinity;
-      for (let k = 0; k < matches.length; k++) {
-        const m = matches[k];
-        if (pos >= m.from && pos <= m.to) {
-          return m;
-        }
-        const dist = Math.min(Math.abs(pos - m.from), Math.abs(pos - m.to));
-        if (dist < bestDist) {
-          best = m;
-          bestDist = dist;
-        }
-      }
-      return best;
-    }
+    const picked = pickClosestMatch(matches, pos);
+    if (picked) return picked;
   } catch {
-    // Fall back to stored initial offsets if DOM position cannot be resolved
+    // Fall back to stored offsets
   }
   return { from: fallbackFrom, to: fallbackTo };
 }
 
 class ImageInlineWidget extends WidgetType {
+  private readonly rawAlt: string;
+
   constructor(
     private readonly from: number,
     private readonly to: number,
@@ -1750,27 +1299,57 @@ class ImageInlineWidget extends WidgetType {
     private readonly resolvedSrc: string,
     private readonly onImageClick?: (hit: LivePreviewImageHit) => void,
     private readonly widthPx?: number,
-    private readonly wikilinkRaw?: string
+    private readonly wikilinkRaw?: string,
+    rawAlt?: string,
+    private readonly heightPx?: number
   ) {
     super();
+    this.rawAlt = rawAlt ?? alt;
+  }
+
+  get estimatedHeight(): number {
+    const wrapOverhead = 20;
+    const natural = mediaNaturalSizeCache.get(this.resolvedSrc);
+    if (natural && natural.width > 0 && natural.height > 0) {
+      const displayWidth = Math.min(
+        this.widthPx && this.widthPx > 0 ? this.widthPx : natural.width,
+        DEFAULT_MEDIA_MAX_WIDTH_PX
+      );
+      const displayHeight =
+        this.heightPx && this.heightPx > 0 && !(this.widthPx && this.widthPx > 0)
+          ? this.heightPx
+          : Math.round(displayWidth * (natural.height / natural.width));
+      return Math.max(24, displayHeight) + wrapOverhead;
+    }
+    if (this.heightPx && this.heightPx > 0) {
+      return Math.max(24, Math.round(this.heightPx)) + wrapOverhead;
+    }
+    if (this.widthPx && this.widthPx > 0) {
+      return (
+        Math.max(24, Math.round(Math.min(this.widthPx, DEFAULT_MEDIA_MAX_WIDTH_PX) * 0.625)) +
+        wrapOverhead
+      );
+    }
+    return -1;
   }
 
   eq(other: ImageInlineWidget): boolean {
     return (
       other.alt === this.alt &&
+      other.rawAlt === this.rawAlt &&
       other.src === this.src &&
       other.resolvedSrc === this.resolvedSrc &&
       other.widthPx === this.widthPx &&
+      other.heightPx === this.heightPx &&
       other.wikilinkRaw === this.wikilinkRaw
     );
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const card = document.createElement('span');
-    card.className = 'beread-lp-image-card';
+    const wrap = el('div', 'beread-lp-image-wrap');
+    const card = el('span', 'beread-lp-image-card');
 
-    const img = document.createElement('img');
-    img.className = 'beread-lp-image';
+    const img = el('img', 'beread-lp-image');
     img.src = this.resolvedSrc;
     img.alt = this.alt;
     img.loading = 'lazy';
@@ -1779,162 +1358,80 @@ class ImageInlineWidget extends WidgetType {
       img.style.width = `${this.widthPx}px`;
       img.style.maxWidth = '100%';
     }
+    const recordNatural = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        cacheMediaNaturalSize(this.resolvedSrc, img.naturalWidth, img.naturalHeight);
+      }
+    };
     img.addEventListener('load', () => {
+      recordNatural();
       view.requestMeasure();
     });
+    if (img.complete) recordNatural();
     card.appendChild(img);
 
-    const controls = document.createElement('span');
-    controls.className = 'beread-lp-image-controls';
-
-    const badge = document.createElement('span');
-    badge.className = 'beread-lp-image-alt';
-    badge.textContent = this.alt || this.src;
-    controls.appendChild(badge);
-
-    if (this.onImageClick) {
-      const editBtn = document.createElement('button');
-      editBtn.type = 'button';
-      editBtn.className = 'beread-lp-image-btn beread-lp-image-edit';
-      editBtn.textContent = '编辑';
-      editBtn.setAttribute('aria-label', '编辑图片');
-      editBtn.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-      });
-      editBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const { from, to } = resolveLiveImageRange(
-          view,
-          card,
-          this.alt,
-          this.src,
-          this.from,
-          this.to,
-          this.wikilinkRaw
-        );
-        this.onImageClick?.({
-          from,
-          to,
-          alt: this.alt,
-          src: this.src,
-          resolvedSrc: this.resolvedSrc,
-          rect: card.getBoundingClientRect(),
-        });
-      });
-      controls.appendChild(editBtn);
-    }
-
-    const deleteBtn = document.createElement('button');
-    deleteBtn.type = 'button';
-    deleteBtn.className = 'beread-lp-image-btn beread-lp-image-delete';
-    deleteBtn.textContent = '删除';
-    deleteBtn.setAttribute('aria-label', '删除图片');
-    deleteBtn.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-    });
-    deleteBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const { from, to } = resolveLiveImageRange(
+    const resolveRange = () =>
+      resolveLiveImageRange(
         view,
-        card,
-        this.alt,
+        wrap,
+        this.rawAlt,
         this.src,
         this.from,
         this.to,
         this.wikilinkRaw
       );
-      const docLen = view.state.doc.length;
-      if (from >= 0 && to <= docLen && from < to) {
-        view.dispatch({
-          changes: { from, to, insert: '' },
-        });
-      }
-    });
-    controls.appendChild(deleteBtn);
+
+    const controls = el('span', 'beread-lp-image-controls');
+    controls.appendChild(el('span', 'beread-lp-image-alt', this.alt || this.src));
+    if (this.onImageClick) {
+      controls.appendChild(
+        createActionButton(
+          'beread-lp-image-btn beread-lp-image-edit',
+          '编辑',
+          () => {
+            const { from, to } = resolveRange();
+            this.onImageClick?.({
+              from,
+              to,
+              alt: this.alt,
+              src: this.src,
+              resolvedSrc: this.resolvedSrc,
+              rect: card.getBoundingClientRect(),
+            });
+          },
+          { ariaLabel: '编辑图片', stopMouseDown: true }
+        )
+      );
+    }
+    controls.appendChild(
+      createActionButton(
+        'beread-lp-image-btn beread-lp-image-delete',
+        '删除',
+        () => {
+          const { from, to } = resolveRange();
+          if (from >= 0 && to <= view.state.doc.length && from < to) {
+            view.dispatch({ changes: { from, to, insert: '' } });
+          }
+        },
+        { ariaLabel: '删除图片', stopMouseDown: true }
+      )
+    );
 
     card.appendChild(controls);
-    return card;
+    wrap.appendChild(card);
+    return wrap;
   }
 
   ignoreEvent(event: Event): boolean {
-    const target = event.target as HTMLElement | null;
-    return Boolean(target?.closest('button, .beread-lp-image-controls'));
+    return Boolean((event.target as HTMLElement | null)?.closest('button, .beread-lp-image-controls'));
   }
 }
 
-interface MediaInlineDomState {
-  blobUrls: string[];
-  destroyed: boolean;
-  fallbackAttempted: boolean;
-}
-
-const mediaInlineDomStates = new WeakMap<HTMLElement, MediaInlineDomState>();
-
-function resolveWikilinkMediaSource(
-  target: string,
-  config: InlineLivePreviewConfig
-): { resolvedUrl: string; binaryTarget: string } {
-  const cleanTarget = stripMediaUrlHash(target).trim();
-  if (!cleanTarget) {
-    return { resolvedUrl: '', binaryTarget: '' };
-  }
-  if (config.resolveWikilinkAsset) {
-    return {
-      resolvedUrl: config.resolveWikilinkAsset(cleanTarget),
-      binaryTarget: cleanTarget,
-    };
-  }
-  const vaultState = useVaultStore.getState();
-  if (vaultState.tree.length > 0) {
-    const resolved = resolveWikilinkTarget(
-      cleanTarget,
-      '',
-      vaultState.tree,
-      vaultState.activePath ?? '',
-      vaultState.vaultPath
-    );
-    if (resolved.exists && resolved.path) {
-      return {
-        resolvedUrl: config.resolveAssetUrl(resolved.path),
-        binaryTarget: resolved.path,
-      };
-    }
-  }
-  return {
-    resolvedUrl: config.resolveAssetUrl(cleanTarget),
-    binaryTarget: cleanTarget,
-  };
-}
-
-function decodeBase64ToMediaBlobUrl(base64: string, mime: string): string | null {
-  if (
-    !base64 ||
-    typeof atob !== 'function' ||
-    typeof URL === 'undefined' ||
-    typeof URL.createObjectURL !== 'function'
-  ) {
-    return null;
-  }
-  try {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const blob = new Blob([bytes], {
-      type: mime || 'application/octet-stream',
-    });
-    return URL.createObjectURL(blob);
-  } catch {
-    return null;
-  }
-}
+const mediaInlineCleanups = new WeakMap<HTMLElement, () => void>();
 
 class MediaInlineWidget extends WidgetType {
+  private readonly meta: ReturnType<typeof parseMediaEmbedMeta>;
+
   constructor(
     private readonly mediaKind: 'video' | 'audio' | 'pdf',
     private readonly from: number,
@@ -1949,6 +1446,31 @@ class MediaInlineWidget extends WidgetType {
     ) => Promise<{ base64: string; mime: string } | null>
   ) {
     super();
+    this.meta = parseMediaEmbedMeta(this.rawSrc, this.altOrAlias, this.heading);
+  }
+
+  get estimatedHeight(): number {
+    if (this.mediaKind === 'audio') return 96;
+    if (this.mediaKind === 'pdf') return (this.meta.height ?? 520) + 48;
+    const overhead = 12 + (this.meta.caption ? 28 : 0);
+    if (this.meta.height && this.meta.height > 0) {
+      return Math.max(48, Math.round(this.meta.height)) + overhead;
+    }
+    const natural = mediaNaturalSizeCache.get(this.resolvedUrl);
+    if (natural && natural.width > 0 && natural.height > 0) {
+      const displayW = Math.min(
+        this.meta.width && this.meta.width > 0 ? this.meta.width : natural.width,
+        DEFAULT_MEDIA_MAX_WIDTH_PX
+      );
+      return Math.max(48, Math.round(displayW * (natural.height / natural.width))) + overhead;
+    }
+    if (this.meta.width && this.meta.width > 0) {
+      return (
+        Math.max(48, Math.round(Math.min(this.meta.width, DEFAULT_MEDIA_MAX_WIDTH_PX) * (9 / 16))) +
+        overhead
+      );
+    }
+    return 320 + (this.meta.caption ? 28 : 0);
   }
 
   eq(other: MediaInlineWidget): boolean {
@@ -1961,254 +1483,49 @@ class MediaInlineWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const meta = parseMediaEmbedMeta(
-      this.rawSrc,
-      this.altOrAlias,
-      this.heading
-    );
-
-    const card = document.createElement('span');
-    card.className = `cm-lp-media-card beread-lp-media-card is-inline is-${this.mediaKind}`;
-    card.dataset.mediaKind = this.mediaKind;
-    card.dataset.mediaTarget = this.rawSrc;
-    if (meta.page !== undefined) {
-      card.dataset.mediaPage = String(meta.page);
-    }
-
-    const domState: MediaInlineDomState = {
-      blobUrls: [],
-      destroyed: false,
-      fallbackAttempted: false,
-    };
-    mediaInlineDomStates.set(card, domState);
-
-    const editBtn = document.createElement('button');
-    editBtn.type = 'button';
-    editBtn.className = 'cm-lp-media-edit-btn';
-    editBtn.textContent = '编辑源码';
-    editBtn.title = '编辑源码';
-    editBtn.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-    });
-    editBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      let targetFrom = this.from;
-      try {
-        const rawPos = view.posAtDOM(card);
-        const doc = view.state.doc;
-        const pos = Math.max(0, Math.min(rawPos, doc.length));
-        const line = doc.lineAt(pos);
+    const wrap = el('div', 'beread-lp-media-inline-wrap');
+    const { card, destroy } = createMediaCardDom({
+      variant: 'inline',
+      mediaKind: this.mediaKind,
+      rawSrc: this.rawSrc,
+      resolvedUrl: this.resolvedUrl,
+      binaryTarget: this.binaryTarget,
+      meta: this.meta,
+      readBinaryBase64: this.readBinaryBase64,
+      onEditSource: () => {
+        const pos = resolveDomPos(view, wrap, this.from);
+        const line = view.state.doc.lineAt(pos);
         const tokenIdx = line.text.indexOf(this.rawToken);
-        if (tokenIdx !== -1) {
-          targetFrom = line.from + tokenIdx;
-        } else {
-          targetFrom = pos;
+        const targetFrom = tokenIdx !== -1 ? line.from + tokenIdx : pos;
+        view.dispatch({
+          selection: EditorSelection.cursor(targetFrom),
+          effects: forceRefreshInlineEffect.of(null),
+          scrollIntoView: true,
+        });
+        view.focus();
+      },
+      onVideoLoadedMetadata: (video) => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          cacheMediaNaturalSize(this.resolvedUrl, video.videoWidth, video.videoHeight);
         }
-      } catch {
-        targetFrom = Math.max(0, Math.min(this.from, view.state.doc.length));
-      }
-      view.dispatch({
-        selection: EditorSelection.cursor(targetFrom),
-        effects: forceRefreshInlineEffect.of(null),
-        scrollIntoView: true,
-      });
-      view.focus();
+        view.requestMeasure();
+      },
     });
-    card.appendChild(editBtn);
-
-    const triggerBlobFallback = (
-      defaultMime: string,
-      applyUrl: (blobUrl: string) => void
-    ) => {
-      if (
-        domState.fallbackAttempted ||
-        domState.destroyed ||
-        !this.readBinaryBase64 ||
-        !this.binaryTarget
-      ) {
-        return;
-      }
-      domState.fallbackAttempted = true;
-      void this.readBinaryBase64(this.binaryTarget)
-        .then((res) => {
-          if (domState.destroyed || !res || !res.base64) {
-            return;
-          }
-          const blobUrl = decodeBase64ToMediaBlobUrl(
-            res.base64,
-            res.mime || defaultMime
-          );
-          if (!blobUrl) {
-            return;
-          }
-          if (domState.destroyed) {
-            if (
-              typeof URL !== 'undefined' &&
-              typeof URL.revokeObjectURL === 'function'
-            ) {
-              URL.revokeObjectURL(blobUrl);
-            }
-            return;
-          }
-          domState.blobUrls.push(blobUrl);
-          applyUrl(blobUrl);
-        })
-        .catch(() => {
-          // Ignore binary fallback errors
-        });
-    };
-
-    const titleText = meta.caption || meta.filename || this.rawSrc;
-
-    if (this.mediaKind === 'video') {
-      const video = document.createElement('video');
-      video.className = 'beread-media-video';
-      video.controls = true;
-      video.preload = 'metadata';
-      video.setAttribute('playsinline', '');
-      if (this.resolvedUrl) {
-        video.src = this.resolvedUrl;
-      }
-      if (meta.width) {
-        video.style.width = `${meta.width}px`;
-        video.style.maxWidth = '100%';
-      }
-      if (meta.height) {
-        video.style.height = `${meta.height}px`;
-      }
-      video.addEventListener('error', () => {
-        triggerBlobFallback('video/mp4', (blobUrl) => {
-          video.src = blobUrl;
-        });
-      });
-      if (!this.resolvedUrl) {
-        triggerBlobFallback('video/mp4', (blobUrl) => {
-          video.src = blobUrl;
-        });
-      }
-      card.appendChild(video);
-
-      if (meta.caption) {
-        const captionEl = document.createElement('span');
-        captionEl.className = 'beread-media-caption';
-        captionEl.textContent = meta.caption;
-        card.appendChild(captionEl);
-      }
-    } else if (this.mediaKind === 'audio') {
-      if (meta.width) {
-        card.style.maxWidth = `${meta.width}px`;
-      }
-      const header = document.createElement('span');
-      header.className = 'beread-media-header';
-      const badge = document.createElement('span');
-      badge.className = 'beread-media-badge';
-      badge.textContent = 'AUDIO';
-      const titleEl = document.createElement('span');
-      titleEl.className = 'beread-media-title';
-      titleEl.textContent = titleText;
-      header.appendChild(badge);
-      header.appendChild(titleEl);
-      card.appendChild(header);
-
-      const audio = document.createElement('audio');
-      audio.className = 'beread-media-audio';
-      audio.controls = true;
-      audio.preload = 'metadata';
-      if (this.resolvedUrl) {
-        audio.src = this.resolvedUrl;
-      }
-      audio.addEventListener('error', () => {
-        triggerBlobFallback('audio/mpeg', (blobUrl) => {
-          audio.src = blobUrl;
-        });
-      });
-      if (!this.resolvedUrl) {
-        triggerBlobFallback('audio/mpeg', (blobUrl) => {
-          audio.src = blobUrl;
-        });
-      }
-      card.appendChild(audio);
-    } else {
-      if (meta.width) {
-        card.style.maxWidth = `${meta.width}px`;
-      }
-      const header = document.createElement('span');
-      header.className = 'beread-media-header';
-      const badge = document.createElement('span');
-      badge.className = 'beread-media-badge';
-      badge.textContent = 'PDF';
-      const titleEl = document.createElement('span');
-      titleEl.className = 'beread-media-title';
-      titleEl.textContent = titleText;
-      header.appendChild(badge);
-      header.appendChild(titleEl);
-      if (meta.page !== undefined) {
-        const pageBadge = document.createElement('span');
-        pageBadge.className = 'beread-media-page-badge';
-        pageBadge.textContent = `P.${meta.page}`;
-        header.appendChild(pageBadge);
-      }
-      card.appendChild(header);
-
-      const frameHeight = meta.height ?? 520;
-      const iframe = document.createElement('iframe');
-      iframe.className = 'beread-media-pdf-frame';
-      iframe.title = titleText;
-      iframe.height = String(frameHeight);
-      iframe.style.height = `${frameHeight}px`;
-      iframe.loading = 'lazy';
-
-      const applyPdfBlob = (blobUrl: string) => {
-        iframe.src = appendPdfPageHash(blobUrl, meta.page);
-      };
-
-      const shouldPreferBlobForPdf =
-        Boolean(this.readBinaryBase64) &&
-        (!this.resolvedUrl ||
-          /^(?:asset|tauri):\/\//i.test(this.resolvedUrl));
-
-      if (shouldPreferBlobForPdf) {
-        if (this.resolvedUrl) {
-          iframe.src = appendPdfPageHash(this.resolvedUrl, meta.page);
-        }
-        triggerBlobFallback('application/pdf', applyPdfBlob);
-      } else if (this.resolvedUrl) {
-        iframe.src = appendPdfPageHash(this.resolvedUrl, meta.page);
-        iframe.addEventListener('error', () => {
-          triggerBlobFallback('application/pdf', applyPdfBlob);
-        });
-      }
-      card.appendChild(iframe);
-    }
-
-    return card;
+    mediaInlineCleanups.set(wrap, destroy);
+    wrap.appendChild(card);
+    return wrap;
   }
 
   destroy(dom: HTMLElement): void {
-    const domState = mediaInlineDomStates.get(dom);
-    if (domState) {
-      domState.destroyed = true;
-      if (
-        typeof URL !== 'undefined' &&
-        typeof URL.revokeObjectURL === 'function'
-      ) {
-        for (const url of domState.blobUrls) {
-          URL.revokeObjectURL(url);
-        }
-      }
-      domState.blobUrls.length = 0;
-      mediaInlineDomStates.delete(dom);
+    const cleanup = mediaInlineCleanups.get(dom);
+    if (cleanup) {
+      cleanup();
+      mediaInlineCleanups.delete(dom);
     }
   }
 
   ignoreEvent(event: Event): boolean {
-    const target = event.target as HTMLElement | null;
-    if (target?.closest('.cm-lp-media-edit-btn')) {
-      return false;
-    }
-    return true;
+    return !(event.target as HTMLElement | null)?.closest('.cm-lp-media-edit-btn');
   }
 }
 
@@ -2226,53 +1543,37 @@ class TaskCheckboxWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const input = document.createElement('input');
-    input.type = 'checkbox';
-    input.className = 'beread-lp-checkbox';
-    input.checked = this.checked;
-    input.setAttribute(
-      'aria-label',
-      this.checked ? '取消完成任务' : '完成任务'
-    );
-
-    input.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+    const input = el('input', 'beread-lp-checkbox', undefined, {
+      'aria-label': this.checked ? '取消完成任务' : '完成任务',
     });
-
+    input.type = 'checkbox';
+    input.checked = this.checked;
+    input.addEventListener('mousedown', stopMouseDown);
     input.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+      stopMouseDown(e);
       if (view.composing) return;
       let bracketFrom = this.from;
       let bracketTo = this.to;
       let currentChecked = this.checked;
       try {
-        const rawPos = view.posAtDOM(input);
-        const pos = Math.max(0, Math.min(rawPos, view.state.doc.length));
+        const pos = clampPos(view.posAtDOM(input), view.state.doc.length);
         const line = view.state.doc.lineAt(pos);
-        const taskMatch = line.text.match(TASK_LINE_RE);
+        const bomLen = line.number === 1 && line.text.charCodeAt(0) === 0xfeff ? 1 : 0;
+        const taskMatch = (bomLen > 0 ? line.text.slice(bomLen) : line.text).match(TASK_LINE_RE);
         if (taskMatch) {
-          bracketFrom = line.from + taskMatch[1].length;
+          bracketFrom = line.from + bomLen + taskMatch[1].length;
           bracketTo = bracketFrom + 3;
           currentChecked = taskMatch[3] === 'x' || taskMatch[3] === 'X';
         }
       } catch {
-        // Fall back to stored initial offsets
+        // Fallback to stored offsets
       }
-      const docLen = view.state.doc.length;
-      if (
-        bracketFrom >= 0 &&
-        bracketTo <= docLen &&
-        bracketTo - bracketFrom === 3
-      ) {
-        const next = currentChecked ? '[ ]' : '[x]';
+      if (bracketFrom >= 0 && bracketTo <= view.state.doc.length && bracketTo - bracketFrom === 3) {
         view.dispatch({
-          changes: { from: bracketFrom, to: bracketTo, insert: next },
+          changes: { from: bracketFrom, to: bracketTo, insert: currentChecked ? '[ ]' : '[x]' },
         });
       }
     });
-
     return input;
   }
 
@@ -2291,17 +1592,21 @@ class BulletMarkerWidget extends WidgetType {
   }
 
   toDOM(): HTMLElement {
-    const span = document.createElement('span');
-    span.className = 'beread-lp-bullet';
-    span.setAttribute('aria-hidden', 'true');
-    span.textContent = BULLET_SYMBOLS[this.depth % BULLET_SYMBOLS.length];
-    return span;
+    return el(
+      'span',
+      'beread-lp-bullet',
+      BULLET_SYMBOLS[this.depth % BULLET_SYMBOLS.length],
+      { 'aria-hidden': 'true' }
+    );
   }
 
   ignoreEvent(): boolean {
     return false;
   }
 }
+
+const CALLOUT_FOLD_CHEVRON_SVG =
+  '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg>';
 
 class CalloutHeaderWidget extends WidgetType {
   constructor(
@@ -2331,39 +1636,26 @@ class CalloutHeaderWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const wrap = document.createElement('span');
-    let cls = `beread-lp-callout-header beread-lp-callout-tone-${this.tone}`;
-    if (this.foldMarker) {
-      cls +=
-        this.foldMarker === '-'
-          ? ' is-foldable is-collapsed'
-          : ' is-foldable is-expanded';
-    }
-    wrap.className = cls;
+    const foldCls = this.foldMarker
+      ? this.foldMarker === '-'
+        ? ' is-foldable is-collapsed'
+        : ' is-foldable is-expanded'
+      : '';
+    const wrap = el('span', `beread-lp-callout-header beread-lp-callout-tone-${this.tone}${foldCls}`);
 
-    const resolveLiveBounds = (): {
-      lineFrom: number;
-      lineTo: number;
-      typeFrom: number;
-      typeTo: number;
-      foldFrom: number;
-      foldTo: number;
-      foldMarker: '+' | '-' | '';
-      matched: boolean;
-    } => {
+    const resolveLiveBounds = () => {
       const doc = view.state.doc;
       try {
-        const rawPos = view.posAtDOM(wrap);
-        const pos = Math.max(0, Math.min(rawPos, doc.length));
-        const line = doc.lineAt(pos);
-        const calloutMatch = line.text.match(CALLOUT_LINE_RE);
+        const line = doc.lineAt(clampPos(view.posAtDOM(wrap), doc.length));
+        const bomLen = line.number === 1 && line.text.charCodeAt(0) === 0xfeff ? 1 : 0;
+        const calloutMatch = (bomLen > 0 ? line.text.slice(bomLen) : line.text).match(
+          CALLOUT_LINE_RE
+        );
         if (calloutMatch) {
-          const typeFrom = line.from + calloutMatch[1].length;
+          const typeFrom = line.from + bomLen + calloutMatch[1].length;
           const typeTo = typeFrom + calloutMatch[2].length;
           const liveFold: '+' | '-' | '' =
-            calloutMatch[4] === '+' || calloutMatch[4] === '-'
-              ? calloutMatch[4]
-              : '';
+            calloutMatch[4] === '+' || calloutMatch[4] === '-' ? calloutMatch[4] : '';
           return {
             lineFrom: line.from,
             lineTo: line.to,
@@ -2375,14 +1667,15 @@ class CalloutHeaderWidget extends WidgetType {
             matched: true,
           };
         }
+        const fallbackTypeTo = Math.max(line.from, Math.min(this.typeTo, line.to));
         return {
           lineFrom: line.from,
           lineTo: line.to,
           typeFrom: Math.max(line.from, Math.min(this.typeFrom, line.to)),
-          typeTo: Math.max(line.from, Math.min(this.typeTo, line.to)),
-          foldFrom: Math.max(line.from, Math.min(this.typeTo, line.to)),
-          foldTo: Math.max(line.from, Math.min(this.typeTo, line.to)),
-          foldMarker: '',
+          typeTo: fallbackTypeTo,
+          foldFrom: fallbackTypeTo,
+          foldTo: fallbackTypeTo,
+          foldMarker: '' as const,
           matched: false,
         };
       } catch {
@@ -2399,34 +1692,33 @@ class CalloutHeaderWidget extends WidgetType {
       }
     };
 
+    const iconEl = el('span', 'beread-lp-callout-icon', undefined, { 'aria-hidden': 'true' });
+    iconEl.innerHTML = CALLOUT_ICON_SVGS[this.icon] ?? CALLOUT_ICON_SVGS.note;
+    const titleEl = el(
+      'span',
+      this.isDefaultTitle ? 'beread-lp-callout-title is-default-title' : 'beread-lp-callout-title',
+      this.title
+    );
+    wrap.append(iconEl, titleEl);
+
     wrap.addEventListener('mousedown', (e) => {
       if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('select, option, button')) return;
-      e.preventDefault();
-      e.stopPropagation();
+      if ((e.target as HTMLElement | null)?.closest('select, option, button')) return;
+      stopMouseDown(e);
 
       const live = resolveLiveBounds();
       const docLen = view.state.doc.length;
-      const clampedFrom = Math.max(0, Math.min(live.lineFrom, docLen));
-      const clampedTo = Math.max(clampedFrom, Math.min(live.lineTo, docLen));
-      const clampedTypeTo = Math.max(
-        clampedFrom,
-        Math.min(live.typeTo, clampedTo)
-      );
+      const clampedFrom = clampPos(live.lineFrom, docLen);
+      const clampedTo = Math.max(clampedFrom, clampPos(live.lineTo, docLen));
+      const clampedTypeTo = Math.max(clampedFrom, Math.min(live.typeTo, clampedTo));
 
-      // Estimate target offset within the callout header line from click X
       let targetPos = clampedTo;
       const wrapRect = wrap.getBoundingClientRect();
       const titleRect = titleEl.getBoundingClientRect();
       if (wrapRect.width > 0) {
         if (e.clientX <= wrapRect.left + 8) {
           targetPos = clampedFrom;
-        } else if (
-          titleRect.width > 0 &&
-          e.clientX >= titleRect.left &&
-          e.clientX <= titleRect.right
-        ) {
+        } else if (titleRect.width > 0 && e.clientX >= titleRect.left && e.clientX <= titleRect.right) {
           const titleTextStart =
             clampedTypeTo < clampedTo &&
             view.state.doc.sliceString(clampedTypeTo, clampedTypeTo + 1) === ' '
@@ -2434,22 +1726,15 @@ class CalloutHeaderWidget extends WidgetType {
               : clampedTypeTo;
           const titleSpanLen = Math.max(0, clampedTo - titleTextStart);
           if (titleSpanLen > 0) {
-            const ratio = Math.max(
-              0,
-              Math.min(1, (e.clientX - titleRect.left) / titleRect.width)
-            );
+            const ratio = Math.max(0, Math.min(1, (e.clientX - titleRect.left) / titleRect.width));
             targetPos = titleTextStart + Math.round(ratio * titleSpanLen);
-          } else {
-            targetPos = clampedTo;
           }
         } else if (titleRect.width > 0 && e.clientX < titleRect.left) {
           targetPos = clampedTypeTo;
         }
       }
 
-      const anchorPos = e.shiftKey
-        ? view.state.selection.main.anchor
-        : targetPos;
+      const anchorPos = e.shiftKey ? view.state.selection.main.anchor : targetPos;
       view.dispatch({
         selection: e.shiftKey
           ? EditorSelection.single(anchorPos, targetPos)
@@ -2458,29 +1743,18 @@ class CalloutHeaderWidget extends WidgetType {
       });
       view.focus();
 
-      // Support drag-selection starting from the callout header after reveal
       const startX = e.clientX;
       const startY = e.clientY;
       let dragging = false;
       const handleMove = (moveEvent: MouseEvent) => {
-        if (
-          !dragging &&
-          Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 3
-        ) {
+        if (!dragging && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 3) {
           return;
         }
         dragging = true;
-        const headPos = view.posAtCoords(
-          { x: moveEvent.clientX, y: moveEvent.clientY },
-          false
-        );
+        const headPos = view.posAtCoords({ x: moveEvent.clientX, y: moveEvent.clientY }, false);
         if (headPos !== null) {
-          const clampedAnchor = Math.max(
-            0,
-            Math.min(anchorPos, view.state.doc.length)
-          );
           view.dispatch({
-            selection: EditorSelection.single(clampedAnchor, headPos),
+            selection: EditorSelection.single(clampPos(anchorPos, view.state.doc.length), headPos),
           });
         }
       };
@@ -2494,117 +1768,78 @@ class CalloutHeaderWidget extends WidgetType {
       window.addEventListener('blur', cleanupDrag);
     });
 
-    const iconEl = document.createElement('span');
-    iconEl.className = 'beread-lp-callout-icon';
-    iconEl.setAttribute('aria-hidden', 'true');
-    iconEl.innerHTML = CALLOUT_ICON_SVGS[this.icon] ?? CALLOUT_ICON_SVGS.note;
-    wrap.appendChild(iconEl);
-
-    const titleEl = document.createElement('span');
-    titleEl.className = this.isDefaultTitle
-      ? 'beread-lp-callout-title is-default-title'
-      : 'beread-lp-callout-title';
-    titleEl.textContent = this.title;
-    wrap.appendChild(titleEl);
-
     if (this.foldMarker) {
-      const foldBtn = document.createElement('button');
-      foldBtn.type = 'button';
-      foldBtn.className = 'beread-lp-callout-fold-btn';
-      foldBtn.setAttribute(
-        'aria-expanded',
-        this.foldMarker === '+' ? 'true' : 'false'
-      );
-      foldBtn.setAttribute(
-        'aria-label',
-        this.foldMarker === '+' ? '折叠提示框' : '展开提示框'
-      );
-      foldBtn.setAttribute('data-callout-fold', this.foldMarker);
-      foldBtn.innerHTML =
-        '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg>';
-      foldBtn.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-      });
-      foldBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const live = resolveLiveBounds();
-        const docLen = view.state.doc.length;
-        if (
-          live.matched &&
-          live.foldMarker &&
-          live.foldFrom >= 0 &&
-          live.foldTo <= docLen &&
-          live.foldFrom < live.foldTo
-        ) {
-          const nextMarker = live.foldMarker === '-' ? '+' : '-';
-          view.dispatch({
-            changes: {
-              from: live.foldFrom,
-              to: live.foldTo,
-              insert: nextMarker,
-            },
-          });
+      const foldBtn = createActionButton(
+        'beread-lp-callout-fold-btn',
+        '',
+        () => {
+          const live = resolveLiveBounds();
+          if (
+            live.matched &&
+            live.foldMarker &&
+            live.foldFrom >= 0 &&
+            live.foldTo <= view.state.doc.length &&
+            live.foldFrom < live.foldTo
+          ) {
+            view.dispatch({
+              changes: {
+                from: live.foldFrom,
+                to: live.foldTo,
+                insert: live.foldMarker === '-' ? '+' : '-',
+              },
+            });
+          }
+        },
+        {
+          ariaLabel: this.foldMarker === '+' ? '折叠提示框' : '展开提示框',
+          stopMouseDown: true,
+          attrs: {
+            'aria-expanded': this.foldMarker === '+' ? 'true' : 'false',
+            'data-callout-fold': this.foldMarker,
+          },
         }
-      });
+      );
+      foldBtn.innerHTML = CALLOUT_FOLD_CHEVRON_SVG;
       wrap.appendChild(foldBtn);
     }
 
-    const select = document.createElement('select');
-    select.className = 'beread-lp-callout-select';
-    select.setAttribute('aria-label', '切换提示框类型');
+    const select = el('select', 'beread-lp-callout-select', undefined, {
+      'aria-label': '切换提示框类型',
+    });
     for (const key of CALLOUT_TYPE_KEYS) {
-      const meta = CALLOUT_TYPES[key];
-      const option = document.createElement('option');
+      const option = el('option', undefined, CALLOUT_TYPES[key].label);
       option.value = key;
-      option.textContent = meta.label;
-      if (key === this.kind) {
-        option.selected = true;
-      }
+      if (key === this.kind) option.selected = true;
       select.appendChild(option);
     }
-
-    select.addEventListener('mousedown', (e) => {
-      e.stopPropagation();
-    });
-    select.addEventListener('click', (e) => {
-      e.stopPropagation();
-    });
+    select.addEventListener('mousedown', (e) => e.stopPropagation());
+    select.addEventListener('click', (e) => e.stopPropagation());
     select.addEventListener('change', (e) => {
       e.stopPropagation();
-      const nextKind = select.value.toUpperCase();
       const live = resolveLiveBounds();
-      const docLen = view.state.doc.length;
       if (
         live.matched &&
         live.typeFrom >= 0 &&
-        live.typeTo <= docLen &&
+        live.typeTo <= view.state.doc.length &&
         live.typeFrom < live.typeTo
       ) {
         view.dispatch({
           changes: {
             from: live.typeFrom,
             to: live.typeTo,
-            insert: `[!${nextKind}]`,
+            insert: `[!${select.value.toUpperCase()}]`,
           },
         });
       }
     });
-
     wrap.appendChild(select);
     return wrap;
   }
 
   ignoreEvent(event: Event): boolean {
     if (event instanceof MouseEvent) {
-      const target = event.target as HTMLElement | null;
-      if (target?.closest('select, option, button')) {
-        return true;
-      }
-      if (event.metaKey || event.ctrlKey || event.altKey) {
-        return false;
-      }
+      if ((event.target as HTMLElement | null)?.closest('select, option, button')) return true;
+      if (event.metaKey || event.ctrlKey || event.altKey) return false;
     }
     return true;
   }
@@ -2616,11 +1851,7 @@ class EmptyQuoteLineWidget extends WidgetType {
   }
 
   toDOM(): HTMLElement {
-    const span = document.createElement('span');
-    span.className = 'beread-lp-quote-empty-spacer';
-    span.setAttribute('aria-hidden', 'true');
-    span.textContent = '\u200b';
-    return span;
+    return el('span', 'beread-lp-quote-empty-spacer', '\u200b', { 'aria-hidden': 'true' });
   }
 
   ignoreEvent(): boolean {
@@ -2634,35 +1865,29 @@ class HorizontalRuleWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const wrap = document.createElement('span');
-    wrap.className = 'beread-lp-hr-widget';
-    wrap.setAttribute('role', 'separator');
-
-    const line = document.createElement('span');
-    line.className = 'beread-lp-hr-line';
-    wrap.appendChild(line);
-
+    const wrap = el('span', 'beread-lp-hr-widget', undefined, { role: 'separator' });
+    wrap.appendChild(el('span', 'beread-lp-hr-line'));
     wrap.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
-      e.preventDefault();
-      e.stopPropagation();
+      stopMouseDown(e);
       try {
-        const rawPos = view.posAtDOM(wrap);
-        const pos = Math.max(0, Math.min(rawPos, view.state.doc.length));
-        const docLine = view.state.doc.lineAt(pos);
+        const docLine = view.state.doc.lineAt(clampPos(view.posAtDOM(wrap), view.state.doc.length));
         view.dispatch({
           selection: EditorSelection.cursor(docLine.to),
           effects: forceRefreshInlineEffect.of(null),
         });
         view.focus();
       } catch {
-        // Ignore if widget is no longer attached to view
+        // Ignore if detached
       }
     });
-
     return wrap;
   }
 }
+
+// ---------------------------------------------------------------------------
+// O(log K) per-line interval index & O(L) inline scanners
+// ---------------------------------------------------------------------------
 
 interface LineSpanIndex {
   add(lineNum: number, from: number, to: number): void;
@@ -2677,21 +1902,47 @@ function createLineSpanIndex(): LineSpanIndex {
       if (from >= to) return;
       let list = byLine.get(lineNum);
       if (!list) {
-        list = [];
-        byLine.set(lineNum, list);
+        byLine.set(lineNum, [[from, to]]);
+        return;
       }
-      list.push([from, to]);
+      const last = list[list.length - 1];
+      if (from > last[1]) {
+        list.push([from, to]);
+        return;
+      }
+      if (from >= last[0]) {
+        if (to > last[1]) last[1] = to;
+        return;
+      }
+      // Maintain sorted disjoint intervals so overlaps() stays O(log K)
+      let lo = 0;
+      let hi = list.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (list[mid][1] < from) lo = mid + 1;
+        else hi = mid;
+      }
+      let mFrom = from;
+      let mTo = to;
+      let endIdx = lo;
+      while (endIdx < list.length && list[endIdx][0] <= mTo) {
+        if (list[endIdx][0] < mFrom) mFrom = list[endIdx][0];
+        if (list[endIdx][1] > mTo) mTo = list[endIdx][1];
+        endIdx += 1;
+      }
+      list.splice(lo, endIdx - lo, [mFrom, mTo]);
     },
     overlaps(lineNum: number, from: number, to: number): boolean {
       const list = byLine.get(lineNum);
-      if (!list) return false;
-      for (let i = 0; i < list.length; i++) {
-        const [a, b] = list[i];
-        if (from < b && to > a) {
-          return true;
-        }
+      if (!list || list.length === 0) return false;
+      let lo = 0;
+      let hi = list.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (list[mid][1] <= from) lo = mid + 1;
+        else hi = mid;
       }
-      return false;
+      return lo < list.length && list[lo][0] < to;
     },
     clearLine(lineNum: number) {
       byLine.delete(lineNum);
@@ -2699,35 +1950,142 @@ function createLineSpanIndex(): LineSpanIndex {
   };
 }
 
-interface CalloutLineContext {
-  tone: CalloutTone;
-  collapsed: boolean;
+type AddReplaceFn = (lineNum: number, from: number, to: number, deco: Decoration) => boolean;
+
+function scanAutolinksAndBareUrlsOnLine(
+  lineText: string,
+  lineFrom: number,
+  lineNum: number,
+  state: EditorState,
+  excludedSpans: LineSpanIndex,
+  linkSpans: LineSpanIndex,
+  ranges: Range<Decoration>[],
+  addReplace: AddReplaceFn
+): void {
+  if (LINK_REF_DEF_LINE_RE.test(lineText) && lineText.includes(']:')) return;
+
+  if (lineText.includes('<')) {
+    ANGLE_AUTOLINK_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = ANGLE_AUTOLINK_RE.exec(lineText)) !== null) {
+      const absFrom = lineFrom + match.index;
+      const absTo = absFrom + match[0].length;
+      if (excludedSpans.overlaps(lineNum, absFrom, absTo) || linkSpans.overlaps(lineNum, absFrom, absTo)) {
+        continue;
+      }
+      const rawInner = match[1];
+      const href = /^(?:https?:\/\/|mailto:|file:\/\/\/|file:\/\/localhost\/)/i.test(rawInner)
+        ? rawInner
+        : `mailto:${rawInner}`;
+      linkSpans.add(lineNum, absFrom, absTo);
+      excludedSpans.add(lineNum, absFrom, absTo);
+      if (!selectionOverlapsRange(state, absFrom, absTo)) {
+        addReplace(lineNum, absFrom, absFrom + 1, EMPTY_REPLACE_DECO);
+        addReplace(lineNum, absTo - 1, absTo, EMPTY_REPLACE_DECO);
+        ranges.push(createLinkMark(href, rawInner, 'autolink').range(absFrom + 1, absTo - 1));
+      }
+    }
+  }
+
+  if (lineText.includes('://')) {
+    BARE_URL_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = BARE_URL_RE.exec(lineText)) !== null) {
+      const startIdx = match.index;
+      if (startIdx > 0 && /[A-Za-z0-9_]/.test(lineText[startIdx - 1])) continue;
+      const cleaned = trimTrailingBareUrlPunctuation(match[0]);
+      if (!/^https?:\/\/\S+/i.test(cleaned)) continue;
+      const absFrom = lineFrom + startIdx;
+      const absTo = absFrom + cleaned.length;
+      if (excludedSpans.overlaps(lineNum, absFrom, absTo) || linkSpans.overlaps(lineNum, absFrom, absTo)) {
+        continue;
+      }
+      linkSpans.add(lineNum, absFrom, absTo);
+      excludedSpans.add(lineNum, absFrom, absTo);
+      ranges.push(createLinkMark(cleaned, cleaned, 'bare-url').range(absFrom, absTo));
+    }
+  }
+}
+
+function scanReferenceLinksOnLine(
+  lineText: string,
+  lineFrom: number,
+  lineNum: number,
+  state: EditorState,
+  docLinkRefs: Map<string, string>,
+  excludedSpans: LineSpanIndex,
+  linkSpans: LineSpanIndex,
+  ranges: Range<Decoration>[],
+  addReplace: AddReplaceFn
+): void {
+  if (docLinkRefs.size === 0 || !lineText.includes('[')) return;
+  if (LINK_REF_DEF_LINE_RE.test(lineText) && lineText.includes(']:')) return;
+
+  const len = lineText.length;
+  for (let i = 0; i < len; ) {
+    const start = lineText.indexOf('[', i);
+    if (start === -1) break;
+    if (
+      hasOddLeadingBackslashes(lineText, start) ||
+      (start > 0 && (lineText[start - 1] === '!' || lineText[start - 1] === '[')) ||
+      (start + 1 < len && (lineText[start + 1] === '[' || lineText[start + 1] === '^'))
+    ) {
+      i = start + 1;
+      continue;
+    }
+    const closeBracket = lineText.indexOf(']', start + 1);
+    if (closeBracket === -1) break;
+    if (closeBracket + 1 >= len || lineText[closeBracket + 1] !== '[') {
+      // Every `[` in (start, closeBracket) hits this same non-`][` closeBracket; jump past it.
+      i = closeBracket + 1;
+      continue;
+    }
+    const refClose = lineText.indexOf(']', closeBracket + 2);
+    if (refClose === -1) break;
+
+    const label = lineText.slice(start + 1, closeBracket);
+    const refRaw = lineText.slice(closeBracket + 2, refClose);
+    const absFrom = lineFrom + start;
+    const absTo = lineFrom + refClose + 1;
+    i = refClose + 1;
+
+    if (
+      !label ||
+      excludedSpans.overlaps(lineNum, absFrom, absTo) ||
+      linkSpans.overlaps(lineNum, absFrom, absTo)
+    ) {
+      continue;
+    }
+    const refKey = normalizeLinkRefLabel(refRaw.trim().length > 0 ? refRaw : label);
+    const resolvedHref = refKey ? docLinkRefs.get(refKey) : undefined;
+    if (!resolvedHref) continue;
+
+    linkSpans.add(lineNum, absFrom, absTo);
+    excludedSpans.add(lineNum, lineFrom + closeBracket, absTo);
+    if (!selectionOverlapsRange(state, absFrom, absTo)) {
+      addReplace(lineNum, absFrom, absFrom + 1, EMPTY_REPLACE_DECO);
+      addReplace(lineNum, lineFrom + closeBracket, absTo, EMPTY_REPLACE_DECO);
+      ranges.push(
+        createLinkMark(resolvedHref, label, 'reference').range(absFrom + 1, lineFrom + closeBracket)
+      );
+    }
+  }
 }
 
 function resolveCalloutContextBeforeLine(
   state: EditorState,
   startLine: number,
   frontmatterEndLine: number
-): CalloutLineContext | null {
+): { tone: CalloutTone; collapsed: boolean } | null {
   const doc = state.doc;
-  const minLine = Math.max(
-    frontmatterEndLine + 1,
-    startLine - MAX_CALLOUT_LOOKBACK_LINES
-  );
+  const minLine = Math.max(frontmatterEndLine + 1, startLine - MAX_CALLOUT_LOOKBACK_LINES);
   for (let ln = startLine - 1; ln >= minLine; ln--) {
-    const text = doc.line(ln).text;
-    if (!QUOTE_PREFIX_RE.test(text)) {
-      return null;
-    }
-    const calloutMatch = text.match(CALLOUT_LINE_RE);
-    if (calloutMatch) {
-      const meta = CALLOUT_TYPES[calloutMatch[3].toLowerCase()];
-      if (meta) {
-        return {
-          tone: meta.tone,
-          collapsed: calloutMatch[4] === '-',
-        };
-      }
+    const text = lineTextWithoutBom(doc, ln);
+    if (!QUOTE_PREFIX_RE.test(text)) return null;
+    const m = text.match(CALLOUT_LINE_RE);
+    if (m) {
+      const meta = CALLOUT_TYPES[m[3].toLowerCase()];
+      if (meta) return { tone: meta.tone, collapsed: m[4] === '-' };
     }
   }
   return null;
@@ -2739,52 +2097,53 @@ function scanInlineMathOnLine(
   lineNum: number,
   state: EditorState,
   excludedSpans: LineSpanIndex,
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
+  addReplace: AddReplaceFn
 ): void {
   const len = lineText.length;
+  let noMoreDoubleDollar = false;
+
   for (let i = 0; i < len; i++) {
     const ch = lineText.charCodeAt(i);
     if (ch === 0x5c /* \ */) {
-      i++;
+      i += 1;
       continue;
     }
     if (ch !== 0x24 /* $ */) continue;
-
     if (i + 2 >= len) break;
-    const afterOpen = lineText.charCodeAt(i + 1);
 
-    // Mid-line single-line `$$a + b$$` math without leaving stray `$`
+    const afterOpen = lineText.charCodeAt(i + 1);
     if (afterOpen === 0x24 /* $ */) {
-      // Skip runs of 3+ `$`
       if (i + 2 < len && lineText.charCodeAt(i + 2) === 0x24) {
         let runEnd = i + 2;
-        while (runEnd < len && lineText.charCodeAt(runEnd) === 0x24) {
-          runEnd++;
-        }
+        while (runEnd < len && lineText.charCodeAt(runEnd) === 0x24) runEnd += 1;
         i = runEnd - 1;
+        continue;
+      }
+      if (noMoreDoubleDollar) {
+        i += 1;
         continue;
       }
 
       let end = -1;
       for (let j = i + 2; j < len - 1; j++) {
         const c = lineText.charCodeAt(j);
-        if (c === 0x5c /* \ */) {
-          j++;
+        if (c === 0x5c) {
+          j += 1;
           continue;
         }
         if (
-          c === 0x24 /* $ */ &&
-          lineText.charCodeAt(j + 1) === 0x24 /* $ */
+          c === 0x24 &&
+          lineText.charCodeAt(j + 1) === 0x24 &&
+          (j + 2 >= len || lineText.charCodeAt(j + 2) !== 0x24)
         ) {
-          const afterClose = j + 2 < len ? lineText.charCodeAt(j + 2) : 0;
-          if (afterClose !== 0x24) {
-            end = j;
-            break;
-          }
+          end = j;
+          break;
         }
       }
 
-      if (end > i + 2) {
+      if (end === -1) {
+        noMoreDoubleDollar = true;
+      } else if (end > i + 2) {
         const tex = lineText.slice(i + 2, end).trim();
         if (tex.length > 0) {
           const absFrom = lineFrom + i;
@@ -2792,43 +2151,36 @@ function scanInlineMathOnLine(
           if (!excludedSpans.overlaps(lineNum, absFrom, absTo)) {
             excludedSpans.add(lineNum, absFrom, absTo);
             if (!selectionOverlapsRange(state, absFrom, absTo)) {
-              addReplace(
-                lineNum,
-                absFrom,
-                absTo,
-                Decoration.replace({ widget: new MathInlineWidget(tex) })
-              );
+              addReplace(lineNum, absFrom, absTo, Decoration.replace({ widget: new MathInlineWidget(tex) }));
             }
           }
           i = end + 1;
           continue;
         }
       }
-      // Advance past the second `$` so unmatched `$$` never falsely opens `$...$`
       i += 1;
       continue;
     }
 
-    if (afterOpen === 0x20 || afterOpen === 0x09) {
-      continue;
-    }
+    if (afterOpen === 0x20 || afterOpen === 0x09) continue;
 
     let end = -1;
+    let sawDollar = false;
     for (let j = i + 1; j < len; j++) {
       const c = lineText.charCodeAt(j);
-      if (c === 0x5c /* \ */) {
-        j++;
+      if (c === 0x5c) {
+        j += 1;
         continue;
       }
-      if (c === 0x24 /* $ */) {
+      if (c === 0x24) {
+        sawDollar = true;
         const beforeClose = lineText.charCodeAt(j - 1);
-        if (beforeClose === 0x20 || beforeClose === 0x09) {
-          // Currency-safe rule: abort instead of scanning past another `$`
-          break;
-        }
         const afterClose = j + 1 < len ? lineText.charCodeAt(j + 1) : 0;
-        if (afterClose >= 0x30 && afterClose <= 0x39) {
-          // Reject `$5+$10` style currency expressions and abort
+        if (
+          beforeClose === 0x20 ||
+          beforeClose === 0x09 ||
+          (afterClose >= 0x30 && afterClose <= 0x39)
+        ) {
           break;
         }
         end = j;
@@ -2836,18 +2188,19 @@ function scanInlineMathOnLine(
       }
     }
 
+    if (end === -1 && !sawDollar) break;
+
     if (end > i + 1) {
       const absFrom = lineFrom + i;
       const absTo = lineFrom + end + 1;
       if (!excludedSpans.overlaps(lineNum, absFrom, absTo)) {
         excludedSpans.add(lineNum, absFrom, absTo);
         if (!selectionOverlapsRange(state, absFrom, absTo)) {
-          const tex = lineText.slice(i + 1, end);
           addReplace(
             lineNum,
             absFrom,
             absTo,
-            Decoration.replace({ widget: new MathInlineWidget(tex) })
+            Decoration.replace({ widget: new MathInlineWidget(lineText.slice(i + 1, end)) })
           );
         }
       }
@@ -2863,40 +2216,29 @@ function scanHighlightOnLine(
   state: EditorState,
   excludedSpans: LineSpanIndex,
   ranges: Range<Decoration>[],
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
+  addReplace: AddReplaceFn
 ): void {
   const len = lineText.length;
   for (let i = 0; i < len - 3; i++) {
     const ch = lineText.charCodeAt(i);
-    if (ch === 0x5c /* \ */) {
-      i++;
+    if (ch === 0x5c) {
+      i += 1;
       continue;
     }
-    if (ch !== 0x3d /* = */ || lineText.charCodeAt(i + 1) !== 0x3d) {
-      continue;
-    }
+    if (ch !== 0x3d || lineText.charCodeAt(i + 1) !== 0x3d) continue;
 
     const openAbsFrom = lineFrom + i;
-    const openAbsTo = openAbsFrom + 2;
-    if (excludedSpans.overlaps(lineNum, openAbsFrom, openAbsTo)) {
-      continue;
-    }
-
+    if (excludedSpans.overlaps(lineNum, openAbsFrom, openAbsFrom + 2)) continue;
     const afterOpen = lineText.charCodeAt(i + 2);
-    if (afterOpen === 0x3d || afterOpen === 0x20 || afterOpen === 0x09) {
-      continue;
-    }
+    if (afterOpen === 0x3d || afterOpen === 0x20 || afterOpen === 0x09) continue;
 
     let end = -1;
     for (let j = i + 2; j < len - 1; j++) {
-      if (lineText.charCodeAt(j) === 0x5c /* \ */) {
-        j++;
+      if (lineText.charCodeAt(j) === 0x5c) {
+        j += 1;
         continue;
       }
-      if (
-        lineText.charCodeAt(j) === 0x3d &&
-        lineText.charCodeAt(j + 1) === 0x3d
-      ) {
+      if (lineText.charCodeAt(j) === 0x3d && lineText.charCodeAt(j + 1) === 0x3d) {
         const beforeClose = lineText.charCodeAt(j - 1);
         const afterClose = j + 2 < len ? lineText.charCodeAt(j + 2) : 0;
         if (
@@ -2911,15 +2253,11 @@ function scanHighlightOnLine(
       }
     }
 
+    if (end === -1) break;
     if (end > i + 2) {
       const absFrom = lineFrom + i;
       const absTo = lineFrom + end + 2;
-      ranges.push(
-        getCachedMarkDecoration('beread-lp-mark').range(
-          absFrom + 2,
-          absTo - 2
-        )
-      );
+      ranges.push(getCachedMarkDecoration('beread-lp-mark').range(absFrom + 2, absTo - 2));
       if (!selectionOverlapsRange(state, absFrom, absTo)) {
         addReplace(lineNum, absFrom, absFrom + 2, EMPTY_REPLACE_DECO);
         addReplace(lineNum, absTo - 2, absTo, EMPTY_REPLACE_DECO);
@@ -2936,30 +2274,19 @@ function scanFootnoteRefsOnLine(
   state: EditorState,
   excludedSpans: LineSpanIndex,
   ranges: Range<Decoration>[],
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
+  addReplace: AddReplaceFn
 ): void {
   FOOTNOTE_REF_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = FOOTNOTE_REF_RE.exec(lineText)) !== null) {
-    const startIdx = match.index;
-    const endIdx = startIdx + match[0].length;
-    // Skip footnote definitions (`[^id]: ...`)
-    if (lineText.charCodeAt(endIdx) === 0x3a /* : */) {
-      continue;
-    }
-    const absFrom = lineFrom + startIdx;
+    const endIdx = match.index + match[0].length;
+    if (lineText.charCodeAt(endIdx) === 0x3a /* : */) continue;
+    const absFrom = lineFrom + match.index;
     const absTo = lineFrom + endIdx;
-    if (excludedSpans.overlaps(lineNum, absFrom, absTo)) {
-      continue;
-    }
+    if (excludedSpans.overlaps(lineNum, absFrom, absTo)) continue;
     if (!selectionOverlapsRange(state, absFrom, absTo)) {
       addReplace(lineNum, absFrom, absFrom + 2, EMPTY_REPLACE_DECO);
-      ranges.push(
-        getCachedMarkDecoration('beread-lp-footnote-ref').range(
-          absFrom + 2,
-          absTo - 1
-        )
-      );
+      ranges.push(getCachedMarkDecoration('beread-lp-footnote-ref').range(absFrom + 2, absTo - 1));
       addReplace(lineNum, absTo - 1, absTo, EMPTY_REPLACE_DECO);
     }
   }
@@ -2971,46 +2298,35 @@ function scanSafeInlineHtmlOnLine(
   lineNum: number,
   state: EditorState,
   excludedSpans: LineSpanIndex,
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
+  addReplace: AddReplaceFn
 ): void {
   if (!lineText.includes('<')) return;
   SAFE_INLINE_HTML_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = SAFE_INLINE_HTML_RE.exec(lineText)) !== null) {
-    const rawHtml = match[0];
     const absFrom = lineFrom + match.index;
-    const absTo = absFrom + rawHtml.length;
-    if (excludedSpans.overlaps(lineNum, absFrom, absTo)) {
-      continue;
-    }
+    const absTo = absFrom + match[0].length;
+    if (excludedSpans.overlaps(lineNum, absFrom, absTo)) continue;
     excludedSpans.add(lineNum, absFrom, absTo);
     if (!selectionOverlapsRange(state, absFrom, absTo)) {
       addReplace(
         lineNum,
         absFrom,
         absTo,
-        Decoration.replace({ widget: new InlineHtmlWidget(rawHtml) })
+        Decoration.replace({ widget: new InlineHtmlWidget(match[0]) })
       );
     }
   }
 }
 
-function hasOddLeadingBackslashes(src: string, idx: number): boolean {
-  let count = 0;
-  let p = idx - 1;
-  while (p >= 0 && src.charCodeAt(p) === 0x5c /* \ */) {
-    count++;
-    p--;
-  }
-  return (count & 1) === 1;
-}
-
 function isValidInlineFieldKey(rawKey: string): boolean {
   const key = rawKey.trim();
-  if (!key || key.length > 64) return false;
-  if (key.includes('://') || key.includes('::')) return false;
-  return true;
+  return key.length > 0 && key.length <= 64 && !key.includes('://') && !key.includes('::');
 }
+
+// ---------------------------------------------------------------------------
+// Obsidian Comments (`%%...%%`) StateField & scanner
+// ---------------------------------------------------------------------------
 
 interface MultilineObsCommentBlock {
   startLine: number;
@@ -3022,46 +2338,28 @@ interface MultilineObsCommentBlock {
 function computeCodeSpanRangesOnLine(lineText: string): Array<[number, number]> {
   const spans: Array<[number, number]> = [];
   if (!lineText.includes('`')) return spans;
+  const findClose = createBacktickCloseFinder(lineText);
   const len = lineText.length;
-  let i = 0;
-  while (i < len) {
+  for (let i = 0; i < len; ) {
     const ch = lineText.charCodeAt(i);
-    if (ch === 0x5c /* \ */) {
+    if (ch === 0x5c) {
       i += i + 1 < len ? 2 : 1;
       continue;
     }
-    if (ch === 0x60 /* ` */) {
+    if (ch === 0x60) {
       let tickEnd = i + 1;
-      while (tickEnd < len && lineText.charCodeAt(tickEnd) === 0x60) {
-        tickEnd++;
-      }
+      while (tickEnd < len && lineText.charCodeAt(tickEnd) === 0x60) tickEnd += 1;
       const tickCount = tickEnd - i;
-      let scan = tickEnd;
-      let matchedClose = -1;
-      while (scan < len) {
-        if (lineText.charCodeAt(scan) === 0x60) {
-          let closeEnd = scan + 1;
-          while (closeEnd < len && lineText.charCodeAt(closeEnd) === 0x60) {
-            closeEnd++;
-          }
-          if (closeEnd - scan === tickCount) {
-            matchedClose = closeEnd;
-            break;
-          }
-          scan = closeEnd;
-          continue;
-        }
-        scan++;
-      }
-      if (matchedClose !== -1) {
-        spans.push([i, matchedClose]);
-        i = matchedClose;
+      const closeStart = findClose(tickEnd, tickCount);
+      if (closeStart !== -1) {
+        spans.push([i, closeStart + tickCount]);
+        i = closeStart + tickCount;
       } else {
         i = tickEnd;
       }
       continue;
     }
-    i++;
+    i += 1;
   }
   return spans;
 }
@@ -3070,10 +2368,14 @@ function isIdxInsideCodeSpans(
   idx: number,
   codeSpans: ReadonlyArray<[number, number]>
 ): boolean {
-  for (let k = 0; k < codeSpans.length; k++) {
-    const [a, b] = codeSpans[k];
-    if (idx >= a && idx < b) return true;
-    if (a > idx) break;
+  let lo = 0;
+  let hi = codeSpans.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const [a, b] = codeSpans[mid];
+    if (idx < a) hi = mid - 1;
+    else if (idx >= b) lo = mid + 1;
+    else return true;
   }
   return false;
 }
@@ -3085,8 +2387,8 @@ function findUnescapedDoublePercent(
 ): number {
   for (let i = startIdx; i < lineText.length - 1; i++) {
     if (
-      lineText.charCodeAt(i) === 0x25 /* % */ &&
-      lineText.charCodeAt(i + 1) === 0x25 /* % */ &&
+      lineText.charCodeAt(i) === 0x25 &&
+      lineText.charCodeAt(i + 1) === 0x25 &&
       !hasOddLeadingBackslashes(lineText, i) &&
       (!codeSpans || !isIdxInsideCodeSpans(i, codeSpans))
     ) {
@@ -3096,15 +2398,18 @@ function findUnescapedDoublePercent(
   return -1;
 }
 
-function scanMultilineObsidianComments(
+const EMPTY_MULTILINE_OBS_COMMENTS: readonly MultilineObsCommentBlock[] = [];
+
+function scanMultilineObsidianCommentsInRange(
   doc: Text,
   minLine: number,
   maxLine: number,
-  frontmatterEndLine: number
-): Map<number, MultilineObsCommentBlock> {
-  const result = new Map<number, MultilineObsCommentBlock>();
-  const scanStart = Math.max(frontmatterEndLine + 1, minLine - 200);
-  const scanEnd = Math.min(doc.lines, maxLine + 200);
+  frontmatterEndLine: number,
+  fullDoc = false
+): MultilineObsCommentBlock[] {
+  const blocks: MultilineObsCommentBlock[] = [];
+  const scanStart = fullDoc ? frontmatterEndLine + 1 : Math.max(frontmatterEndLine + 1, minLine - 200);
+  const scanEnd = fullDoc ? doc.lines : Math.min(doc.lines, maxLine + 200);
 
   let inFence = false;
   let fenceChar = '';
@@ -3112,11 +2417,28 @@ function scanMultilineObsidianComments(
   let openLine = -1;
   let openFrom = -1;
 
+  const findTrailingOpen = (
+    text: string,
+    startPos: number,
+    codeSpans: ReadonlyArray<[number, number]>
+  ): number => {
+    let searchPos = startPos;
+    while (searchPos < text.length - 1) {
+      const nextOpen = findUnescapedDoublePercent(text, searchPos, codeSpans);
+      if (nextOpen === -1) return -1;
+      const nextClose = findUnescapedDoublePercent(text, nextOpen + 2, codeSpans);
+      if (nextClose !== -1) searchPos = nextClose + 2;
+      else return nextOpen;
+    }
+    return -1;
+  };
+
   for (let ln = scanStart; ln <= scanEnd; ln++) {
     const line = doc.line(ln);
     const text = line.text;
+    const cleanText = ln === 1 && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 
-    const fenceMatch = text.match(/^ {0,3}(`{3,}|~{3,})/);
+    const fenceMatch = cleanText.match(/^ {0,3}(`{3,}|~{3,})/);
     if (fenceMatch && openLine === -1) {
       if (!inFence) {
         inFence = true;
@@ -3126,88 +2448,135 @@ function scanMultilineObsidianComments(
       } else if (
         fenceMatch[1][0] === fenceChar &&
         fenceMatch[1].length >= fenceLen &&
-        text.trim().length === fenceMatch[1].length
+        cleanText.trim().length === fenceMatch[1].length
       ) {
         inFence = false;
         continue;
       }
     }
-    if (inFence) continue;
-    if (!text.includes('%%')) continue;
+    if (inFence || !text.includes('%%')) continue;
 
     const codeSpans = computeCodeSpanRangesOnLine(text);
-
     if (openLine === -1) {
-      // Pair up any complete same-line `%%...%%` outside inline code spans;
-      // if an unmatched `%%` remains, it opens a multi-line comment.
-      let searchPos = 0;
-      while (searchPos < text.length - 1) {
-        const delimIdx = findUnescapedDoublePercent(text, searchPos, codeSpans);
-        if (delimIdx === -1) break;
-        const sameLineClose = findUnescapedDoublePercent(
-          text,
-          delimIdx + 2,
-          codeSpans
-        );
-        if (sameLineClose !== -1) {
-          searchPos = sameLineClose + 2;
-        } else {
-          openLine = ln;
-          openFrom = line.from + delimIdx;
-          break;
-        }
+      const unmatched = findTrailingOpen(text, 0, codeSpans);
+      if (unmatched !== -1) {
+        openLine = ln;
+        openFrom = line.from + unmatched;
       }
     } else {
       const closeIdx = findUnescapedDoublePercent(text, 0);
       if (closeIdx !== -1) {
-        const block: MultilineObsCommentBlock = {
-          startLine: openLine,
-          endLine: ln,
-          openFrom,
-          closeFrom: line.from + closeIdx,
-        };
-        const clampedStart = Math.max(openLine, minLine);
-        const clampedEnd = Math.min(ln, maxLine);
-        for (let k = clampedStart; k <= clampedEnd; k++) {
-          if (!result.has(k)) {
-            result.set(k, block);
-          }
+        if (fullDoc || (ln >= minLine && openLine <= maxLine)) {
+          blocks.push({ startLine: openLine, endLine: ln, openFrom, closeFrom: line.from + closeIdx });
         }
-        openLine = -1;
-        openFrom = -1;
-
-        // Check if another unmatched `%%` opens after `closeIdx + 2` on the same line
-        let searchPos = closeIdx + 2;
-        while (searchPos < text.length - 1) {
-          const nextOpen = findUnescapedDoublePercent(text, searchPos, codeSpans);
-          if (nextOpen === -1) break;
-          const nextClose = findUnescapedDoublePercent(
-            text,
-            nextOpen + 2,
-            codeSpans
-          );
-          if (nextClose !== -1) {
-            searchPos = nextClose + 2;
-          } else {
-            openLine = ln;
-            openFrom = line.from + nextOpen;
-            break;
-          }
-        }
+        const nextUnmatched = findTrailingOpen(text, closeIdx + 2, codeSpans);
+        openLine = nextUnmatched !== -1 ? ln : -1;
+        openFrom = nextUnmatched !== -1 ? line.from + nextUnmatched : -1;
       }
     }
   }
+  return blocks;
+}
 
-  return result;
+function linesCouldAffectMultilineComments(doc: Text, startLine: number, endLine: number): boolean {
+  for (let ln = startLine; ln <= endLine; ln++) {
+    const cleanText = lineTextWithoutBom(doc, ln);
+    if (cleanText.includes('%%') || LINK_REF_FENCE_RE.test(cleanText)) return true;
+  }
+  return false;
+}
+
+function remapMultilineCommentBlocks(
+  blocks: readonly MultilineObsCommentBlock[],
+  tr: Transaction
+): readonly MultilineObsCommentBlock[] {
+  if (blocks.length === 0) return blocks;
+  const newDoc = tr.state.doc;
+  let changed = false;
+  const mapped: MultilineObsCommentBlock[] = new Array(blocks.length);
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    const openFrom = tr.changes.mapPos(b.openFrom, 1);
+    const closeFrom = tr.changes.mapPos(b.closeFrom, 1);
+    const startLine = newDoc.lineAt(openFrom).number;
+    const endLine = newDoc.lineAt(closeFrom).number;
+    if (
+      openFrom !== b.openFrom ||
+      closeFrom !== b.closeFrom ||
+      startLine !== b.startLine ||
+      endLine !== b.endLine
+    ) {
+      changed = true;
+      mapped[i] = { startLine, endLine, openFrom, closeFrom };
+    } else {
+      mapped[i] = b;
+    }
+  }
+  return changed ? mapped : blocks;
+}
+
+export const multilineObsCommentsField = StateField.define<readonly MultilineObsCommentBlock[]>({
+  create: (state) =>
+    scanMultilineObsidianCommentsInRange(
+      state.doc,
+      1,
+      state.doc.lines,
+      findFrontmatterEndLineFromDoc(state.doc),
+      true
+    ),
+  update(value, tr) {
+    if (!tr.docChanged) return value;
+    const oldDoc = tr.startState.doc;
+    const newDoc = tr.state.doc;
+    const oldFmEnd = findFrontmatterEndLineFromDoc(oldDoc);
+    const newFmEnd = findFrontmatterEndLineFromDoc(newDoc);
+    if (oldFmEnd !== newFmEnd) {
+      return scanMultilineObsidianCommentsInRange(newDoc, 1, newDoc.lines, newFmEnd, true);
+    }
+    let needsRescan = false;
+    tr.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
+      if (needsRescan) return;
+      if (
+        linesCouldAffectMultilineComments(oldDoc, oldDoc.lineAt(fromA).number, oldDoc.lineAt(toA).number) ||
+        linesCouldAffectMultilineComments(newDoc, newDoc.lineAt(fromB).number, newDoc.lineAt(toB).number)
+      ) {
+        needsRescan = true;
+      }
+    });
+    return needsRescan
+      ? scanMultilineObsidianCommentsInRange(newDoc, 1, newDoc.lines, newFmEnd, true)
+      : remapMultilineCommentBlocks(value, tr);
+  },
+});
+
+function findMultilineCommentBlockForLine(
+  blocks: readonly MultilineObsCommentBlock[],
+  ln: number
+): MultilineObsCommentBlock | undefined {
+  let lo = 0;
+  let hi = blocks.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (blocks[mid].endLine >= ln) {
+      idx = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return idx !== -1 && blocks[idx].startLine <= ln ? blocks[idx] : undefined;
 }
 
 function isLineInsideMultilineObsComment(
-  doc: Text,
+  state: EditorState,
   ln: number,
   frontmatterEndLine: number
 ): boolean {
-  const blocks = scanMultilineObsidianComments(doc, ln, ln, frontmatterEndLine);
-  return blocks.has(ln);
+  const blocks =
+    state.field(multilineObsCommentsField, false) ??
+    scanMultilineObsidianCommentsInRange(state.doc, ln, ln, frontmatterEndLine);
+  return findMultilineCommentBlockForLine(blocks, ln) !== undefined;
 }
 
 function scanObsidianCommentsOnLine(
@@ -3222,18 +2591,15 @@ function scanObsidianCommentsOnLine(
   const codeSpans = computeCodeSpanRangesOnLine(lineText);
   for (let i = 0; i < len - 3; i++) {
     if (
-      lineText.charCodeAt(i) !== 0x25 /* % */ ||
-      lineText.charCodeAt(i + 1) !== 0x25 /* % */ ||
+      lineText.charCodeAt(i) !== 0x25 ||
+      lineText.charCodeAt(i + 1) !== 0x25 ||
       hasOddLeadingBackslashes(lineText, i) ||
       isIdxInsideCodeSpans(i, codeSpans)
     ) {
       continue;
     }
-
     const closeIdx = findUnescapedDoublePercent(lineText, i + 2, codeSpans);
-    if (closeIdx === -1) {
-      break;
-    }
+    if (closeIdx === -1) break;
 
     const absFrom = lineFrom + i;
     const absTo = lineFrom + closeIdx + 2;
@@ -3247,9 +2613,10 @@ function scanObsidianCommentsOnLine(
         );
         if (absTo - absFrom > 4) {
           ranges.push(
-            getCachedMarkDecoration(
-              'beread-lp-obs-comment beread-lp-obs-comment-body'
-            ).range(absFrom + 2, absTo - 2)
+            getCachedMarkDecoration('beread-lp-obs-comment beread-lp-obs-comment-body').range(
+              absFrom + 2,
+              absTo - 2
+            )
           );
         }
         ranges.push(
@@ -3271,16 +2638,13 @@ function scanInlineFieldsOnLine(
   state: EditorState,
   excludedSpans: LineSpanIndex,
   linkSpans: LineSpanIndex,
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
+  addReplace: AddReplaceFn
 ): void {
   if (!lineText.includes('::')) return;
 
-  // 1. Line-leading `key:: value`
   if (contentStartOffset < lineText.length) {
-    const rest = lineText.slice(contentStartOffset);
-    const lineMatch = rest.match(LINE_INLINE_FIELD_RE);
+    const lineMatch = lineText.slice(contentStartOffset).match(LINE_INLINE_FIELD_RE);
     if (lineMatch && isValidInlineFieldKey(lineMatch[2])) {
-      const key = lineMatch[2].trim();
       const value = lineMatch[3].trim();
       if (value.length > 0) {
         const absFrom = lineFrom + contentStartOffset + lineMatch[1].length;
@@ -3296,7 +2660,7 @@ function scanInlineFieldsOnLine(
               lineNum,
               absFrom,
               absTo,
-              Decoration.replace({ widget: new InlineFieldWidget(key, value) })
+              Decoration.replace({ widget: new InlineFieldWidget(lineMatch[2].trim(), value) })
             );
           }
           return;
@@ -3305,33 +2669,28 @@ function scanInlineFieldsOnLine(
     }
   }
 
-  // 2. Bracketed `[key:: value]` and parenthesized `(key:: value)`
   for (let i = 0; i < lineText.length - 4; i++) {
     const ch = lineText[i];
     if (ch !== '[' && ch !== '(') continue;
     if (hasOddLeadingBackslashes(lineText, i)) continue;
     if (ch === '[' && lineText[i + 1] === '[') {
-      i++;
+      i += 1;
       continue;
     }
+    const colonIdx = lineText.indexOf('::', i + 1);
+    if (colonIdx === -1) break;
+    if (colonIdx - i > 65) continue;
 
-    const sub = lineText.slice(i);
-    const fieldMatch =
-      ch === '['
-        ? sub.match(BRACKET_INLINE_FIELD_RE)
-        : sub.match(PAREN_INLINE_FIELD_RE);
+    const re = ch === '[' ? BRACKET_INLINE_FIELD_RE : PAREN_INLINE_FIELD_RE;
+    re.lastIndex = i;
+    const fieldMatch = re.exec(lineText);
     if (!fieldMatch || !isValidInlineFieldKey(fieldMatch[1])) continue;
-
-    const key = fieldMatch[1].trim();
     const value = fieldMatch[2].trim();
     if (value.length === 0) continue;
 
     const absFrom = lineFrom + i;
     const absTo = absFrom + fieldMatch[0].length;
-    if (
-      excludedSpans.overlaps(lineNum, absFrom, absTo) ||
-      linkSpans.overlaps(lineNum, absFrom, absTo)
-    ) {
+    if (excludedSpans.overlaps(lineNum, absFrom, absTo) || linkSpans.overlaps(lineNum, absFrom, absTo)) {
       continue;
     }
     excludedSpans.add(lineNum, absFrom, absTo);
@@ -3340,7 +2699,7 @@ function scanInlineFieldsOnLine(
         lineNum,
         absFrom,
         absTo,
-        Decoration.replace({ widget: new InlineFieldWidget(key, value) })
+        Decoration.replace({ widget: new InlineFieldWidget(fieldMatch[1].trim(), value) })
       );
     }
     i += fieldMatch[0].length - 1;
@@ -3354,7 +2713,7 @@ function scanTagsOnLine(
   state: EditorState,
   excludedSpans: LineSpanIndex,
   linkSpans: LineSpanIndex,
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
+  addReplace: AddReplaceFn
 ): void {
   if (!lineText.includes('#')) return;
 
@@ -3363,56 +2722,34 @@ function scanTagsOnLine(
     BARE_URL_RE.lastIndex = 0;
     let urlMatch: RegExpExecArray | null;
     while ((urlMatch = BARE_URL_RE.exec(lineText)) !== null) {
-      bareUrlSpans.push([
-        lineFrom + urlMatch.index,
-        lineFrom + urlMatch.index + urlMatch[0].length,
-      ]);
+      bareUrlSpans.push([lineFrom + urlMatch.index, lineFrom + urlMatch.index + urlMatch[0].length]);
     }
   }
 
-  const overlapsBareUrl = (from: number, to: number): boolean => {
-    for (let k = 0; k < bareUrlSpans.length; k++) {
-      if (from < bareUrlSpans[k][1] && to > bareUrlSpans[k][0]) {
-        return true;
-      }
-    }
-    return false;
-  };
-
   for (let i = 0; i < lineText.length - 1; i++) {
     if (lineText.charCodeAt(i) !== 0x23 /* # */) continue;
-    const prevChar = i > 0 ? lineText[i - 1] : '';
-    if (prevChar !== '' && !TAG_PRECEDING_RE.test(prevChar)) {
-      continue;
-    }
+    if (i > 0 && !TAG_PRECEDING_RE.test(lineText[i - 1])) continue;
 
-    const tagMatch = lineText.slice(i + 1).match(TAG_BODY_RE);
+    TAG_BODY_RE.lastIndex = i + 1;
+    const tagMatch = TAG_BODY_RE.exec(lineText);
     if (!tagMatch) continue;
     const tagBody = tagMatch[1];
     const endIdx = i + 1 + tagBody.length;
     const afterChar = endIdx < lineText.length ? lineText[endIdx] : '';
-    if (
-      !TAG_HAS_NON_DIGIT_RE.test(tagBody) ||
-      afterChar === '/' ||
-      afterChar === '#'
-    ) {
-      continue;
-    }
+    if (!TAG_HAS_NON_DIGIT_RE.test(tagBody) || afterChar === '/' || afterChar === '#') continue;
 
     const absFrom = lineFrom + i;
     const absTo = lineFrom + endIdx;
     if (
       excludedSpans.overlaps(lineNum, absFrom, absTo) ||
       linkSpans.overlaps(lineNum, absFrom, absTo) ||
-      overlapsBareUrl(absFrom, absTo)
+      bareUrlSpans.some(([a, b]) => absFrom < b && absTo > a)
     ) {
       continue;
     }
     excludedSpans.add(lineNum, absFrom, absTo);
     if (!selectionOverlapsRange(state, absFrom, absTo)) {
-      const priority = TAG_PRIORITY_RE.test(tagBody)
-        ? tagBody.toLowerCase()
-        : '';
+      const priority = TAG_PRIORITY_RE.test(tagBody) ? tagBody.toLowerCase() : '';
       addReplace(
         lineNum,
         absFrom,
@@ -3430,8 +2767,7 @@ function hasUnfocusedMediaBlockOnLine(
   lineFrom: number,
   lineTo: number
 ): boolean {
-  for (let i = 0; i < blocks.length; i++) {
-    const b = blocks[i];
+  for (const b of blocks) {
     if (b.from > lineTo) break;
     if (
       b.kind === 'media' &&
@@ -3453,7 +2789,7 @@ function scanWikilinksOnLine(
   config: InlineLivePreviewConfig,
   blockWidgets: readonly BlockDescriptor[],
   excludedSpans: LineSpanIndex,
-  addReplace: (lineNum: number, from: number, to: number, deco: Decoration) => boolean
+  addReplace: AddReplaceFn
 ): void {
   const wikilinks = findWikilinksInLine(lineText);
   if (wikilinks.length === 0) return;
@@ -3462,24 +2798,16 @@ function scanWikilinksOnLine(
   const hasVaultTree = vaultState.tree.length > 0;
   const lineTo = lineFrom + lineText.length;
 
-  for (let i = 0; i < wikilinks.length; i++) {
-    const wl = wikilinks[i];
+  for (const wl of wikilinks) {
     const absFrom = lineFrom + wl.from;
     const absTo = lineFrom + wl.to;
-    if (excludedSpans.overlaps(lineNum, absFrom, absTo)) {
-      continue;
-    }
+    if (excludedSpans.overlaps(lineNum, absFrom, absTo)) continue;
     excludedSpans.add(lineNum, absFrom, absTo);
+    if (selectionOverlapsRange(state, absFrom, absTo)) continue;
 
-    if (selectionOverlapsRange(state, absFrom, absTo)) {
-      continue;
-    }
-
-    const mediaKind =
-      wl.isEmbed && wl.target ? classifyMediaKind(wl.target) : null;
-
+    const mediaKind = wl.isEmbed && wl.target ? classifyMediaKind(wl.target) : null;
     if (mediaKind === 'image') {
-      const { resolvedUrl } = resolveWikilinkMediaSource(wl.target, config);
+      const { resolvedUrl } = resolveLivePreviewMediaSource(wl.target, true, config);
       const meta = parseMediaEmbedMeta(wl.target, wl.alias, wl.heading);
       addReplace(
         lineNum,
@@ -3494,25 +2822,18 @@ function scanWikilinksOnLine(
             resolvedUrl,
             config.onImageClick,
             meta.width,
-            wl.raw
+            wl.raw,
+            wl.alias,
+            meta.height
           ),
         })
       );
       continue;
     }
 
-    if (
-      mediaKind === 'video' ||
-      mediaKind === 'audio' ||
-      mediaKind === 'pdf'
-    ) {
-      if (hasUnfocusedMediaBlockOnLine(blockWidgets, state, lineFrom, lineTo)) {
-        continue;
-      }
-      const { resolvedUrl, binaryTarget } = resolveWikilinkMediaSource(
-        wl.target,
-        config
-      );
+    if (mediaKind === 'video' || mediaKind === 'audio' || mediaKind === 'pdf') {
+      if (hasUnfocusedMediaBlockOnLine(blockWidgets, state, lineFrom, lineTo)) continue;
+      const { resolvedUrl, binaryTarget } = resolveLivePreviewMediaSource(wl.target, true, config);
       addReplace(
         lineNum,
         absFrom,
@@ -3542,23 +2863,18 @@ function scanWikilinksOnLine(
       displayText: wl.displayText,
       isEmbed: wl.isEmbed,
     };
-
-    let isUnresolved = false;
-    if (
+    const isUnresolved =
       !wl.isEmbed &&
       hasVaultTree &&
-      wl.target &&
-      classifyMediaKind(wl.target) === null
-    ) {
-      const resolved = resolveWikilinkTarget(
+      Boolean(wl.target) &&
+      classifyMediaKind(wl.target) === null &&
+      !resolveWikilinkTarget(
         wl.target,
         wl.heading,
         vaultState.tree,
         vaultState.activePath ?? '',
         vaultState.vaultPath
-      );
-      isUnresolved = !resolved.exists;
-    }
+      ).exists;
 
     addReplace(
       lineNum,
@@ -3571,6 +2887,17 @@ function scanWikilinksOnLine(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Main decoration collector (Pass 1: AST, Pass 2: line-level & extensions)
+// ---------------------------------------------------------------------------
+
+const INLINE_STYLE_NODE_MAP: Record<string, { cls: string; mark: string }> = {
+  StrongEmphasis: { cls: 'beread-lp-strong', mark: 'EmphasisMark' },
+  Emphasis: { cls: 'beread-lp-em', mark: 'EmphasisMark' },
+  Strikethrough: { cls: 'beread-lp-del', mark: 'StrikethroughMark' },
+  InlineCode: { cls: 'beread-lp-inline-code', mark: 'CodeMark' },
+};
+
 function collectInlineDecorationsForRanges(
   state: EditorState,
   scanRanges: ReadonlyArray<{ from: number; to: number }>,
@@ -3581,54 +2908,44 @@ function collectInlineDecorationsForRanges(
   const doc = state.doc;
   const tree = syntaxTree(state);
   const ranges: Range<Decoration>[] = [];
-  const frontmatterEndLine = findFrontmatterEndLine(state);
-
-  if (singleLineNum !== undefined && singleLineNum <= frontmatterEndLine) {
-    return ranges;
-  }
+  const frontmatterEndLine = findFrontmatterEndLineFromDoc(doc);
+  if (singleLineNum !== undefined && singleLineNum <= frontmatterEndLine) return ranges;
 
   const replaceSpans = createLineSpanIndex();
   const excludedInlineSpans = createLineSpanIndex();
   const linkSpans = createLineSpanIndex();
-
   const seenHeadingLines = new Set<number>();
   const seenCodeLines = new Set<number>();
   const highlightedFences = new Set<number>();
   const codeBlockLines = new Set<number>();
   const nonProseBlockLines = new Set<number>();
-  const setextLines = new Set<number>();
   const processedVisibleLines = new Set<number>();
   const blockWidgets = state.facet(blockWidgetsBlocksFacet);
-  const docLinkRefs = getDocumentLinkReferences(doc, frontmatterEndLine);
+  const docLinkRefs =
+    state.field(documentLinkRefsField, false) ??
+    computeDocumentLinkReferences(doc, frontmatterEndLine);
 
-  let minScanLine = doc.lines;
-  let maxScanLine = 1;
-  for (const { from, to } of scanRanges) {
-    const cFrom = Math.max(0, Math.min(from, doc.length));
-    const cTo = Math.max(cFrom, Math.min(to, doc.length));
-    minScanLine = Math.min(minScanLine, doc.lineAt(cFrom).number);
-    maxScanLine = Math.max(maxScanLine, Math.min(doc.lines, doc.lineAt(cTo).number));
-  }
-  const multilineCommentByLine =
-    scanRanges.length > 0 && minScanLine <= maxScanLine
-      ? scanMultilineObsidianComments(
-          doc,
-          minScanLine,
-          maxScanLine,
-          frontmatterEndLine
-        )
-      : new Map<number, MultilineObsCommentBlock>();
+  const multilineCommentBlocks: readonly MultilineObsCommentBlock[] =
+    state.field(multilineObsCommentsField, false) ??
+    (() => {
+      if (scanRanges.length === 0) return EMPTY_MULTILINE_OBS_COMMENTS;
+      let minL = doc.lines;
+      let maxL = 1;
+      for (const { from, to } of scanRanges) {
+        const cFrom = clampPos(from, doc.length);
+        const cTo = Math.max(cFrom, clampPos(to, doc.length));
+        minL = Math.min(minL, doc.lineAt(cFrom).number);
+        maxL = Math.max(maxL, Math.min(doc.lines, doc.lineAt(cTo).number));
+      }
+      return minL <= maxL
+        ? scanMultilineObsidianCommentsInRange(doc, minL, maxL, frontmatterEndLine)
+        : EMPTY_MULTILINE_OBS_COMMENTS;
+    })();
 
-  const addReplace = (
-    lineNum: number,
-    from: number,
-    to: number,
-    deco: Decoration
-  ): boolean => {
+  const addReplace: AddReplaceFn = (lineNum, from, to, deco) => {
     if (from >= to) return false;
     const line = doc.line(lineNum);
-    if (from < line.from || to > line.to) return false;
-    if (replaceSpans.overlaps(lineNum, from, to)) return false;
+    if (from < line.from || to > line.to || replaceSpans.overlaps(lineNum, from, to)) return false;
     replaceSpans.add(lineNum, from, to);
     ranges.push(deco.range(from, to));
     return true;
@@ -3643,21 +2960,49 @@ function collectInlineDecorationsForRanges(
     if (lineFrom >= lineTo) return false;
     for (let idx = ranges.length - 1; idx >= 0; idx--) {
       const r = ranges[idx];
-      if (r.from >= lineFrom && r.to <= lineTo && r.to > r.from) {
-        ranges.splice(idx, 1);
-      }
+      if (r.from >= lineFrom && r.to <= lineTo && r.to > r.from) ranges.splice(idx, 1);
     }
     replaceSpans.clearLine(lineNum);
     excludedInlineSpans.add(lineNum, lineFrom, lineTo);
     return addReplace(lineNum, lineFrom, lineTo, deco);
   };
 
+  const emitListLine = (
+    lineNum: number,
+    lineFrom: number,
+    indentPx: number,
+    effectiveHangPx: number,
+    hideFrom: number,
+    hideTo: number,
+    revealIndent: boolean
+  ) => {
+    ranges.push(
+      Decoration.line({
+        class: 'beread-lp-list-line',
+        attributes: {
+          style: `--lp-list-indent: ${indentPx}px; --lp-list-hang: ${effectiveHangPx}px`,
+        },
+      }).range(lineFrom)
+    );
+    if (hideFrom < hideTo && !revealIndent) {
+      addReplace(lineNum, hideFrom, hideTo, EMPTY_REPLACE_DECO);
+      excludedInlineSpans.add(lineNum, hideFrom, hideTo);
+    }
+  };
+
   // Pass 1: Syntax-tree driven decorations inside scanRanges.
   for (const { from, to } of scanRanges) {
-    const clampedFrom = Math.max(0, Math.min(from, doc.length));
-    const clampedTo = Math.max(clampedFrom, Math.min(to, doc.length));
+    const clampedFrom = clampPos(from, doc.length);
+    const clampedTo = Math.max(clampedFrom, clampPos(to, doc.length));
     const visStartLine = doc.lineAt(clampedFrom).number;
     const visEndLine = Math.min(doc.lines, doc.lineAt(clampedTo).number);
+
+    const resolveSingleLineNode = (nFrom: number, nTo: number): number => {
+      if (nFrom >= nTo) return -1;
+      if (singleLineNum !== undefined && (nFrom < from || nTo > to)) return -1;
+      const ln = doc.lineAt(nFrom).number;
+      return ln > frontmatterEndLine && doc.lineAt(nTo - 1).number === ln ? ln : -1;
+    };
 
     tree.iterate({
       from: clampedFrom,
@@ -3666,73 +3011,27 @@ function collectInlineDecorationsForRanges(
         const name = node.name;
 
         if (name === 'Table' || name === 'HTMLBlock') {
-          const startLine = doc.lineAt(node.from).number;
-          const endLine = doc.lineAt(Math.max(node.from, node.to - 1)).number;
-          const clampedStart = Math.max(startLine, visStartLine);
-          const clampedEnd = Math.min(endLine, visEndLine);
-          for (let ln = clampedStart; ln <= clampedEnd; ln++) {
-            nonProseBlockLines.add(ln);
-          }
-          if (name === 'HTMLBlock') {
-            return false;
-          }
-          return;
-        }
-
-        if (name === 'SetextHeading1' || name === 'SetextHeading2') {
-          if (singleLineNum !== undefined) return;
-          const sStart = doc.lineAt(node.from).number;
-          const sEnd = doc.lineAt(Math.max(node.from, node.to - 1)).number;
-          const setextHeadingClass =
-            name === 'SetextHeading1' ? 'beread-lp-h1' : 'beread-lp-h2';
-          for (let ln = sStart; ln <= sEnd; ln++) {
-            setextLines.add(ln);
-            if (ln < sEnd && ln > frontmatterEndLine) {
-              const line = doc.line(ln);
-              if (!seenHeadingLines.has(line.from)) {
-                seenHeadingLines.add(line.from);
-                const isFirstHeading =
-                  line.number === 1 || line.number === frontmatterEndLine + 1;
-                const lineClass = isFirstHeading
-                  ? `${setextHeadingClass} beread-lp-heading-first`
-                  : setextHeadingClass;
-                ranges.push(
-                  Decoration.line({ class: lineClass }).range(line.from)
-                );
-              }
-            }
-          }
-          return;
+          const cStart = Math.max(doc.lineAt(node.from).number, visStartLine);
+          const cEnd = Math.min(doc.lineAt(Math.max(node.from, node.to - 1)).number, visEndLine);
+          for (let ln = cStart; ln <= cEnd; ln++) nonProseBlockLines.add(ln);
+          return name === 'HTMLBlock' ? false : undefined;
         }
 
         if (name === 'FencedCode' || name === 'CodeBlock') {
           const startLine = doc.lineAt(node.from).number;
           const endLine = doc.lineAt(Math.max(node.from, node.to - 1)).number;
-          const clampedStart = Math.max(startLine, visStartLine);
-          const clampedEnd = Math.min(endLine, visEndLine);
-          if (clampedStart > clampedEnd) {
-            return false;
-          }
-
-          for (let ln = clampedStart; ln <= clampedEnd; ln++) {
-            codeBlockLines.add(ln);
-          }
+          const cStart = Math.max(startLine, visStartLine);
+          const cEnd = Math.min(endLine, visEndLine);
+          if (cStart > cEnd) return false;
+          for (let ln = cStart; ln <= cEnd; ln++) codeBlockLines.add(ln);
 
           if (name === 'FencedCode') {
             const openLine = doc.line(startLine);
-            const openMatch = openLine.text.match(
-              /^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)/
-            );
-            const lang = openMatch?.[2]?.trim() ?? '';
+            const lang = openLine.text.match(/^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)/)?.[2]?.trim() ?? '';
             const lowerLang = lang.toLowerCase();
-
-            // Skip mermaid/math/latex fences handled by block widgets.
-            if (BLOCK_WIDGET_FENCE_LANGS.has(lowerLang)) {
-              return false;
-            }
+            if (BLOCK_WIDGET_FENCE_LANGS.has(lowerLang)) return false;
 
             const lastLine = doc.line(endLine);
-            // Skip unfocused diff/patch/dataview/dataviewjs fences replaced by RichFenceBlockWidget.
             if (
               RICH_WIDGET_FENCE_LANGS.has(lowerLang) &&
               !selectionOverlapsRange(state, openLine.from, lastLine.to)
@@ -3740,47 +3039,32 @@ function collectInlineDecorationsForRanges(
               return false;
             }
             const hasCloseFence =
-              endLine > startLine &&
-              /^ {0,3}(`{3,}|~{3,})[ \t]*$/.test(lastLine.text);
+              endLine > startLine && /^ {0,3}(`{3,}|~{3,})[ \t]*$/.test(lastLine.text);
 
-            for (let ln = clampedStart; ln <= clampedEnd; ln++) {
+            for (let ln = cStart; ln <= cEnd; ln++) {
               const line = doc.line(ln);
               if (seenCodeLines.has(line.from)) continue;
               seenCodeLines.add(line.from);
-
-              const isOpenFence = ln === startLine;
-              const isCloseFence = hasCloseFence && ln === endLine;
-              if (
-                (isOpenFence || isCloseFence) &&
-                !selectionOverlapsLine(state, line.from, line.to)
-              ) {
+              const isFenceEdge = ln === startLine || (hasCloseFence && ln === endLine);
+              if (isFenceEdge && !selectionOverlapsRange(state, line.from, line.to)) {
                 ranges.push(
-                  Decoration.line({
-                    class: 'beread-lp-code-line beread-lp-code-fence-hidden',
-                  }).range(line.from)
-                );
-                if (line.from < line.to) {
-                  addReplace(ln, line.from, line.to, Decoration.replace({}));
-                }
-              } else {
-                ranges.push(
-                  Decoration.line({ class: 'beread-lp-code-line' }).range(
+                  getCachedLineDecoration('beread-lp-code-line beread-lp-code-fence-hidden').range(
                     line.from
                   )
                 );
+                if (line.from < line.to) addReplace(ln, line.from, line.to, EMPTY_REPLACE_DECO);
+              } else {
+                ranges.push(getCachedLineDecoration('beread-lp-code-line').range(line.from));
               }
             }
 
             if (lang && startLine < endLine && !highlightedFences.has(node.from)) {
               highlightedFences.add(node.from);
               const codeStart = openLine.to + 1;
-              const codeEnd = hasCloseFence
-                ? Math.max(codeStart, lastLine.from - 1)
-                : node.to;
+              const codeEnd = hasCloseFence ? Math.max(codeStart, lastLine.from - 1) : node.to;
               if (codeStart < codeEnd) {
-                const codeBody = doc.sliceString(codeStart, codeEnd);
                 collectHljsDecorations(
-                  codeBody,
+                  doc.sliceString(codeStart, codeEnd),
                   lang,
                   codeStart,
                   codeEnd,
@@ -3794,16 +3078,11 @@ function collectInlineDecorationsForRanges(
             return false;
           }
 
-          // Indented CodeBlock
-          for (let ln = clampedStart; ln <= clampedEnd; ln++) {
+          for (let ln = cStart; ln <= cEnd; ln++) {
             const line = doc.line(ln);
             if (!seenCodeLines.has(line.from)) {
               seenCodeLines.add(line.from);
-              ranges.push(
-                Decoration.line({ class: 'beread-lp-code-line' }).range(
-                  line.from
-                )
-              );
+              ranges.push(getCachedLineDecoration('beread-lp-code-line').range(line.from));
             }
           }
           return false;
@@ -3812,119 +3091,59 @@ function collectInlineDecorationsForRanges(
         const headingClass = HEADING_LINE_CLASSES[name];
         if (headingClass) {
           const line = doc.lineAt(node.from);
-          if (singleLineNum !== undefined && line.number !== singleLineNum) {
-            return;
-          }
-          if (
-            line.number > frontmatterEndLine &&
-            !seenHeadingLines.has(line.from)
-          ) {
+          if (singleLineNum !== undefined && line.number !== singleLineNum) return;
+          if (line.number > frontmatterEndLine && !seenHeadingLines.has(line.from)) {
             seenHeadingLines.add(line.from);
-            const isFirstHeading =
-              line.number === 1 || line.number === frontmatterEndLine + 1;
-            const lineClass = isFirstHeading
-              ? `${headingClass} beread-lp-heading-first`
-              : headingClass;
+            const isFirst = line.number === 1 || line.number === frontmatterEndLine + 1;
             ranges.push(
-              Decoration.line({ class: lineClass }).range(line.from)
+              getCachedLineDecoration(
+                isFirst ? `${headingClass} beread-lp-heading-first` : headingClass
+              ).range(line.from)
             );
-            const prefixMatch = line.text.match(/^( {0,3}#{1,6}[ \t]+)/);
+            const bomLen = line.number === 1 && line.text.charCodeAt(0) === 0xfeff ? 1 : 0;
+            const prefixMatch = (bomLen > 0 ? line.text.slice(bomLen) : line.text).match(
+              /^( {0,3}#{1,6}[ \t]+)/
+            );
             if (prefixMatch) {
-              const prefixFrom = line.from;
-              const prefixTo = line.from + prefixMatch[1].length;
-              if (!selectionTouchesPrefix(state, prefixFrom, prefixTo)) {
-                addReplace(
-                  line.number,
-                  prefixFrom,
-                  prefixTo,
-                  Decoration.replace({})
-                );
+              const prefixTo = line.from + bomLen + prefixMatch[1].length;
+              if (!selectionTouchesPrefix(state, line.from, prefixTo)) {
+                addReplace(line.number, line.from, prefixTo, EMPTY_REPLACE_DECO);
               }
             }
           }
           return;
         }
 
-        if (
-          name === 'StrongEmphasis' ||
-          name === 'Emphasis' ||
-          name === 'Strikethrough' ||
-          name === 'InlineCode'
-        ) {
+        const styleSpec = INLINE_STYLE_NODE_MAP[name];
+        if (styleSpec) {
           if (node.from >= node.to) return;
-          if (
-            singleLineNum !== undefined &&
-            (node.from < from || node.to > to)
-          ) {
-            return;
-          }
-          const startLine = doc.lineAt(node.from).number;
-          const endLine = doc.lineAt(Math.max(node.from, node.to - 1)).number;
-
+          if (singleLineNum !== undefined && (node.from < from || node.to > to)) return;
           if (name === 'InlineCode') {
+            const startLine = doc.lineAt(node.from).number;
+            const endLine = doc.lineAt(Math.max(node.from, node.to - 1)).number;
             for (let ln = startLine; ln <= endLine; ln++) {
               const line = doc.line(ln);
-              excludedInlineSpans.add(
-                ln,
-                Math.max(node.from, line.from),
-                Math.min(node.to, line.to)
-              );
+              excludedInlineSpans.add(ln, Math.max(node.from, line.from), Math.min(node.to, line.to));
             }
           }
-
-          const cls =
-            name === 'StrongEmphasis'
-              ? 'beread-lp-strong'
-              : name === 'Emphasis'
-                ? 'beread-lp-em'
-                : name === 'Strikethrough'
-                  ? 'beread-lp-del'
-                  : 'beread-lp-inline-code';
-
-          ranges.push(
-            getCachedMarkDecoration(cls).range(node.from, node.to)
-          );
-
-          const hideMarkName =
-            name === 'InlineCode'
-              ? 'CodeMark'
-              : name === 'Strikethrough'
-                ? 'StrikethroughMark'
-                : 'EmphasisMark';
-
+          ranges.push(getCachedMarkDecoration(styleSpec.cls).range(node.from, node.to));
           if (!selectionOverlapsRange(state, node.from, node.to)) {
-            let child = node.node.firstChild;
-            while (child) {
-              if (child.name === hideMarkName && child.from < child.to) {
+            for (let child = node.node.firstChild; child; child = child.nextSibling) {
+              if (child.name === styleSpec.mark && child.from < child.to) {
                 const cLine = doc.lineAt(child.from).number;
                 if (doc.lineAt(child.to - 1).number === cLine) {
                   addReplace(cLine, child.from, child.to, EMPTY_REPLACE_DECO);
                 }
               }
-              child = child.nextSibling;
             }
           }
-
-          if (name === 'InlineCode') {
-            return false;
-          }
-          return;
+          return name === 'InlineCode' ? false : undefined;
         }
 
         if (name === 'Escape') {
           if (node.to - node.from >= 2) {
-            if (
-              singleLineNum !== undefined &&
-              (node.from < from || node.to > to)
-            ) {
-              return;
-            }
-            const lineNum = doc.lineAt(node.from).number;
-            if (
-              lineNum > frontmatterEndLine &&
-              doc.lineAt(node.to - 1).number === lineNum &&
-              doc.sliceString(node.from, node.from + 1) === '\\'
-            ) {
+            const lineNum = resolveSingleLineNode(node.from, node.to);
+            if (lineNum !== -1 && doc.sliceString(node.from, node.from + 1) === '\\') {
               excludedInlineSpans.add(lineNum, node.from, node.to);
               if (!selectionOverlapsRange(state, node.from, node.to)) {
                 addReplace(lineNum, node.from, node.from + 1, EMPTY_REPLACE_DECO);
@@ -3935,13 +3154,7 @@ function collectInlineDecorationsForRanges(
         }
 
         if (name === 'HardBreak') {
-          if (node.from < node.to) {
-            if (
-              singleLineNum !== undefined &&
-              (node.from < from || node.to > to)
-            ) {
-              return;
-            }
+          if (node.from < node.to && (singleLineNum === undefined || (node.from >= from && node.to <= to))) {
             const lineNum = doc.lineAt(node.from).number;
             if (lineNum > frontmatterEndLine) {
               const line = doc.line(lineNum);
@@ -3952,12 +3165,11 @@ function collectInlineDecorationsForRanges(
                 if (
                   slashIdx !== -1 &&
                   rawBreak.trim() === '\\' &&
-                  !selectionOverlapsLine(state, line.from, line.to)
+                  !selectionOverlapsRange(state, line.from, line.to)
                 ) {
                   const slashFrom = node.from + slashIdx;
-                  const slashTo = slashFrom + 1;
-                  excludedInlineSpans.add(lineNum, slashFrom, slashTo);
-                  addReplace(lineNum, slashFrom, slashTo, EMPTY_REPLACE_DECO);
+                  excludedInlineSpans.add(lineNum, slashFrom, slashFrom + 1);
+                  addReplace(lineNum, slashFrom, slashFrom + 1, EMPTY_REPLACE_DECO);
                 }
               }
             }
@@ -3966,148 +3178,83 @@ function collectInlineDecorationsForRanges(
         }
 
         if (name === 'Image') {
-          if (node.from >= node.to) return;
-          if (
-            singleLineNum !== undefined &&
-            (node.from < from || node.to > to)
-          ) {
-            return;
-          }
-          const lineNum = doc.lineAt(node.from).number;
-          if (
-            lineNum <= frontmatterEndLine ||
-            doc.lineAt(node.to - 1).number !== lineNum
-          ) {
-            return;
-          }
-
+          const lineNum = resolveSingleLineNode(node.from, node.to);
+          if (lineNum === -1) return;
           const raw = doc.sliceString(node.from, node.to);
-          if (raw.startsWith('![[')) {
-            return false;
-          }
+          if (raw.startsWith('![[')) return false;
           const parsed = parseImageToken(raw);
-          if (!parsed) {
-            return;
-          }
-
+          if (!parsed) return;
           excludedInlineSpans.add(lineNum, node.from, node.to);
-
           if (!selectionOverlapsRange(state, node.from, node.to)) {
-            {
-              const mediaKind = classifyMediaKind(parsed.src);
-              if (
-                mediaKind === 'video' ||
-                mediaKind === 'audio' ||
-                mediaKind === 'pdf'
-              ) {
-                const line = doc.line(lineNum);
-                if (
-                  !hasUnfocusedMediaBlockOnLine(
-                    blockWidgets,
-                    state,
-                    line.from,
-                    line.to
-                  )
-                ) {
-                  const cleanTarget = stripMediaUrlHash(parsed.src).trim();
-                  const resolvedSrc = config.resolveAssetUrl(cleanTarget);
-                  addReplace(
-                    lineNum,
-                    node.from,
-                    node.to,
-                    Decoration.replace({
-                      widget: new MediaInlineWidget(
-                        mediaKind,
-                        node.from,
-                        parsed.src,
-                        parsed.alt,
-                        '',
-                        resolvedSrc,
-                        cleanTarget,
-                        raw,
-                        config.readBinaryBase64
-                      ),
-                    })
-                  );
-                }
-                return false;
+            const mediaKind = classifyMediaKind(parsed.src);
+            if (mediaKind === 'video' || mediaKind === 'audio' || mediaKind === 'pdf') {
+              const line = doc.line(lineNum);
+              if (!hasUnfocusedMediaBlockOnLine(blockWidgets, state, line.from, line.to)) {
+                const cleanTarget = stripMediaUrlHash(parsed.src).trim();
+                addReplace(
+                  lineNum,
+                  node.from,
+                  node.to,
+                  Decoration.replace({
+                    widget: new MediaInlineWidget(
+                      mediaKind,
+                      node.from,
+                      parsed.src,
+                      parsed.alt,
+                      '',
+                      config.resolveAssetUrl(cleanTarget),
+                      cleanTarget,
+                      raw,
+                      config.readBinaryBase64
+                    ),
+                  })
+                );
               }
-              const resolvedSrc = config.resolveAssetUrl(parsed.src);
-              const meta = parseMediaEmbedMeta(parsed.src, parsed.alt);
-              addReplace(
-                lineNum,
-                node.from,
-                node.to,
-                Decoration.replace({
-                  widget: new ImageInlineWidget(
-                    node.from,
-                    node.to,
-                    meta.caption || parsed.alt,
-                    parsed.src,
-                    resolvedSrc,
-                    config.onImageClick,
-                    meta.width
-                  ),
-                })
-              );
               return false;
             }
+            const meta = parseMediaEmbedMeta(parsed.src, parsed.alt);
+            addReplace(
+              lineNum,
+              node.from,
+              node.to,
+              Decoration.replace({
+                widget: new ImageInlineWidget(
+                  node.from,
+                  node.to,
+                  meta.caption || parsed.alt,
+                  parsed.src,
+                  config.resolveAssetUrl(parsed.src),
+                  config.onImageClick,
+                  meta.width,
+                  undefined,
+                  parsed.alt,
+                  meta.height
+                ),
+              })
+            );
+            return false;
           }
           return;
         }
 
         if (name === 'Autolink') {
-          if (node.from >= node.to) return false;
-          if (
-            singleLineNum !== undefined &&
-            (node.from < from || node.to > to)
-          ) {
-            return false;
-          }
-          const lineNum = doc.lineAt(node.from).number;
-          if (
-            lineNum <= frontmatterEndLine ||
-            doc.lineAt(node.to - 1).number !== lineNum
-          ) {
-            return false;
-          }
+          const lineNum = resolveSingleLineNode(node.from, node.to);
+          if (lineNum === -1) return false;
           const rawAuto = doc.sliceString(node.from, node.to);
-          if (
-            rawAuto.length < 3 ||
-            !rawAuto.startsWith('<') ||
-            !rawAuto.endsWith('>')
-          ) {
-            return false;
-          }
+          if (rawAuto.length < 3 || !rawAuto.startsWith('<') || !rawAuto.endsWith('>')) return false;
           const rawInner = rawAuto.slice(1, -1).trim();
-          let href = '';
-          if (
-            /^(?:https?:\/\/|mailto:|file:\/\/\/|file:\/\/localhost\/)/i.test(
-              rawInner
-            )
-          ) {
-            href = rawInner;
-          } else if (/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(rawInner)) {
-            href = `mailto:${rawInner}`;
-          } else {
-            return false;
-          }
+          const href = /^(?:https?:\/\/|mailto:|file:\/\/\/|file:\/\/localhost\/)/i.test(rawInner)
+            ? rawInner
+            : /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(rawInner)
+              ? `mailto:${rawInner}`
+              : '';
+          if (!href) return false;
           linkSpans.add(lineNum, node.from, node.to);
           excludedInlineSpans.add(lineNum, node.from, node.to);
           if (!selectionOverlapsRange(state, node.from, node.to)) {
             addReplace(lineNum, node.from, node.from + 1, EMPTY_REPLACE_DECO);
             addReplace(lineNum, node.to - 1, node.to, EMPTY_REPLACE_DECO);
-            ranges.push(
-              Decoration.mark({
-                class: 'beread-lp-link',
-                attributes: {
-                  'data-lp-link': 'true',
-                  'data-lp-href': href,
-                  'data-lp-label': rawInner,
-                  'data-lp-link-kind': 'autolink',
-                },
-              }).range(node.from + 1, node.to - 1)
-            );
+            ranges.push(createLinkMark(href, rawInner, 'autolink').range(node.from + 1, node.to - 1));
           }
           return false;
         }
@@ -4115,10 +3262,7 @@ function collectInlineDecorationsForRanges(
         if (name === 'URL') {
           if (node.from < node.to) {
             const lineNum = doc.lineAt(node.from).number;
-            if (
-              lineNum > frontmatterEndLine &&
-              doc.lineAt(node.to - 1).number === lineNum
-            ) {
+            if (lineNum > frontmatterEndLine && doc.lineAt(node.to - 1).number === lineNum) {
               const parentName = node.node.parent?.name;
               if (
                 parentName === 'Link' ||
@@ -4128,31 +3272,17 @@ function collectInlineDecorationsForRanges(
               ) {
                 linkSpans.add(lineNum, node.from, node.to);
               } else {
-                const rawUrl = doc.sliceString(node.from, node.to);
-                const leadingMatch = LEADING_BARE_URL_RE.exec(rawUrl);
-                const cleaned = leadingMatch
-                  ? trimTrailingBareUrlPunctuation(leadingMatch[0])
-                  : '';
+                const leadingMatch = LEADING_BARE_URL_RE.exec(doc.sliceString(node.from, node.to));
+                const cleaned = leadingMatch ? trimTrailingBareUrlPunctuation(leadingMatch[0]) : '';
                 if (/^https?:\/\/\S+/i.test(cleaned)) {
                   const urlTo = node.from + cleaned.length;
                   linkSpans.add(lineNum, node.from, urlTo);
                   if (
-                    (singleLineNum === undefined ||
-                      (node.from >= from && urlTo <= to)) &&
+                    (singleLineNum === undefined || (node.from >= from && urlTo <= to)) &&
                     !excludedInlineSpans.overlaps(lineNum, node.from, urlTo)
                   ) {
                     excludedInlineSpans.add(lineNum, node.from, urlTo);
-                    ranges.push(
-                      Decoration.mark({
-                        class: 'beread-lp-link',
-                        attributes: {
-                          'data-lp-link': 'true',
-                          'data-lp-href': cleaned,
-                          'data-lp-label': cleaned,
-                          'data-lp-link-kind': 'bare-url',
-                        },
-                      }).range(node.from, urlTo)
-                    );
+                    ranges.push(createLinkMark(cleaned, cleaned, 'bare-url').range(node.from, urlTo));
                   }
                 }
               }
@@ -4162,20 +3292,8 @@ function collectInlineDecorationsForRanges(
         }
 
         if (name === 'Link') {
-          if (node.from >= node.to) return;
-          if (
-            singleLineNum !== undefined &&
-            (node.from < from || node.to > to)
-          ) {
-            return;
-          }
-          const lineNum = doc.lineAt(node.from).number;
-          if (
-            lineNum <= frontmatterEndLine ||
-            doc.lineAt(node.to - 1).number !== lineNum
-          ) {
-            return;
-          }
+          const lineNum = resolveSingleLineNode(node.from, node.to);
+          if (lineNum === -1) return;
 
           let openBracketFrom = -1;
           let openBracketTo = -1;
@@ -4186,8 +3304,7 @@ function collectInlineDecorationsForRanges(
           let linkLabelFrom = -1;
           let linkLabelTo = -1;
 
-          let child = node.node.firstChild;
-          while (child) {
+          for (let child = node.node.firstChild; child; child = child.nextSibling) {
             if (child.name === 'LinkMark') {
               const markText = doc.sliceString(child.from, child.to);
               if (markText === '[' && openBracketFrom === -1) {
@@ -4201,134 +3318,52 @@ function collectInlineDecorationsForRanges(
             } else if (child.name === 'URL' && urlFrom === -1) {
               urlFrom = child.from;
               urlTo = child.to;
-            } else if (
-              child.name === 'LinkLabel' &&
-              closeBracketFrom !== -1 &&
-              linkLabelFrom === -1
-            ) {
+            } else if (child.name === 'LinkLabel' && closeBracketFrom !== -1 && linkLabelFrom === -1) {
               linkLabelFrom = child.from;
               linkLabelTo = child.to;
             }
-            child = child.nextSibling;
           }
 
-          if (
-            openBracketFrom === -1 ||
-            closeBracketFrom === -1 ||
-            openBracketTo >= closeBracketFrom
-          ) {
+          if (openBracketFrom === -1 || closeBracketFrom === -1 || openBracketTo >= closeBracketFrom) {
             return;
           }
+
+          let href: string | undefined;
+          let kind: string | undefined;
+          const label = doc.sliceString(openBracketTo, closeBracketFrom);
 
           if (hasOpenParen) {
-            linkSpans.add(lineNum, node.from, node.to);
+            let rawHref = urlFrom !== -1 && urlTo > urlFrom ? doc.sliceString(urlFrom, urlTo).trim() : '';
+            if (rawHref.startsWith('<') && rawHref.endsWith('>')) rawHref = rawHref.slice(1, -1);
+            href = rawHref;
+          } else {
+            if (docLinkRefs.size === 0) return;
+            const prevChar =
+              openBracketFrom > 0 ? doc.sliceString(openBracketFrom - 1, openBracketFrom) : '';
+            const firstInnerChar = doc.sliceString(openBracketTo, openBracketTo + 1);
+            if (prevChar === '[' || firstInnerChar === '[' || firstInnerChar === '^') return;
 
-            // Exclude the `](url)` suffix from inline regex scans.
-            excludedInlineSpans.add(lineNum, closeBracketFrom, node.to);
-
-            if (!selectionOverlapsRange(state, node.from, node.to)) {
-              let href =
-                urlFrom !== -1 && urlTo > urlFrom
-                  ? doc.sliceString(urlFrom, urlTo).trim()
-                  : '';
-              if (href.startsWith('<') && href.endsWith('>')) {
-                href = href.slice(1, -1);
-              }
-              const label = doc.sliceString(openBracketTo, closeBracketFrom);
-
-              addReplace(
-                lineNum,
-                openBracketFrom,
-                openBracketTo,
-                Decoration.replace({})
-              );
-              addReplace(
-                lineNum,
-                closeBracketFrom,
-                node.to,
-                Decoration.replace({})
-              );
-              ranges.push(
-                Decoration.mark({
-                  class: 'beread-lp-link',
-                  attributes: {
-                    'data-lp-link': 'true',
-                    'data-lp-href': href,
-                    'data-lp-label': label,
-                  },
-                }).range(openBracketTo, closeBracketFrom)
-              );
-            }
-            return;
-          }
-
-          // Reference-style link: `[label][ref]`, `[label][]`, or shortcut `[label]`
-          if (docLinkRefs.size === 0) return;
-          const prevChar =
-            openBracketFrom > 0
-              ? doc.sliceString(openBracketFrom - 1, openBracketFrom)
-              : '';
-          const firstInnerChar = doc.sliceString(
-            openBracketTo,
-            openBracketTo + 1
-          );
-          if (prevChar === '[' || firstInnerChar === '[' || firstInnerChar === '^') {
-            return;
-          }
-
-          const label = doc.sliceString(openBracketTo, closeBracketFrom);
-          let refRaw = '';
-          if (linkLabelFrom !== -1 && linkLabelTo > linkLabelFrom) {
-            const labelSlice = doc.sliceString(linkLabelFrom, linkLabelTo);
-            if (labelSlice.startsWith('[') && labelSlice.endsWith(']')) {
-              refRaw = labelSlice.slice(1, -1);
-            } else {
-              refRaw = labelSlice;
-            }
-          } else if (closeBracketFrom + 1 < node.to) {
-            const tail = doc.sliceString(closeBracketFrom + 1, node.to);
-            if (tail.startsWith('[') && tail.endsWith(']')) {
+            let refRaw = '';
+            if (linkLabelFrom !== -1 && linkLabelTo > linkLabelFrom) {
+              const s = doc.sliceString(linkLabelFrom, linkLabelTo);
+              refRaw = s.startsWith('[') && s.endsWith(']') ? s.slice(1, -1) : s;
+            } else if (closeBracketFrom + 1 < node.to) {
+              const tail = doc.sliceString(closeBracketFrom + 1, node.to);
+              if (!tail.startsWith('[') || !tail.endsWith(']')) return;
               refRaw = tail.slice(1, -1);
-            } else {
-              return;
             }
-          }
-
-          const refKey = normalizeLinkRefLabel(
-            refRaw.trim().length > 0 ? refRaw : label
-          );
-          const resolvedHref = refKey ? docLinkRefs.get(refKey) : undefined;
-          if (!resolvedHref) {
-            return;
+            const refKey = normalizeLinkRefLabel(refRaw.trim().length > 0 ? refRaw : label);
+            href = refKey ? docLinkRefs.get(refKey) : undefined;
+            if (!href) return;
+            kind = 'reference';
           }
 
           linkSpans.add(lineNum, node.from, node.to);
           excludedInlineSpans.add(lineNum, closeBracketFrom, node.to);
-
           if (!selectionOverlapsRange(state, node.from, node.to)) {
-            addReplace(
-              lineNum,
-              openBracketFrom,
-              openBracketTo,
-              Decoration.replace({})
-            );
-            addReplace(
-              lineNum,
-              closeBracketFrom,
-              node.to,
-              Decoration.replace({})
-            );
-            ranges.push(
-              Decoration.mark({
-                class: 'beread-lp-link',
-                attributes: {
-                  'data-lp-link': 'true',
-                  'data-lp-href': resolvedHref,
-                  'data-lp-label': label,
-                  'data-lp-link-kind': 'reference',
-                },
-              }).range(openBracketTo, closeBracketFrom)
-            );
+            addReplace(lineNum, openBracketFrom, openBracketTo, EMPTY_REPLACE_DECO);
+            addReplace(lineNum, closeBracketFrom, node.to, EMPTY_REPLACE_DECO);
+            ranges.push(createLinkMark(href, label, kind).range(openBracketTo, closeBracketFrom));
           }
           return;
         }
@@ -4338,8 +3373,8 @@ function collectInlineDecorationsForRanges(
 
   // Pass 2: Line-level & inline-extension decorations inside scanRanges.
   for (const { from, to } of scanRanges) {
-    const clampedFrom = Math.max(0, Math.min(from, doc.length));
-    const clampedTo = Math.max(clampedFrom, Math.min(to, doc.length));
+    const clampedFrom = clampPos(from, doc.length);
+    const clampedTo = Math.max(clampedFrom, clampPos(to, doc.length));
     const startLine = doc.lineAt(clampedFrom).number;
     const endLine = Math.min(doc.lines, doc.lineAt(clampedTo).number);
 
@@ -4348,16 +3383,12 @@ function collectInlineDecorationsForRanges(
     if (
       startLine > frontmatterEndLine &&
       !codeBlockLines.has(startLine) &&
-      QUOTE_PREFIX_RE.test(doc.line(startLine).text)
+      QUOTE_PREFIX_RE.test(lineTextWithoutBom(doc, startLine))
     ) {
-      const calloutCtx = resolveCalloutContextBeforeLine(
-        state,
-        startLine,
-        frontmatterEndLine
-      );
-      if (calloutCtx) {
-        activeCalloutTone = calloutCtx.tone;
-        activeCalloutCollapsed = calloutCtx.collapsed;
+      const ctx = resolveCalloutContextBeforeLine(state, startLine, frontmatterEndLine);
+      if (ctx) {
+        activeCalloutTone = ctx.tone;
+        activeCalloutCollapsed = ctx.collapsed;
       }
     }
 
@@ -4372,26 +3403,24 @@ function collectInlineDecorationsForRanges(
       }
 
       const line = doc.line(ln);
-      const text = line.text;
+      const rawText = line.text;
+      const bomOffset = ln === 1 && rawText.charCodeAt(0) === 0xfeff ? 1 : 0;
+      const text = bomOffset > 0 ? rawText.slice(bomOffset) : rawText;
+      const contentBase = line.from + bomOffset;
 
-      // -1. E6 Multiline Obsidian Comments (`%%\n...\n%%`)
-      const multiComment = multilineCommentByLine.get(ln);
+      // -1. Multiline Obsidian Comments (`%%\n...\n%%`)
+      const multiComment = findMultilineCommentBlockForLine(multilineCommentBlocks, ln);
       if (multiComment) {
         const blockFrom = multiComment.openFrom;
         const blockTo = Math.min(doc.length, multiComment.closeFrom + 2);
         const isFirst = ln === multiComment.startLine;
         const isLast = ln === multiComment.endLine;
-        const hasProseBeforeOpen =
-          isFirst &&
-          text.slice(0, Math.max(0, multiComment.openFrom - line.from)).trim()
-            .length > 0;
-        const hasProseAfterClose =
-          isLast &&
-          text
-            .slice(Math.max(0, multiComment.closeFrom + 2 - line.from))
-            .trim().length > 0;
+        const hasProseBefore =
+          isFirst && rawText.slice(0, Math.max(0, multiComment.openFrom - line.from)).trim().length > 0;
+        const hasProseAfter =
+          isLast && rawText.slice(Math.max(0, multiComment.closeFrom + 2 - line.from)).trim().length > 0;
 
-        if (!hasProseBeforeOpen && !hasProseAfterClose) {
+        if (!hasProseBefore && !hasProseAfter) {
           activeCalloutTone = null;
           activeCalloutCollapsed = false;
           if (!selectionOverlapsRange(state, blockFrom, blockTo)) {
@@ -4404,9 +3433,9 @@ function collectInlineDecorationsForRanges(
                     ? 'beread-lp-obs-comment-last'
                     : 'beread-lp-obs-comment-mid';
             ranges.push(
-              Decoration.line({
-                class: `beread-lp-obs-comment beread-lp-obs-comment-block ${posClass}`,
-              }).range(line.from)
+              getCachedLineDecoration(
+                `beread-lp-obs-comment beread-lp-obs-comment-block ${posClass}`
+              ).range(line.from)
             );
             if (isFirst && multiComment.openFrom + 2 <= line.to) {
               ranges.push(
@@ -4428,14 +3457,12 @@ function collectInlineDecorationsForRanges(
           continue;
         }
 
-        // Mid-line start or end of a multi-line comment: style only the commented slice
         const sliceFrom = isFirst ? multiComment.openFrom : line.from;
-        const sliceTo = isLast
-          ? Math.min(line.to, multiComment.closeFrom + 2)
-          : line.to;
+        const sliceTo = isLast ? Math.min(line.to, multiComment.closeFrom + 2) : line.to;
         if (sliceTo > sliceFrom) {
           excludedInlineSpans.add(ln, sliceFrom, sliceTo);
           if (!selectionOverlapsRange(state, blockFrom, blockTo)) {
+            const bodyDeco = getCachedMarkDecoration('beread-lp-obs-comment beread-lp-obs-comment-body');
             if (isFirst && multiComment.openFrom + 2 <= sliceTo) {
               ranges.push(
                 getCachedMarkDecoration(
@@ -4443,19 +3470,11 @@ function collectInlineDecorationsForRanges(
                 ).range(multiComment.openFrom, multiComment.openFrom + 2)
               );
               if (sliceTo > multiComment.openFrom + 2) {
-                ranges.push(
-                  getCachedMarkDecoration(
-                    'beread-lp-obs-comment beread-lp-obs-comment-body'
-                  ).range(multiComment.openFrom + 2, sliceTo)
-                );
+                ranges.push(bodyDeco.range(multiComment.openFrom + 2, sliceTo));
               }
             } else if (isLast && multiComment.closeFrom + 2 <= line.to) {
               if (multiComment.closeFrom > sliceFrom) {
-                ranges.push(
-                  getCachedMarkDecoration(
-                    'beread-lp-obs-comment beread-lp-obs-comment-body'
-                  ).range(sliceFrom, multiComment.closeFrom)
-                );
+                ranges.push(bodyDeco.range(sliceFrom, multiComment.closeFrom));
               }
               ranges.push(
                 getCachedMarkDecoration(
@@ -4463,17 +3482,13 @@ function collectInlineDecorationsForRanges(
                 ).range(multiComment.closeFrom, multiComment.closeFrom + 2)
               );
             } else {
-              ranges.push(
-                getCachedMarkDecoration(
-                  'beread-lp-obs-comment beread-lp-obs-comment-body'
-                ).range(sliceFrom, sliceTo)
-              );
+              ranges.push(bodyDeco.range(sliceFrom, sliceTo));
             }
           }
         }
       }
 
-      // 0. Blank-line rhythm on empty prose lines (outside code fences, frontmatter, tables, math, HTML blocks)
+      // 0. Blank-line rhythm on empty prose lines
       if (text.trim().length === 0) {
         activeCalloutTone = null;
         activeCalloutCollapsed = false;
@@ -4481,11 +3496,35 @@ function collectInlineDecorationsForRanges(
           !nonProseBlockLines.has(ln) &&
           !isLineInsideBlockWidget(blockWidgets, line.from, line.to)
         ) {
-          ranges.push(
-            Decoration.line({ class: 'beread-lp-blank-line' }).range(line.from)
-          );
+          ranges.push(getCachedLineDecoration('beread-lp-blank-line').range(line.from));
         }
         continue;
+      }
+
+      // 0b. First-line ATX heading fallback with leading UTF-8 BOM
+      if (
+        ln === 1 &&
+        bomOffset > 0 &&
+        !seenHeadingLines.has(line.from) &&
+        !nonProseBlockLines.has(ln)
+      ) {
+        const bomAtxMatch = text.match(/^( {0,3})(#{1,6})(?:[ \t]+|$)/);
+        if (bomAtxMatch) {
+          seenHeadingLines.add(line.from);
+          ranges.push(
+            getCachedLineDecoration(`beread-lp-h${bomAtxMatch[2].length} beread-lp-heading-first`).range(
+              line.from
+            )
+          );
+          const prefixMatch = text.match(/^( {0,3}#{1,6}[ \t]+)/);
+          if (prefixMatch) {
+            const prefixTo = contentBase + prefixMatch[1].length;
+            if (!selectionTouchesPrefix(state, line.from, prefixTo)) {
+              addReplace(ln, line.from, prefixTo, EMPTY_REPLACE_DECO);
+            }
+            excludedInlineSpans.add(ln, line.from, prefixTo);
+          }
+        }
       }
 
       // 1. Blockquotes & Callouts
@@ -4494,9 +3533,7 @@ function collectInlineDecorationsForRanges(
       if (quotePrefixMatch) {
         let quoteDepth = 0;
         for (let i = 0; i < quotePrefixMatch[1].length; i++) {
-          if (quotePrefixMatch[1].charCodeAt(i) === 62 /* > */) {
-            quoteDepth += 1;
-          }
+          if (quotePrefixMatch[1].charCodeAt(i) === 62 /* > */) quoteDepth += 1;
         }
         const calloutMatch = text.match(CALLOUT_LINE_RE);
         const calloutKind = calloutMatch?.[3]?.toLowerCase() ?? '';
@@ -4504,9 +3541,7 @@ function collectInlineDecorationsForRanges(
 
         if (calloutMatch && calloutMeta) {
           const foldMarker: '+' | '-' | '' =
-            calloutMatch[4] === '+' || calloutMatch[4] === '-'
-              ? calloutMatch[4]
-              : '';
+            calloutMatch[4] === '+' || calloutMatch[4] === '-' ? calloutMatch[4] : '';
           activeCalloutTone = calloutMeta.tone;
           activeCalloutCollapsed = foldMarker === '-';
           quoteBasePx = CALLOUT_INDENT_PX;
@@ -4514,18 +3549,15 @@ function collectInlineDecorationsForRanges(
             isCalloutLastLine(doc, ln) || activeCalloutCollapsed
               ? 'beread-lp-callout-first beread-lp-callout-last'
               : 'beread-lp-callout-first';
-          const collapsedClass = activeCalloutCollapsed
-            ? ' beread-lp-callout-collapsed'
-            : '';
+          const collapsedClass = activeCalloutCollapsed ? ' beread-lp-callout-collapsed' : '';
           ranges.push(
-            Decoration.line({
-              class: `beread-lp-quote-line beread-lp-callout-line beread-lp-callout-header-line ${posClass}${collapsedClass} beread-lp-callout-tone-${calloutMeta.tone}`,
-            }).range(line.from)
+            getCachedLineDecoration(
+              `beread-lp-quote-line beread-lp-callout-line beread-lp-callout-header-line ${posClass}${collapsedClass} beread-lp-callout-tone-${calloutMeta.tone}`
+            ).range(line.from)
           );
 
-          if (!selectionOverlapsLine(state, line.from, line.to)) {
-            const typeFrom = line.from + calloutMatch[1].length;
-            const typeTo = typeFrom + calloutMatch[2].length;
+          if (!selectionOverlapsRange(state, line.from, line.to)) {
+            const typeFrom = contentBase + calloutMatch[1].length;
             const customTitle = (calloutMatch[5] ?? '').trim();
             const isDefaultTitle = customTitle.length === 0;
             const displayTitle = isDefaultTitle
@@ -4543,7 +3575,7 @@ function collectInlineDecorationsForRanges(
                   displayTitle,
                   isDefaultTitle,
                   typeFrom,
-                  typeTo,
+                  typeFrom + calloutMatch[2].length,
                   line.from,
                   line.to,
                   foldMarker
@@ -4556,16 +3588,14 @@ function collectInlineDecorationsForRanges(
           if (
             activeCalloutTone &&
             activeCalloutCollapsed &&
-            !selectionOverlapsLine(state, line.from, line.to)
+            !selectionOverlapsRange(state, line.from, line.to)
           ) {
             ranges.push(
-              Decoration.line({
-                class: `beread-lp-quote-line beread-lp-callout-line beread-lp-callout-body-collapsed beread-lp-callout-tone-${activeCalloutTone}`,
-              }).range(line.from)
+              getCachedLineDecoration(
+                `beread-lp-quote-line beread-lp-callout-line beread-lp-callout-body-collapsed beread-lp-callout-tone-${activeCalloutTone}`
+              ).range(line.from)
             );
-            if (line.from < line.to) {
-              replaceWholeLine(ln, line.from, line.to, EMPTY_REPLACE_DECO);
-            }
+            if (line.from < line.to) replaceWholeLine(ln, line.from, line.to, EMPTY_REPLACE_DECO);
             continue;
           }
 
@@ -4579,11 +3609,8 @@ function collectInlineDecorationsForRanges(
           let isPlainQuoteLast = false;
           if (!activeCalloutTone) {
             const isFirst =
-              isPlainQuoteFirstLine(doc, ln, frontmatterEndLine) ||
-              codeBlockLines.has(ln - 1);
-            isPlainQuoteLast =
-              isPlainQuoteLastLine(doc, ln) ||
-              codeBlockLines.has(ln + 1);
+              isPlainQuoteFirstLine(doc, ln, frontmatterEndLine) || codeBlockLines.has(ln - 1);
+            isPlainQuoteLast = isPlainQuoteLastLine(doc, ln) || codeBlockLines.has(ln + 1);
             quotePosClass =
               isFirst && isPlainQuoteLast
                 ? ' beread-lp-quote-first beread-lp-quote-last'
@@ -4593,107 +3620,69 @@ function collectInlineDecorationsForRanges(
                     ? ' beread-lp-quote-last'
                     : ' beread-lp-quote-mid';
           }
-          const prefixEnd = line.from + quotePrefixMatch[1].length;
+          const prefixEnd = contentBase + quotePrefixMatch[1].length;
           const isEmptyQuoteLine = prefixEnd === line.to;
           const quoteBodyText = text.slice(quotePrefixMatch[1].length);
           const isEmptyQuoteBody = quoteBodyText.trim().length === 0;
-          const isCalloutLast = activeCalloutTone
-            ? isCalloutLastLine(doc, ln)
-            : false;
+          const isCalloutLast = activeCalloutTone ? isCalloutLastLine(doc, ln) : false;
           const prevCalloutHeaderMatch =
             activeCalloutTone && isEmptyQuoteBody && !isCalloutLast && ln > 1
-              ? doc.line(ln - 1).text.match(CALLOUT_LINE_RE)
+              ? lineTextWithoutBom(doc, ln - 1).match(CALLOUT_LINE_RE)
               : null;
           const isCalloutSepLine = Boolean(
             prevCalloutHeaderMatch &&
               CALLOUT_TYPES[prevCalloutHeaderMatch[3].toLowerCase()] &&
-              !selectionOverlapsLine(state, line.from, line.to)
+              !selectionOverlapsRange(state, line.from, line.to)
           );
           const isQuoteBlankLine = Boolean(
-            isEmptyQuoteBody &&
-              !isCalloutSepLine &&
-              !selectionOverlapsLine(state, line.from, line.to)
+            isEmptyQuoteBody && !isCalloutSepLine && !selectionOverlapsRange(state, line.from, line.to)
           );
+
           let hasQuoteParaGap = false;
           if (
             !isEmptyQuoteBody &&
             ln + 1 <= doc.lines &&
-            !(activeCalloutTone
-              ? isCalloutLast || codeBlockLines.has(ln + 1)
-              : isPlainQuoteLast)
+            !(activeCalloutTone ? isCalloutLast || codeBlockLines.has(ln + 1) : isPlainQuoteLast)
           ) {
             const nextLine = doc.line(ln + 1);
-            const nextText = nextLine.text;
-            const nextQuoteMatch = nextText.match(QUOTE_PREFIX_RE);
+            const nextQuoteMatch = nextLine.text.match(QUOTE_PREFIX_RE);
             if (nextQuoteMatch && !HARD_LINE_BREAK_TAIL_RE.test(quoteBodyText)) {
-              const nextBodyText = nextText.slice(nextQuoteMatch[1].length);
-              const isCurrentListLine =
-                TASK_REST_RE.test(quoteBodyText) ||
-                UNORDERED_BULLET_RE.test(quoteBodyText) ||
-                ORDERED_LIST_RE.test(quoteBodyText) ||
-                isQuoteBodyPosInsideMarkdownList(
-                  tree,
-                  line.from,
-                  quotePrefixMatch[1].length,
-                  quoteBodyText
-                );
-              const isNextListLine =
-                TASK_REST_RE.test(nextBodyText) ||
-                UNORDERED_BULLET_RE.test(nextBodyText) ||
-                ORDERED_LIST_RE.test(nextBodyText) ||
-                isQuoteBodyPosInsideMarkdownList(
-                  tree,
-                  nextLine.from,
-                  nextQuoteMatch[1].length,
-                  nextBodyText
-                );
+              const nextBodyText = nextLine.text.slice(nextQuoteMatch[1].length);
+              const isListBody = (lFrom: number, pLen: number, bText: string) =>
+                TASK_REST_RE.test(bText) ||
+                UNORDERED_BULLET_RE.test(bText) ||
+                ORDERED_LIST_RE.test(bText) ||
+                isQuoteBodyPosInsideMarkdownList(tree, lFrom, pLen, bText);
               if (
                 nextBodyText.trim().length > 0 &&
-                !isCurrentListLine &&
-                !isNextListLine
+                !isListBody(contentBase, quotePrefixMatch[1].length, quoteBodyText) &&
+                !isListBody(nextLine.from, nextQuoteMatch[1].length, nextBodyText)
               ) {
                 hasQuoteParaGap = true;
               }
             }
           }
-          const calloutPosClass = activeCalloutTone
-            ? isCalloutLast
-              ? ' beread-lp-callout-last'
-              : ' beread-lp-callout-mid'
-            : '';
-          const calloutSepClass = isCalloutSepLine
-            ? ' beread-lp-callout-sep-line'
-            : '';
-          const quoteBlankClass = isQuoteBlankLine
-            ? ' beread-lp-quote-blank-line'
-            : '';
-          const quoteParaGapClass = hasQuoteParaGap
-            ? ' beread-lp-quote-para-gap'
-            : '';
+
           const lineClass = activeCalloutTone
-            ? `beread-lp-quote-line beread-lp-callout-line${calloutPosClass}${calloutSepClass}${quoteBlankClass}${quoteParaGapClass} beread-lp-callout-tone-${activeCalloutTone}`
-            : `beread-lp-quote-line${quotePosClass}${depthClass}${quoteBlankClass}${quoteParaGapClass}`;
+            ? `beread-lp-quote-line beread-lp-callout-line${isCalloutLast ? ' beread-lp-callout-last' : ' beread-lp-callout-mid'}${isCalloutSepLine ? ' beread-lp-callout-sep-line' : ''}${isQuoteBlankLine ? ' beread-lp-quote-blank-line' : ''}${hasQuoteParaGap ? ' beread-lp-quote-para-gap' : ''} beread-lp-callout-tone-${activeCalloutTone}`
+            : `beread-lp-quote-line${quotePosClass}${depthClass}${isQuoteBlankLine ? ' beread-lp-quote-blank-line' : ''}${hasQuoteParaGap ? ' beread-lp-quote-para-gap' : ''}`;
           quoteBasePx = activeCalloutTone
             ? CALLOUT_INDENT_PX
-            : QUOTE_BASE_INDENT_PX +
-              (Math.min(3, Math.max(1, quoteDepth)) - 1) * QUOTE_NESTED_STEP_PX;
-          ranges.push(Decoration.line({ class: lineClass }).range(line.from));
+            : QUOTE_BASE_INDENT_PX + (Math.min(3, Math.max(1, quoteDepth)) - 1) * QUOTE_NESTED_STEP_PX;
+          ranges.push(getCachedLineDecoration(lineClass).range(line.from));
 
           if (isCalloutSepLine) {
-            replaceWholeLine(ln, line.from, line.to, Decoration.replace({}));
-          } else {
-            const revealQuotePrefix = selectionTouchesPrefix(
-              state,
+            replaceWholeLine(ln, line.from, line.to, EMPTY_REPLACE_DECO);
+          } else if (!selectionTouchesPrefix(state, line.from, prefixEnd)) {
+            addReplace(
+              ln,
               line.from,
-              prefixEnd
-            );
-            if (!revealQuotePrefix) {
-              const deco = isEmptyQuoteLine
+              prefixEnd,
+              isEmptyQuoteLine
                 ? Decoration.replace({ widget: new EmptyQuoteLineWidget() })
-                : Decoration.replace({});
-              addReplace(ln, line.from, prefixEnd, deco);
-              excludedInlineSpans.add(ln, line.from, prefixEnd);
-            }
+                : EMPTY_REPLACE_DECO
+            );
+            excludedInlineSpans.add(ln, line.from, prefixEnd);
           }
         }
       } else {
@@ -4701,26 +3690,23 @@ function collectInlineDecorationsForRanges(
         activeCalloutCollapsed = false;
       }
 
-      // 2. Horizontal rules (outside frontmatter, code fences, and setext headings)
-      if (!quotePrefixMatch && !setextLines.has(ln) && HORIZONTAL_RULE_RE.test(text)) {
-        if (!selectionOverlapsLine(state, line.from, line.to) && line.from < line.to) {
+      // 2. Horizontal rules
+      if (!quotePrefixMatch && HORIZONTAL_RULE_RE.test(text)) {
+        if (!selectionOverlapsRange(state, line.from, line.to) && line.from < line.to) {
           addReplace(
             ln,
             line.from,
             line.to,
-            Decoration.replace({
-              widget: new HorizontalRuleWidget(),
-            })
+            Decoration.replace({ widget: new HorizontalRuleWidget() })
           );
         }
         continue;
       }
 
-      // 2b. E3 Standalone non-media note embeds (`![[Note#Heading|Alias]]`)
+      // 2b. Standalone non-media note embeds (`![[Note#Heading|Alias]]`)
       if (
         !quotePrefixMatch &&
         !seenHeadingLines.has(line.from) &&
-        !setextLines.has(ln) &&
         !nonProseBlockLines.has(ln)
       ) {
         const trimmed = text.trim();
@@ -4734,10 +3720,7 @@ function collectInlineDecorationsForRanges(
               text.slice(wl.to).trim().length === 0 &&
               classifyMediaKind(wl.target) === null
             ) {
-              if (
-                !selectionOverlapsLine(state, line.from, line.to) &&
-                line.from < line.to
-              ) {
+              if (!selectionOverlapsRange(state, line.from, line.to) && line.from < line.to) {
                 const vaultState = useVaultStore.getState();
                 const resolved = resolveWikilinkTarget(
                   wl.target,
@@ -4746,25 +3729,23 @@ function collectInlineDecorationsForRanges(
                   vaultState.activePath ?? '',
                   vaultState.vaultPath
                 );
-                const parsed: ParsedWikilink = {
-                  raw: wl.raw,
-                  target: wl.target,
-                  heading: wl.heading,
-                  alias: wl.alias,
-                  displayText: wl.displayText,
-                  isEmbed: true,
-                };
-                syncNoteEmbedCacheRevision(vaultState.fileRevisionSeq);
                 addReplace(
                   ln,
                   line.from,
                   line.to,
                   Decoration.replace({
                     widget: new NoteEmbedCardWidget(
-                      parsed,
+                      {
+                        raw: wl.raw,
+                        target: wl.target,
+                        heading: wl.heading,
+                        alias: wl.alias,
+                        displayText: wl.displayText,
+                        isEmbed: true,
+                      },
                       resolved.path,
                       resolved.exists,
-                      vaultState.fileRevisionSeq,
+                      getFileRevisionForPath(vaultState, resolved.path),
                       config.onWikilinkClick
                     ),
                   })
@@ -4776,192 +3757,105 @@ function collectInlineDecorationsForRanges(
         }
       }
 
-      // 3. Task lists (`- [ ]` / `* [ ]` / `+ [ ]` / `1. [ ]`), Unordered bullets, and Ordered lists
+      // 3 & 4. Task lists, unordered bullets, and ordered lists
       const listContentOffset = quotePrefixMatch ? quotePrefixMatch[1].length : 0;
       let inlineFieldContentOffset = listContentOffset;
-      const listRestText =
-        listContentOffset > 0 ? text.slice(listContentOffset) : text;
+      const listRestText = listContentOffset > 0 ? text.slice(listContentOffset) : text;
+      const indentFrom = contentBase + listContentOffset;
+      const hideLeadingFrom = bomOffset > 0 && !quotePrefixMatch ? line.from : indentFrom;
+
       const taskMatch = listRestText.match(TASK_REST_RE);
       if (taskMatch) {
         const listIndent = taskMatch[1];
-        const markerPart = taskMatch[2];
         const olMarker = taskMatch[3];
         const checked = taskMatch[5] === 'x' || taskMatch[5] === 'X';
-        const depth = computeListIndentLevel(listIndent);
-
-        const indentFrom = line.from + listContentOffset;
         const indentTo = indentFrom + listIndent.length;
-        const bracketFrom = indentTo + markerPart.length;
+        const bracketFrom = indentTo + taskMatch[2].length;
         const bracketTo = bracketFrom + 3;
-        const trailingChar =
-          bracketTo < line.to ? text[bracketTo - line.from] : '';
-        const hasTrailingSpace = trailingChar === ' ' || trailingChar === '\t';
-        const replaceTo = hasTrailingSpace ? bracketTo + 1 : bracketTo;
+        const trailingChar = bracketTo < line.to ? text[bracketTo - contentBase] : '';
+        const replaceTo = trailingChar === ' ' || trailingChar === '\t' ? bracketTo + 1 : bracketTo;
         const replaceFrom = olMarker ? bracketFrom : indentTo;
-        inlineFieldContentOffset = replaceTo - line.from;
+        inlineFieldContentOffset = replaceTo - contentBase;
 
         const hangPx = olMarker
           ? computeOrderedMarkerHangPx(olMarker) + CHECKBOX_HANG_PX
           : CHECKBOX_HANG_PX;
-        const indentPx = quoteBasePx + depth * LIST_INDENT_STEP_PX + hangPx;
-        const revealTaskIndent =
-          indentFrom < indentTo &&
-          selectionTouchesPrefix(state, indentFrom, replaceTo);
-        const revealTaskCheckbox = selectionStrictlyInside(
-          state,
-          replaceFrom,
-          replaceTo
-        );
-        const effectiveTaskHangPx =
-          revealTaskIndent || revealTaskCheckbox ? 0 : hangPx;
-        ranges.push(
-          Decoration.line({
-            class: 'beread-lp-list-line',
-            attributes: {
-              style: `--lp-list-indent: ${indentPx}px; --lp-list-hang: ${effectiveTaskHangPx}px`,
-            },
-          }).range(line.from)
-        );
+        const indentPx = quoteBasePx + computeListIndentLevel(listIndent) * LIST_INDENT_STEP_PX + hangPx;
+        const revealIndent =
+          hideLeadingFrom < indentTo && selectionTouchesPrefix(state, hideLeadingFrom, replaceTo);
+        const revealCheckbox = selectionStrictlyInside(state, replaceFrom, replaceTo);
 
+        emitListLine(
+          ln,
+          line.from,
+          indentPx,
+          revealIndent || revealCheckbox ? 0 : hangPx,
+          hideLeadingFrom,
+          indentTo,
+          revealIndent
+        );
         if (olMarker) {
-          const olFrom = indentTo;
-          const olTo = olFrom + olMarker.length;
-          ranges.push(
-            getCachedMarkDecoration('beread-lp-ol-marker').range(olFrom, olTo)
-          );
-          excludedInlineSpans.add(ln, olFrom, olTo);
+          const olTo = indentTo + olMarker.length;
+          ranges.push(getCachedMarkDecoration('beread-lp-ol-marker').range(indentTo, olTo));
+          excludedInlineSpans.add(ln, indentTo, olTo);
         }
-
-        if (indentFrom < indentTo && !revealTaskIndent) {
-          addReplace(ln, indentFrom, indentTo, EMPTY_REPLACE_DECO);
-          excludedInlineSpans.add(ln, indentFrom, indentTo);
-        }
-
         if (checked && replaceTo < line.to) {
-          ranges.push(
-            getCachedMarkDecoration('beread-lp-task-checked-text').range(
-              replaceTo,
-              line.to
-            )
-          );
+          ranges.push(getCachedMarkDecoration('beread-lp-task-checked-text').range(replaceTo, line.to));
         }
-
         excludedInlineSpans.add(ln, replaceFrom, replaceTo);
-
-        if (!revealTaskCheckbox) {
+        if (!revealCheckbox) {
           addReplace(
             ln,
             replaceFrom,
             replaceTo,
-            Decoration.replace({
-              widget: new TaskCheckboxWidget(bracketFrom, bracketTo, checked),
-            })
+            Decoration.replace({ widget: new TaskCheckboxWidget(bracketFrom, bracketTo, checked) })
           );
         }
       } else {
-        // 4. Unordered list bullet markers (excluding task items; also supported inside blockquotes)
         const bulletMatch = listRestText.match(UNORDERED_BULLET_RE);
         if (bulletMatch) {
-          const listIndent = bulletMatch[1];
-          const depth = computeListIndentLevel(listIndent);
-          const indentFrom = line.from + listContentOffset;
-          const indentTo = indentFrom + listIndent.length;
-          const markerFrom = indentTo;
-          const markerTo = markerFrom + 1;
-          const prefixEnd = markerTo + bulletMatch[3].length;
-          inlineFieldContentOffset = prefixEnd - line.from;
-          const hangPx = BULLET_HANG_PX;
-          const indentPx = quoteBasePx + depth * LIST_INDENT_STEP_PX + hangPx;
-          const revealBulletPrefix = selectionTouchesPrefix(
-            state,
-            indentFrom,
-            prefixEnd
-          );
-          const effectiveBulletHangPx = revealBulletPrefix ? 0 : hangPx;
-
-          ranges.push(
-            Decoration.line({
-              class: 'beread-lp-list-line',
-              attributes: {
-                style: `--lp-list-indent: ${indentPx}px; --lp-list-hang: ${effectiveBulletHangPx}px`,
-              },
-            }).range(line.from)
-          );
-
-          if (!revealBulletPrefix) {
-            if (indentFrom < indentTo) {
-              addReplace(ln, indentFrom, indentTo, EMPTY_REPLACE_DECO);
-              excludedInlineSpans.add(ln, indentFrom, indentTo);
-            }
+          const depth = computeListIndentLevel(bulletMatch[1]);
+          const indentTo = indentFrom + bulletMatch[1].length;
+          const prefixEnd = indentTo + 1 + bulletMatch[3].length;
+          inlineFieldContentOffset = prefixEnd - contentBase;
+          const indentPx = quoteBasePx + depth * LIST_INDENT_STEP_PX + BULLET_HANG_PX;
+          const reveal = selectionTouchesPrefix(state, hideLeadingFrom, prefixEnd);
+          emitListLine(ln, line.from, indentPx, reveal ? 0 : BULLET_HANG_PX, hideLeadingFrom, indentTo, reveal);
+          if (!reveal) {
             addReplace(
               ln,
-              markerFrom,
-              markerTo,
+              indentTo,
+              indentTo + 1,
               Decoration.replace({ widget: new BulletMarkerWidget(depth) })
             );
           }
         } else {
-          // 4b. Ordered list markers (`1. `, `2) `, including nested and inside blockquotes)
           const orderedMatch = listRestText.match(ORDERED_LIST_RE);
           if (orderedMatch) {
-            const listIndent = orderedMatch[1];
             const olMarker = orderedMatch[2];
-            const depth = computeListIndentLevel(listIndent);
-            const indentFrom = line.from + listContentOffset;
-            const indentTo = indentFrom + listIndent.length;
-            const markerFrom = indentTo;
-            const markerTo = markerFrom + olMarker.length;
+            const indentTo = indentFrom + orderedMatch[1].length;
+            const markerTo = indentTo + olMarker.length;
             const prefixEnd = markerTo + orderedMatch[3].length;
-            inlineFieldContentOffset = prefixEnd - line.from;
+            inlineFieldContentOffset = prefixEnd - contentBase;
             const hangPx = computeOrderedMarkerHangPx(olMarker);
-            const indentPx = quoteBasePx + depth * LIST_INDENT_STEP_PX + hangPx;
-            const revealOrderedPrefix = selectionTouchesPrefix(
-              state,
-              indentFrom,
-              prefixEnd
-            );
-            const effectiveOrderedHangPx = revealOrderedPrefix ? 0 : hangPx;
-
-            ranges.push(
-              Decoration.line({
-                class: 'beread-lp-list-line',
-                attributes: {
-                  style: `--lp-list-indent: ${indentPx}px; --lp-list-hang: ${effectiveOrderedHangPx}px`,
-                },
-              }).range(line.from)
-            );
-
-            ranges.push(
-              getCachedMarkDecoration('beread-lp-ol-marker').range(
-                markerFrom,
-                markerTo
-              )
-            );
-            excludedInlineSpans.add(ln, markerFrom, markerTo);
-
-            if (indentFrom < indentTo && !revealOrderedPrefix) {
-              addReplace(ln, indentFrom, indentTo, EMPTY_REPLACE_DECO);
-              excludedInlineSpans.add(ln, indentFrom, indentTo);
-            }
+            const indentPx =
+              quoteBasePx + computeListIndentLevel(orderedMatch[1]) * LIST_INDENT_STEP_PX + hangPx;
+            const reveal = selectionTouchesPrefix(state, hideLeadingFrom, prefixEnd);
+            emitListLine(ln, line.from, indentPx, reveal ? 0 : hangPx, hideLeadingFrom, indentTo, reveal);
+            ranges.push(getCachedMarkDecoration('beread-lp-ol-marker').range(indentTo, markerTo));
+            excludedInlineSpans.add(ln, indentTo, markerTo);
           }
         }
       }
 
-      // 5. E6 Inline Comments (`%%...%%`), Wikilinks (`[[...]]` / `![[...]]`), Inline Math (`$...$`), Safe Inline HTML, Highlight (`==text==`), Footnote refs (`[^id]`), E7 Inline fields, E2 `#tags`
+      // 5. Inline extensions on the line
       if (text.includes('%%')) {
-        scanObsidianCommentsOnLine(
-          text,
-          line.from,
-          ln,
-          state,
-          excludedInlineSpans,
-          ranges
-        );
+        scanObsidianCommentsOnLine(text, contentBase, ln, state, excludedInlineSpans, ranges);
       }
       if (text.includes('[[')) {
         scanWikilinksOnLine(
           text,
-          line.from,
+          contentBase,
           ln,
           state,
           config,
@@ -4971,19 +3865,12 @@ function collectInlineDecorationsForRanges(
         );
       }
       if (text.includes('$')) {
-        scanInlineMathOnLine(
-          text,
-          line.from,
-          ln,
-          state,
-          excludedInlineSpans,
-          addReplace
-        );
+        scanInlineMathOnLine(text, contentBase, ln, state, excludedInlineSpans, addReplace);
       }
       if (text.includes('<') || text.includes('://')) {
         scanAutolinksAndBareUrlsOnLine(
           text,
-          line.from,
+          contentBase,
           ln,
           state,
           excludedInlineSpans,
@@ -4995,7 +3882,7 @@ function collectInlineDecorationsForRanges(
       if (docLinkRefs.size > 0 && text.includes('[')) {
         scanReferenceLinksOnLine(
           text,
-          line.from,
+          contentBase,
           ln,
           state,
           docLinkRefs,
@@ -5006,46 +3893,19 @@ function collectInlineDecorationsForRanges(
         );
       }
       if (text.includes('<')) {
-        scanSafeInlineHtmlOnLine(
-          text,
-          line.from,
-          ln,
-          state,
-          excludedInlineSpans,
-          addReplace
-        );
+        scanSafeInlineHtmlOnLine(text, contentBase, ln, state, excludedInlineSpans, addReplace);
       }
       if (text.includes('==')) {
-        scanHighlightOnLine(
-          text,
-          line.from,
-          ln,
-          state,
-          excludedInlineSpans,
-          ranges,
-          addReplace
-        );
+        scanHighlightOnLine(text, contentBase, ln, state, excludedInlineSpans, ranges, addReplace);
       }
       if (text.includes('[^')) {
-        scanFootnoteRefsOnLine(
-          text,
-          line.from,
-          ln,
-          state,
-          excludedInlineSpans,
-          ranges,
-          addReplace
-        );
+        scanFootnoteRefsOnLine(text, contentBase, ln, state, excludedInlineSpans, ranges, addReplace);
       }
-      if (
-        !seenHeadingLines.has(line.from) &&
-        !setextLines.has(ln) &&
-        !nonProseBlockLines.has(ln)
-      ) {
+      if (!seenHeadingLines.has(line.from) && !nonProseBlockLines.has(ln)) {
         if (text.includes('::')) {
           scanInlineFieldsOnLine(
             text,
-            line.from,
+            contentBase,
             ln,
             inlineFieldContentOffset,
             state,
@@ -5055,28 +3915,16 @@ function collectInlineDecorationsForRanges(
           );
         }
         if (text.includes('#')) {
-          scanTagsOnLine(
-            text,
-            line.from,
-            ln,
-            state,
-            excludedInlineSpans,
-            linkSpans,
-            addReplace
-          );
+          scanTagsOnLine(text, contentBase, ln, state, excludedInlineSpans, linkSpans, addReplace);
         }
       }
     }
   }
 
-  ranges.sort((a, b) => {
-    if (a.from !== b.from) return a.from - b.from;
-    if (a.value.startSide !== b.value.startSide) {
-      return a.value.startSide - b.value.startSide;
-    }
-    return a.to - b.to;
-  });
-
+  ranges.sort(
+    (a, b) =>
+      a.from - b.from || a.value.startSide - b.value.startSide || a.to - b.to
+  );
   return ranges;
 }
 
@@ -5085,14 +3933,16 @@ function buildInlineLivePreviewDecorations(
   config: InlineLivePreviewConfig,
   onMissingHljsLanguage?: (lang: string) => void
 ): DecorationSet {
-  const ranges = collectInlineDecorationsForRanges(
-    view.state,
-    view.visibleRanges,
-    config,
-    undefined,
-    onMissingHljsLanguage
+  return Decoration.set(
+    collectInlineDecorationsForRanges(
+      view.state,
+      view.visibleRanges,
+      config,
+      undefined,
+      onMissingHljsLanguage
+    ),
+    true
   );
-  return Decoration.set(ranges, true);
 }
 
 function buildSingleLineDecorations(
@@ -5112,22 +3962,23 @@ function buildSingleLineDecorations(
   );
 }
 
-function isLineInVisibleRanges(
-  view: EditorView,
-  lineFrom: number,
-  lineTo: number
-): boolean {
-  for (const { from, to } of view.visibleRanges) {
-    if (lineTo >= from && lineFrom <= to) {
-      return true;
-    }
-  }
-  return false;
+function isLineInVisibleRanges(view: EditorView, lineFrom: number, lineTo: number): boolean {
+  return view.visibleRanges.some(({ from, to }) => lineTo >= from && lineFrom <= to);
 }
 
-function hasMultiLineOrStructuralSyntaxOnLine(
+const MULTILINE_INLINE_NODES = new Set([
+  'StrongEmphasis',
+  'Emphasis',
+  'Strikethrough',
+  'InlineCode',
+  'Image',
+  'Link',
+]);
+
+function hasMultiLineSyntaxOnLine(
   state: EditorState,
-  line: { from: number; to: number }
+  line: { from: number; to: number },
+  includeBlockContainers = false
 ): boolean {
   const tree = syntaxTree(state);
   let found = false;
@@ -5136,78 +3987,18 @@ function hasMultiLineOrStructuralSyntaxOnLine(
     to: line.to,
     enter(node) {
       if (found) return false;
-      if (node.to <= line.from && (line.from < line.to || node.to < line.from)) {
-        return false;
-      }
-      if (node.from > line.to) {
-        return false;
-      }
+      if (node.to <= line.from && (line.from < line.to || node.to < line.from)) return false;
+      if (node.from > line.to) return false;
       const name = node.name;
       if (
         name === 'FencedCode' ||
-        name === 'SetextHeading1' ||
-        name === 'SetextHeading2'
+        (includeBlockContainers &&
+          (name === 'CodeBlock' || name === 'Table' || name === 'HTMLBlock' || name === 'Blockquote'))
       ) {
         found = true;
         return false;
       }
-      if (
-        (name === 'StrongEmphasis' ||
-          name === 'Emphasis' ||
-          name === 'Strikethrough' ||
-          name === 'InlineCode' ||
-          name === 'Image' ||
-          name === 'Link') &&
-        (node.from < line.from || node.to > line.to)
-      ) {
-        found = true;
-        return false;
-      }
-      return undefined;
-    },
-  });
-  return found;
-}
-
-function hasMultiLineBlockNodeOnLine(
-  state: EditorState,
-  line: { from: number; to: number }
-): boolean {
-  const tree = syntaxTree(state);
-  let found = false;
-  tree.iterate({
-    from: line.from,
-    to: line.to,
-    enter(node) {
-      if (found) return false;
-      if (node.to <= line.from && (line.from < line.to || node.to < line.from)) {
-        return false;
-      }
-      if (node.from > line.to) {
-        return false;
-      }
-      const name = node.name;
-      if (
-        name === 'FencedCode' ||
-        name === 'CodeBlock' ||
-        name === 'Table' ||
-        name === 'HTMLBlock' ||
-        name === 'Blockquote' ||
-        name === 'SetextHeading1' ||
-        name === 'SetextHeading2'
-      ) {
-        found = true;
-        return false;
-      }
-      if (
-        (name === 'StrongEmphasis' ||
-          name === 'Emphasis' ||
-          name === 'Strikethrough' ||
-          name === 'InlineCode' ||
-          name === 'Image' ||
-          name === 'Link') &&
-        (node.from < line.from || node.to > line.to)
-      ) {
+      if (MULTILINE_INLINE_NODES.has(name) && (node.from < line.from || node.to > line.to)) {
         found = true;
         return false;
       }
@@ -5230,44 +4021,37 @@ function findPlainSelectionLinesToRebuild(
   const newMain = newRanges[0];
   if (oldMain.to > doc.length || newMain.to > doc.length) return null;
 
-  const oldStartLine = doc.lineAt(oldMain.from).number;
-  const oldEndLine = doc.lineAt(oldMain.to).number;
-  const newStartLine = doc.lineAt(newMain.from).number;
-  const newEndLine = doc.lineAt(newMain.to).number;
-  if (oldStartLine !== oldEndLine || newStartLine !== newEndLine) {
+  const oldLine = doc.lineAt(oldMain.from).number;
+  const newLine = doc.lineAt(newMain.from).number;
+  if (doc.lineAt(oldMain.to).number !== oldLine || doc.lineAt(newMain.to).number !== newLine) {
     return null;
   }
 
   const candidateLines =
-    oldStartLine === newStartLine
-      ? [newStartLine]
-      : oldStartLine < newStartLine
-        ? [oldStartLine, newStartLine]
-        : [newStartLine, oldStartLine];
+    oldLine === newLine
+      ? [newLine]
+      : oldLine < newLine
+        ? [oldLine, newLine]
+        : [newLine, oldLine];
 
-  const frontmatterEndLine = findFrontmatterEndLine(update.state);
+  const frontmatterEndLine = findFrontmatterEndLineFromDoc(doc);
   const visibleLines: number[] = [];
 
-  for (let i = 0; i < candidateLines.length; i++) {
-    const ln = candidateLines[i];
-    if (ln <= frontmatterEndLine) {
-      return null;
-    }
+  for (const ln of candidateLines) {
+    if (ln <= frontmatterEndLine) return null;
     const line = doc.line(ln);
+    const cleanText = lineTextWithoutBom(doc, ln);
     if (
-      isStructuralBoundaryLine(line.text) ||
-      line.text.includes('%%') ||
-      QUOTE_PREFIX_RE.test(line.text) ||
-      isLineInsideMultilineObsComment(doc, ln, frontmatterEndLine) ||
-      hasMultiLineBlockNodeOnLine(update.state, line)
+      isStructuralBoundaryLine(cleanText) ||
+      cleanText.includes('%%') ||
+      QUOTE_PREFIX_RE.test(cleanText) ||
+      isLineInsideMultilineObsComment(update.state, ln, frontmatterEndLine) ||
+      hasMultiLineSyntaxOnLine(update.state, line, true)
     ) {
       return null;
     }
-    if (isLineInVisibleRanges(update.view, line.from, line.to)) {
-      visibleLines.push(ln);
-    }
+    if (isLineInVisibleRanges(update.view, line.from, line.to)) visibleLines.push(ln);
   }
-
   return visibleLines;
 }
 
@@ -5275,34 +4059,23 @@ function findPlainSingleLineEdit(update: ViewUpdate): number | null {
   const oldDoc = update.startState.doc;
   const newDoc = update.state.doc;
   if (oldDoc.lines !== newDoc.lines) return null;
-
   const oldRanges = update.startState.selection.ranges;
   const newRanges = update.state.selection.ranges;
   if (oldRanges.length !== 1 || newRanges.length !== 1) return null;
 
   let editedLineNum = -1;
-  let valid: boolean = true;
+  let valid = true;
   update.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
     if (!valid) return;
-    const startLineA = oldDoc.lineAt(fromA).number;
-    const endLineA = oldDoc.lineAt(toA).number;
-    const startLineB = newDoc.lineAt(fromB).number;
-    const endLineB = newDoc.lineAt(toB).number;
-    if (
-      startLineA !== endLineA ||
-      startLineB !== endLineB ||
-      startLineA !== startLineB
-    ) {
+    const sA = oldDoc.lineAt(fromA).number;
+    const sB = newDoc.lineAt(fromB).number;
+    if (oldDoc.lineAt(toA).number !== sA || newDoc.lineAt(toB).number !== sB || sA !== sB) {
       valid = false;
       return;
     }
-    if (editedLineNum === -1) {
-      editedLineNum = startLineB;
-    } else if (editedLineNum !== startLineB) {
-      valid = false;
-    }
+    if (editedLineNum === -1) editedLineNum = sB;
+    else if (editedLineNum !== sB) valid = false;
   });
-
   if (!valid || editedLineNum === -1) return null;
 
   const oldMain = oldRanges[0];
@@ -5318,93 +4091,74 @@ function findPlainSingleLineEdit(update: ViewUpdate): number | null {
 
   const oldLine = oldDoc.line(editedLineNum);
   const newLine = newDoc.line(editedLineNum);
+  const oldClean = lineTextWithoutBom(oldDoc, editedLineNum);
+  const newClean = lineTextWithoutBom(newDoc, editedLineNum);
   if (
-    isStructuralBoundaryLine(oldLine.text) ||
-    isStructuralBoundaryLine(newLine.text) ||
-    oldLine.text.includes('%%') ||
-    newLine.text.includes('%%')
+    isStructuralBoundaryLine(oldClean) ||
+    isStructuralBoundaryLine(newClean) ||
+    oldClean.includes('%%') ||
+    newClean.includes('%%') ||
+    isLineInsideMultilineObsComment(update.startState, editedLineNum, findFrontmatterEndLineFromDoc(oldDoc)) ||
+    isLineInsideMultilineObsComment(update.state, editedLineNum, findFrontmatterEndLineFromDoc(newDoc))
   ) {
     return null;
   }
-  const frontmatterEndLine = findFrontmatterEndLine(update.state);
+  const oldQuote = oldClean.match(QUOTE_PREFIX_RE);
+  const newQuote = newClean.match(QUOTE_PREFIX_RE);
   if (
-    isLineInsideMultilineObsComment(oldDoc, editedLineNum, frontmatterEndLine) ||
-    isLineInsideMultilineObsComment(newDoc, editedLineNum, frontmatterEndLine)
+    Boolean(oldQuote) !== Boolean(newQuote) ||
+    (oldQuote &&
+      newQuote &&
+      (oldClean.slice(oldQuote[1].length).trim().length === 0) !==
+        (newClean.slice(newQuote[1].length).trim().length === 0))
   ) {
     return null;
   }
-  const oldQuoteMatch = oldLine.text.match(QUOTE_PREFIX_RE);
-  const newQuoteMatch = newLine.text.match(QUOTE_PREFIX_RE);
   if (
-    Boolean(oldQuoteMatch) !== Boolean(newQuoteMatch) ||
-    (oldQuoteMatch &&
-      newQuoteMatch &&
-      (oldLine.text.slice(oldQuoteMatch[1].length).trim().length === 0) !==
-        (newLine.text.slice(newQuoteMatch[1].length).trim().length === 0))
+    !isLineInVisibleRanges(update.view, newLine.from, newLine.to) ||
+    hasMultiLineSyntaxOnLine(update.startState, oldLine, false) ||
+    hasMultiLineSyntaxOnLine(update.state, newLine, false)
   ) {
     return null;
   }
-  if (!isLineInVisibleRanges(update.view, newLine.from, newLine.to)) {
-    return null;
-  }
-  if (
-    hasMultiLineOrStructuralSyntaxOnLine(update.startState, oldLine) ||
-    hasMultiLineOrStructuralSyntaxOnLine(update.state, newLine)
-  ) {
-    return null;
-  }
-
   return editedLineNum;
 }
 
 const SINGLE_NEWLINE_WITH_INDENT_RE = /^[ \t]*\r?\n[ \t]*$/;
 const HORIZONTAL_WHITESPACE_ONLY_RE = /^[ \t]*$/;
-const SETEXT_UNDERLINE_LINE_RE = /^ {0,3}(?:=+|-+)[ \t]*$/;
 
 export type PlainNewlineEdit =
   | { kind: 'split'; lines: [number, number] }
   | { kind: 'merge'; lines: [number] };
 
 function hasNewlineFastPathHazard(lineText: string, lineNum: number): boolean {
-  if (
-    isStructuralBoundaryLine(lineText) ||
-    lineText.includes('|') ||
-    lineText.includes('$$') ||
-    lineText.includes('%%') ||
-    lineText.includes('<') ||
-    lineText.includes('![') ||
-    QUOTE_PREFIX_RE.test(lineText)
-  ) {
-    return true;
-  }
-  if (lineNum <= 2 && /^(?:\uFEFF)?(?:---|\.\.\.)[ \t]*$/.test(lineText)) {
-    return true;
-  }
-  return false;
+  const cleanText = lineNum === 1 ? stripLeadingBom(lineText) : lineText;
+  return (
+    isStructuralBoundaryLine(cleanText) ||
+    cleanText.includes('|') ||
+    cleanText.includes('$$') ||
+    cleanText.includes('%%') ||
+    cleanText.includes('<') ||
+    cleanText.includes('![') ||
+    QUOTE_PREFIX_RE.test(cleanText) ||
+    (lineNum <= 2 && FRONTMATTER_DELIM_RE.test(lineText))
+  );
 }
 
 /**
  * Fast path detector for a single-Enter 1-to-2-line split or symmetric
  * Backspace 2-to-1-line merge on plain prose/heading/list lines.
- * Returns the 1 or 2 line numbers in the new document that require inline
- * decoration rebuild, or `null` when a full viewport rebuild is required.
  */
-export function findPlainNewlineSplitOrMergeEdit(
-  update: ViewUpdate
-): PlainNewlineEdit | null {
+export function findPlainNewlineSplitOrMergeEdit(update: ViewUpdate): PlainNewlineEdit | null {
   const oldDoc = update.startState.doc;
   const newDoc = update.state.doc;
   const isSplit = newDoc.lines === oldDoc.lines + 1;
   const isMerge = newDoc.lines === oldDoc.lines - 1;
-  if (!isSplit && !isMerge) {
-    return null;
-  }
+  if (!isSplit && !isMerge) return null;
 
   const oldRanges = update.startState.selection.ranges;
   const newRanges = update.state.selection.ranges;
-  if (oldRanges.length !== 1 || newRanges.length !== 1) {
-    return null;
-  }
+  if (oldRanges.length !== 1 || newRanges.length !== 1) return null;
 
   let changeCount = 0;
   let changeFromA = 0;
@@ -5418,169 +4172,85 @@ export function findPlainNewlineSplitOrMergeEdit(
       insertedText = inserted.toString();
     }
   });
+  if (changeCount !== 1) return null;
 
-  if (changeCount !== 1) {
-    return null;
-  }
-
-  const oldFrontmatterEnd = findFrontmatterEndLine(update.startState);
-  const newFrontmatterEnd = findFrontmatterEndLine(update.state);
+  const oldFmEnd = findFrontmatterEndLineFromDoc(oldDoc);
+  const newFmEnd = findFrontmatterEndLineFromDoc(newDoc);
   const oldBlocks = update.startState.facet(blockWidgetsBlocksFacet);
   const newBlocks = update.state.facet(blockWidgetsBlocksFacet);
   const oldMain = oldRanges[0];
   const newMain = newRanges[0];
 
+  const areLinesSafe = (
+    oldLineNums: readonly number[],
+    newLineNums: readonly number[]
+  ): boolean => {
+    for (const ln of oldLineNums) {
+      const line = oldDoc.line(ln);
+      if (
+        hasNewlineFastPathHazard(line.text, ln) ||
+        isLineInsideBlockWidget(oldBlocks, line.from, line.to) ||
+        isLineInsideMultilineObsComment(update.startState, ln, oldFmEnd) ||
+        hasMultiLineSyntaxOnLine(update.startState, line, true)
+      ) {
+        return false;
+      }
+    }
+    for (const ln of newLineNums) {
+      const line = newDoc.line(ln);
+      if (
+        hasNewlineFastPathHazard(line.text, ln) ||
+        isLineInsideBlockWidget(newBlocks, line.from, line.to) ||
+        isLineInsideMultilineObsComment(update.state, ln, newFmEnd) ||
+        hasMultiLineSyntaxOnLine(update.state, line, true) ||
+        !isLineInVisibleRanges(update.view, line.from, line.to)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   if (isSplit) {
-    if (!SINGLE_NEWLINE_WITH_INDENT_RE.test(insertedText)) {
-      return null;
-    }
-    const splitLineNum = oldDoc.lineAt(changeFromA).number;
-    if (oldDoc.lineAt(changeToA).number !== splitLineNum) {
-      return null;
-    }
+    if (!SINGLE_NEWLINE_WITH_INDENT_RE.test(insertedText)) return null;
+    const ln = oldDoc.lineAt(changeFromA).number;
     if (
-      splitLineNum <= oldFrontmatterEnd ||
-      splitLineNum <= newFrontmatterEnd ||
-      splitLineNum + 1 > newDoc.lines
+      oldDoc.lineAt(changeToA).number !== ln ||
+      ln <= oldFmEnd ||
+      ln <= newFmEnd ||
+      ln + 1 > newDoc.lines ||
+      oldDoc.lineAt(oldMain.from).number !== ln ||
+      oldDoc.lineAt(oldMain.to).number !== ln ||
+      newDoc.lineAt(newMain.from).number < ln ||
+      newDoc.lineAt(newMain.to).number > ln + 1
     ) {
       return null;
     }
-    if (
-      oldDoc.lineAt(oldMain.from).number !== splitLineNum ||
-      oldDoc.lineAt(oldMain.to).number !== splitLineNum
-    ) {
-      return null;
-    }
-    const newSelStartLn = newDoc.lineAt(newMain.from).number;
-    const newSelEndLn = newDoc.lineAt(newMain.to).number;
-    if (
-      newSelStartLn < splitLineNum ||
-      newSelEndLn > splitLineNum + 1
-    ) {
-      return null;
-    }
-
-    const oldLine = oldDoc.line(splitLineNum);
-    const newLine1 = newDoc.line(splitLineNum);
-    const newLine2 = newDoc.line(splitLineNum + 1);
-
-    if (
-      hasNewlineFastPathHazard(oldLine.text, splitLineNum) ||
-      hasNewlineFastPathHazard(newLine1.text, splitLineNum) ||
-      hasNewlineFastPathHazard(newLine2.text, splitLineNum + 1)
-    ) {
-      return null;
-    }
-    if (
-      isLineInsideBlockWidget(oldBlocks, oldLine.from, oldLine.to) ||
-      isLineInsideBlockWidget(newBlocks, newLine1.from, newLine1.to) ||
-      isLineInsideBlockWidget(newBlocks, newLine2.from, newLine2.to)
-    ) {
-      return null;
-    }
-    if (
-      isLineInsideMultilineObsComment(oldDoc, splitLineNum, oldFrontmatterEnd) ||
-      isLineInsideMultilineObsComment(newDoc, splitLineNum, newFrontmatterEnd) ||
-      isLineInsideMultilineObsComment(newDoc, splitLineNum + 1, newFrontmatterEnd)
-    ) {
-      return null;
-    }
-    if (
-      hasMultiLineBlockNodeOnLine(update.startState, oldLine) ||
-      hasMultiLineBlockNodeOnLine(update.state, newLine1) ||
-      hasMultiLineBlockNodeOnLine(update.state, newLine2)
-    ) {
-      return null;
-    }
-    if (
-      splitLineNum + 2 <= newDoc.lines &&
-      SETEXT_UNDERLINE_LINE_RE.test(newDoc.line(splitLineNum + 2).text)
-    ) {
-      return null;
-    }
-    if (
-      !isLineInVisibleRanges(update.view, newLine1.from, newLine1.to) ||
-      !isLineInVisibleRanges(update.view, newLine2.from, newLine2.to)
-    ) {
-      return null;
-    }
-
-    return { kind: 'split', lines: [splitLineNum, splitLineNum + 1] };
+    return areLinesSafe([ln], [ln, ln + 1])
+      ? { kind: 'split', lines: [ln, ln + 1] }
+      : null;
   }
 
-  // Symmetric 2-to-1 Backspace/Delete merge fast path
-  if (!HORIZONTAL_WHITESPACE_ONLY_RE.test(insertedText)) {
-    return null;
-  }
-  const deletedText = oldDoc.sliceString(changeFromA, changeToA);
-  if (!SINGLE_NEWLINE_WITH_INDENT_RE.test(deletedText)) {
-    return null;
-  }
-  const mergeLineNum = oldDoc.lineAt(changeFromA).number;
-  if (oldDoc.lineAt(changeToA).number !== mergeLineNum + 1) {
-    return null;
-  }
   if (
-    mergeLineNum <= oldFrontmatterEnd ||
-    mergeLineNum <= newFrontmatterEnd ||
-    mergeLineNum > newDoc.lines
+    !HORIZONTAL_WHITESPACE_ONLY_RE.test(insertedText) ||
+    !SINGLE_NEWLINE_WITH_INDENT_RE.test(oldDoc.sliceString(changeFromA, changeToA))
   ) {
     return null;
   }
-  const oldSelStartLn = oldDoc.lineAt(oldMain.from).number;
-  const oldSelEndLn = oldDoc.lineAt(oldMain.to).number;
+  const ln = oldDoc.lineAt(changeFromA).number;
   if (
-    oldSelStartLn < mergeLineNum ||
-    oldSelEndLn > mergeLineNum + 1 ||
-    newDoc.lineAt(newMain.from).number !== mergeLineNum ||
-    newDoc.lineAt(newMain.to).number !== mergeLineNum
+    oldDoc.lineAt(changeToA).number !== ln + 1 ||
+    ln <= oldFmEnd ||
+    ln <= newFmEnd ||
+    ln > newDoc.lines ||
+    oldDoc.lineAt(oldMain.from).number < ln ||
+    oldDoc.lineAt(oldMain.to).number > ln + 1 ||
+    newDoc.lineAt(newMain.from).number !== ln ||
+    newDoc.lineAt(newMain.to).number !== ln
   ) {
     return null;
   }
-
-  const oldLine1 = oldDoc.line(mergeLineNum);
-  const oldLine2 = oldDoc.line(mergeLineNum + 1);
-  const newLine = newDoc.line(mergeLineNum);
-
-  if (
-    hasNewlineFastPathHazard(oldLine1.text, mergeLineNum) ||
-    hasNewlineFastPathHazard(oldLine2.text, mergeLineNum + 1) ||
-    hasNewlineFastPathHazard(newLine.text, mergeLineNum)
-  ) {
-    return null;
-  }
-  if (
-    isLineInsideBlockWidget(oldBlocks, oldLine1.from, oldLine1.to) ||
-    isLineInsideBlockWidget(oldBlocks, oldLine2.from, oldLine2.to) ||
-    isLineInsideBlockWidget(newBlocks, newLine.from, newLine.to)
-  ) {
-    return null;
-  }
-  if (
-    isLineInsideMultilineObsComment(oldDoc, mergeLineNum, oldFrontmatterEnd) ||
-    isLineInsideMultilineObsComment(oldDoc, mergeLineNum + 1, oldFrontmatterEnd) ||
-    isLineInsideMultilineObsComment(newDoc, mergeLineNum, newFrontmatterEnd)
-  ) {
-    return null;
-  }
-  if (
-    hasMultiLineBlockNodeOnLine(update.startState, oldLine1) ||
-    hasMultiLineBlockNodeOnLine(update.startState, oldLine2) ||
-    hasMultiLineBlockNodeOnLine(update.state, newLine)
-  ) {
-    return null;
-  }
-  if (
-    mergeLineNum + 1 <= newDoc.lines &&
-    SETEXT_UNDERLINE_LINE_RE.test(newDoc.line(mergeLineNum + 1).text)
-  ) {
-    return null;
-  }
-  if (!isLineInVisibleRanges(update.view, newLine.from, newLine.to)) {
-    return null;
-  }
-
-  return { kind: 'merge', lines: [mergeLineNum] };
+  return areLinesSafe([ln, ln + 1], [ln]) ? { kind: 'merge', lines: [ln] } : null;
 }
 
 interface ResolvedFencedCodeBody {
@@ -5589,7 +4259,6 @@ interface ResolvedFencedCodeBody {
   closeLineFrom: number;
   closeLineTo: number;
   hasCloseFence: boolean;
-  lang: string;
   codeStart: number;
   codeEnd: number;
 }
@@ -5601,19 +4270,17 @@ function resolveEnclosingFencedCodeBody(
 ): ResolvedFencedCodeBody | null {
   const doc = state.doc;
   if (doc.length === 0) return null;
-  const clampedFrom = Math.max(0, Math.min(from, doc.length));
+  const clampedFrom = clampPos(from, doc.length);
   const tree = syntaxTree(state);
 
   let fenceNode: { from: number; to: number } | null = null;
   for (const side of [1, -1] as const) {
-    let cur = tree.resolveInner(clampedFrom, side);
-    while (cur) {
+    for (let cur = tree.resolveInner(clampedFrom, side); cur; cur = cur.parent!) {
       if (cur.name === 'FencedCode' && cur.from <= from && to <= cur.to) {
         fenceNode = { from: cur.from, to: cur.to };
         break;
       }
       if (!cur.parent) break;
-      cur = cur.parent;
     }
     if (fenceNode) break;
   }
@@ -5624,118 +4291,62 @@ function resolveEnclosingFencedCodeBody(
   if (startLine >= endLine) return null;
 
   const openLine = doc.line(startLine);
-  const openMatch = openLine.text.match(/^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)/);
-  const lang = openMatch?.[2]?.trim() ?? '';
-  if (!lang || BLOCK_WIDGET_FENCE_LANGS.has(lang.toLowerCase())) {
-    return null;
-  }
+  const lang = openLine.text.match(/^ {0,3}(`{3,}|~{3,})[ \t]*([^\s`~]*)/)?.[2]?.trim() ?? '';
+  if (!lang || BLOCK_WIDGET_FENCE_LANGS.has(lang.toLowerCase())) return null;
 
   const lastLine = doc.line(endLine);
-  const hasCloseFence =
-    endLine > startLine && /^ {0,3}(`{3,}|~{3,})[ \t]*$/.test(lastLine.text);
+  const hasCloseFence = endLine > startLine && /^ {0,3}(`{3,}|~{3,})[ \t]*$/.test(lastLine.text);
   const codeStart = openLine.to + 1;
-  const codeEnd = hasCloseFence
-    ? Math.max(codeStart, lastLine.from - 1)
-    : fenceNode.to;
-
   return {
     openLineFrom: openLine.from,
     openLineTo: openLine.to,
     closeLineFrom: lastLine.from,
     closeLineTo: lastLine.to,
     hasCloseFence,
-    lang,
     codeStart,
-    codeEnd,
+    codeEnd: hasCloseFence ? Math.max(codeStart, lastLine.from - 1) : fenceNode.to,
   };
 }
 
 function isEditInsideLargeFencedCodeBlock(update: ViewUpdate): boolean {
   const oldDoc = update.startState.doc;
   const newDoc = update.state.doc;
-  if (newDoc.length <= LARGE_CODE_DEBOUNCE_CHARS) {
+  if (newDoc.length <= LARGE_CODE_DEBOUNCE_CHARS) return false;
+
+  const hasFenceInRange = (doc: Text, from: number, to: number) => {
+    for (let ln = doc.lineAt(from).number, end = doc.lineAt(to).number; ln <= end; ln++) {
+      if (FENCE_LINE_START_RE.test(doc.line(ln).text)) return true;
+    }
     return false;
-  }
+  };
 
   let hasChange = false;
   let valid = true;
-
   update.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
     if (!valid) return;
     hasChange = true;
-
-    const oldFence = resolveEnclosingFencedCodeBody(
-      update.startState,
-      fromA,
-      toA
-    );
+    const oldFence = resolveEnclosingFencedCodeBody(update.startState, fromA, toA);
     const newFence = resolveEnclosingFencedCodeBody(update.state, fromB, toB);
-    if (!oldFence || !newFence) {
-      valid = false;
-      return;
-    }
-
     if (
+      !oldFence ||
+      !newFence ||
       newFence.codeEnd - newFence.codeStart <= LARGE_CODE_DEBOUNCE_CHARS ||
       fromA < oldFence.codeStart ||
       toA > oldFence.codeEnd ||
       fromB < newFence.codeStart ||
-      toB > newFence.codeEnd
-    ) {
-      valid = false;
-      return;
-    }
-
-    const oldStartLn = oldDoc.lineAt(fromA).number;
-    const oldEndLn = oldDoc.lineAt(toA).number;
-    for (let ln = oldStartLn; ln <= oldEndLn; ln++) {
-      if (FENCE_LINE_START_RE.test(oldDoc.line(ln).text)) {
-        valid = false;
-        return;
-      }
-    }
-
-    const newStartLn = newDoc.lineAt(fromB).number;
-    const newEndLn = newDoc.lineAt(toB).number;
-    for (let ln = newStartLn; ln <= newEndLn; ln++) {
-      if (FENCE_LINE_START_RE.test(newDoc.line(ln).text)) {
-        valid = false;
-        return;
-      }
-    }
-
-    const openOverlapBefore = selectionOverlapsLine(
-      update.startState,
-      oldFence.openLineFrom,
-      oldFence.openLineTo
-    );
-    const openOverlapAfter = selectionOverlapsLine(
-      update.state,
-      newFence.openLineFrom,
-      newFence.openLineTo
-    );
-    const closeOverlapBefore =
-      oldFence.hasCloseFence &&
-      selectionOverlapsLine(
-        update.startState,
-        oldFence.closeLineFrom,
-        oldFence.closeLineTo
-      );
-    const closeOverlapAfter =
-      newFence.hasCloseFence &&
-      selectionOverlapsLine(
-        update.state,
-        newFence.closeLineFrom,
-        newFence.closeLineTo
-      );
-    if (
-      openOverlapBefore !== openOverlapAfter ||
-      closeOverlapBefore !== closeOverlapAfter
+      toB > newFence.codeEnd ||
+      hasFenceInRange(oldDoc, fromA, toA) ||
+      hasFenceInRange(newDoc, fromB, toB) ||
+      selectionOverlapsRange(update.startState, oldFence.openLineFrom, oldFence.openLineTo) !==
+        selectionOverlapsRange(update.state, newFence.openLineFrom, newFence.openLineTo) ||
+      (oldFence.hasCloseFence &&
+        selectionOverlapsRange(update.startState, oldFence.closeLineFrom, oldFence.closeLineTo)) !==
+        (newFence.hasCloseFence &&
+          selectionOverlapsRange(update.state, newFence.closeLineFrom, newFence.closeLineTo))
     ) {
       valid = false;
     }
   });
-
   return hasChange && valid;
 }
 
@@ -5746,148 +4357,89 @@ function resolveLinkRangeAtPos(
   href: string
 ): { from: number; to: number } | null {
   const doc = state.doc;
-  const clampedPos = Math.max(0, Math.min(pos, doc.length));
+  const clampedPos = clampPos(pos, doc.length);
   const tree = syntaxTree(state);
 
   for (const side of [1, -1] as const) {
-    let node = tree.resolveInner(clampedPos, side);
     let urlFallback: { from: number; to: number } | null = null;
-    while (node) {
-      if (
-        (node.name === 'Link' || node.name === 'Autolink') &&
-        node.from < node.to
-      ) {
+    for (let node = tree.resolveInner(clampedPos, side); node; node = node.parent!) {
+      if ((node.name === 'Link' || node.name === 'Autolink') && node.from < node.to) {
         return { from: node.from, to: node.to };
       }
       if (node.name === 'URL' && node.from < node.to && !urlFallback) {
         urlFallback = { from: node.from, to: node.to };
       }
       if (!node.parent) break;
-      node = node.parent;
     }
-    if (urlFallback) {
-      return urlFallback;
-    }
+    if (urlFallback) return urlFallback;
   }
 
   const line = doc.lineAt(clampedPos);
   const text = line.text;
   const matches: Array<{ from: number; to: number }> = [];
-  let searchFrom = 0;
-  while (searchFrom < text.length) {
+  const parenCache = new Map<number, number>();
+
+  for (let searchFrom = 0; searchFrom < text.length; ) {
     const start = text.indexOf('[', searchFrom);
     if (start === -1) break;
-    if (start > 0 && text.charCodeAt(start - 1) === 0x21 /* ! */) {
+    if (start > 0 && text.charCodeAt(start - 1) === 0x21) {
       searchFrom = start + 1;
       continue;
     }
     const closeBracket = text.indexOf('](', start + 1);
     if (closeBracket === -1) break;
-
-    const endParen = findMatchingCloseParen(text, closeBracket + 1);
+    const endParen = findBalancedParenEnd(text, closeBracket + 1, true, parenCache);
     if (endParen !== -1) {
       const candLabel = text.slice(start + 1, closeBracket);
-      let candHref = text.slice(closeBracket + 2, endParen).trim();
-      if (candHref.startsWith('<') && candHref.endsWith('>')) {
-        candHref = candHref.slice(1, -1);
-      } else {
-        const titleMatch = candHref.match(
-          /^(\S+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?$/
-        );
-        if (titleMatch) {
-          candHref = titleMatch[1];
-        }
-      }
+      const { href: candHref } = parseMarkdownLinkTarget(text.slice(closeBracket + 2, endParen));
       if (candLabel === label && candHref === href) {
-        matches.push({
-          from: line.from + start,
-          to: line.from + endParen + 1,
-        });
+        matches.push({ from: line.from + start, to: line.from + endParen + 1 });
       }
       searchFrom = endParen + 1;
     } else {
-      searchFrom = start + 1;
+      searchFrom = closeBracket + 2;
     }
   }
 
-  // Fallback for reference links `[label][ref]` / `[label][]`
   if (matches.length === 0 && label) {
-    let refSearch = 0;
-    while (refSearch < text.length) {
-      const start = text.indexOf(`[${label}][`, refSearch);
+    const needle = `[${label}][`;
+    for (let refSearch = 0; refSearch < text.length; ) {
+      const start = text.indexOf(needle, refSearch);
       if (start === -1) break;
-      const refClose = text.indexOf(']', start + label.length + 3);
+      const refClose = text.indexOf(']', start + needle.length);
       if (refClose === -1) break;
-      matches.push({
-        from: line.from + start,
-        to: line.from + refClose + 1,
-      });
+      matches.push({ from: line.from + start, to: line.from + refClose + 1 });
       refSearch = refClose + 1;
     }
   }
 
-  // Fallback for angle-bracket autolinks `<label>` / `<href>` and bare URLs
   if (matches.length === 0) {
-    const needles = [
-      label ? `<${label}>` : '',
-      href ? `<${href}>` : '',
-      label,
-      href,
-    ].filter(Boolean);
-    for (const needle of needles) {
-      let idx = 0;
-      while (idx < text.length) {
+    for (const needle of [label ? `<${label}>` : '', href ? `<${href}>` : '', label, href]) {
+      if (!needle) continue;
+      for (let idx = 0; idx < text.length; ) {
         const hitIdx = text.indexOf(needle, idx);
         if (hitIdx === -1) break;
-        matches.push({
-          from: line.from + hitIdx,
-          to: line.from + hitIdx + needle.length,
-        });
+        matches.push({ from: line.from + hitIdx, to: line.from + hitIdx + needle.length });
         idx = hitIdx + needle.length;
       }
       if (matches.length > 0) break;
     }
   }
 
-  if (matches.length === 0) {
-    return null;
-  }
-  let best = matches[0];
-  let bestDist = Infinity;
-  for (let k = 0; k < matches.length; k++) {
-    const m = matches[k];
-    if (clampedPos >= m.from && clampedPos <= m.to) {
-      return m;
-    }
-    const dist = Math.min(
-      Math.abs(clampedPos - m.from),
-      Math.abs(clampedPos - m.to)
-    );
-    if (dist < bestDist) {
-      best = m;
-      bestDist = dist;
-    }
-  }
-  return best;
+  return pickClosestMatch(matches, clampedPos);
 }
 
 function resolveLinkHitFromElement(
   view: EditorView,
-  el: HTMLElement
+  targetEl: HTMLElement
 ): LivePreviewLinkHit | null {
-  const label = el.getAttribute('data-lp-label') ?? '';
-  const href = el.getAttribute('data-lp-href') ?? '';
+  const label = targetEl.getAttribute('data-lp-label') ?? '';
+  const href = targetEl.getAttribute('data-lp-href') ?? '';
   try {
-    const pos = view.posAtDOM(el);
-    const range = resolveLinkRangeAtPos(view.state, pos, label, href);
-    if (!range) return null;
-    return {
-      from: range.from,
-      to: range.to,
-      label,
-      href,
-      rect: el.getBoundingClientRect(),
-    };
+    const range = resolveLinkRangeAtPos(view.state, view.posAtDOM(targetEl), label, href);
+    return range
+      ? { from: range.from, to: range.to, label, href, rect: targetEl.getBoundingClientRect() }
+      : null;
   } catch {
     return null;
   }
@@ -5896,17 +4448,12 @@ function resolveLinkHitFromElement(
 function viewportContainsText(view: EditorView, needle: string): boolean {
   const doc = view.state.doc;
   for (const { from, to } of view.visibleRanges) {
-    const cFrom = Math.max(0, Math.min(from, doc.length));
-    const cTo = Math.max(cFrom, Math.min(to, doc.length));
-    if (cTo > cFrom && doc.sliceString(cFrom, cTo).includes(needle)) {
-      return true;
-    }
+    const cFrom = clampPos(from, doc.length);
+    const cTo = Math.max(cFrom, clampPos(to, doc.length));
+    if (cTo > cFrom && doc.sliceString(cFrom, cTo).includes(needle)) return true;
   }
   return false;
 }
-
-const INTERACTIVE_POINTER_SELECTOR =
-  '[data-lp-link="true"], .beread-lp-link, .beread-lp-wikilink, .beread-lp-embed-card, .beread-embed-card, .beread-lp-rich-fence, [data-wikilink-raw], .beread-lp-hr-widget, .beread-lp-callout-header, button, input, textarea, select, option, .beread-lp-table-wrap, .beread-lp-fm-pill, .beread-lp-html-block, .beread-lp-code-header, .beread-lp-raw-bar, .beread-lp-diagram, .cm-lp-media-card, .beread-lp-media-card, video, audio, iframe';
 
 export function createInlineLivePreviewExtension(
   config: InlineLivePreviewConfig
@@ -5922,44 +4469,82 @@ export function createInlineLivePreviewExtension(
       private dirtyFromComposition = false;
       private destroyed = false;
       private largeCodeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-      private readonly view: EditorView;
+      private compositionFlushRaf: number | null = null;
       private readonly requestedHljsLangs = new Set<string>();
+      private readonly detachPointerListeners: () => void;
+      private readonly unsubscribeVaultStore: () => void;
+      private readonly handleCompositionEnd: () => void;
+
       private clearLargeCodeRefreshTimer(): void {
         if (this.largeCodeRefreshTimer !== null) {
           clearTimeout(this.largeCodeRefreshTimer);
           this.largeCodeRefreshTimer = null;
         }
       }
+
+      private resetPendingSelection(): void {
+        this.pendingSelectionRefresh = false;
+        this.deferredStartSelection = null;
+        this.deferredTreeChanged = false;
+      }
+
+      private requestRefreshIfSafe(): void {
+        if (this.destroyed) return;
+        if (this.view.composing) {
+          this.dirtyFromComposition = true;
+          return;
+        }
+        this.view.dispatch({ effects: forceRefreshInlineEffect.of(null) });
+      }
+
       private scheduleLargeCodeRefresh(): void {
         this.clearLargeCodeRefreshTimer();
         this.largeCodeRefreshTimer = setTimeout(() => {
           this.largeCodeRefreshTimer = null;
-          if (!this.destroyed) {
-            this.view.dispatch({
-              effects: forceRefreshInlineEffect.of(null),
-            });
-          }
+          this.requestRefreshIfSafe();
         }, LARGE_CODE_DEBOUNCE_MS);
       }
+
       private readonly handleMissingHljsLanguage = (lang: string) => {
-        if (this.destroyed || this.requestedHljsLangs.has(lang)) {
-          return;
-        }
+        if (this.destroyed || this.requestedHljsLangs.has(lang)) return;
         this.requestedHljsLangs.add(lang);
         void ensureHljsLanguage(lang).then((loaded) => {
-          if (loaded && !this.destroyed) {
-            this.view.dispatch({
-              effects: forceRefreshInlineEffect.of(null),
-            });
-          }
+          if (loaded) this.requestRefreshIfSafe();
         });
       };
-      private readonly handleMouseDown: (event: MouseEvent) => void;
-      private readonly handlePointerEnd: () => void;
-      private readonly unsubscribeVaultStore: () => void;
 
-      constructor(view: EditorView) {
-        this.view = view;
+      private patchLineDecorations(
+        base: DecorationSet,
+        state: EditorState,
+        lineNums: readonly number[]
+      ): DecorationSet {
+        const doc = state.doc;
+        const firstLine = doc.line(lineNums[0]);
+        const lastLine = doc.line(lineNums[lineNums.length - 1]);
+        const add: Range<Decoration>[] = [];
+        for (const ln of lineNums) {
+          const line = doc.line(ln);
+          add.push(
+            ...buildSingleLineDecorations(
+              state,
+              line.from,
+              line.to,
+              ln,
+              config,
+              this.handleMissingHljsLanguage
+            )
+          );
+        }
+        return base.update({
+          filterFrom: firstLine.from,
+          filterTo: lastLine.to,
+          filter: (from, to) => !(from >= firstLine.from && to <= lastLine.to),
+          add,
+          sort: true,
+        });
+      }
+
+      constructor(private readonly view: EditorView) {
         this.lastColorMode = config.getColorMode();
         this.decorations = buildInlineLivePreviewDecorations(
           view,
@@ -5967,134 +4552,103 @@ export function createInlineLivePreviewExtension(
           this.handleMissingHljsLanguage
         );
 
-        let lastObservedRevSeq = useVaultStore.getState().fileRevisionSeq;
+        this.handleCompositionEnd = () => {
+          const flush = () => {
+            this.compositionFlushRaf = null;
+            if (!this.destroyed && !this.view.composing && this.dirtyFromComposition) {
+              this.view.dispatch({ effects: forceRefreshInlineEffect.of(null) });
+            }
+          };
+          if (this.compositionFlushRaf !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this.compositionFlushRaf);
+          }
+          if (typeof requestAnimationFrame === 'function') {
+            this.compositionFlushRaf = requestAnimationFrame(flush);
+          } else {
+            queueMicrotask(flush);
+          }
+        };
+        view.contentDOM.addEventListener('compositionend', this.handleCompositionEnd);
+
+        let lastObservedRevMap = useVaultStore.getState().fileRevisionByPath;
         let lastObservedTree = useVaultStore.getState().tree;
+        let lastObservedVaultPath = useVaultStore.getState().vaultPath;
         this.unsubscribeVaultStore = useVaultStore.subscribe((nextState) => {
           if (this.destroyed) return;
-          const revChanged = nextState.fileRevisionSeq !== lastObservedRevSeq;
+          const nextRevMap = nextState.fileRevisionByPath;
+          const revMapChanged = nextRevMap !== lastObservedRevMap;
           const treeChanged = nextState.tree !== lastObservedTree;
-          if (!revChanged && !treeChanged) {
-            return;
-          }
-          lastObservedRevSeq = nextState.fileRevisionSeq;
+          const vaultChanged = nextState.vaultPath !== lastObservedVaultPath;
+          if (!revMapChanged && !treeChanged && !vaultChanged) return;
+
+          const prevRevMap = lastObservedRevMap;
+          lastObservedRevMap = nextRevMap;
           lastObservedTree = nextState.tree;
+          lastObservedVaultPath = nextState.vaultPath;
 
-          const hasCachedNoteEmbeds = noteEmbedContentCache.size > 0;
-          const hasViewportNoteEmbeds =
-            hasCachedNoteEmbeds ||
-            Boolean(this.view.dom.querySelector('.beread-lp-embed-card'));
-
-          if (revChanged && !treeChanged) {
-            if (!hasViewportNoteEmbeds) {
-              return;
-            }
-            syncNoteEmbedCacheRevision(nextState.fileRevisionSeq);
-            queueMicrotask(() => {
-              if (!this.destroyed) {
-                this.view.dispatch({
-                  effects: forceRefreshInlineEffect.of(null),
-                });
+          if (vaultChanged) {
+            noteEmbedContentCache.clear();
+          } else if (revMapChanged && noteEmbedContentCache.size > 0) {
+            for (const [cachedPath, entry] of noteEmbedContentCache) {
+              if ((nextRevMap?.[cachedPath] ?? 0) !== entry.revision) {
+                noteEmbedContentCache.delete(cachedPath);
               }
-            });
+            }
+          }
+
+          const embedCardEls = this.view.dom.querySelectorAll<HTMLElement>('.beread-lp-embed-card');
+          const hasViewportNoteEmbeds = embedCardEls.length > 0;
+
+          if (revMapChanged && !treeChanged && !vaultChanged) {
+            if (!hasViewportNoteEmbeds) return;
+            let affected = false;
+            for (let i = 0; i < embedCardEls.length; i++) {
+              const p = embedCardEls[i].getAttribute('data-embed-path');
+              if (p && (nextRevMap?.[p] ?? 0) !== (prevRevMap?.[p] ?? 0)) {
+                affected = true;
+                break;
+              }
+            }
+            if (affected) queueMicrotask(() => this.requestRefreshIfSafe());
             return;
           }
 
-          if (hasCachedNoteEmbeds) {
-            syncNoteEmbedCacheRevision(nextState.fileRevisionSeq);
-          }
-          if (
-            hasViewportNoteEmbeds ||
-            viewportContainsText(this.view, '[[')
-          ) {
-            queueMicrotask(() => {
-              if (!this.destroyed) {
-                this.view.dispatch({
-                  effects: forceRefreshInlineEffect.of(null),
-                });
-              }
-            });
+          if (hasViewportNoteEmbeds || viewportContainsText(this.view, '[[')) {
+            queueMicrotask(() => this.requestRefreshIfSafe());
           }
         });
 
-        this.handleMouseDown = (event: MouseEvent) => {
-          if (event.button !== 0) return;
-          const target = event.target as HTMLElement | null;
-          if (target?.closest(INTERACTIVE_POINTER_SELECTOR)) {
-            return;
-          }
-          this.pointerDown = true;
-          this.pendingSelectionRefresh = false;
-          this.deferredStartSelection = this.view.state.selection;
-          this.deferredTreeChanged = false;
-        };
-
-        this.handlePointerEnd = () => {
-          const wasStatePointer =
-            this.view.state.field(pointerSelectingField, false) ?? false;
-          if (!this.pointerDown && !wasStatePointer) return;
-          this.pointerDown = false;
-          if (this.destroyed) {
+        this.detachPointerListeners = attachPointerFreezeListeners(view, {
+          onStart: () => {
+            this.pointerDown = true;
             this.pendingSelectionRefresh = false;
-            this.deferredStartSelection = null;
+            this.deferredStartSelection = this.view.state.selection;
             this.deferredTreeChanged = false;
-            return;
-          }
-          const shouldSettleInline = this.pendingSelectionRefresh;
-          this.pendingSelectionRefresh = false;
-          const effects: StateEffect<unknown>[] = [];
-          if (wasStatePointer) {
-            effects.push(setPointerSelectingEffect.of(false));
-          }
-          if (shouldSettleInline) {
-            effects.push(settleInlineSelectionEffect.of(null));
-          } else {
-            this.deferredStartSelection = null;
-            this.deferredTreeChanged = false;
-          }
-          if (effects.length === 0) return;
-
-          const head = this.view.state.selection.main.head;
-          const beforeTop = this.view.coordsAtPos(head)?.top ?? null;
-          const beforeScrollTop = this.view.scrollDOM.scrollTop;
-
-          this.view.dispatch({ effects });
-
-          if (beforeTop !== null) {
-            let targetTop = beforeTop;
-            let expectedScrollTop = beforeScrollTop;
-            const anchorScroll = () => {
-              if (this.destroyed) return;
-              if (this.view.state.selection.main.head !== head) return;
-              if (
-                Math.abs(this.view.scrollDOM.scrollTop - expectedScrollTop) > 1
-              ) {
-                return;
-              }
-              const afterTop = this.view.coordsAtPos(head)?.top ?? null;
-              if (afterTop !== null) {
-                const delta = afterTop - targetTop;
-                if (Math.abs(delta) > 0.5) {
-                  this.view.scrollDOM.scrollTop += delta;
-                  expectedScrollTop = this.view.scrollDOM.scrollTop;
-                  const rechecked = this.view.coordsAtPos(head)?.top ?? null;
-                  if (rechecked !== null) {
-                    targetTop = rechecked;
-                  }
-                }
-              }
-            };
-            anchorScroll();
-            if (typeof requestAnimationFrame === 'function') {
-              requestAnimationFrame(anchorScroll);
+          },
+          onEnd: () => {
+            const wasStatePointer = this.view.state.field(pointerSelectingField, false) ?? false;
+            if (!this.pointerDown && !wasStatePointer) return;
+            this.pointerDown = false;
+            if (this.destroyed) {
+              this.resetPendingSelection();
+              return;
             }
-          }
-        };
-
-        view.dom.addEventListener('mousedown', this.handleMouseDown, true);
-        window.addEventListener('mouseup', this.handlePointerEnd);
-        window.addEventListener('pointercancel', this.handlePointerEnd);
-        window.addEventListener('dragend', this.handlePointerEnd);
-        window.addEventListener('blur', this.handlePointerEnd);
+            const shouldSettleInline = this.pendingSelectionRefresh;
+            this.pendingSelectionRefresh = false;
+            const effects: StateEffect<unknown>[] = [];
+            if (wasStatePointer) effects.push(setPointerSelectingEffect.of(false));
+            if (shouldSettleInline) {
+              effects.push(settleInlineSelectionEffect.of(null));
+            } else {
+              this.deferredStartSelection = null;
+              this.deferredTreeChanged = false;
+            }
+            if (effects.length > 0) {
+              dispatchEffectsWithScrollAnchor(this.view, effects, () => this.destroyed);
+            }
+          },
+          isDestroyed: () => this.destroyed,
+        });
       }
 
       update(update: ViewUpdate) {
@@ -6106,24 +4660,27 @@ export function createInlineLivePreviewExtension(
         );
         const isPointerSelecting =
           !settleSelection &&
-          (this.pointerDown ||
-            (update.state.field(pointerSelectingField, false) ?? false));
+          (this.pointerDown || (update.state.field(pointerSelectingField, false) ?? false));
 
         if (update.view.composing) {
           if (update.docChanged) {
             this.clearLargeCodeRefreshTimer();
             this.dirtyFromComposition = true;
             this.decorations = this.decorations.map(update.changes);
-          } else if (forceRefresh) {
+          } else if (
+            forceRefresh ||
+            update.viewportChanged ||
+            update.selectionSet ||
+            config.getColorMode() !== this.lastColorMode
+          ) {
             this.dirtyFromComposition = true;
           }
           return;
         }
+
         const nextColorMode = config.getColorMode();
         const colorModeChanged = nextColorMode !== this.lastColorMode;
-        if (colorModeChanged) {
-          this.lastColorMode = nextColorMode;
-        }
+        if (colorModeChanged) this.lastColorMode = nextColorMode;
 
         if (
           update.docChanged &&
@@ -6135,80 +4692,36 @@ export function createInlineLivePreviewExtension(
           const editedLineNum = findPlainSingleLineEdit(update);
           if (editedLineNum !== null) {
             this.clearLargeCodeRefreshTimer();
-            this.pendingSelectionRefresh = false;
-            this.deferredStartSelection = null;
-            this.deferredTreeChanged = false;
-            const line = update.state.doc.line(editedLineNum);
-            const mapped = this.decorations.map(update.changes);
-            const newLineRanges = buildSingleLineDecorations(
+            this.resetPendingSelection();
+            this.decorations = this.patchLineDecorations(
+              this.decorations.map(update.changes),
               update.state,
-              line.from,
-              line.to,
-              editedLineNum,
-              config,
-              this.handleMissingHljsLanguage
+              [editedLineNum]
             );
-            this.decorations = mapped.update({
-              filterFrom: line.from,
-              filterTo: line.to,
-              filter: (from, to) => !(from >= line.from && to <= line.to),
-              add: newLineRanges,
-              sort: true,
-            });
             return;
           }
 
           const newlineEdit = findPlainNewlineSplitOrMergeEdit(update);
           if (newlineEdit !== null) {
             this.clearLargeCodeRefreshTimer();
-            this.pendingSelectionRefresh = false;
-            this.deferredStartSelection = null;
-            this.deferredTreeChanged = false;
-            const doc = update.state.doc;
-            const firstLine = doc.line(newlineEdit.lines[0]);
-            const lastLine = doc.line(
-              newlineEdit.lines[newlineEdit.lines.length - 1]
+            this.resetPendingSelection();
+            this.decorations = this.patchLineDecorations(
+              this.decorations.map(update.changes),
+              update.state,
+              newlineEdit.lines
             );
-            const mapped = this.decorations.map(update.changes);
-            const newRanges: Range<Decoration>[] = [];
-            for (let i = 0; i < newlineEdit.lines.length; i++) {
-              const ln = newlineEdit.lines[i];
-              const line = doc.line(ln);
-              const lineRanges = buildSingleLineDecorations(
-                update.state,
-                line.from,
-                line.to,
-                ln,
-                config,
-                this.handleMissingHljsLanguage
-              );
-              for (let j = 0; j < lineRanges.length; j++) {
-                newRanges.push(lineRanges[j]);
-              }
-            }
-            this.decorations = mapped.update({
-              filterFrom: firstLine.from,
-              filterTo: lastLine.to,
-              filter: (from, to) =>
-                !(from >= firstLine.from && to <= lastLine.to),
-              add: newRanges,
-              sort: true,
-            });
             return;
           }
 
           if (isEditInsideLargeFencedCodeBlock(update)) {
-            this.pendingSelectionRefresh = false;
-            this.deferredStartSelection = null;
-            this.deferredTreeChanged = false;
+            this.resetPendingSelection();
             this.decorations = this.decorations.map(update.changes);
             this.scheduleLargeCodeRefresh();
             return;
           }
         }
 
-        const treeChanged =
-          syntaxTree(update.startState) !== syntaxTree(update.state);
+        const treeChanged = syntaxTree(update.startState) !== syntaxTree(update.state);
         if (
           this.largeCodeRefreshTimer !== null &&
           !this.dirtyFromComposition &&
@@ -6234,17 +4747,14 @@ export function createInlineLivePreviewExtension(
             if (!this.pendingSelectionRefresh && !this.deferredStartSelection) {
               this.deferredStartSelection = update.startState.selection;
             }
-            if (treeChanged) {
-              this.deferredTreeChanged = true;
-            }
+            if (treeChanged) this.deferredTreeChanged = true;
             this.pendingSelectionRefresh = true;
           }
           return;
         }
 
         const pointerJustSettled =
-          settleSelection ||
-          (this.pendingSelectionRefresh && !isPointerSelecting);
+          settleSelection || (this.pendingSelectionRefresh && !isPointerSelecting);
 
         const mustRebuild =
           this.dirtyFromComposition ||
@@ -6258,9 +4768,7 @@ export function createInlineLivePreviewExtension(
         if (mustRebuild) {
           this.clearLargeCodeRefreshTimer();
           this.dirtyFromComposition = false;
-          this.pendingSelectionRefresh = false;
-          this.deferredStartSelection = null;
-          this.deferredTreeChanged = false;
+          this.resetPendingSelection();
           this.decorations = buildInlineLivePreviewDecorations(
             update.view,
             config,
@@ -6274,34 +4782,12 @@ export function createInlineLivePreviewExtension(
             pointerJustSettled && this.deferredStartSelection
               ? this.deferredStartSelection
               : update.startState.selection;
-          this.pendingSelectionRefresh = false;
-          this.deferredStartSelection = null;
-          this.deferredTreeChanged = false;
-          const incrementalLines = findPlainSelectionLinesToRebuild(
-            update,
-            oldSelection
-          );
+          this.resetPendingSelection();
+          const incrementalLines = findPlainSelectionLinesToRebuild(update, oldSelection);
           if (incrementalLines !== null) {
             let nextDecos = this.decorations;
-            const doc = update.state.doc;
-            for (let i = 0; i < incrementalLines.length; i++) {
-              const ln = incrementalLines[i];
-              const line = doc.line(ln);
-              const newLineRanges = buildSingleLineDecorations(
-                update.state,
-                line.from,
-                line.to,
-                ln,
-                config,
-                this.handleMissingHljsLanguage
-              );
-              nextDecos = nextDecos.update({
-                filterFrom: line.from,
-                filterTo: line.to,
-                filter: (from, to) => !(from >= line.from && to <= line.to),
-                add: newLineRanges,
-                sort: true,
-              });
+            for (const ln of incrementalLines) {
+              nextDecos = this.patchLineDecorations(nextDecos, update.state, [ln]);
             }
             this.decorations = nextDecos;
             return;
@@ -6319,25 +4805,18 @@ export function createInlineLivePreviewExtension(
         this.destroyed = true;
         this.unsubscribeVaultStore();
         this.clearLargeCodeRefreshTimer();
+        if (this.compositionFlushRaf !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.compositionFlushRaf);
+          this.compositionFlushRaf = null;
+        }
+        this.view.contentDOM.removeEventListener('compositionend', this.handleCompositionEnd);
         this.pointerDown = false;
-        this.pendingSelectionRefresh = false;
-        this.deferredStartSelection = null;
-        this.deferredTreeChanged = false;
+        this.resetPendingSelection();
         this.requestedHljsLangs.clear();
-        this.view.dom.removeEventListener(
-          'mousedown',
-          this.handleMouseDown,
-          true
-        );
-        window.removeEventListener('mouseup', this.handlePointerEnd);
-        window.removeEventListener('pointercancel', this.handlePointerEnd);
-        window.removeEventListener('dragend', this.handlePointerEnd);
-        window.removeEventListener('blur', this.handlePointerEnd);
+        this.detachPointerListeners();
       }
     },
-    {
-      decorations: (v) => v.decorations,
-    }
+    { decorations: (v) => v.decorations }
   );
 
   let linkMouseDown: {
@@ -6353,8 +4832,9 @@ export function createInlineLivePreviewExtension(
         linkMouseDown = null;
         return false;
       }
-      const target = event.target as HTMLElement | null;
-      const linkEl = target?.closest<HTMLElement>('[data-lp-link="true"]');
+      const linkEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(
+        '[data-lp-link="true"]'
+      );
       if (!linkEl) {
         linkMouseDown = null;
         return false;
@@ -6375,30 +4855,18 @@ export function createInlineLivePreviewExtension(
       const down = linkMouseDown;
       linkMouseDown = null;
       if (event.button !== 0 || event.altKey) return false;
-      if (!view.state.selection.main.empty && !(event.metaKey || event.ctrlKey)) {
-        return false;
-      }
+      if (!view.state.selection.main.empty && !(event.metaKey || event.ctrlKey)) return false;
 
-      const target = event.target as HTMLElement | null;
-      const currentLinkEl = target?.closest<HTMLElement>(
+      const currentLinkEl = (event.target as HTMLElement | null)?.closest<HTMLElement>(
         '[data-lp-link="true"]'
       );
-
       let hit: LivePreviewLinkHit | null = null;
       if (down) {
-        const dx = event.clientX - down.x;
-        const dy = event.clientY - down.y;
-        if (Math.hypot(dx, dy) > 4) {
-          return false;
-        }
-        hit =
-          (currentLinkEl
-            ? resolveLinkHitFromElement(view, currentLinkEl)
-            : null) ?? down.hit;
+        if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 4) return false;
+        hit = (currentLinkEl ? resolveLinkHitFromElement(view, currentLinkEl) : null) ?? down.hit;
       } else if (currentLinkEl) {
         hit = resolveLinkHitFromElement(view, currentLinkEl);
       }
-
       if (!hit) return false;
       event.preventDefault();
       config.onLinkClick(hit, event);
@@ -6406,5 +4874,10 @@ export function createInlineLivePreviewExtension(
     },
   });
 
-  return [inlinePlugin, linkEventHandlers];
+  return [
+    documentLinkRefsField,
+    multilineObsCommentsField,
+    inlinePlugin,
+    linkEventHandlers,
+  ];
 }

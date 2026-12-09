@@ -1,0 +1,28 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+index a75cdaf6caef51a98adee80a57536a9ca12a1e85..d104e42ebfda06f9f67ef82adc4278aa85ea64a0 100644
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -3399,7 +3399,8 @@ class DocView {
+     }
+     measureTextSize() {
+         let lineMeasure = this.tile.blockTiles(tile => {
+-            if (tile.isLine() && tile.children.length && tile.length <= 20) {
++            // Lines with their own style can be taller. Using them drops all measured heights.
++            if (tile.isLine() && tile.children.length && tile.length <= 20 && tile.dom.className == "cm-line") {
+                 let totalWidth = 0, textHeight;
+                 for (let child of tile.children) {
+                     if (!child.isText() || /[^ -~]/.test(child.text))
+diff --git a/dist/index.js b/dist/index.js
+index bda68ef32c8741c3c3f85bcf877953496ccf6e20..939b2613dae14c5775bcb401c462573ab7391dda 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -3395,7 +3395,8 @@ class DocView {
+     }
+     measureTextSize() {
+         let lineMeasure = this.tile.blockTiles(tile => {
+-            if (tile.isLine() && tile.children.length && tile.length <= 20) {
++            // Lines with their own style can be taller. Using them drops all measured heights.
++            if (tile.isLine() && tile.children.length && tile.length <= 20 && tile.dom.className == "cm-line") {
+                 let totalWidth = 0, textHeight;
+                 for (let child of tile.children) {
+                     if (!child.isText() || /[^ -~]/.test(child.text))

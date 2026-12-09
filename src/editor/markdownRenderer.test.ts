@@ -3,6 +3,7 @@ import DOMPurify from 'dompurify';
 import type { TreeNode } from '../types';
 import {
   collectVaultMarkdownCandidates,
+  createHeadingSlugger,
   decodeFileUrlToPosixPath,
   findWikilinksInLine,
   isRelativeMarkdownLink,
@@ -10,22 +11,51 @@ import {
   resolveDecodedMarkdownPath,
   resolveRelativeMarkdownLink,
   resolveWikilinkTarget,
+  slugifyHeading,
   stripInlineMarkdownForSlug,
 } from '../utils/markdownLink';
 import {
-  createHeadingSlugger,
+  collectMarkdownFootnoteRefs,
   createMarkdownProseChunkRenderer,
   extractMarkdownFootnotes,
+  extractMarkdownReferences,
   hasRawHtmlOrUnsafeUrl,
   highlightCodeBlockElement,
   highlightCodeBlockElementAsync,
   isSafeMarkdownUrl,
+  numberFootnoteRefs,
+  renderMarkdownFootnoteSection,
   renderMarkdownProse,
-  renderMarkdownProseChunks,
   sanitizeMarkdownHtml,
-  slugifyHeading,
+  type RenderMarkdownProseChunksOptions,
+  type RenderMarkdownProseOptions,
 } from './markdownRenderer';
+import hljs, {
+  ensureHljsLanguage,
+  normalizeHljsLanguage,
+  preloadHighlightLanguages,
+} from './hljs';
 import { classifyMediaKind, parseMediaEmbedMeta } from './richMedia';
+
+function renderMarkdownProseChunks(
+  markdown: string,
+  options?: RenderMarkdownProseOptions,
+  chunkOptions?: RenderMarkdownProseChunksOptions
+): string[] {
+  const renderer = createMarkdownProseChunkRenderer(
+    markdown,
+    options,
+    chunkOptions
+  );
+  const chunks: string[] = [];
+  for (let i = 0; i < renderer.chunkCount; i++) {
+    const { html } = renderer.renderChunk(i);
+    if (html.length > 0) {
+      chunks.push(html);
+    }
+  }
+  return chunks;
+}
 
 function normalizeHtml(html: string): string {
   return html.replace(/\s+/g, '');
@@ -2686,5 +2716,447 @@ describe('V2 Markdown renderer capabilities', () => {
     expect(poemPs).toHaveLength(2);
     expect(poemPs[0].querySelectorAll('br')).toHaveLength(2);
     expect(poemPs[1].textContent).toBe('第二节独立段落。');
+  });
+});
+
+describe('renderer security, replacement safety, and lazy highlight preloading', () => {
+  it('does not interpret $&, $1, or $$ replacement patterns when restoring PDF slots or enhancing abbr classes', () => {
+    // One `$` per block keeps inline math out of the way.
+    const md = [
+      '<span>force sanitize</span>',
+      '',
+      '![Report A](docs/cost-$&.pdf)',
+      '',
+      '![Report B](docs/cost-$1.pdf)',
+      '',
+      '<abbr class="tag$&keep$1$$" title="Price $& $1">USD</abbr>',
+    ].join('\n');
+
+    const html = renderMarkdownProse(md, {
+      resolveAssetUrl: (src) => `asset://vault/${src}`,
+    });
+    expect(html).not.toContain('data-media-slot');
+
+    const root = document.createElement('div');
+    root.innerHTML = html;
+
+    const srcs = Array.from(root.querySelectorAll('iframe.beread-media-pdf-frame')).map((el) =>
+      el.getAttribute('src')
+    );
+    expect(srcs).toEqual(['asset://vault/docs/cost-$&.pdf', 'asset://vault/docs/cost-$1.pdf']);
+
+    const abbr = root.querySelector('abbr');
+    expect(abbr).not.toBeNull();
+    expect(abbr?.getAttribute('class')).toBe('tag$&keep$1$$ beread-abbr');
+    expect(abbr?.getAttribute('data-tooltip')).toBe('Price $& $1');
+  });
+
+  it('preserves data-hljs-lang in highlightCodeBlockElement when the language is not yet loaded so later highlighting succeeds', async () => {
+    expect(hljs.getLanguage('lua')).toBeUndefined();
+
+    const md = ['```lua', 'local count = 42', 'return count', '```'].join('\n');
+    const html = renderMarkdownProse(md, { deferCodeHighlight: true });
+
+    const root = document.createElement('div');
+    root.innerHTML = html;
+    const pre = root.querySelector('pre');
+    expect(pre).not.toBeNull();
+    expect(pre?.getAttribute('data-hljs-lang')).toBe('lua');
+
+    // Language is not loaded yet: must return false AND keep data-hljs-lang
+    expect(highlightCodeBlockElement(pre!)).toBe(false);
+    expect(pre?.getAttribute('data-hljs-lang')).toBe('lua');
+    expect(pre?.querySelector('.hljs-keyword')).toBeNull();
+
+    // Once the language loads, highlightCodeBlockElement highlights and clears the marker
+    expect(await ensureHljsLanguage('lua')).toBe(true);
+    expect(highlightCodeBlockElement(pre!)).toBe(true);
+    expect(pre?.hasAttribute('data-hljs-lang')).toBe(false);
+    expect(pre?.querySelector('.hljs-keyword')).not.toBeNull();
+
+    // Subsequent call is a no-op
+    expect(highlightCodeBlockElement(pre!)).toBe(false);
+  });
+
+  it('preloadHighlightLanguages loads lazy backtick and tilde fenced languages (resolving aliases) without throwing', async () => {
+    expect(hljs.getLanguage('rust')).toBeUndefined();
+    expect(hljs.getLanguage('ruby')).toBeUndefined();
+    expect(hljs.getLanguage('kotlin')).toBeUndefined();
+    expect(hljs.getLanguage('yaml')).toBeUndefined();
+
+    const md = [
+      'Inline ```notafence``` text.',
+      '',
+      '```rs',
+      'fn main() { let x = 1; }',
+      '```',
+      '',
+      '~~~rb title="app.rb"',
+      'def greet',
+      '  "hi"',
+      'end',
+      '~~~',
+      '',
+      '> ```kt',
+      '> fun main() = println("ok")',
+      '> ```',
+      '',
+      '- ~~~yml',
+      '  enabled: true',
+      '  ~~~',
+      '',
+      '```totally-unknown-lang',
+      'plain content',
+      '```',
+    ].join('\n');
+
+    await expect(preloadHighlightLanguages('')).resolves.toBeUndefined();
+    await expect(
+      preloadHighlightLanguages('plain text without fences')
+    ).resolves.toBeUndefined();
+    await expect(preloadHighlightLanguages(md)).resolves.toBeUndefined();
+
+    expect(hljs.getLanguage('rust')).toBeDefined();
+    expect(hljs.getLanguage('ruby')).toBeDefined();
+    expect(hljs.getLanguage('kotlin')).toBeDefined();
+    expect(hljs.getLanguage('yaml')).toBeDefined();
+
+    const root = document.createElement('div');
+    root.innerHTML = renderMarkdownProse(md);
+    const codeBlocks = Array.from(root.querySelectorAll('pre.hljs code'));
+    expect(codeBlocks.length).toBeGreaterThanOrEqual(4);
+    expect(
+      root.querySelector('code.language-rs .hljs-keyword')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('code.language-rb .hljs-keyword')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('code.language-kt .hljs-keyword')
+    ).not.toBeNull();
+    expect(
+      root.querySelector('code.language-yml .hljs-attr, code.language-yml .hljs-literal')
+    ).not.toBeNull();
+  });
+
+  it('resolves shell, console, and shellsession via eager bash without the dead shell loader', async () => {
+    expect(normalizeHljsLanguage('console')).toBe('bash');
+    expect(normalizeHljsLanguage('shellsession')).toBe('bash');
+    expect(await ensureHljsLanguage('shell')).toBe(true);
+    expect(await ensureHljsLanguage('console')).toBe(true);
+    expect(await ensureHljsLanguage('shellsession')).toBe(true);
+
+    const root = document.createElement('div');
+    root.innerHTML = renderMarkdownProse('```console\necho "hello"\n```');
+    expect(
+      root.querySelector('code.language-console .hljs-string')
+    ).not.toBeNull();
+  });
+
+  it('keeps file: links clickable while never emitting raw file: URLs into media/resource src attributes', () => {
+    expect(isSafeMarkdownUrl('file:///Users/demo/note.md')).toBe(true);
+    expect(isSafeMarkdownUrl('file://localhost/Users/demo/note.md')).toBe(true);
+    expect(isSafeMarkdownUrl('file://remote.example/share/note.md')).toBe(false);
+
+    const md = [
+      '[LocalLink](file:///Users/demo/note.md)',
+      '<a href="file:///Users/demo/raw.md">RawLink</a>',
+      '',
+      '![SafeLocal](assets/ok.png)',
+      '![BadImg](file:///Users/demo/secret.png)',
+      '![BadImgLocalhost](file://localhost/Users/demo/secret.png)',
+      '![[file:///Users/demo/wiki.png]]',
+      '',
+      '![BadVideo](file:///Users/demo/clip.mp4)',
+      '',
+      '![BadAudio](file:///Users/demo/song.mp3)',
+      '',
+      '![BadPdf](file:///Users/demo/paper.pdf)',
+      '',
+      '![[file:///Users/demo/wiki.mp4]]',
+      '',
+      '![[file:///Users/demo/wiki.pdf]]',
+      '',
+      '<img src="file:///Users/demo/raw.png" alt="rawImg">',
+      '<img src="&#102;ile:///Users/demo/entity.png" alt="entityImg">',
+      '<video src="file:///Users/demo/raw.mp4" controls></video>',
+      '<audio src="file:///Users/demo/raw.mp3" controls></audio>',
+      '<video controls><source src="file:///Users/demo/source.mp4"></video>',
+      '<iframe src="file:///Users/demo/frame.pdf"></iframe>',
+      '<embed src="file:///Users/demo/embed.pdf">',
+      '<object data="file:///Users/demo/object.pdf"></object>',
+    ].join('\n');
+
+    const html = renderMarkdownProse(md, {
+      resolveAssetUrl: (src) => `asset://vault/${src}`,
+    });
+    const root = document.createElement('div');
+    root.innerHTML = html;
+
+    // file: links stay clickable
+    expect(
+      root.querySelector('a[href="file:///Users/demo/note.md"]')?.textContent
+    ).toBe('LocalLink');
+    expect(
+      root.querySelector('a[href="file:///Users/demo/raw.md"]')?.textContent
+    ).toBe('RawLink');
+
+    // Local relative image converted by resolveAssetUrl still renders
+    expect(
+      root.querySelector('img[alt="SafeLocal"]')?.getAttribute('src')
+    ).toBe('asset://vault/assets/ok.png');
+
+    // Zero raw file: URLs on any resource-loading element
+    const mediaEls = Array.from(
+      root.querySelectorAll('img, video, audio, source, iframe, embed, object')
+    );
+    for (const el of mediaEls) {
+      const src = el.getAttribute('src') ?? '';
+      const data = el.getAttribute('data') ?? '';
+      expect(src.toLowerCase()).not.toContain('file:');
+      expect(data.toLowerCase()).not.toContain('file:');
+    }
+    expect(root.querySelector('source, iframe, embed, object')).toBeNull();
+    expect(root.querySelectorAll('.beread-media-fallback').length).toBe(2);
+
+    // Even if a resolver returns a raw file: URL, it is stripped from src
+    const resolverFileHtml = renderMarkdownProse('![Leak](assets/leak.png)', {
+      resolveAssetUrl: () => 'file:///etc/passwd',
+    });
+    const resolverRoot = document.createElement('div');
+    resolverRoot.innerHTML = resolverFileHtml;
+    expect(
+      resolverRoot.querySelector('img')?.hasAttribute('src')
+    ).toBe(false);
+
+    // Direct sanitizeMarkdownHtml strips file: src while keeping file: href
+    const directSanitized = sanitizeMarkdownHtml(
+      '<a href="file:///Users/demo/ok.md">ok</a><img src="file:///etc/passwd"><video src="file:///a.mp4"></video><audio src="file:///a.mp3"></audio>'
+    );
+    const directRoot = document.createElement('div');
+    directRoot.innerHTML = directSanitized;
+    expect(
+      directRoot.querySelector('a')?.getAttribute('href')
+    ).toBe('file:///Users/demo/ok.md');
+    expect(directRoot.querySelector('img')?.hasAttribute('src')).toBe(false);
+    expect(directRoot.querySelector('video')?.hasAttribute('src')).toBe(false);
+    expect(directRoot.querySelector('audio')?.hasAttribute('src')).toBe(false);
+  });
+
+  it('collects document-wide footnote order ignoring code/undefined refs and renders consistent cross-slice numbering and standalone footnote sections', () => {
+    const fullDoc = [
+      '---',
+      'note: "Frontmatter ref [^fm] should be ignored"',
+      '---',
+      '',
+      'Inline code `[^code]` and undefined [^missing] do not count.',
+      '',
+      '```md',
+      'Fenced [^fence] does not count.',
+      '```',
+      '',
+      'Slice 1 cites [^beta], then [^alpha], then repeats [^beta].',
+      '',
+      'Slice 2 cites [^gamma] and [^alpha].',
+      '',
+      '[^fm]: Frontmatter footnote',
+      '[^code]: Code footnote',
+      '[^fence]: Fence footnote',
+      '[^alpha]: Alpha note with **bold** and [ref][doc-ref] plus ![Pic](assets/fn.png).',
+      '[^beta]: Beta explanation.',
+      '[^gamma]: Gamma note with <kbd>Esc</kbd> and <script>window.__fnXss = 1;</script><a href="javascript:alert(1)">bad</a>.',
+      '[^unused]: Unused definition.',
+      '',
+      '[doc-ref]: https://example.com/ref',
+    ].join('\n');
+
+    const footnotes = extractMarkdownFootnotes(fullDoc);
+    expect(footnotes).toBeDefined();
+
+    // 1. collectMarkdownFootnoteRefs: citation counts in first-reference order, ignoring code/frontmatter/undefined/unused
+    const refs = collectMarkdownFootnoteRefs(fullDoc, footnotes!);
+    expect([...refs]).toEqual([['beta', 2], ['alpha', 2], ['gamma', 1]]);
+    const order = [...refs.keys()];
+    expect(collectMarkdownFootnoteRefs('', footnotes!).size).toBe(0);
+    expect(collectMarkdownFootnoteRefs('No refs here', footnotes!).size).toBe(0);
+    expect(collectMarkdownFootnoteRefs('Ref [^alpha]', {}).size).toBe(0);
+
+    // 2. Numbering with footnoteOrder across independent slices (plus fallback when label not in order)
+    const slice2Html = renderMarkdownProse(
+      'Slice 2 cites [^gamma], [^alpha], repeat [^gamma], and extra [^unused].',
+      {
+        initialFootnotes: footnotes,
+        footnoteOrder: order,
+        omitFootnoteTail: true,
+      }
+    );
+    const slice2Root = document.createElement('div');
+    slice2Root.innerHTML = slice2Html;
+    expect(slice2Root.querySelector('section.beread-footnotes')).toBeNull();
+    const slice2Refs = Array.from(
+      slice2Root.querySelectorAll('sup.beread-footnote-ref a')
+    );
+    expect(
+      slice2Refs.map((a) => ({
+        text: a.textContent,
+        href: a.getAttribute('href'),
+        id: a.getAttribute('id'),
+      }))
+    ).toEqual([
+      { text: '3', href: '#fn-gamma', id: 'fnref-gamma' },
+      { text: '2', href: '#fn-alpha', id: 'fnref-alpha' },
+      { text: '3', href: '#fn-gamma', id: 'fnref-gamma-2' },
+      // [^unused] is not in `order`, so it falls back to sequential `list.length + 1` (2 previous entries -> 3)
+      { text: '3', href: '#fn-unused', id: 'fnref-unused' },
+    ]);
+
+    // Without footnoteOrder, numbering stays sequential from 1
+    const defaultSliceRoot = document.createElement('div');
+    defaultSliceRoot.innerHTML = renderMarkdownProse(
+      'Slice 2 cites [^gamma] and [^alpha].',
+      {
+        initialFootnotes: footnotes,
+        omitFootnoteTail: true,
+      }
+    );
+    expect(
+      Array.from(
+        defaultSliceRoot.querySelectorAll('sup.beread-footnote-ref a')
+      ).map((a) => a.textContent)
+    ).toEqual(['1', '2']);
+
+    // 3. renderMarkdownFootnoteSection matches beread_footnote_tail markup, sanitizes, and skips missing/empty
+    const tailPairDoc = [
+      'First[^beta] and second[^alpha].',
+      '',
+      '[^alpha]: Alpha note with **bold**.',
+      '[^beta]: Beta explanation.',
+    ].join('\n');
+    const tailFootnotes = extractMarkdownFootnotes(tailPairDoc)!;
+    const inlineTailFull = renderMarkdownProse(tailPairDoc);
+    const tailStart = inlineTailFull.indexOf('<section class="beread-footnotes">');
+    expect(tailStart).toBeGreaterThan(-1);
+    const expectedTailHtml = inlineTailFull.slice(tailStart);
+    const standaloneTailHtml = renderMarkdownFootnoteSection(
+      tailFootnotes,
+      new Map([['beta', 1], ['missing-label', 1], ['alpha', 1]])
+    );
+    expect(standaloneTailHtml).toBe(expectedTailHtml);
+
+    // Sanitizes unsafe HTML/URLs and respects resolveAssetUrl & initialReferences
+    const references = extractMarkdownReferences(fullDoc);
+    expect(references).toBeDefined();
+    const richSectionHtml = renderMarkdownFootnoteSection(footnotes!, refs, {
+      resolveAssetUrl: (src) => `asset://vault/${src}`,
+      initialReferences: references,
+    });
+    const secRoot = document.createElement('div');
+    secRoot.innerHTML = richSectionHtml;
+    const items = Array.from(secRoot.querySelectorAll('section.beread-footnotes > ol > li'));
+    expect(items.map((li) => li.id)).toEqual(['fn-beta', 'fn-alpha', 'fn-gamma']);
+    // One back-link per citation, in document order
+    const backrefs = (li: Element) =>
+      Array.from(li.querySelectorAll('a.beread-footnote-backref')).map((a) => a.getAttribute('href'));
+    expect(backrefs(items[0])).toEqual(['#fnref-beta', '#fnref-beta-2']);
+    expect(backrefs(items[2])).toEqual(['#fnref-gamma']);
+
+    // Chunks rendered separately continue the citation numbering
+    const seen = new Map<string, number>();
+    const chunkIds = ['Cites [^beta] and [^alpha].', 'Cites [^alpha] and [^beta].'].map((md) => {
+      const html = renderMarkdownProse(md, { initialFootnotes: footnotes, footnoteOrder: order, omitFootnoteTail: true });
+      return Array.from(numberFootnoteRefs(html, seen).matchAll(/id="(fnref-[^"]+)"/g), (m) => m[1]);
+    });
+    expect(chunkIds).toEqual([['fnref-beta', 'fnref-alpha'], ['fnref-alpha-2', 'fnref-beta-2']]);
+    expect(items[1].querySelector('strong')?.textContent).toBe('bold');
+    expect(items[1].querySelector('a[href="https://example.com/ref"]')?.textContent).toBe(
+      'ref'
+    );
+    expect(items[1].querySelector('img')?.getAttribute('src')).toBe(
+      'asset://vault/assets/fn.png'
+    );
+    expect(items[2].querySelector('kbd')?.textContent).toBe('Esc');
+    expect(items[2].querySelector('script')).toBeNull();
+    expect(richSectionHtml).not.toContain('window.__fnXss');
+    expect(richSectionHtml).not.toContain('javascript:');
+
+    // Returns empty string when order is empty or contains no defined labels
+    expect(renderMarkdownFootnoteSection(footnotes!, new Map())).toBe('');
+    expect(renderMarkdownFootnoteSection(footnotes!, new Map([['missing', 1], ['unknown', 1]]))).toBe('');
+    expect(renderMarkdownFootnoteSection({}, new Map([['alpha', 1]]))).toBe('');
+  });
+
+  it('disables Setext underline headings while preserving ATX headings, <hr> rules, and YAML frontmatter', () => {
+    // 1. Lone `-` below a paragraph stays inside <p> (never <h2> or <hr>)
+    const loneDashHtml = renderMarkdownProse('手机端：\n-');
+    const loneDashBlocks = parseTopLevelBlocks(loneDashHtml);
+    expect(loneDashBlocks.map((el) => el.tagName)).toEqual(['P']);
+    expect(loneDashBlocks[0].querySelector('br')).not.toBeNull();
+    expect(loneDashBlocks[0].textContent).toContain('手机端：');
+    expect(loneDashBlocks[0].textContent).toContain('-');
+    expect(loneDashBlocks[0].getAttribute('data-bk-start')).toBe('0');
+    expect(loneDashBlocks[0].getAttribute('data-bk-end')).toBe('2');
+
+    // 2. `===` underline below a paragraph stays inside <p> (never <h1>)
+    const equalsHtml = renderMarkdownProse('Title\n===');
+    const equalsBlocks = parseTopLevelBlocks(equalsHtml);
+    expect(equalsBlocks.map((el) => el.tagName)).toEqual(['P']);
+    expect(equalsBlocks[0].querySelector('br')).not.toBeNull();
+    expect(equalsBlocks[0].textContent).toContain('Title');
+    expect(equalsBlocks[0].textContent).toContain('===');
+    expect(equalsBlocks[0].getAttribute('data-bk-start')).toBe('0');
+    expect(equalsBlocks[0].getAttribute('data-bk-end')).toBe('2');
+
+    // 3. `---` (>= 3 dashes) immediately below a paragraph renders <p> followed by <hr> (never <h2>)
+    const hrBelowParaHtml = renderMarkdownProse('段落\n---');
+    const hrBelowParaBlocks = parseTopLevelBlocks(hrBelowParaHtml);
+    expect(hrBelowParaBlocks.map((el) => el.tagName)).toEqual(['P', 'HR']);
+    expect(hrBelowParaBlocks[0].textContent).toBe('段落');
+    expect(hrBelowParaBlocks[0].getAttribute('data-bk-start')).toBe('0');
+    expect(hrBelowParaBlocks[0].getAttribute('data-bk-end')).toBe('1');
+    expect(hrBelowParaBlocks[1].getAttribute('data-bk-start')).toBe('1');
+    expect(hrBelowParaBlocks[1].getAttribute('data-bk-end')).toBe('2');
+
+    const fourDashBlocks = parseTopLevelBlocks(renderMarkdownProse('段落\n----'));
+    expect(fourDashBlocks.map((el) => el.tagName)).toEqual(['P', 'HR']);
+    expect(fourDashBlocks[0].textContent).toBe('段落');
+
+    // 4. Leading YAML frontmatter and ATX headings remain intact alongside Setext-like lines
+    const combinedMd = [
+      '---',
+      'title: "Frontmatter Preserved"',
+      '---',
+      '',
+      '# 一级标题',
+      '',
+      '## 二级标题',
+      '',
+      '手机端：',
+      '-',
+      '',
+      'Title',
+      '===',
+      '',
+      '段落',
+      '---',
+    ].join('\n');
+
+    const combinedHtml = renderMarkdownProse(combinedMd);
+    const root = document.createElement('div');
+    root.innerHTML = combinedHtml;
+
+    const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+    expect(headings.map((el) => ({ tag: el.tagName, text: el.textContent, id: el.id }))).toEqual([
+      { tag: 'H1', text: '一级标题', id: '一级标题' },
+      { tag: 'H2', text: '二级标题', id: '二级标题' },
+    ]);
+    expect(headings[0].getAttribute('data-bk-start')).toBe('4');
+    expect(headings[0].getAttribute('data-bk-end')).toBe('5');
+    expect(root.querySelectorAll('hr')).toHaveLength(1);
+    expect(combinedHtml).not.toContain('Frontmatter Preserved');
+
+    const chunks = renderMarkdownProseChunks(combinedMd, undefined, {
+      maxBlocksPerChunk: 1,
+    });
+    expect(normalizeHtml(chunks.join(''))).toBe(normalizeHtml(combinedHtml));
   });
 });

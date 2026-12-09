@@ -22,7 +22,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::{mpsc, oneshot, Mutex, Notify, OnceCell};
 use tokio::task::JoinHandle;
@@ -30,11 +30,16 @@ use uuid::Uuid;
 
 pub const AGENT_TURN_DIFFS_EVENT: &str = "agent:turn-diffs";
 const STDERR_TAIL_MAX_BYTES: usize = 4096;
+const MAX_STDOUT_LINE_BYTES: usize = 32 * 1024 * 1024;
+const LINE_BUFFER_RETAIN_CAP: usize = 64 * 1024;
+const MAX_CLI_ARG_LEN: usize = 256;
 const DELTA_COALESCE_WINDOW: Duration = Duration::from_millis(16);
 const CLAUDE_ARGV_PROMPT_LIMIT: usize = 32_768;
+const TERM_GRACE_TIMEOUT: Duration = Duration::from_millis(1500);
+const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 const OPENCODE_CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
 const TIVANO_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const TIVANO_POST_TERMINAL_TIMEOUT: Duration = Duration::from_secs(3);
+const POST_TERMINAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 static RESOLVED_PATH_DIRS: OnceCell<Vec<PathBuf>> = OnceCell::const_new();
 static RESOLVED_JOINED_PATH: OnceLock<String> = OnceLock::new();
@@ -260,6 +265,37 @@ pub enum TurnOutcome {
     Cancelled,
 }
 
+#[derive(Debug, Clone)]
+pub struct TurnCompletion {
+    pub outcome: TurnOutcome,
+    pub attributed_writes: Vec<String>,
+}
+
+impl TurnCompletion {
+    fn new(outcome: TurnOutcome, attributed_writes: Vec<String>) -> Self {
+        Self {
+            outcome,
+            attributed_writes,
+        }
+    }
+
+    fn without_writes(outcome: TurnOutcome) -> Self {
+        Self {
+            outcome,
+            attributed_writes: Vec::new(),
+        }
+    }
+}
+
+pub struct TurnRequest {
+    pub turn_id: String,
+    pub prompt: String,
+    pub context: Vec<AgentContextItem>,
+    pub handoff: Option<String>,
+    pub fallback_handoff: Option<String>,
+    pub surface: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnDiffsPayload {
@@ -270,20 +306,12 @@ pub struct TurnDiffsPayload {
 
 #[async_trait]
 pub trait AgentSessionHandle: Send + Sync {
-    #[allow(dead_code)]
-    fn session_id(&self) -> &str;
     fn vault_root(&self) -> &Path;
-    async fn set_model(&self, model: Option<String>) -> Result<(), CommandError>;
     async fn send_turn(
         &self,
-        turn_id: String,
-        prompt: String,
-        context: Vec<AgentContextItem>,
-        handoff: Option<String>,
-        fallback_handoff: Option<String>,
-        surface: Option<String>,
+        req: TurnRequest,
         on_event: Channel<UnifiedAgentEvent>,
-        completion_tx: oneshot::Sender<TurnOutcome>,
+        completion_tx: oneshot::Sender<TurnCompletion>,
     ) -> Result<(), CommandError>;
     async fn cancel_turn(&self) -> Result<(), CommandError>;
     async fn respond_permission(&self, request_id: String, approved: bool) -> Result<(), CommandError>;
@@ -323,16 +351,9 @@ async fn resolve_user_path_dirs() -> &'static Vec<PathBuf> {
             let mut dirs: Vec<PathBuf> = Vec::new();
 
             let mut probe_cmd = Command::new("/bin/zsh");
-            probe_cmd
-                .args(["-lc", "printf '%s' \"$PATH\""])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            if let Ok(Ok(output)) = tokio::time::timeout(
-                Duration::from_secs(2),
-                probe_cmd.output(),
-            )
-            .await
+            probe_cmd.args(["-lc", "printf '%s' \"$PATH\""]);
+            if let Some(output) =
+                run_command_output_in_process_group(&mut probe_cmd, Duration::from_secs(2)).await
             {
                 if output.status.success() {
                     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -391,10 +412,63 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn validate_executable_override(raw: &str) -> Result<PathBuf, CommandError> {
+    let err = |msg: String| CommandError::new("INVALID_EXECUTABLE_OVERRIDE", msg);
+    if raw.contains('\0') {
+        return Err(err("executableOverride must not contain NUL bytes".to_string()));
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(err(format!("executableOverride must be an absolute path: {raw}")));
+    }
+    if !is_executable_file(&path) {
+        return Err(err(format!("executableOverride must point to an existing executable regular file: {raw}")));
+    }
+    Ok(path)
+}
+
+fn validate_cli_arg_value(field_name: &str, value: &str) -> Result<(), CommandError> {
+    let err = |detail: String| CommandError::new("INVALID_CLI_ARGUMENT", format!("Invalid {field_name}: {detail}"));
+    if value.is_empty() || value.len() > MAX_CLI_ARG_LEN {
+        return Err(err(format!("length must be between 1 and {MAX_CLI_ARG_LEN} bytes")));
+    }
+    if value.starts_with('-') {
+        return Err(err("value must not start with '-'".to_string()));
+    }
+    if value.contains("..") {
+        return Err(err("value must not contain '..'".to_string()));
+    }
+    let mut chars = value.chars();
+    let valid_first = chars.next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@' | '+'));
+    if !valid_first || !valid_rest {
+        return Err(err("contains disallowed characters".to_string()));
+    }
+    Ok(())
+}
+
+fn validate_optional_cli_arg(field_name: &str, value: Option<String>) -> Result<Option<String>, CommandError> {
+    let normalized = normalize_optional_string(value);
+    if let Some(ref v) = normalized {
+        validate_cli_arg_value(field_name, v)?;
+    }
+    Ok(normalized)
+}
+
+fn base_agent_command(exe: &Path, vault_root: &Path, path_env: &str, stdin: Stdio) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(vault_root)
+        .env("PATH", path_env)
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
 pub(crate) async fn find_executable(binary: &str, override_path: Option<&str>) -> Option<PathBuf> {
     if let Some(ov) = override_path {
         let p = PathBuf::from(ov);
-        if is_executable_file(&p) {
+        if p.is_absolute() && is_executable_file(&p) {
             return Some(p);
         }
     }
@@ -503,87 +577,113 @@ fn process_group_has_live_members(pgid: libc::pid_t) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-async fn terminate_child_process_group(child: &mut Child) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessSignal {
+    Term,
+    Int,
+}
+
+#[cfg(unix)]
+fn send_signal_to_process_group(pgid: libc::pid_t, signal: libc::c_int) {
+    // SAFETY: `pgid` is a negated positive child PID from `setpgid(0, 0)`.
+    unsafe {
+        libc::kill(pgid, signal);
+    }
+}
+
+async fn signal_child_process_group(
+    child: &mut Child,
+    signal: ProcessSignal,
+    grace_timeout: Duration,
+) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
-        let pgid = -(pid as libc::pid_t);
-        let grace_deadline = Instant::now() + Duration::from_millis(1500);
-        // SAFETY: Sending SIGTERM to the child's dedicated process group created
-        // by `setpgid(0, 0)`.
-        unsafe {
-            libc::kill(pgid, libc::SIGTERM);
-        }
-        if tokio::time::timeout(Duration::from_millis(1500), child.wait())
-            .await
-            .is_err()
-        {
-            // SAFETY: Escalating to SIGKILL after the 1.5s graceful window.
-            unsafe {
-                libc::kill(pgid, libc::SIGKILL);
+        if pid > 0 && pid <= libc::pid_t::MAX as u32 {
+            let pgid = -(pid as libc::pid_t);
+            let sig = match signal {
+                ProcessSignal::Term => libc::SIGTERM,
+                ProcessSignal::Int => libc::SIGINT,
+            };
+            let grace_deadline = Instant::now() + grace_timeout;
+            send_signal_to_process_group(pgid, sig);
+            if tokio::time::timeout(grace_timeout, child.wait())
+                .await
+                .is_err()
+            {
+                send_signal_to_process_group(pgid, libc::SIGKILL);
+                let _ = child.wait().await;
+                return;
             }
-            let _ = child.wait().await;
+            // Even after the leader exits, grandchild processes in the same process group may
+            // still be alive (e.g. holding inherited stdout/stderr pipes open). Wait briefly
+            // within the remaining grace window, then escalate SIGKILL to `-pid`.
+            let group_deadline = grace_deadline.min(Instant::now() + Duration::from_millis(250));
+            while process_group_has_live_members(pgid) && Instant::now() < group_deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if process_group_has_live_members(pgid) {
+                send_signal_to_process_group(pgid, libc::SIGKILL);
+            }
             return;
         }
-        // Even after the leader exits, grandchild processes in the same process group may
-        // still be alive (e.g. holding inherited stdout/stderr pipes open). Wait briefly
-        // within the remaining grace window, then escalate SIGKILL to `-pid`.
-        let group_deadline = grace_deadline.min(Instant::now() + Duration::from_millis(250));
-        while process_group_has_live_members(pgid) && Instant::now() < group_deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        if process_group_has_live_members(pgid) {
-            // SAFETY: Escalating SIGKILL to remaining processes in the child's process group.
-            unsafe {
-                libc::kill(pgid, libc::SIGKILL);
-            }
-        }
-        return;
     }
+
+    #[cfg(not(unix))]
+    let _ = (signal, grace_timeout);
 
     let _ = child.kill().await;
     let _ = child.wait().await;
 }
 
-async fn interrupt_child_process_group(child: &mut Child) {
-    #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let pgid = -(pid as libc::pid_t);
-        let grace_deadline = Instant::now() + Duration::from_secs(2);
-        // SAFETY: Sending SIGINT to the child's dedicated process group created
-        // by `setpgid(0, 0)`.
-        unsafe {
-            libc::kill(pgid, libc::SIGINT);
-        }
-        if tokio::time::timeout(Duration::from_secs(2), child.wait())
-            .await
-            .is_err()
-        {
-            // SAFETY: Escalating to SIGKILL after the 2s graceful interrupt window.
-            unsafe {
-                libc::kill(pgid, libc::SIGKILL);
+async fn run_command_output_in_process_group(
+    cmd: &mut Command,
+    timeout_after: Duration,
+) -> Option<std::process::Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = spawn_with_process_group(cmd).ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut read_handle = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf).await;
+        buf
+    });
+    let status = match tokio::time::timeout(timeout_after, child.wait()).await {
+        Ok(Ok(status)) => status,
+        _ => {
+            signal_child_process_group(&mut child, ProcessSignal::Term, TERM_GRACE_TIMEOUT).await;
+            if tokio::time::timeout(Duration::from_millis(500), &mut read_handle).await.is_err() {
+                read_handle.abort();
             }
-            let _ = child.wait().await;
-            return;
+            return None;
         }
-        let group_deadline = grace_deadline.min(Instant::now() + Duration::from_millis(250));
-        while process_group_has_live_members(pgid) && Instant::now() < group_deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let out_bytes = match tokio::time::timeout(Duration::from_millis(500), &mut read_handle).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            read_handle.abort();
+            Vec::new()
         }
-        if process_group_has_live_members(pgid) {
-            // SAFETY: Escalating SIGKILL to remaining processes in the child's process group.
-            unsafe {
-                libc::kill(pgid, libc::SIGKILL);
-            }
-        }
-        return;
-    }
+    };
+    Some(std::process::Output {
+        status,
+        stdout: out_bytes,
+        stderr: Vec::new(),
+    })
+}
 
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+fn spawn_stdout_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TivanoChildExit {
+enum ChildExit {
     Exited(bool),
     TimedOut,
     Cancelled,
@@ -592,44 +692,42 @@ enum TivanoChildExit {
 async fn reap_child_bounded(
     child: &mut Child,
     timeout_after: Duration,
-    use_sigint_on_cancel: bool,
+    cancel_signal: ProcessSignal,
+    cancel_grace: Duration,
     is_cancelled: impl Fn() -> bool,
-) -> TivanoChildExit {
+) -> ChildExit {
     let deadline = Instant::now() + timeout_after;
     loop {
         if is_cancelled() {
-            if use_sigint_on_cancel {
-                interrupt_child_process_group(child).await;
-            } else {
-                terminate_child_process_group(child).await;
-            }
-            return TivanoChildExit::Cancelled;
+            signal_child_process_group(child, cancel_signal, cancel_grace).await;
+            return ChildExit::Cancelled;
         }
         match child.try_wait() {
-            Ok(Some(status)) => return TivanoChildExit::Exited(status.success()),
+            Ok(Some(status)) => return ChildExit::Exited(status.success()),
             Ok(None) => {}
             Err(err) => {
                 log::warn!("Failed to wait for agent process: {err}");
-                return TivanoChildExit::Exited(false);
+                return ChildExit::Exited(false);
             }
         }
-        if Instant::now() >= deadline {
-            terminate_child_process_group(child).await;
-            return TivanoChildExit::TimedOut;
+        let now = Instant::now();
+        if now >= deadline {
+            signal_child_process_group(child, ProcessSignal::Term, TERM_GRACE_TIMEOUT).await;
+            return ChildExit::TimedOut;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        let step = (deadline - now).min(Duration::from_millis(25));
+        match tokio::time::timeout(step, child.wait()).await {
+            Ok(Ok(status)) => return ChildExit::Exited(status.success()),
+            Ok(Err(err)) => {
+                log::warn!("Failed to wait for agent process: {err}");
+                return ChildExit::Exited(false);
+            }
+            Err(_) => {}
+        }
     }
 }
 
-async fn reap_tivano_child(
-    child: &mut Child,
-    timeout_after: Duration,
-    is_cancelled: impl Fn() -> bool,
-) -> TivanoChildExit {
-    reap_child_bounded(child, timeout_after, true, is_cancelled).await
-}
-
-async fn collect_tivano_stderr(
+async fn collect_stderr_bounded(
     drain: &mut JoinHandle<String>,
     timeout_after: Duration,
 ) -> (String, bool) {
@@ -638,7 +736,6 @@ async fn collect_tivano_stderr(
         Ok(Err(_)) => (String::new(), false),
         Err(_) => {
             drain.abort();
-            let _ = drain.await;
             (String::new(), true)
         }
     }
@@ -647,6 +744,7 @@ async fn collect_tivano_stderr(
 /// Formats selected Vault context items into a structured header ahead of the
 /// user prompt so any CLI/ACP agent gets exact file paths and line ranges.
 pub fn format_context_prompt(prompt: &str, context: &[AgentContextItem]) -> String {
+    use std::fmt::Write as _;
     if context.is_empty() {
         return prompt.to_string();
     }
@@ -655,44 +753,28 @@ pub fn format_context_prompt(prompt: &str, context: &[AgentContextItem]) -> Stri
     for item in context {
         match item {
             AgentContextItem::File { path } => {
-                out.push_str(&format!("- file: {path}\n"));
+                let _ = writeln!(out, "- file: {path}");
             }
             AgentContextItem::ActiveDoc { path, cursor_line } => match cursor_line {
-                Some(line) => out.push_str(&format!("- active_doc: {path} (cursor L{line})\n")),
-                None => out.push_str(&format!("- active_doc: {path}\n")),
+                Some(line) => { let _ = writeln!(out, "- active_doc: {path} (cursor L{line})"); }
+                None => { let _ = writeln!(out, "- active_doc: {path}"); }
             },
-            AgentContextItem::Selection {
-                path,
-                start_line,
-                end_line,
-                excerpt,
-            } => {
-                out.push_str(&format!(
-                    "- selection: {path}#L{start_line}-L{end_line}\n```\n{excerpt}\n```\n"
-                ));
+            AgentContextItem::Selection { path, start_line, end_line, excerpt } => {
+                let _ = writeln!(out, "- selection: {path}#L{start_line}-L{end_line}\n```\n{excerpt}\n```");
             }
             AgentContextItem::HtmlBlock {
-                path,
-                start_line,
-                end_line,
-                focused_node_text,
-                raw_html_byte_len,
-                excerpt,
+                path, start_line, end_line, focused_node_text, raw_html_byte_len, excerpt,
             } => {
-                out.push_str(&format!(
-                    "- html_block: {path}#L{start_line}-L{end_line}"
-                ));
+                let _ = write!(out, "- html_block: {path}#L{start_line}-L{end_line}");
                 if let Some(len) = raw_html_byte_len {
-                    out.push_str(&format!(" ({len} bytes)"));
+                    let _ = write!(out, " ({len} bytes)");
                 }
                 if let Some(text) = focused_node_text {
-                    out.push_str(&format!(" focused_text={text:?}"));
+                    let _ = write!(out, " focused_text={text:?}");
                 }
                 out.push('\n');
-                if let Some(html) = excerpt {
-                    if !html.trim().is_empty() {
-                        out.push_str(&format!("```html\n{html}\n```\n"));
-                    }
+                if let Some(html) = excerpt.as_deref().filter(|h| !h.trim().is_empty()) {
+                    let _ = writeln!(out, "```html\n{html}\n```");
                 }
             }
         }
@@ -741,6 +823,8 @@ fn filesystem_root_for_path(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("/"))
 }
 
+const SURGICAL_EDITS_RULE: &str =
+    "- Surgical edits: Make minimal, byte-preserving edits that preserve untouched Markdown lines, blank lines, YAML frontmatter, and embedded HTML structure.";
 const CAPSULE_SURFACE_RULE: &str =
     "- Capsule surface: Apply requested rewrites or edits directly to the targeted span in the file on disk unless the user asked a pure question.";
 
@@ -752,18 +836,17 @@ pub fn build_beread_instructions(
     permission_mode: AgentPermissionMode,
 ) -> String {
     let root = vault_root.display();
-    let mut text = match permission_mode {
+    let header = match permission_mode {
         AgentPermissionMode::VaultOnly => format!(
             "You are operating inside BeRead on vault `{root}`.\n\
-             - Workspace boundary: Only read, search, or edit files inside `{root}`. Do NOT read external paths outside `{root}` and do NOT execute shell, git, or terminal commands in non-interactive sessions.\n\
-             - Surgical edits: Make minimal, byte-preserving edits that preserve untouched Markdown lines, blank lines, YAML frontmatter, and embedded HTML structure."
+             - Workspace boundary: Only read, search, or edit files inside `{root}`. Do NOT read external paths outside `{root}` and do NOT execute shell, git, or terminal commands in non-interactive sessions."
         ),
         AgentPermissionMode::FullAccess => format!(
             "You are operating inside BeRead with active vault `{root}`.\n\
-             - Workspace access: `{root}` is the primary vault, and full external access is enabled - you may read or edit external paths outside `{root}` and execute shell, git, or terminal commands when needed to fulfill the user's request.\n\
-             - Surgical edits: Make minimal, byte-preserving edits that preserve untouched Markdown lines, blank lines, YAML frontmatter, and embedded HTML structure."
+             - Workspace access: `{root}` is the primary vault, and full external access is enabled - you may read or edit external paths outside `{root}` and execute shell, git, or terminal commands when needed to fulfill the user's request."
         ),
     };
+    let mut text = format!("{header}\n{SURGICAL_EDITS_RULE}");
     if matches!(surface.map(str::trim), Some("capsule")) {
         text.push('\n');
         text.push_str(CAPSULE_SURFACE_RULE);
@@ -795,48 +878,97 @@ pub fn apply_turn_instructions(
     }
 }
 
-static TURN_ATTRIBUTED_WRITES: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, Vec<String>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+fn json_str<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    val.get(key).and_then(|v| v.as_str())
+}
 
-fn register_turn_attributed_writes(turn_id: &str) {
-    if let Ok(mut map) = TURN_ATTRIBUTED_WRITES.lock() {
-        map.insert(turn_id.to_string(), Vec::new());
+fn json_str_any<'a>(val: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| val.get(*k).and_then(|v| v.as_str()))
+}
+
+fn json_non_empty<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    json_str(val, key).filter(|s| !s.is_empty())
+}
+
+fn json_bool(val: &serde_json::Value, key: &str) -> Option<bool> {
+    val.get(key).and_then(|v| v.as_bool())
+}
+
+fn json_u64_any(val: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| val.get(*k).and_then(|v| v.as_u64()))
+}
+
+fn json_array<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a [serde_json::Value]> {
+    val.get(key).and_then(|v| v.as_array()).map(Vec::as_slice)
+}
+
+fn push_delta(events: &mut Vec<UnifiedAgentEvent>, turn_id: &str, thinking: bool, text: impl Into<String>) {
+    let text = text.into();
+    let turn_id = turn_id.to_string();
+    events.push(if thinking {
+        UnifiedAgentEvent::ThinkingDelta { turn_id, text }
+    } else {
+        UnifiedAgentEvent::TextDelta { turn_id, text }
+    });
+}
+
+fn push_turn_error(
+    events: &mut Vec<UnifiedAgentEvent>,
+    turn_id: &str,
+    code: impl Into<String>,
+    message: impl Into<String>,
+) {
+    events.push(UnifiedAgentEvent::TurnError {
+        turn_id: turn_id.to_string(),
+        code: code.into(),
+        message: message.into(),
+        recoverable: true,
+    });
+}
+
+fn push_or_defer_file_touch(
+    events: &mut Vec<UnifiedAgentEvent>,
+    pending_writes: &mut PendingToolFileTouches,
+    turn_id: &str,
+    call_id: &str,
+    path: String,
+    touch_kind: &str,
+    defer_write: bool,
+) {
+    if touch_kind == "read" {
+        events.push(UnifiedAgentEvent::FileTouched {
+            turn_id: turn_id.to_string(),
+            path,
+            kind: "read".to_string(),
+        });
+    } else if defer_write {
+        pending_writes.defer_write(call_id, path, touch_kind.to_string());
+    } else {
+        pending_writes.record_candidate_write(&path);
     }
 }
 
-fn record_turn_attributed_write_path(turn_id: &str, path: &str) {
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+fn json_preview(val: Option<&serde_json::Value>, max_chars: usize) -> String {
+    match val.filter(|v| !v.is_null()) {
+        Some(v) => v
+            .as_str()
+            .map(|s| truncate_preview(s, max_chars))
+            .unwrap_or_else(|| truncate_preview(&v.to_string(), max_chars)),
+        None => String::new(),
+    }
+}
+
+fn push_unique_path(list: &mut Vec<String>, path: &str) {
     if path.trim().is_empty() {
         return;
     }
-    if let Ok(mut map) = TURN_ATTRIBUTED_WRITES.lock() {
-        if let Some(list) = map.get_mut(turn_id) {
-            if !list.iter().any(|existing| existing == path) {
-                list.push(path.to_string());
-            }
-        }
+    if !list.iter().any(|existing| existing == path) {
+        list.push(path.to_string());
     }
-}
-
-fn record_attributed_write_event(ev: &UnifiedAgentEvent) {
-    if let UnifiedAgentEvent::FileTouched {
-        turn_id,
-        path,
-        kind,
-    } = ev
-    {
-        if kind != "read" {
-            record_turn_attributed_write_path(turn_id, path);
-        }
-    }
-}
-
-fn drain_turn_attributed_writes(turn_id: &str) -> Vec<String> {
-    TURN_ATTRIBUTED_WRITES
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(turn_id))
-        .unwrap_or_default()
 }
 
 fn extract_context_paths(context: &[AgentContextItem]) -> Option<Vec<String>> {
@@ -848,24 +980,14 @@ fn extract_context_paths(context: &[AgentContextItem]) -> Option<Vec<String>> {
             | AgentContextItem::Selection { path, .. }
             | AgentContextItem::HtmlBlock { path, .. } => path.trim(),
         };
-        if !raw.is_empty() && !paths.iter().any(|existing: &String| existing == raw) {
-            paths.push(raw.to_string());
-        }
+        push_unique_path(&mut paths, raw);
     }
-    if paths.is_empty() {
-        None
-    } else {
-        Some(paths)
-    }
+    (!paths.is_empty()).then_some(paths)
 }
 
 fn normalize_tool_summary(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.chars().take(240).collect())
-    }
+    (!trimmed.is_empty()).then(|| truncate_preview(trimmed, 240))
 }
 
 fn extract_json_summary(val: Option<&serde_json::Value>) -> Option<String> {
@@ -873,13 +995,9 @@ fn extract_json_summary(val: Option<&serde_json::Value>) -> Option<String> {
     if let Some(s) = v.as_str() {
         return normalize_tool_summary(s);
     }
-    if let Some(obj) = v.as_object() {
-        if let Some(msg) = obj
-            .get("message")
-            .or_else(|| obj.get("text"))
-            .or_else(|| obj.get("summary"))
-            .or_else(|| obj.get("content").and_then(|c| c.get("text")))
-            .and_then(|m| m.as_str())
+    if v.is_object() {
+        if let Some(msg) = json_str_any(v, &["message", "text", "summary"])
+            .or_else(|| v.get("content").and_then(|c| json_str(c, "text")))
         {
             if let Some(norm) = normalize_tool_summary(msg) {
                 return Some(norm);
@@ -891,13 +1009,8 @@ fn extract_json_summary(val: Option<&serde_json::Value>) -> Option<String> {
             .iter()
             .filter_map(|item| {
                 item.as_str()
-                    .or_else(|| item.get("text").and_then(|t| t.as_str()))
-                    .or_else(|| {
-                        item.get("content")
-                            .and_then(|c| c.get("text"))
-                            .and_then(|t| t.as_str())
-                    })
-                    .or_else(|| item.get("message").and_then(|m| m.as_str()))
+                    .or_else(|| json_str_any(item, &["text", "message"]))
+                    .or_else(|| item.get("content").and_then(|c| json_str(c, "text")))
             })
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -913,6 +1026,7 @@ fn extract_json_summary(val: Option<&serde_json::Value>) -> Option<String> {
 struct PendingToolFileTouches {
     by_call_id: HashMap<String, Vec<(String, String)>>,
     kind_by_call_id: HashMap<String, String>,
+    attributed_writes: Vec<String>,
 }
 
 impl PendingToolFileTouches {
@@ -925,14 +1039,22 @@ impl PendingToolFileTouches {
         self.kind_by_call_id.get(call_id).map(String::as_str)
     }
 
-    fn defer_write(&mut self, turn_id: &str, call_id: &str, path: String, kind: String) {
+    fn record_candidate_write(&mut self, path: &str) {
+        push_unique_path(&mut self.attributed_writes, path);
+    }
+
+    fn drain_attributed_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.attributed_writes)
+    }
+
+    fn defer_write(&mut self, call_id: &str, path: String, kind: String) {
         if path.trim().is_empty() {
             return;
         }
         // Record candidate write targets immediately for end-of-turn disk snapshot
         // comparison so newly created files are still attributed and revertible if
         // the turn is cancelled or the tool fails mid-write before its result arrives.
-        record_turn_attributed_write_path(turn_id, &path);
+        self.record_candidate_write(&path);
         let list = self.by_call_id.entry(call_id.to_string()).or_default();
         if !list.iter().any(|(p, k)| p == &path && k == &kind) {
             list.push((path, kind));
@@ -963,9 +1085,24 @@ struct TurnStreamTracker {
     saw_failed_tool: bool,
     last_failed_tool_summary: Option<String>,
     saw_meaningful_output: bool,
+    attributed_writes: Vec<String>,
 }
 
 impl TurnStreamTracker {
+    fn record_attributed_write(&mut self, path: &str) {
+        push_unique_path(&mut self.attributed_writes, path);
+    }
+
+    fn extend_attributed_writes(&mut self, paths: impl IntoIterator<Item = String>) {
+        for path in paths {
+            self.record_attributed_write(&path);
+        }
+    }
+
+    fn take_attributed_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.attributed_writes)
+    }
+
     fn observe(&mut self, ev: &UnifiedAgentEvent) {
         match ev {
             UnifiedAgentEvent::TextDelta { text, .. } if !text.trim().is_empty() => {
@@ -978,12 +1115,12 @@ impl TurnStreamTracker {
             UnifiedAgentEvent::ToolCallStart { .. } => {
                 self.saw_meaningful_output = true;
             }
-            UnifiedAgentEvent::FileTouched { kind, .. } => {
+            UnifiedAgentEvent::FileTouched { path, kind, .. } => {
                 self.saw_meaningful_output = true;
                 if kind != "read" {
                     self.saw_non_read_file_touch = true;
+                    self.record_attributed_write(path);
                 }
-                record_attributed_write_event(ev);
             }
             UnifiedAgentEvent::ToolCallEnd {
                 ok: false, summary, ..
@@ -1022,103 +1159,64 @@ fn finalize_turn_outcome(outcome: TurnOutcome, diffs_empty: bool) -> TurnOutcome
     }
 }
 
+fn is_explicit_stale_session_code(code: &str) -> bool {
+    matches!(
+        code,
+        "TIVANO_SESSION_EXPIRED" | "TIVANO_SESSION_NOT_FOUND" | "TIVANO_INVALID_SESSION"
+    )
+}
+
 fn has_non_retryable_error_signal(code: &str, combined_lower: &str) -> bool {
     if matches!(
         code,
-        "TIVANO_APP_UNAVAILABLE"
-            | "TIVANO_MODEL_UNAVAILABLE"
-            | "CANCELLED"
-            | "SESSION_CLOSED"
-            | "EXECUTABLE_NOT_FOUND"
-            | "ACP_PIPE_CLOSED"
-            | "ACP_ENDED"
-            | "ACP_TIMEOUT"
+        "TIVANO_APP_UNAVAILABLE" | "TIVANO_MODEL_UNAVAILABLE" | "CANCELLED"
+            | "SESSION_CLOSED" | "EXECUTABLE_NOT_FOUND" | "OUTPUT_LINE_TOO_LARGE"
+            | "ACP_PIPE_CLOSED" | "ACP_ENDED" | "ACP_TIMEOUT"
     ) {
         return true;
     }
     const NON_RETRYABLE_MARKERS: &[&str] = &[
-        "unauthorized",
-        "authentication",
-        "invalid api key",
-        "api_key",
-        "api key",
-        "not logged in",
-        "please log in",
-        "rate limit",
-        "rate_limit",
-        "too many requests",
-        "429",
-        "quota",
-        "insufficient_quota",
-        "billing",
-        "credit balance",
-        "model not found",
-        "model_unavailable",
-        "app_unavailable",
-        "connection refused",
-        "econnrefused",
-        "network error",
-        "dns error",
-        "timed out",
-        "timeout",
+        "unauthorized", "authentication", "invalid api key", "api_key", "api key",
+        "not logged in", "please log in", "rate limit", "rate_limit", "too many requests",
+        "429", "quota", "insufficient_quota", "billing", "credit balance",
+        "model not found", "model_unavailable", "app_unavailable", "connection refused",
+        "econnrefused", "network error", "dns error", "timed out", "timeout",
     ];
-    NON_RETRYABLE_MARKERS
-        .iter()
-        .any(|marker| combined_lower.contains(marker))
+    NON_RETRYABLE_MARKERS.iter().any(|m| combined_lower.contains(m))
 }
 
 fn has_stale_session_signal(code: &str, combined_lower: &str) -> bool {
-    if matches!(
-        code,
-        "TIVANO_SESSION_EXPIRED" | "TIVANO_SESSION_NOT_FOUND" | "TIVANO_INVALID_SESSION"
-    ) {
+    if is_explicit_stale_session_code(code) {
         return true;
     }
-    if combined_lower.contains("no conversation found")
-        || combined_lower.contains("session_expired")
-        || combined_lower.contains("session expired")
-        || combined_lower.contains("session not found")
-        || combined_lower.contains("unknown session")
-        || combined_lower.contains("invalid session")
-        || combined_lower.contains("stale session")
-        || combined_lower.contains("thread not found")
-        || combined_lower.contains("unknown thread")
-        || combined_lower.contains("invalid thread")
-        || combined_lower.contains("conversation not found")
-        || combined_lower.contains("unknown conversation")
-        || combined_lower.contains("failed to resume")
-        || combined_lower.contains("cannot resume")
-        || combined_lower.contains("unable to resume")
-        || combined_lower.contains("could not resume")
-        || combined_lower.contains("unable to load session")
-        || combined_lower.contains("failed to load session")
-    {
+    const STALE_PHRASES: &[&str] = &[
+        "no conversation found", "session_expired", "session expired", "session not found",
+        "unknown session", "invalid session", "stale session", "thread not found",
+        "unknown thread", "invalid thread", "conversation not found", "unknown conversation",
+        "failed to resume", "cannot resume", "unable to resume", "could not resume",
+        "unable to load session", "failed to load session",
+    ];
+    if STALE_PHRASES.iter().any(|p| combined_lower.contains(p)) {
         return true;
     }
-    let mentions_handle = combined_lower.contains("session")
-        || combined_lower.contains("conversation")
-        || combined_lower.contains("thread")
-        || combined_lower.contains("resume");
-    let mentions_missing = combined_lower.contains("not found")
-        || combined_lower.contains("expired")
-        || combined_lower.contains("invalid")
-        || combined_lower.contains("unknown")
-        || combined_lower.contains("missing")
-        || combined_lower.contains("does not exist")
-        || combined_lower.contains("no such")
-        || combined_lower.contains("closed");
-    mentions_handle && mentions_missing
+    const HANDLE_WORDS: &[&str] = &["session", "conversation", "thread", "resume"];
+    const MISSING_WORDS: &[&str] = &[
+        "not found", "expired", "invalid", "unknown", "missing",
+        "does not exist", "no such", "closed",
+    ];
+    HANDLE_WORDS.iter().any(|w| combined_lower.contains(w))
+        && MISSING_WORDS.iter().any(|w| combined_lower.contains(w))
 }
 
 fn is_retryable_resume_error(code: &str, message: &str, stderr_tail: &str) -> bool {
+    if is_explicit_stale_session_code(code) {
+        return true;
+    }
     let combined_lower = format!("{message}\n{stderr_tail}").to_ascii_lowercase();
     if has_non_retryable_error_signal(code, &combined_lower) {
         return false;
     }
-    if has_stale_session_signal(code, &combined_lower) {
-        return true;
-    }
-    code == "PROCESS_EXITED"
+    has_stale_session_signal(code, &combined_lower) || code == "PROCESS_EXITED"
 }
 
 async fn clear_turn_cancel_flag(
@@ -1217,7 +1315,6 @@ impl DeltaCoalescer {
 
     fn send(&mut self, ev: UnifiedAgentEvent, on_event: &Channel<UnifiedAgentEvent>) {
         self.push_with(ev, Instant::now(), |out| {
-            record_attributed_write_event(&out);
             let _ = on_event.send(out);
         });
     }
@@ -1239,73 +1336,214 @@ impl DeltaCoalescer {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReadLineOutcome {
+    Line(String),
+    Oversized { max_bytes: usize },
+    Eof,
+}
+
+fn format_oversized_line_message(max_bytes: usize) -> String {
+    if max_bytes >= 1024 * 1024 && max_bytes % (1024 * 1024) == 0 {
+        format!(
+            "Agent output line exceeded the {} MiB limit and was discarded",
+            max_bytes / (1024 * 1024)
+        )
+    } else {
+        format!("Agent output line exceeded the {max_bytes}-byte limit and was discarded")
+    }
+}
+
+struct BoundedLineReader<R> {
+    reader: R,
+    max_line_bytes: usize,
+    buf: Vec<u8>,
+    discarding_oversized: bool,
+}
+
+impl<R: AsyncBufRead + Unpin> BoundedLineReader<R> {
+    fn new(reader: R) -> Self {
+        Self::with_max_bytes(reader, MAX_STDOUT_LINE_BYTES)
+    }
+
+    fn with_max_bytes(reader: R, max_line_bytes: usize) -> Self {
+        Self {
+            reader,
+            max_line_bytes,
+            buf: Vec::new(),
+            discarding_oversized: false,
+        }
+    }
+
+    fn into_inner(self) -> R {
+        self.reader
+    }
+
+    fn clear_buf(&mut self) {
+        if self.buf.capacity() > LINE_BUFFER_RETAIN_CAP {
+            self.buf = Vec::new();
+        } else {
+            self.buf.clear();
+        }
+    }
+
+    fn take_decoded_buf(&mut self) -> String {
+        let s = String::from_utf8_lossy(&self.buf).into_owned();
+        self.clear_buf();
+        s
+    }
+
+    /// Reads the next `\n`-delimited line (stripping trailing `\n` and optional `\r`),
+    /// decoding invalid UTF-8 lossily and capping line length at `max_line_bytes`.
+    ///
+    /// Cancel-safe across `tokio::time::timeout`: partial bytes and discard state
+    /// are stored on `self` rather than in stack locals.
+    async fn next_line(&mut self) -> ReadLineOutcome {
+        let hard_limit = self.max_line_bytes.saturating_add(2);
+        loop {
+            if self.discarding_oversized {
+                let available = match self.reader.fill_buf().await {
+                    Ok([]) | Err(_) => {
+                        self.discarding_oversized = false;
+                        return ReadLineOutcome::Oversized {
+                            max_bytes: self.max_line_bytes,
+                        };
+                    }
+                    Ok(chunk) => chunk,
+                };
+                if let Some(pos) = memchr::memchr(b'\n', available) {
+                    self.reader.consume(pos + 1);
+                    self.discarding_oversized = false;
+                    return ReadLineOutcome::Oversized {
+                        max_bytes: self.max_line_bytes,
+                    };
+                }
+                let len = available.len();
+                self.reader.consume(len);
+                continue;
+            }
+
+            let remaining = hard_limit.saturating_sub(self.buf.len());
+            if remaining == 0 {
+                self.clear_buf();
+                self.discarding_oversized = true;
+                continue;
+            }
+
+            let read_res = (&mut self.reader)
+                .take(remaining as u64)
+                .read_until(b'\n', &mut self.buf)
+                .await;
+
+            match read_res {
+                Ok(0) => {
+                    if self.buf.is_empty() {
+                        return ReadLineOutcome::Eof;
+                    }
+                    if self.buf.len() > self.max_line_bytes {
+                        self.clear_buf();
+                        return ReadLineOutcome::Oversized {
+                            max_bytes: self.max_line_bytes,
+                        };
+                    }
+                    return ReadLineOutcome::Line(self.take_decoded_buf());
+                }
+                Ok(_) => {
+                    if self.buf.ends_with(b"\n") {
+                        self.buf.pop();
+                        if self.buf.ends_with(b"\r") {
+                            self.buf.pop();
+                        }
+                        if self.buf.len() > self.max_line_bytes {
+                            self.clear_buf();
+                            return ReadLineOutcome::Oversized {
+                                max_bytes: self.max_line_bytes,
+                            };
+                        }
+                        return ReadLineOutcome::Line(self.take_decoded_buf());
+                    }
+                    if self.buf.len() >= hard_limit {
+                        self.clear_buf();
+                        self.discarding_oversized = true;
+                        continue;
+                    }
+                }
+                Err(_) => {
+                    self.clear_buf();
+                    return ReadLineOutcome::Eof;
+                }
+            }
+        }
+    }
+}
+
 async fn read_next_line_with_coalescer<R: AsyncBufRead + Unpin>(
-    lines: &mut Lines<R>,
+    reader: &mut BoundedLineReader<R>,
     coalescer: &mut DeltaCoalescer,
-    on_event: &Channel<UnifiedAgentEvent>,
-) -> Option<String> {
+    on_event: Option<&Channel<UnifiedAgentEvent>>,
+) -> ReadLineOutcome {
+    let flush = |coalescer: &mut DeltaCoalescer| {
+        if let Some(ch) = on_event {
+            coalescer.flush(ch);
+        } else {
+            coalescer.flush_with(|_| {});
+        }
+    };
     loop {
         if let Some(wait) = coalescer.remaining_wait() {
             if wait.is_zero() {
-                coalescer.flush(on_event);
+                flush(coalescer);
                 continue;
             }
-            match tokio::time::timeout(wait, lines.next_line()).await {
-                Ok(Ok(Some(line))) => return Some(line),
-                Ok(Ok(None)) | Ok(Err(_)) => {
-                    coalescer.flush(on_event);
-                    return None;
+            match tokio::time::timeout(wait, reader.next_line()).await {
+                Ok(ReadLineOutcome::Line(line)) => return ReadLineOutcome::Line(line),
+                Ok(ReadLineOutcome::Oversized { max_bytes }) => {
+                    flush(coalescer);
+                    return ReadLineOutcome::Oversized { max_bytes };
+                }
+                Ok(ReadLineOutcome::Eof) => {
+                    flush(coalescer);
+                    return ReadLineOutcome::Eof;
                 }
                 Err(_) => {
-                    coalescer.flush(on_event);
+                    flush(coalescer);
                     continue;
                 }
             }
         } else {
-            return match lines.next_line().await {
-                Ok(Some(line)) => Some(line),
-                Ok(None) | Err(_) => None,
-            };
+            return reader.next_line().await;
         }
     }
 }
 
-async fn try_bind_external_session_id_guarded(
-    store: &Mutex<Option<String>>,
-    candidate: Option<String>,
-    force_emit: bool,
-    generation_guard: Option<(&AtomicU64, u64)>,
-) -> Option<String> {
-    let ext_sid = normalize_optional_string(candidate)?;
-    let mut guard = store.lock().await;
-    if let Some((gen_counter, expected_gen)) = generation_guard {
-        if gen_counter.load(Ordering::SeqCst) != expected_gen {
-            return None;
-        }
-    }
-    if force_emit || guard.as_deref() != Some(ext_sid.as_str()) {
-        *guard = Some(ext_sid.clone());
-        Some(ext_sid)
-    } else {
-        None
-    }
-}
-
-async fn bind_external_session_id_guarded(
+async fn bind_external_session_id(
     store: &Mutex<Option<String>>,
     session_id: &str,
     provider_id: &str,
     candidate: Option<String>,
     force_emit: bool,
-    generation_guard: Option<(&AtomicU64, u64)>,
     on_event: &Channel<UnifiedAgentEvent>,
     coalescer: Option<&mut DeltaCoalescer>,
 ) {
-    let Some(ext_sid) =
-        try_bind_external_session_id_guarded(store, candidate, force_emit, generation_guard).await
-    else {
+    let Some(ext_sid) = normalize_optional_string(candidate) else {
         return;
     };
+    if validate_cli_arg_value("external_session_id", &ext_sid).is_err() {
+        log::warn!("Ignoring unsafe external session ID from provider '{provider_id}'");
+        return;
+    }
+    let should_emit = {
+        let mut guard = store.lock().await;
+        if force_emit || guard.as_deref() != Some(ext_sid.as_str()) {
+            *guard = Some(ext_sid.clone());
+            true
+        } else {
+            false
+        }
+    };
+    if !should_emit {
+        return;
+    }
     let ev = UnifiedAgentEvent::ExternalSessionBound {
         session_id: session_id.to_string(),
         provider_id: provider_id.to_string(),
@@ -1316,27 +1554,6 @@ async fn bind_external_session_id_guarded(
     } else {
         let _ = on_event.send(ev);
     }
-}
-
-async fn bind_external_session_id(
-    store: &Mutex<Option<String>>,
-    session_id: &str,
-    provider_id: &str,
-    candidate: Option<String>,
-    on_event: &Channel<UnifiedAgentEvent>,
-    coalescer: Option<&mut DeltaCoalescer>,
-) {
-    bind_external_session_id_guarded(
-        store,
-        session_id,
-        provider_id,
-        candidate,
-        false,
-        None,
-        on_event,
-        coalescer,
-    )
-    .await;
 }
 
 async fn clear_external_session_id(
@@ -1358,22 +1575,658 @@ async fn clear_external_session_id(
 }
 
 // ---------------------------------------------------------------------------
+// Shared Subprocess Turn Engine (Claude Code, Codex CLI, Tivano CLI)
+// ---------------------------------------------------------------------------
+
+struct PreparedCommand {
+    cmd: Command,
+    stdin_payload: Option<String>,
+}
+
+#[derive(Default)]
+struct ParsedLine {
+    events: Vec<UnifiedAgentEvent>,
+    bound_session_id: Option<(String, bool)>,
+    attributed_writes: Vec<String>,
+}
+
+#[async_trait]
+trait CliTurnProtocol: Send + Sync + 'static {
+    type PreparedTurn: Send + Sync + 'static;
+    type AttemptState: Default + Send;
+
+    fn provider_id(&self) -> &'static str;
+    fn log_name(&self) -> &'static str;
+    fn error_name(&self) -> &'static str;
+
+    fn turn_in_progress_message(&self) -> String {
+        format!("A {} turn is still running in this session", self.log_name())
+    }
+
+    fn cancel_signal(&self) -> (ProcessSignal, Duration) {
+        (ProcessSignal::Term, TERM_GRACE_TIMEOUT)
+    }
+
+    fn requires_explicit_complete(&self) -> bool {
+        false
+    }
+
+    async fn prepare_turn(
+        &self,
+        executable: &Path,
+        vault_root: &Path,
+        joined_path: &str,
+        permission_mode: AgentPermissionMode,
+        surface: Option<&str>,
+    ) -> Result<Self::PreparedTurn, (&'static str, &'static str)>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_attempt_command(
+        &self,
+        executable: &Path,
+        vault_root: &Path,
+        joined_path: &str,
+        permission_mode: AgentPermissionMode,
+        model: Option<&str>,
+        resume_sid: Option<&str>,
+        surface: Option<&str>,
+        prompt: &str,
+        context: &[AgentContextItem],
+        handoff: Option<&str>,
+        prepared: &Self::PreparedTurn,
+    ) -> PreparedCommand;
+
+    fn parse_line(
+        &self,
+        line: &str,
+        turn_id: &str,
+        attempt_used_resume: Option<&str>,
+        state: &mut Self::AttemptState,
+    ) -> ParsedLine;
+}
+
+struct SpawnedAttempt {
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: JoinHandle<String>,
+}
+
+struct TurnBusyGuard {
+    turn_busy: Arc<AtomicBool>,
+    notify: Option<Arc<Notify>>,
+    armed: bool,
+}
+
+impl TurnBusyGuard {
+    fn new(turn_busy: Arc<AtomicBool>, notify: Option<Arc<Notify>>) -> Self {
+        Self { turn_busy, notify, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn release(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.turn_busy.store(false, Ordering::SeqCst);
+            if let Some(ref n) = self.notify {
+                n.notify_waiters();
+            }
+        }
+    }
+}
+
+impl Drop for TurnBusyGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn acquire_turn_slot(
+    closed: &AtomicBool,
+    turn_busy: &Arc<AtomicBool>,
+    notify: Option<Arc<Notify>>,
+    busy_message: &str,
+) -> Result<TurnBusyGuard, CommandError> {
+    if closed.load(Ordering::SeqCst) {
+        return Err(CommandError::new("SESSION_CLOSED", "Agent session has been stopped"));
+    }
+    if turn_busy.swap(true, Ordering::SeqCst) {
+        return Err(CommandError::new("TURN_IN_PROGRESS", busy_message));
+    }
+    let guard = TurnBusyGuard::new(Arc::clone(turn_busy), notify);
+    if closed.load(Ordering::SeqCst) {
+        return Err(CommandError::new("SESSION_CLOSED", "Agent session has been stopped"));
+    }
+    Ok(guard)
+}
+
+async fn spawn_attempt_child(
+    mut prepared_cmd: PreparedCommand,
+    active_child: &Mutex<Option<Child>>,
+    cancel_lock: &Mutex<()>,
+    cancel_signal: ProcessSignal,
+    cancel_grace: Duration,
+    is_cancelled: &(impl Fn() -> bool + Sync),
+) -> Result<Option<SpawnedAttempt>, CommandError> {
+    let mut child = spawn_with_process_group(&mut prepared_cmd.cmd)?;
+    let stdin = if prepared_cmd.stdin_payload.is_some() {
+        child.stdin.take()
+    } else {
+        None
+    };
+    let stdout = child.stdout.take();
+    let stderr = spawn_stderr_drain(child.stderr.take());
+
+    {
+        let mut child_guard = active_child.lock().await;
+        if is_cancelled() {
+            drop(child_guard);
+            drop(stdin);
+            if let Some(out) = stdout {
+                let _ = spawn_stdout_drain(out);
+            }
+            let _cancel_guard = cancel_lock.lock().await;
+            signal_child_process_group(&mut child, cancel_signal, cancel_grace).await;
+            return Ok(None);
+        }
+        *child_guard = Some(child);
+    }
+
+    if let (Some(mut child_stdin), Some(payload)) = (stdin, prepared_cmd.stdin_payload) {
+        let bytes = payload.into_bytes();
+        tokio::spawn(async move {
+            let _ = child_stdin.write_all(&bytes).await;
+            let _ = child_stdin.shutdown().await;
+        });
+    }
+
+    Ok(Some(SpawnedAttempt { stdout, stderr }))
+}
+
+struct SubprocessTurnSession<P: CliTurnProtocol> {
+    protocol: Arc<P>,
+    session_id: String,
+    vault_root: PathBuf,
+    executable: PathBuf,
+    permission_mode: AgentPermissionMode,
+    model: Option<String>,
+    external_session_id: Arc<Mutex<Option<String>>>,
+    active_child: Arc<Mutex<Option<Child>>>,
+    active_turn_cancelled: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    cancel_lock: Arc<Mutex<()>>,
+    turn_busy: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+}
+
+impl<P: CliTurnProtocol> SubprocessTurnSession<P> {
+    fn new(
+        protocol: Arc<P>,
+        session_id: String,
+        vault_root: PathBuf,
+        executable: PathBuf,
+        config: SessionLaunchConfig,
+    ) -> Result<Self, CommandError> {
+        let model = validate_optional_cli_arg("model", config.model)?;
+        let resume_sid = validate_optional_cli_arg("resume_session_id", config.resume_session_id)?;
+        Ok(Self {
+            protocol,
+            session_id,
+            vault_root,
+            executable,
+            permission_mode: config.permission_mode,
+            model,
+            external_session_id: Arc::new(Mutex::new(resume_sid)),
+            active_child: Arc::new(Mutex::new(None)),
+            active_turn_cancelled: Arc::new(Mutex::new(None)),
+            cancel_lock: Arc::new(Mutex::new(())),
+            turn_busy: Arc::new(AtomicBool::new(false)),
+            closed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+}
+
+#[async_trait]
+impl<P: CliTurnProtocol> AgentSessionHandle for SubprocessTurnSession<P> {
+    fn vault_root(&self) -> &Path {
+        &self.vault_root
+    }
+
+    async fn send_turn(
+        &self,
+        req: TurnRequest,
+        on_event: Channel<UnifiedAgentEvent>,
+        completion_tx: oneshot::Sender<TurnCompletion>,
+    ) -> Result<(), CommandError> {
+        let mut busy_guard = acquire_turn_slot(
+            &self.closed,
+            &self.turn_busy,
+            None,
+            &self.protocol.turn_in_progress_message(),
+        )?;
+
+        let TurnRequest {
+            turn_id,
+            prompt,
+            context,
+            handoff,
+            fallback_handoff,
+            surface,
+        } = req;
+        let model = self.model.clone();
+
+        let turn_cancelled = Arc::new(AtomicBool::new(false));
+        *self.active_turn_cancelled.lock().await = Some(turn_cancelled.clone());
+
+        let joined_path = build_joined_path_env().await;
+        let prepared = match self
+            .protocol
+            .prepare_turn(
+                &self.executable,
+                &self.vault_root,
+                &joined_path,
+                self.permission_mode,
+                surface.as_deref(),
+            )
+            .await
+        {
+            Ok(p) => p,
+            Err((code, msg)) => {
+                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
+                busy_guard.release();
+                let _ = completion_tx.send(TurnCompletion::without_writes(TurnOutcome::Error {
+                    code: code.to_string(),
+                    message: msg.to_string(),
+                    recoverable: true,
+                }));
+                return Ok(());
+            }
+        };
+
+        let closed_ref = &self.closed;
+        let is_cancelled_sync = || {
+            turn_cancelled.load(Ordering::SeqCst) || closed_ref.load(Ordering::SeqCst)
+        };
+        if is_cancelled_sync() {
+            clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
+            busy_guard.release();
+            let _ = completion_tx.send(TurnCompletion::without_writes(TurnOutcome::Cancelled));
+            return Ok(());
+        }
+
+        let used_resume = self
+            .external_session_id
+            .lock()
+            .await
+            .clone()
+            .filter(|sid| validate_cli_arg_value("resume_session_id", sid).is_ok());
+
+        let initial_cmd = self.protocol.build_attempt_command(
+            &self.executable,
+            &self.vault_root,
+            &joined_path,
+            self.permission_mode,
+            model.as_deref(),
+            used_resume.as_deref(),
+            surface.as_deref(),
+            &prompt,
+            &context,
+            handoff.as_deref(),
+            &prepared,
+        );
+
+        let (cancel_sig, cancel_grace) = self.protocol.cancel_signal();
+        let initial_attempt = match spawn_attempt_child(
+            initial_cmd,
+            &self.active_child,
+            &self.cancel_lock,
+            cancel_sig,
+            cancel_grace,
+            &is_cancelled_sync,
+        )
+        .await
+        {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => {
+                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
+                busy_guard.release();
+                let _ = completion_tx.send(TurnCompletion::without_writes(TurnOutcome::Cancelled));
+                return Ok(());
+            }
+            Err(err) => {
+                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
+                return Err(err);
+            }
+        };
+
+        let protocol = self.protocol.clone();
+        let session_id = self.session_id.clone();
+        let active_child = self.active_child.clone();
+        let active_turn_cancelled = self.active_turn_cancelled.clone();
+        let cancel_lock = self.cancel_lock.clone();
+        let closed = self.closed.clone();
+        let ext_sid_store = self.external_session_id.clone();
+        let executable = self.executable.clone();
+        let vault_root = self.vault_root.clone();
+        let permission_mode = self.permission_mode;
+
+        tokio::spawn(async move {
+            let mut busy_guard = busy_guard;
+            let mut completion_tx = Some(completion_tx);
+            let mut attempt_stdout = initial_attempt.stdout;
+            let mut attempt_stderr = initial_attempt.stderr;
+            let mut attempt_used_resume = used_resume;
+            let mut retried_without_resume = false;
+            let mut turn_attributed_writes: Vec<String> = Vec::new();
+            let is_cancelled = || {
+                turn_cancelled.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst)
+            };
+
+            loop {
+                let mut saw_complete = false;
+                let mut complete_usage: Option<TurnUsage> = None;
+                let mut stream_error: Option<(String, String, bool)> = None;
+                let mut parse_state = P::AttemptState::default();
+                let mut tracker = TurnStreamTracker::default();
+
+                if let Some(out) = attempt_stdout.take() {
+                    let mut reader = BoundedLineReader::new(BufReader::new(out));
+                    let mut coalescer = DeltaCoalescer::default();
+                    let mut hit_eof = false;
+
+                    loop {
+                        match read_next_line_with_coalescer(
+                            &mut reader,
+                            &mut coalescer,
+                            Some(&on_event),
+                        )
+                        .await
+                        {
+                            ReadLineOutcome::Eof => {
+                                hit_eof = true;
+                                break;
+                            }
+                            ReadLineOutcome::Oversized { max_bytes } => {
+                                let msg = format_oversized_line_message(max_bytes);
+                                log::warn!(
+                                    "{} output line exceeded limit (turn={turn_id}): {msg}",
+                                    protocol.log_name()
+                                );
+                                stream_error =
+                                    Some(("OUTPUT_LINE_TOO_LARGE".to_string(), msg, true));
+                                break;
+                            }
+                            ReadLineOutcome::Line(line) => {
+                                let parsed = protocol.parse_line(
+                                    &line,
+                                    &turn_id,
+                                    attempt_used_resume.as_deref(),
+                                    &mut parse_state,
+                                );
+                                tracker.extend_attributed_writes(parsed.attributed_writes);
+                                if let Some((sid, force_emit)) = parsed.bound_session_id {
+                                    bind_external_session_id(
+                                        &ext_sid_store,
+                                        &session_id,
+                                        protocol.provider_id(),
+                                        Some(sid),
+                                        force_emit,
+                                        &on_event,
+                                        Some(&mut coalescer),
+                                    )
+                                    .await;
+                                }
+                                for ev in parsed.events {
+                                    match ev {
+                                        UnifiedAgentEvent::TurnComplete { usage, .. } => {
+                                            coalescer.flush(&on_event);
+                                            saw_complete = true;
+                                            complete_usage = usage;
+                                        }
+                                        UnifiedAgentEvent::TurnError {
+                                            code,
+                                            message,
+                                            recoverable,
+                                            ..
+                                        } => {
+                                            coalescer.flush(&on_event);
+                                            log::warn!(
+                                                "{} turn error (turn={turn_id}, code={code})",
+                                                protocol.log_name()
+                                            );
+                                            stream_error = Some((code, message, recoverable));
+                                        }
+                                        other => {
+                                            tracker.observe(&other);
+                                            coalescer.send(other, &on_event);
+                                        }
+                                    }
+                                }
+                                if saw_complete || stream_error.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    coalescer.flush(&on_event);
+                    // Keep draining remaining stdout to EOF in the background so the
+                    // child never blocks on a full pipe or dies with SIGPIPE before exiting.
+                    if !hit_eof {
+                        let _ = spawn_stdout_drain(reader.into_inner());
+                    }
+                }
+
+                let child_exit = if let Some(mut c) = active_child.lock().await.take() {
+                    reap_child_bounded(
+                        &mut c,
+                        POST_TERMINAL_TIMEOUT,
+                        cancel_sig,
+                        cancel_grace,
+                        &is_cancelled,
+                    )
+                    .await
+                } else if is_cancelled() {
+                    ChildExit::Cancelled
+                } else {
+                    ChildExit::Exited(false)
+                };
+                let ok = matches!(child_exit, ChildExit::Exited(true));
+                let exit_timed_out = matches!(child_exit, ChildExit::TimedOut);
+                if exit_timed_out {
+                    log::warn!(
+                        "{} process did not exit within the post-terminal grace period; terminated (turn={turn_id}, done={saw_complete})",
+                        protocol.log_name()
+                    );
+                }
+                let (stderr_tail, stderr_timed_out) =
+                    collect_stderr_bounded(&mut attempt_stderr, POST_TERMINAL_TIMEOUT).await;
+                if stderr_timed_out {
+                    log::warn!(
+                        "{} stderr did not close within the post-terminal grace period; continuing drain in background (turn={turn_id}, done={saw_complete})",
+                        protocol.log_name()
+                    );
+                }
+                for path in tracker.take_attributed_writes() {
+                    push_unique_path(&mut turn_attributed_writes, &path);
+                }
+                let cancelled = is_cancelled() || matches!(child_exit, ChildExit::Cancelled);
+
+                let err_name = protocol.error_name();
+                let incomplete_failure = if protocol.requires_explicit_complete() {
+                    !saw_complete
+                } else {
+                    !saw_complete && (!ok || !tracker.saw_meaningful_output)
+                };
+
+                let failed_code_msg: Option<(String, String, bool)> =
+                    if let Some(err) = stream_error {
+                        Some(err)
+                    } else if saw_complete && !ok && !exit_timed_out {
+                        let msg = if stderr_tail.is_empty() {
+                            format!(
+                                "{err_name} process exited with a failure status after finishing the turn"
+                            )
+                        } else {
+                            format!("{err_name} exited with error: {stderr_tail}")
+                        };
+                        Some(("PROCESS_EXITED".to_string(), msg, true))
+                    } else if incomplete_failure {
+                        let msg = if exit_timed_out {
+                            format!(
+                                "{err_name} process did not exit after closing its output stream; the process was stopped"
+                            )
+                        } else if stderr_tail.is_empty() {
+                            format!("{err_name} process exited before turn completion")
+                        } else {
+                            format!("{err_name} exited with error: {stderr_tail}")
+                        };
+                        Some(("PROCESS_EXITED".to_string(), msg, true))
+                    } else {
+                        None
+                    };
+
+                if !cancelled
+                    && !saw_complete
+                    && attempt_used_resume.is_some()
+                    && !retried_without_resume
+                    && !tracker.saw_meaningful_output
+                {
+                    if let Some((ref err_code, ref err_msg, _)) = failed_code_msg {
+                        if is_retryable_resume_error(err_code, err_msg, &stderr_tail) {
+                            retried_without_resume = true;
+                            attempt_used_resume = None;
+                            clear_external_session_id(
+                                &ext_sid_store,
+                                &session_id,
+                                protocol.provider_id(),
+                                Some("resume_failed_retrying".to_string()),
+                                &on_event,
+                            )
+                            .await;
+                            if !is_cancelled() {
+                                let retry_handoff = resolve_handoff(
+                                    handoff.as_deref(),
+                                    fallback_handoff.as_deref(),
+                                );
+                                let retry_cmd = protocol.build_attempt_command(
+                                    &executable,
+                                    &vault_root,
+                                    &joined_path,
+                                    permission_mode,
+                                    model.as_deref(),
+                                    None,
+                                    surface.as_deref(),
+                                    &prompt,
+                                    &context,
+                                    retry_handoff,
+                                    &prepared,
+                                );
+                                match spawn_attempt_child(
+                                    retry_cmd,
+                                    &active_child,
+                                    &cancel_lock,
+                                    cancel_sig,
+                                    cancel_grace,
+                                    &is_cancelled,
+                                )
+                                .await
+                                {
+                                    Ok(Some(retry_attempt)) => {
+                                        attempt_stdout = retry_attempt.stdout;
+                                        attempt_stderr = retry_attempt.stderr;
+                                        continue;
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        clear_turn_cancel_flag(&active_turn_cancelled, &turn_cancelled).await;
+                                        busy_guard.release();
+                                        if let Some(tx) = completion_tx.take() {
+                                            let _ = tx.send(TurnCompletion::new(
+                                                TurnOutcome::Error {
+                                                    code: err.code,
+                                                    message: err.message,
+                                                    recoverable: true,
+                                                },
+                                                turn_attributed_writes,
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let outcome = if cancelled || is_cancelled() {
+                    TurnOutcome::Cancelled
+                } else if let Some((code, message, recoverable)) = failed_code_msg {
+                    if code == "PROCESS_EXITED" {
+                        log::error!(
+                            "{} process exited before turn completion (turn={turn_id}, code=PROCESS_EXITED)",
+                            protocol.log_name()
+                        );
+                    }
+                    TurnOutcome::Error { code, message, recoverable }
+                } else {
+                    TurnOutcome::Complete {
+                        usage: complete_usage,
+                        silent_failure_hint: tracker.silent_failure_message(),
+                    }
+                };
+
+                clear_turn_cancel_flag(&active_turn_cancelled, &turn_cancelled).await;
+                busy_guard.release();
+                if let Some(tx) = completion_tx.take() {
+                    let _ = tx.send(TurnCompletion::new(outcome, turn_attributed_writes));
+                }
+                break;
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn cancel_turn(&self) -> Result<(), CommandError> {
+        if let Some(flag) = self.active_turn_cancelled.lock().await.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let _cancel_guard = self.cancel_lock.lock().await;
+        if let Some(mut child) = self.active_child.lock().await.take() {
+            let (sig, grace) = self.protocol.cancel_signal();
+            signal_child_process_group(&mut child, sig, grace).await;
+        }
+        Ok(())
+    }
+
+    async fn respond_permission(
+        &self,
+        _request_id: String,
+        _approved: bool,
+    ) -> Result<(), CommandError> {
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), CommandError> {
+        self.closed.store(true, Ordering::SeqCst);
+        self.cancel_turn().await
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 1. Claude Code Adapter (`claude -p --output-format stream-json --verbose`)
 // ---------------------------------------------------------------------------
 
 struct ClaudeCodeAdapter;
 
-struct ClaudeSessionHandle {
-    session_id: String,
-    vault_root: PathBuf,
-    executable: PathBuf,
-    permission_mode: AgentPermissionMode,
-    model: Arc<Mutex<Option<String>>>,
-    external_session_id: Arc<Mutex<Option<String>>>,
-    active_child: Arc<Mutex<Option<Child>>>,
-    active_turn_cancelled: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    turn_busy: Arc<AtomicBool>,
-    closed: Arc<AtomicBool>,
+struct ClaudeProtocol;
+
+#[derive(Default)]
+struct ClaudeAttemptState {
+    pending_writes: PendingToolFileTouches,
+    saw_stream_text: bool,
+    saw_stream_thinking: bool,
 }
 
 #[async_trait]
@@ -1405,20 +2258,13 @@ impl AgentAdapter for ClaudeCodeAdapter {
         executable: PathBuf,
         config: SessionLaunchConfig,
     ) -> Result<Arc<dyn AgentSessionHandle>, CommandError> {
-        Ok(Arc::new(ClaudeSessionHandle {
+        Ok(Arc::new(SubprocessTurnSession::new(
+            Arc::new(ClaudeProtocol),
             session_id,
             vault_root,
             executable,
-            permission_mode: config.permission_mode,
-            model: Arc::new(Mutex::new(normalize_optional_string(config.model))),
-            external_session_id: Arc::new(Mutex::new(normalize_optional_string(
-                config.resume_session_id,
-            ))),
-            active_child: Arc::new(Mutex::new(None)),
-            active_turn_cancelled: Arc::new(Mutex::new(None)),
-            turn_busy: Arc::new(AtomicBool::new(false)),
-            closed: Arc::new(AtomicBool::new(false)),
-        }))
+            config,
+        )?))
     }
 }
 
@@ -1450,115 +2296,63 @@ fn parse_claude_stream_line_with_state(
     pending_writes: &mut PendingToolFileTouches,
 ) -> (Vec<UnifiedAgentEvent>, Option<String>) {
     let mut events = Vec::new();
-    let mut captured_session_id = val
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let mut captured_session_id = json_str(val, "session_id").map(ToOwned::to_owned);
+    let kind = json_str(val, "type").unwrap_or("");
 
     match kind {
         "system" => {}
         "stream_event" => {
-            if let Some(ev) = val.get("event") {
-                if ev.get("type").and_then(|v| v.as_str()) == Some("content_block_delta") {
-                    if let Some(delta) = ev.get("delta") {
-                        let dtype = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        match dtype {
-                            "text_delta" => {
-                                if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                                    if !text.is_empty() {
-                                        events.push(UnifiedAgentEvent::TextDelta {
-                                            turn_id: turn_id.to_string(),
-                                            text: text.to_string(),
-                                        });
-                                    }
-                                }
-                            }
-                            "thinking_delta" => {
-                                if let Some(text) = delta
-                                    .get("thinking")
-                                    .or_else(|| delta.get("text"))
-                                    .and_then(|v| v.as_str())
-                                {
-                                    if !text.is_empty() {
-                                        events.push(UnifiedAgentEvent::ThinkingDelta {
-                                            turn_id: turn_id.to_string(),
-                                            text: text.to_string(),
-                                        });
-                                    }
-                                }
-                            }
-                            _ => {}
+            if let Some(delta) = val
+                .get("event")
+                .filter(|ev| json_str(ev, "type") == Some("content_block_delta"))
+                .and_then(|ev| ev.get("delta"))
+            {
+                match json_str(delta, "type").unwrap_or("") {
+                    "text_delta" => {
+                        if let Some(text) = json_non_empty(delta, "text") {
+                            push_delta(&mut events, turn_id, false, text);
                         }
                     }
+                    "thinking_delta" => {
+                        if let Some(text) = json_str_any(delta, &["thinking", "text"]).filter(|s| !s.is_empty()) {
+                            push_delta(&mut events, turn_id, true, text);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
         "assistant" => {
-            if let Some(blocks) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_array())
-            {
+            if let Some(blocks) = val.get("message").and_then(|m| json_array(m, "content")) {
                 for block in blocks {
-                    let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    match btype {
+                    match json_str(block, "type").unwrap_or("") {
                         "thinking" => {
-                            if let Some(text) = block.get("thinking").and_then(|v| v.as_str()) {
-                                events.push(UnifiedAgentEvent::ThinkingDelta {
-                                    turn_id: turn_id.to_string(),
-                                    text: text.to_string(),
-                                });
+                            if let Some(text) = json_str(block, "thinking") {
+                                push_delta(&mut events, turn_id, true, text);
                             }
                         }
                         "text" => {
-                            if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                                events.push(UnifiedAgentEvent::TextDelta {
-                                    turn_id: turn_id.to_string(),
-                                    text: text.to_string(),
-                                });
+                            if let Some(text) = json_str(block, "text") {
+                                push_delta(&mut events, turn_id, false, text);
                             }
                         }
                         "tool_use" => {
-                            let call_id = block
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("call")
-                                .to_string();
-                            let tool_name = block
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("tool")
-                                .to_string();
-                            let input_val = block.get("input").cloned().unwrap_or_default();
-                            let preview = input_val.to_string();
+                            let call_id = json_str(block, "id").unwrap_or("call").to_string();
+                            let tool_name = json_str(block, "name").unwrap_or("tool").to_string();
+                            let input_val = block.get("input");
                             events.push(UnifiedAgentEvent::ToolCallStart {
                                 turn_id: turn_id.to_string(),
                                 call_id: call_id.clone(),
                                 tool_name: tool_name.clone(),
-                                input_preview: preview.chars().take(200).collect(),
+                                input_preview: json_preview(input_val, 200),
                             });
-                            if let Some(touch_kind) = classify_claude_file_touch(&tool_name) {
-                                if let Some(fp) = input_val
-                                    .get("file_path")
-                                    .or_else(|| input_val.get("path"))
-                                    .and_then(|v| v.as_str())
-                                {
-                                    if touch_kind == "read" {
-                                        events.push(UnifiedAgentEvent::FileTouched {
-                                            turn_id: turn_id.to_string(),
-                                            path: fp.to_string(),
-                                            kind: touch_kind.to_string(),
-                                        });
-                                    } else {
-                                        pending_writes.defer_write(
-                                            turn_id,
-                                            &call_id,
-                                            fp.to_string(),
-                                            touch_kind.to_string(),
-                                        );
-                                    }
-                                }
+                            if let (Some(touch_kind), Some(fp)) = (
+                                classify_claude_file_touch(&tool_name),
+                                input_val.and_then(|v| json_str_any(v, &["file_path", "path"])),
+                            ) {
+                                push_or_defer_file_touch(
+                                    &mut events, pending_writes, turn_id, &call_id, fp.to_string(), touch_kind, true,
+                                );
                             }
                         }
                         _ => {}
@@ -1567,27 +2361,14 @@ fn parse_claude_stream_line_with_state(
             }
         }
         "user" => {
-            if let Some(blocks) = val
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_array())
-            {
+            if let Some(blocks) = val.get("message").and_then(|m| json_array(m, "content")) {
                 for block in blocks {
-                    if block.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
-                        let call_id = block
-                            .get("tool_use_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("call")
-                            .to_string();
-                        let is_err = block
-                            .get("is_error")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
+                    if json_str(block, "type") == Some("tool_result") {
+                        let call_id = json_str(block, "tool_use_id").unwrap_or("call").to_string();
+                        let is_err = json_bool(block, "is_error").unwrap_or(false);
                         let ok = !is_err;
                         let summary = extract_claude_tool_result_summary(
-                            block.get("content"),
-                            block.get("error"),
-                            is_err,
+                            block.get("content"), block.get("error"), is_err,
                         );
                         events.extend(pending_writes.resolve(&call_id, ok, turn_id));
                         events.push(UnifiedAgentEvent::ToolCallEnd {
@@ -1601,60 +2382,32 @@ fn parse_claude_stream_line_with_state(
             }
         }
         "result" => {
-            let subtype = val.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
-            let is_error = val
-                .get("is_error")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                || subtype.starts_with("error");
+            let subtype = json_str(val, "subtype").unwrap_or("");
+            let is_error = json_bool(val, "is_error").unwrap_or(false) || subtype.starts_with("error");
 
             if is_error {
                 captured_session_id = None;
-                let msg = val
-                    .get("result")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        val.get("errors")
-                            .and_then(|e| e.as_array())
-                            .and_then(|arr| arr.first())
-                            .and_then(|v| v.as_str())
-                    })
-                    .or_else(|| val.get("error").and_then(|v| v.as_str()))
-                    .unwrap_or("Claude CLI execution failed")
-                    .to_string();
-                events.push(UnifiedAgentEvent::TurnError {
-                    turn_id: turn_id.to_string(),
-                    code: "CLAUDE_RESULT_ERROR".to_string(),
-                    message: msg,
-                    recoverable: true,
-                });
+                let msg = json_non_empty(val, "result")
+                    .or_else(|| json_array(val, "errors").and_then(|a| a.first()).and_then(|v| v.as_str()))
+                    .or_else(|| json_str(val, "error"))
+                    .unwrap_or("Claude CLI execution failed");
+                push_turn_error(&mut events, turn_id, "CLAUDE_RESULT_ERROR", msg);
             } else {
                 let usage = val.get("usage").map(|u| TurnUsage {
-                    input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()),
-                    output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()),
+                    input_tokens: json_u64_any(u, &["input_tokens"]),
+                    output_tokens: json_u64_any(u, &["output_tokens"]),
                     cost_usd: val.get("total_cost_usd").and_then(|v| v.as_f64()),
                 });
-                events.push(UnifiedAgentEvent::TurnComplete {
-                    turn_id: turn_id.to_string(),
-                    usage,
-                });
+                events.push(UnifiedAgentEvent::TurnComplete { turn_id: turn_id.to_string(), usage });
             }
         }
         "error" => {
             let msg = val
                 .get("error")
-                .and_then(|e| e.get("message"))
-                .or_else(|| val.get("message"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("Claude CLI error")
-                .to_string();
-            events.push(UnifiedAgentEvent::TurnError {
-                turn_id: turn_id.to_string(),
-                code: "CLAUDE_ERROR".to_string(),
-                message: msg,
-                recoverable: true,
-            });
+                .and_then(|e| json_str(e, "message"))
+                .or_else(|| json_str(val, "message"))
+                .unwrap_or("Claude CLI error");
+            push_turn_error(&mut events, turn_id, "CLAUDE_ERROR", msg);
         }
         _ => {}
     }
@@ -1686,31 +2439,18 @@ fn build_claude_command(
         AgentPermissionMode::VaultOnly => "acceptEdits",
         AgentPermissionMode::FullAccess => "bypassPermissions",
     };
-    let mut cmd = Command::new(exe);
-    cmd.current_dir(vault_root)
-        .env("PATH", path_env)
-        .args([
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--permission-mode",
-            claude_perm_mode,
-            "--append-system-prompt",
-            instructions,
-        ])
-        .stdin(if pipe_via_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
+    let mut cmd = base_agent_command(
+        exe,
+        vault_root,
+        path_env,
+        if pipe_via_stdin { Stdio::piped() } else { Stdio::null() },
+    );
+    cmd.args([
+        "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        "--permission-mode", claude_perm_mode, "--append-system-prompt", instructions,
+    ]);
     if permission_mode == AgentPermissionMode::FullAccess {
-        cmd.arg("--add-dir")
-            .arg(filesystem_root_for_path(vault_root));
+        cmd.arg("--add-dir").arg(filesystem_root_for_path(vault_root));
     }
     if let Some(m) = model_arg {
         cmd.args(["--model", m]);
@@ -1724,430 +2464,110 @@ fn build_claude_command(
     (cmd, pipe_via_stdin)
 }
 
-fn spawn_claude_process(
-    exe: &Path,
-    vault_root: &Path,
-    path_env: &str,
-    model_arg: Option<&str>,
-    resume_arg: Option<&str>,
-    permission_mode: AgentPermissionMode,
-    instructions: &str,
-    prompt_arg: &str,
-) -> Result<(Child, bool), CommandError> {
-    let (mut cmd, pipe_via_stdin) = build_claude_command(
-        exe,
-        vault_root,
-        path_env,
-        model_arg,
-        resume_arg,
-        permission_mode,
-        instructions,
-        prompt_arg,
-    );
-    let child = spawn_with_process_group(&mut cmd)?;
-    Ok((child, pipe_via_stdin))
-}
-
 #[async_trait]
-impl AgentSessionHandle for ClaudeSessionHandle {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
-    fn vault_root(&self) -> &Path {
-        &self.vault_root
-    }
+impl CliTurnProtocol for ClaudeProtocol {
+    type PreparedTurn = String;
+    type AttemptState = ClaudeAttemptState;
 
-    async fn set_model(&self, model: Option<String>) -> Result<(), CommandError> {
-        *self.model.lock().await = normalize_optional_string(model);
-        Ok(())
-    }
+    fn provider_id(&self) -> &'static str { "claude" }
+    fn log_name(&self) -> &'static str { "Claude" }
+    fn error_name(&self) -> &'static str { "Claude Code" }
 
-    async fn send_turn(
+    async fn prepare_turn(
         &self,
-        turn_id: String,
-        prompt: String,
-        context: Vec<AgentContextItem>,
-        handoff: Option<String>,
-        fallback_handoff: Option<String>,
-        surface: Option<String>,
-        on_event: Channel<UnifiedAgentEvent>,
-        completion_tx: oneshot::Sender<TurnOutcome>,
-    ) -> Result<(), CommandError> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(CommandError::new(
-                "SESSION_CLOSED",
-                "Agent session has been stopped",
-            ));
-        }
-        if self.turn_busy.swap(true, Ordering::SeqCst) {
-            return Err(CommandError::new(
-                "TURN_IN_PROGRESS",
-                "A Claude turn is still running in this session",
-            ));
-        }
-        if self.closed.load(Ordering::SeqCst) {
-            self.turn_busy.store(false, Ordering::SeqCst);
-            return Err(CommandError::new(
-                "SESSION_CLOSED",
-                "Agent session has been stopped",
-            ));
-        }
+        _executable: &Path,
+        vault_root: &Path,
+        _joined_path: &str,
+        permission_mode: AgentPermissionMode,
+        surface: Option<&str>,
+    ) -> Result<Self::PreparedTurn, (&'static str, &'static str)> {
+        Ok(build_beread_instructions(
+            vault_root,
+            surface,
+            permission_mode,
+        ))
+    }
 
-        let instructions =
-            build_beread_instructions(&self.vault_root, surface.as_deref(), self.permission_mode);
-        let full_prompt = format_turn_prompt(&prompt, &context, handoff.as_deref());
-        let joined_path = build_joined_path_env().await;
-        let used_resume = self.external_session_id.lock().await.clone();
-        let model = {
-            let guard = self.model.lock().await;
-            normalize_optional_string(guard.clone())
-        };
-
-        let turn_cancelled = Arc::new(AtomicBool::new(false));
-        *self.active_turn_cancelled.lock().await = Some(turn_cancelled.clone());
-
-        let (mut child, pipe_via_stdin) = match spawn_claude_process(
-            &self.executable,
-            &self.vault_root,
-            &joined_path,
-            model.as_deref(),
-            used_resume.as_deref(),
-            self.permission_mode,
-            &instructions,
+    fn build_attempt_command(
+        &self,
+        executable: &Path,
+        vault_root: &Path,
+        joined_path: &str,
+        permission_mode: AgentPermissionMode,
+        model: Option<&str>,
+        resume_sid: Option<&str>,
+        _surface: Option<&str>,
+        prompt: &str,
+        context: &[AgentContextItem],
+        handoff: Option<&str>,
+        instructions: &Self::PreparedTurn,
+    ) -> PreparedCommand {
+        let full_prompt = format_turn_prompt(prompt, context, handoff);
+        let (cmd, pipe_via_stdin) = build_claude_command(
+            executable,
+            vault_root,
+            joined_path,
+            model,
+            resume_sid,
+            permission_mode,
+            instructions,
             &full_prompt,
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-                self.turn_busy.store(false, Ordering::SeqCst);
-                return Err(err);
-            }
-        };
-        let initial_stdin = if pipe_via_stdin {
-            child.stdin.take()
-        } else {
-            None
-        };
-        let stdout = child.stdout.take();
-        let stderr_handle = spawn_stderr_drain(child.stderr.take());
-        {
-            let mut child_guard = self.active_child.lock().await;
-            if turn_cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
-                drop(child_guard);
-                drop(initial_stdin);
-                terminate_child_process_group(&mut child).await;
-                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-                self.turn_busy.store(false, Ordering::SeqCst);
-                let _ = completion_tx.send(TurnOutcome::Cancelled);
-                return Ok(());
-            }
-            *child_guard = Some(child);
+        );
+        PreparedCommand {
+            cmd,
+            stdin_payload: if pipe_via_stdin {
+                Some(full_prompt)
+            } else {
+                None
+            },
         }
-
-        if let Some(mut child_stdin) = initial_stdin {
-            let prompt_bytes = full_prompt.into_bytes();
-            tokio::spawn(async move {
-                let _ = child_stdin.write_all(&prompt_bytes).await;
-                let _ = child_stdin.shutdown().await;
-            });
-        }
-
-        let session_id = self.session_id.clone();
-        let active_child = self.active_child.clone();
-        let active_turn_cancelled = self.active_turn_cancelled.clone();
-        let turn_busy = self.turn_busy.clone();
-        let closed = self.closed.clone();
-        let ext_sid_store = self.external_session_id.clone();
-        let executable = self.executable.clone();
-        let vault_root = self.vault_root.clone();
-        let permission_mode = self.permission_mode;
-
-        tokio::spawn(async move {
-            let mut completion_tx = Some(completion_tx);
-            let mut attempt_stdout = stdout;
-            let mut attempt_stderr = stderr_handle;
-            let mut attempt_used_resume = used_resume;
-            let mut retried_without_resume = false;
-            let is_cancelled = || {
-                turn_cancelled.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst)
-            };
-
-            loop {
-                let mut saw_complete = false;
-                let mut complete_usage: Option<TurnUsage> = None;
-                let mut stream_error: Option<(String, String, bool)> = None;
-                let mut saw_stream_text = false;
-                let mut saw_stream_thinking = false;
-                let mut pending_writes = PendingToolFileTouches::default();
-                let mut tracker = TurnStreamTracker::default();
-                let mut held_lines = None;
-
-                if let Some(out) = attempt_stdout.take() {
-                    let mut lines = BufReader::new(out).lines();
-                    let mut coalescer = DeltaCoalescer::default();
-                    while let Some(line) =
-                        read_next_line_with_coalescer(&mut lines, &mut coalescer, &on_event).await
-                    {
-                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-                            continue;
-                        };
-                        let line_kind = val.get("type").and_then(|t| t.as_str());
-                        let is_stream_event = line_kind == Some("stream_event");
-                        let is_assistant_event = line_kind == Some("assistant");
-
-                        let (events, sid) =
-                            parse_claude_stream_line_with_state(&val, &turn_id, &mut pending_writes);
-                        bind_external_session_id(
-                            &ext_sid_store,
-                            &session_id,
-                            "claude",
-                            sid,
-                            &on_event,
-                            Some(&mut coalescer),
-                        )
-                        .await;
-                        for ev in events {
-                            if is_stream_event {
-                                match &ev {
-                                    UnifiedAgentEvent::TextDelta { .. } => saw_stream_text = true,
-                                    UnifiedAgentEvent::ThinkingDelta { .. } => {
-                                        saw_stream_thinking = true
-                                    }
-                                    _ => {}
-                                }
-                            } else if is_assistant_event {
-                                match &ev {
-                                    UnifiedAgentEvent::TextDelta { .. } if saw_stream_text => {
-                                        continue;
-                                    }
-                                    UnifiedAgentEvent::ThinkingDelta { .. }
-                                        if saw_stream_thinking =>
-                                    {
-                                        continue;
-                                    }
-                                    _ => {}
-                                }
-                            }
-
-                            match ev {
-                                UnifiedAgentEvent::TurnComplete { usage, .. } => {
-                                    coalescer.flush(&on_event);
-                                    saw_complete = true;
-                                    complete_usage = usage;
-                                }
-                                UnifiedAgentEvent::TurnError {
-                                    code,
-                                    message,
-                                    recoverable,
-                                    ..
-                                } => {
-                                    coalescer.flush(&on_event);
-                                    log::warn!("Claude turn error (turn={turn_id}, code={code})");
-                                    stream_error = Some((code, message, recoverable));
-                                }
-                                other => {
-                                    tracker.observe(&other);
-                                    coalescer.send(other, &on_event);
-                                }
-                            }
-                        }
-
-                        if is_assistant_event {
-                            saw_stream_text = false;
-                            saw_stream_thinking = false;
-                        }
-                        if saw_complete || stream_error.is_some() {
-                            break;
-                        }
-                    }
-                    coalescer.flush(&on_event);
-                    held_lines = Some(lines);
-                }
-
-                let child_exit = if let Some(mut c) = active_child.lock().await.take() {
-                    reap_child_bounded(&mut c, TIVANO_POST_TERMINAL_TIMEOUT, false, &is_cancelled)
-                        .await
-                } else if is_cancelled() {
-                    TivanoChildExit::Cancelled
-                } else {
-                    TivanoChildExit::Exited(false)
-                };
-                drop(held_lines);
-                let ok = matches!(child_exit, TivanoChildExit::Exited(true));
-                let exit_timed_out = matches!(child_exit, TivanoChildExit::TimedOut);
-                if exit_timed_out {
-                    log::warn!(
-                        "Claude process did not exit within the post-terminal grace period; terminated (turn={turn_id}, done={saw_complete})"
-                    );
-                }
-                let (stderr_tail, stderr_timed_out) =
-                    collect_tivano_stderr(&mut attempt_stderr, TIVANO_POST_TERMINAL_TIMEOUT).await;
-                if stderr_timed_out {
-                    log::warn!(
-                        "Claude stderr did not close within the post-terminal grace period; stopped waiting (turn={turn_id}, done={saw_complete})"
-                    );
-                }
-                let cancelled =
-                    is_cancelled() || matches!(child_exit, TivanoChildExit::Cancelled);
-
-                let failed_code_msg: Option<(String, String, bool)> = if let Some(err) = stream_error
-                {
-                    Some(err)
-                } else if saw_complete && !ok && !exit_timed_out {
-                    let msg = if stderr_tail.is_empty() {
-                        "Claude Code process exited with a failure status after finishing the turn"
-                            .to_string()
-                    } else {
-                        format!("Claude Code exited with error: {stderr_tail}")
-                    };
-                    Some(("PROCESS_EXITED".to_string(), msg, true))
-                } else if !saw_complete && (!ok || !tracker.saw_meaningful_output) {
-                    let msg = if exit_timed_out {
-                        "Claude Code process did not exit after closing its output stream; the process was stopped".to_string()
-                    } else if stderr_tail.is_empty() {
-                        "Claude Code process exited before turn completion".to_string()
-                    } else {
-                        format!("Claude Code exited with error: {stderr_tail}")
-                    };
-                    Some(("PROCESS_EXITED".to_string(), msg, true))
-                } else {
-                    None
-                };
-
-                if !cancelled
-                    && attempt_used_resume.is_some()
-                    && !retried_without_resume
-                    && !tracker.saw_meaningful_output
-                {
-                    if let Some((ref err_code, ref err_msg, _)) = failed_code_msg {
-                        if is_retryable_resume_error(err_code, err_msg, &stderr_tail) {
-                            retried_without_resume = true;
-                            attempt_used_resume = None;
-                            clear_external_session_id(
-                                &ext_sid_store,
-                                &session_id,
-                                "claude",
-                                Some("resume_failed_retrying".to_string()),
-                                &on_event,
-                            )
-                            .await;
-                            if !is_cancelled() {
-                                let retry_handoff =
-                                    resolve_handoff(handoff.as_deref(), fallback_handoff.as_deref());
-                                let retry_prompt =
-                                    format_turn_prompt(&prompt, &context, retry_handoff);
-                                match spawn_claude_process(
-                                    &executable,
-                                    &vault_root,
-                                    &joined_path,
-                                    model.as_deref(),
-                                    None,
-                                    permission_mode,
-                                    &instructions,
-                                    &retry_prompt,
-                                ) {
-                                    Ok((mut retry_child, retry_pipe_stdin)) => {
-                                        let retry_stdin = if retry_pipe_stdin {
-                                            retry_child.stdin.take()
-                                        } else {
-                                            None
-                                        };
-                                        let mut child_guard = active_child.lock().await;
-                                        if is_cancelled() {
-                                            drop(child_guard);
-                                            drop(retry_stdin);
-                                            terminate_child_process_group(&mut retry_child).await;
-                                        } else {
-                                            attempt_stdout = retry_child.stdout.take();
-                                            attempt_stderr =
-                                                spawn_stderr_drain(retry_child.stderr.take());
-                                            *child_guard = Some(retry_child);
-                                            drop(child_guard);
-                                            if let Some(mut stdin_writer) = retry_stdin {
-                                                let bytes = retry_prompt.into_bytes();
-                                                tokio::spawn(async move {
-                                                    let _ = stdin_writer.write_all(&bytes).await;
-                                                    let _ = stdin_writer.shutdown().await;
-                                                });
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        clear_turn_cancel_flag(
-                                            &active_turn_cancelled,
-                                            &turn_cancelled,
-                                        )
-                                        .await;
-                                        turn_busy.store(false, Ordering::SeqCst);
-                                        if let Some(tx) = completion_tx.take() {
-                                            let _ = tx.send(TurnOutcome::Error {
-                                                code: err.code,
-                                                message: err.message,
-                                                recoverable: true,
-                                            });
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let outcome = if cancelled || is_cancelled() {
-                    TurnOutcome::Cancelled
-                } else if let Some((code, message, recoverable)) = failed_code_msg {
-                    if code == "PROCESS_EXITED" {
-                        log::error!(
-                            "Claude process exited before turn completion (turn={turn_id}, code=PROCESS_EXITED)"
-                        );
-                    }
-                    TurnOutcome::Error {
-                        code,
-                        message,
-                        recoverable,
-                    }
-                } else {
-                    TurnOutcome::Complete {
-                        usage: complete_usage,
-                        silent_failure_hint: tracker.silent_failure_message(),
-                    }
-                };
-
-                clear_turn_cancel_flag(&active_turn_cancelled, &turn_cancelled).await;
-                turn_busy.store(false, Ordering::SeqCst);
-                if let Some(tx) = completion_tx.take() {
-                    let _ = tx.send(outcome);
-                }
-                break;
-            }
-        });
-
-        Ok(())
     }
 
-    async fn cancel_turn(&self) -> Result<(), CommandError> {
-        if let Some(flag) = self.active_turn_cancelled.lock().await.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(mut child) = self.active_child.lock().await.take() {
-            terminate_child_process_group(&mut child).await;
-        }
-        Ok(())
-    }
-
-    async fn respond_permission(
+    fn parse_line(
         &self,
-        _request_id: String,
-        _approved: bool,
-    ) -> Result<(), CommandError> {
-        Ok(())
-    }
+        line: &str,
+        turn_id: &str,
+        _attempt_used_resume: Option<&str>,
+        state: &mut Self::AttemptState,
+    ) -> ParsedLine {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            return ParsedLine::default();
+        };
+        let line_kind = val.get("type").and_then(|t| t.as_str());
+        let is_stream_event = line_kind == Some("stream_event");
+        let is_assistant_event = line_kind == Some("assistant");
 
-    async fn shutdown(&self) -> Result<(), CommandError> {
-        self.closed.store(true, Ordering::SeqCst);
-        self.cancel_turn().await
+        let (raw_events, sid) =
+            parse_claude_stream_line_with_state(&val, turn_id, &mut state.pending_writes);
+        let mut events = Vec::with_capacity(raw_events.len());
+        for ev in raw_events {
+            if is_stream_event {
+                match &ev {
+                    UnifiedAgentEvent::TextDelta { .. } => state.saw_stream_text = true,
+                    UnifiedAgentEvent::ThinkingDelta { .. } => state.saw_stream_thinking = true,
+                    _ => {}
+                }
+            } else if is_assistant_event {
+                match &ev {
+                    UnifiedAgentEvent::TextDelta { .. } if state.saw_stream_text => continue,
+                    UnifiedAgentEvent::ThinkingDelta { .. } if state.saw_stream_thinking => {
+                        continue
+                    }
+                    _ => {}
+                }
+            }
+            events.push(ev);
+        }
+        if is_assistant_event {
+            state.saw_stream_text = false;
+            state.saw_stream_thinking = false;
+        }
+
+        ParsedLine {
+            events,
+            bound_session_id: sid.map(|s| (s, false)),
+            attributed_writes: state.pending_writes.drain_attributed_writes(),
+        }
     }
 }
 
@@ -2157,18 +2577,7 @@ impl AgentSessionHandle for ClaudeSessionHandle {
 
 struct CodexAdapter;
 
-struct CodexSessionHandle {
-    session_id: String,
-    vault_root: PathBuf,
-    executable: PathBuf,
-    permission_mode: AgentPermissionMode,
-    model: Arc<Mutex<Option<String>>>,
-    thread_id: Arc<Mutex<Option<String>>>,
-    active_child: Arc<Mutex<Option<Child>>>,
-    active_turn_cancelled: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    turn_busy: Arc<AtomicBool>,
-    closed: Arc<AtomicBool>,
-}
+struct CodexProtocol;
 
 #[async_trait]
 impl AgentAdapter for CodexAdapter {
@@ -2199,20 +2608,13 @@ impl AgentAdapter for CodexAdapter {
         executable: PathBuf,
         config: SessionLaunchConfig,
     ) -> Result<Arc<dyn AgentSessionHandle>, CommandError> {
-        Ok(Arc::new(CodexSessionHandle {
+        Ok(Arc::new(SubprocessTurnSession::new(
+            Arc::new(CodexProtocol),
             session_id,
             vault_root,
             executable,
-            permission_mode: config.permission_mode,
-            model: Arc::new(Mutex::new(normalize_optional_string(config.model))),
-            thread_id: Arc::new(Mutex::new(normalize_optional_string(
-                config.resume_session_id,
-            ))),
-            active_child: Arc::new(Mutex::new(None)),
-            active_turn_cancelled: Arc::new(Mutex::new(None)),
-            turn_busy: Arc::new(AtomicBool::new(false)),
-            closed: Arc::new(AtomicBool::new(false)),
-        }))
+            config,
+        )?))
     }
 }
 
@@ -2221,6 +2623,17 @@ struct CodexParseState {
     item_texts: HashMap<String, String>,
     item_reasoning: HashMap<String, String>,
     started_calls: HashSet<String>,
+    attributed_writes: Vec<String>,
+}
+
+impl CodexParseState {
+    fn record_attributed_write(&mut self, path: &str) {
+        push_unique_path(&mut self.attributed_writes, path);
+    }
+
+    fn drain_attributed_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.attributed_writes)
+    }
 }
 
 fn diff_incremental_text(cache: &mut HashMap<String, String>, item_id: &str, full_text: &str) -> String {
@@ -2251,184 +2664,104 @@ fn parse_codex_json_line_with_state(
     };
     let mut events = Vec::new();
     let mut captured_thread_id = None;
-    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = json_str(&val, "type").unwrap_or("");
+    let ensure_started = |started: &mut HashSet<String>,
+                          evts: &mut Vec<UnifiedAgentEvent>,
+                          call_id: &str,
+                          tool_name: &str,
+                          input_preview: String| {
+        if started.insert(call_id.to_string()) {
+            evts.push(UnifiedAgentEvent::ToolCallStart {
+                turn_id: turn_id.to_string(),
+                call_id: call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                input_preview,
+            });
+        }
+    };
 
     match kind {
         "thread.started" => {
-            if let Some(tid) = val.get("thread_id").and_then(|v| v.as_str()) {
-                captured_thread_id = Some(tid.to_string());
-            }
+            captured_thread_id = json_str(&val, "thread_id").map(ToOwned::to_owned);
         }
         "item.started" | "item.updated" | "item.completed" => {
             let is_completed = kind == "item.completed";
             if let Some(item) = val.get("item") {
-                let item_id = item
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("item")
-                    .to_string();
-                let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match itype {
-                    "agent_message" => {
-                        if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                            let delta = diff_incremental_text(&mut state.item_texts, &item_id, text);
+                let item_id = json_str(item, "id").unwrap_or("item").to_string();
+                match json_str(item, "type").unwrap_or("") {
+                    itype @ ("agent_message" | "reasoning") => {
+                        if let Some(text) = json_str(item, "text") {
+                            let thinking = itype == "reasoning";
+                            let cache = if thinking { &mut state.item_reasoning } else { &mut state.item_texts };
+                            let delta = diff_incremental_text(cache, &item_id, text);
                             if !delta.is_empty() {
-                                events.push(UnifiedAgentEvent::TextDelta {
-                                    turn_id: turn_id.to_string(),
-                                    text: delta,
-                                });
-                            }
-                        }
-                    }
-                    "reasoning" => {
-                        if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                            let delta =
-                                diff_incremental_text(&mut state.item_reasoning, &item_id, text);
-                            if !delta.is_empty() {
-                                events.push(UnifiedAgentEvent::ThinkingDelta {
-                                    turn_id: turn_id.to_string(),
-                                    text: delta,
-                                });
+                                push_delta(&mut events, turn_id, thinking, delta);
                             }
                         }
                     }
                     "command_execution" => {
-                        let cmd_str = item
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !state.started_calls.contains(&item_id) {
-                            state.started_calls.insert(item_id.clone());
-                            events.push(UnifiedAgentEvent::ToolCallStart {
-                                turn_id: turn_id.to_string(),
-                                call_id: item_id.clone(),
-                                tool_name: "shell".to_string(),
-                                input_preview: cmd_str.chars().take(160).collect(),
-                            });
-                        }
+                        let cmd_str = json_str(item, "command").unwrap_or("");
+                        ensure_started(&mut state.started_calls, &mut events, &item_id, "shell", truncate_preview(cmd_str, 160));
                         if is_completed {
                             let exit_code = item.get("exit_code").and_then(|v| v.as_i64());
                             let ok = exit_code == Some(0);
-                            let summary = item
-                                .get("aggregated_output")
-                                .and_then(|v| v.as_str())
+                            let summary = json_str(item, "aggregated_output")
                                 .and_then(normalize_tool_summary)
                                 .or_else(|| {
-                                    if !ok {
-                                        Some(match exit_code {
-                                            Some(code) => {
-                                                format!("Command failed with exit code {code}")
-                                            }
-                                            None => "Command execution failed".to_string(),
-                                        })
-                                    } else {
-                                        None
-                                    }
+                                    (!ok).then(|| match exit_code {
+                                        Some(code) => format!("Command failed with exit code {code}"),
+                                        None => "Command execution failed".to_string(),
+                                    })
                                 });
                             events.push(UnifiedAgentEvent::ToolCallEnd {
-                                turn_id: turn_id.to_string(),
-                                call_id: item_id,
-                                ok,
-                                summary,
+                                turn_id: turn_id.to_string(), call_id: item_id, ok, summary,
                             });
                         }
                     }
                     "mcp_tool_call" => {
-                        let tool = item
-                            .get("tool")
-                            .or_else(|| item.get("server"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("mcp_tool")
-                            .to_string();
-                        let preview = item
-                            .get("arguments")
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
-                        if !state.started_calls.contains(&item_id) {
-                            state.started_calls.insert(item_id.clone());
-                            events.push(UnifiedAgentEvent::ToolCallStart {
-                                turn_id: turn_id.to_string(),
-                                call_id: item_id.clone(),
-                                tool_name: tool,
-                                input_preview: preview.chars().take(160).collect(),
-                            });
-                        }
+                        let tool = json_str_any(item, &["tool", "server"]).unwrap_or("mcp_tool");
+                        ensure_started(&mut state.started_calls, &mut events, &item_id, tool, json_preview(item.get("arguments"), 160));
                         if is_completed {
-                            let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            let has_err = item.get("error").is_some_and(|e| !e.is_null());
-                            let ok = status != "failed" && !has_err;
+                            let ok = json_str(item, "status") != Some("failed")
+                                && !item.get("error").is_some_and(|e| !e.is_null());
                             let summary = extract_json_summary(item.get("error")).or_else(|| {
-                                if !ok {
+                                (!ok).then(|| {
                                     extract_json_summary(item.get("message"))
                                         .or_else(|| extract_json_summary(item.get("result")))
-                                } else {
-                                    None
-                                }
+                                })
+                                .flatten()
                             });
                             events.push(UnifiedAgentEvent::ToolCallEnd {
-                                turn_id: turn_id.to_string(),
-                                call_id: item_id,
-                                ok,
-                                summary,
+                                turn_id: turn_id.to_string(), call_id: item_id, ok, summary,
                             });
                         }
                     }
                     "web_search" => {
-                        let query = item
-                            .get("query")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !state.started_calls.contains(&item_id) {
-                            state.started_calls.insert(item_id.clone());
-                            events.push(UnifiedAgentEvent::ToolCallStart {
-                                turn_id: turn_id.to_string(),
-                                call_id: item_id.clone(),
-                                tool_name: "web_search".to_string(),
-                                input_preview: query.chars().take(160).collect(),
-                            });
-                        }
+                        let query = json_str(item, "query").unwrap_or("");
+                        ensure_started(&mut state.started_calls, &mut events, &item_id, "web_search", truncate_preview(query, 160));
                         if is_completed {
                             events.push(UnifiedAgentEvent::ToolCallEnd {
-                                turn_id: turn_id.to_string(),
-                                call_id: item_id,
-                                ok: true,
-                                summary: None,
+                                turn_id: turn_id.to_string(), call_id: item_id, ok: true, summary: None,
                             });
                         }
                     }
                     "file_change" => {
-                        if let Some(changes) = item.get("changes").and_then(|c| c.as_array()) {
+                        if let Some(changes) = json_array(item, "changes") {
                             for ch in changes {
-                                if let Some(path) = ch.get("path").and_then(|v| v.as_str()) {
-                                    record_turn_attributed_write_path(turn_id, path);
+                                if let Some(path) = json_str(ch, "path") {
+                                    state.record_attributed_write(path);
                                 }
                             }
                         }
-                        if !state.started_calls.contains(&item_id) && !is_completed {
-                            state.started_calls.insert(item_id.clone());
-                            events.push(UnifiedAgentEvent::ToolCallStart {
-                                turn_id: turn_id.to_string(),
-                                call_id: item_id.clone(),
-                                tool_name: "file_change".to_string(),
-                                input_preview: String::new(),
-                            });
-                        }
-                        if is_completed {
-                            let status =
-                                item.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            let ok = status != "failed";
+                        if !is_completed {
+                            ensure_started(&mut state.started_calls, &mut events, &item_id, "file_change", String::new());
+                        } else {
+                            let ok = json_str(item, "status") != Some("failed");
                             if ok {
-                                if let Some(changes) = item.get("changes").and_then(|c| c.as_array())
-                                {
+                                if let Some(changes) = json_array(item, "changes") {
                                     for ch in changes {
-                                        if let Some(path) = ch.get("path").and_then(|v| v.as_str()) {
-                                            let raw_kind = ch
-                                                .get("kind")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("write");
-                                            let normalized_kind = match raw_kind {
+                                        if let Some(path) = json_str(ch, "path") {
+                                            let normalized_kind = match json_str(ch, "kind").unwrap_or("write") {
                                                 "add" => "create",
                                                 "update" => "write",
                                                 "delete" => "delete",
@@ -2443,18 +2776,15 @@ fn parse_codex_json_line_with_state(
                                     }
                                 }
                             }
-                            if state.started_calls.contains(&item_id) {
-                                let summary = if !ok {
-                                    extract_json_summary(item.get("error"))
-                                        .or_else(|| extract_json_summary(item.get("message")))
-                                } else {
-                                    None
-                                };
+                            if !ok || state.started_calls.contains(&item_id) {
+                                let summary = (!ok)
+                                    .then(|| {
+                                        extract_json_summary(item.get("error"))
+                                            .or_else(|| extract_json_summary(item.get("message")))
+                                    })
+                                    .flatten();
                                 events.push(UnifiedAgentEvent::ToolCallEnd {
-                                    turn_id: turn_id.to_string(),
-                                    call_id: item_id,
-                                    ok,
-                                    summary,
+                                    turn_id: turn_id.to_string(), call_id: item_id, ok, summary,
                                 });
                             }
                         }
@@ -2465,28 +2795,17 @@ fn parse_codex_json_line_with_state(
         }
         "turn.completed" => {
             let usage = val.get("usage").map(|u| TurnUsage {
-                input_tokens: u.get("input_tokens").and_then(|v| v.as_u64()),
-                output_tokens: u.get("output_tokens").and_then(|v| v.as_u64()),
+                input_tokens: json_u64_any(u, &["input_tokens"]),
+                output_tokens: json_u64_any(u, &["output_tokens"]),
                 cost_usd: None,
             });
-            events.push(UnifiedAgentEvent::TurnComplete {
-                turn_id: turn_id.to_string(),
-                usage,
-            });
+            events.push(UnifiedAgentEvent::TurnComplete { turn_id: turn_id.to_string(), usage });
         }
         "error" | "turn.failed" => {
-            let msg = val
-                .get("message")
-                .or_else(|| val.get("error").and_then(|e| e.get("message")))
-                .and_then(|v| v.as_str())
-                .unwrap_or("Codex execution failed")
-                .to_string();
-            events.push(UnifiedAgentEvent::TurnError {
-                turn_id: turn_id.to_string(),
-                code: "CODEX_ERROR".to_string(),
-                message: msg,
-                recoverable: true,
-            });
+            let msg = json_str(&val, "message")
+                .or_else(|| val.get("error").and_then(|e| json_str(e, "message")))
+                .unwrap_or("Codex execution failed");
+            push_turn_error(&mut events, turn_id, "CODEX_ERROR", msg);
         }
         _ => {}
     }
@@ -2507,410 +2826,94 @@ fn build_codex_command(
     model_arg: Option<&str>,
     resume_tid: Option<&str>,
     permission_mode: AgentPermissionMode,
-    prompt_arg: &str,
 ) -> Command {
-    let mut cmd = Command::new(exe);
-    cmd.current_dir(vault_root)
-        .env("PATH", path_env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    match (resume_tid, permission_mode) {
-        (Some(tid), AgentPermissionMode::VaultOnly) => {
-            cmd.args([
-                "exec",
-                "resume",
-                tid,
-                "--json",
-                "--skip-git-repo-check",
-                "-s",
-                "workspace-write",
-            ]);
-        }
-        (Some(tid), AgentPermissionMode::FullAccess) => {
-            cmd.args([
-                "exec",
-                "resume",
-                tid,
-                "--json",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-            ]);
-        }
-        (None, AgentPermissionMode::VaultOnly) => {
-            cmd.args([
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "-s",
-                "workspace-write",
-            ]);
-        }
-        (None, AgentPermissionMode::FullAccess) => {
-            cmd.args([
-                "exec",
-                "--json",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-            ]);
-        }
+    let mut cmd = base_agent_command(exe, vault_root, path_env, Stdio::piped());
+    cmd.arg("exec");
+    if let Some(tid) = resume_tid {
+        cmd.args(["resume", tid]);
     }
-
+    cmd.args(["--json", "--skip-git-repo-check"]);
+    match permission_mode {
+        AgentPermissionMode::VaultOnly => { cmd.args(["-s", "workspace-write"]); }
+        AgentPermissionMode::FullAccess => { cmd.arg("--dangerously-bypass-approvals-and-sandbox"); }
+    }
     if let Some(model) = model_arg {
         cmd.args(["-m", model]);
     }
-    cmd.args(["--", prompt_arg]);
+    // Both `codex exec` and `codex exec resume` accept `-` to read the prompt from stdin.
+    cmd.arg("-");
     cmd
 }
 
 #[async_trait]
-impl AgentSessionHandle for CodexSessionHandle {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
-    fn vault_root(&self) -> &Path {
-        &self.vault_root
-    }
+impl CliTurnProtocol for CodexProtocol {
+    type PreparedTurn = ();
+    type AttemptState = CodexParseState;
 
-    async fn set_model(&self, model: Option<String>) -> Result<(), CommandError> {
-        *self.model.lock().await = normalize_optional_string(model);
+    fn provider_id(&self) -> &'static str { "codex" }
+    fn log_name(&self) -> &'static str { "Codex" }
+    fn error_name(&self) -> &'static str { "Codex" }
+
+    async fn prepare_turn(
+        &self,
+        _executable: &Path,
+        _vault_root: &Path,
+        _joined_path: &str,
+        _permission_mode: AgentPermissionMode,
+        _surface: Option<&str>,
+    ) -> Result<Self::PreparedTurn, (&'static str, &'static str)> {
         Ok(())
     }
 
-    async fn send_turn(
+    fn build_attempt_command(
         &self,
-        turn_id: String,
-        prompt: String,
-        context: Vec<AgentContextItem>,
-        handoff: Option<String>,
-        fallback_handoff: Option<String>,
-        surface: Option<String>,
-        on_event: Channel<UnifiedAgentEvent>,
-        completion_tx: oneshot::Sender<TurnOutcome>,
-    ) -> Result<(), CommandError> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(CommandError::new(
-                "SESSION_CLOSED",
-                "Agent session has been stopped",
-            ));
-        }
-        if self.turn_busy.swap(true, Ordering::SeqCst) {
-            return Err(CommandError::new(
-                "TURN_IN_PROGRESS",
-                "A Codex turn is still running in this session",
-            ));
-        }
-        if self.closed.load(Ordering::SeqCst) {
-            self.turn_busy.store(false, Ordering::SeqCst);
-            return Err(CommandError::new(
-                "SESSION_CLOSED",
-                "Agent session has been stopped",
-            ));
-        }
-
-        let instructions =
-            build_beread_instructions(&self.vault_root, surface.as_deref(), self.permission_mode);
-        let joined_path = build_joined_path_env().await;
-        let used_resume = self.thread_id.lock().await.clone();
-        let model = {
-            let guard = self.model.lock().await;
-            normalize_optional_string(guard.clone())
-        };
-
-        let base_prompt = format_turn_prompt(&prompt, &context, handoff.as_deref());
+        executable: &Path,
+        vault_root: &Path,
+        joined_path: &str,
+        permission_mode: AgentPermissionMode,
+        model: Option<&str>,
+        resume_sid: Option<&str>,
+        surface: Option<&str>,
+        prompt: &str,
+        context: &[AgentContextItem],
+        handoff: Option<&str>,
+        _prepared: &Self::PreparedTurn,
+    ) -> PreparedCommand {
+        let base_prompt = format_turn_prompt(prompt, context, handoff);
         let full_prompt = apply_turn_instructions(
-            &self.vault_root,
-            surface.as_deref(),
-            self.permission_mode,
-            used_resume.is_none(),
+            vault_root,
+            surface,
+            permission_mode,
+            resume_sid.is_none(),
             &base_prompt,
         );
-
-        let turn_cancelled = Arc::new(AtomicBool::new(false));
-        *self.active_turn_cancelled.lock().await = Some(turn_cancelled.clone());
-
-        let mut cmd = build_codex_command(
-            &self.executable,
-            &self.vault_root,
-            &joined_path,
-            model.as_deref(),
-            used_resume.as_deref(),
-            self.permission_mode,
-            &full_prompt,
+        let cmd = build_codex_command(
+            executable,
+            vault_root,
+            joined_path,
+            model,
+            resume_sid,
+            permission_mode,
         );
-        let mut child = match spawn_with_process_group(&mut cmd) {
-            Ok(c) => c,
-            Err(err) => {
-                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-                self.turn_busy.store(false, Ordering::SeqCst);
-                return Err(err);
-            }
-        };
-        let stdout = child.stdout.take();
-        let stderr_handle = spawn_stderr_drain(child.stderr.take());
-        {
-            let mut child_guard = self.active_child.lock().await;
-            if turn_cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
-                drop(child_guard);
-                terminate_child_process_group(&mut child).await;
-                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-                self.turn_busy.store(false, Ordering::SeqCst);
-                let _ = completion_tx.send(TurnOutcome::Cancelled);
-                return Ok(());
-            }
-            *child_guard = Some(child);
+        PreparedCommand {
+            cmd,
+            stdin_payload: Some(full_prompt),
         }
-
-        let session_id = self.session_id.clone();
-        let active_child = self.active_child.clone();
-        let active_turn_cancelled = self.active_turn_cancelled.clone();
-        let turn_busy = self.turn_busy.clone();
-        let closed = self.closed.clone();
-        let thread_id_store = self.thread_id.clone();
-        let executable = self.executable.clone();
-        let vault_root = self.vault_root.clone();
-        let permission_mode = self.permission_mode;
-
-        tokio::spawn(async move {
-            let mut completion_tx = Some(completion_tx);
-            let mut attempt_stdout = stdout;
-            let mut attempt_stderr = stderr_handle;
-            let mut attempt_used_resume = used_resume;
-            let mut retried_without_resume = false;
-            let is_cancelled = || {
-                turn_cancelled.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst)
-            };
-
-            loop {
-                let mut saw_complete = false;
-                let mut complete_usage: Option<TurnUsage> = None;
-                let mut stream_error: Option<(String, String, bool)> = None;
-                let mut parse_state = CodexParseState::default();
-                let mut tracker = TurnStreamTracker::default();
-                let mut held_lines = None;
-
-                if let Some(out) = attempt_stdout.take() {
-                    let mut lines = BufReader::new(out).lines();
-                    let mut coalescer = DeltaCoalescer::default();
-                    while let Some(line) =
-                        read_next_line_with_coalescer(&mut lines, &mut coalescer, &on_event).await
-                    {
-                        let (evs, captured_tid) =
-                            parse_codex_json_line_with_state(&line, &turn_id, &mut parse_state);
-                        bind_external_session_id(
-                            &thread_id_store,
-                            &session_id,
-                            "codex",
-                            captured_tid,
-                            &on_event,
-                            Some(&mut coalescer),
-                        )
-                        .await;
-                        for ev in evs {
-                            match ev {
-                                UnifiedAgentEvent::TurnComplete { usage, .. } => {
-                                    coalescer.flush(&on_event);
-                                    saw_complete = true;
-                                    complete_usage = usage;
-                                }
-                                UnifiedAgentEvent::TurnError {
-                                    code,
-                                    message,
-                                    recoverable,
-                                    ..
-                                } => {
-                                    coalescer.flush(&on_event);
-                                    log::warn!("Codex turn error (turn={turn_id}, code={code})");
-                                    stream_error = Some((code, message, recoverable));
-                                }
-                                other => {
-                                    tracker.observe(&other);
-                                    coalescer.send(other, &on_event);
-                                }
-                            }
-                        }
-                        if saw_complete || stream_error.is_some() {
-                            break;
-                        }
-                    }
-                    coalescer.flush(&on_event);
-                    held_lines = Some(lines);
-                }
-
-                let child_exit = if let Some(mut c) = active_child.lock().await.take() {
-                    reap_child_bounded(&mut c, TIVANO_POST_TERMINAL_TIMEOUT, false, &is_cancelled)
-                        .await
-                } else if is_cancelled() {
-                    TivanoChildExit::Cancelled
-                } else {
-                    TivanoChildExit::Exited(false)
-                };
-                drop(held_lines);
-                let ok = matches!(child_exit, TivanoChildExit::Exited(true));
-                let exit_timed_out = matches!(child_exit, TivanoChildExit::TimedOut);
-                if exit_timed_out {
-                    log::warn!(
-                        "Codex process did not exit within the post-terminal grace period; terminated (turn={turn_id}, done={saw_complete})"
-                    );
-                }
-                let (stderr_tail, stderr_timed_out) =
-                    collect_tivano_stderr(&mut attempt_stderr, TIVANO_POST_TERMINAL_TIMEOUT).await;
-                if stderr_timed_out {
-                    log::warn!(
-                        "Codex stderr did not close within the post-terminal grace period; stopped waiting (turn={turn_id}, done={saw_complete})"
-                    );
-                }
-                let cancelled =
-                    is_cancelled() || matches!(child_exit, TivanoChildExit::Cancelled);
-
-                let failed_code_msg: Option<(String, String, bool)> = if let Some(err) = stream_error
-                {
-                    Some(err)
-                } else if saw_complete && !ok && !exit_timed_out {
-                    let msg = if stderr_tail.is_empty() {
-                        "Codex process exited with a failure status after finishing the turn"
-                            .to_string()
-                    } else {
-                        format!("Codex exited with error: {stderr_tail}")
-                    };
-                    Some(("PROCESS_EXITED".to_string(), msg, true))
-                } else if !saw_complete && (!ok || !tracker.saw_meaningful_output) {
-                    let msg = if exit_timed_out {
-                        "Codex process did not exit after closing its output stream; the process was stopped".to_string()
-                    } else if stderr_tail.is_empty() {
-                        "Codex process exited before turn completion".to_string()
-                    } else {
-                        format!("Codex exited with error: {stderr_tail}")
-                    };
-                    Some(("PROCESS_EXITED".to_string(), msg, true))
-                } else {
-                    None
-                };
-
-                if !cancelled
-                    && attempt_used_resume.is_some()
-                    && !retried_without_resume
-                    && !tracker.saw_meaningful_output
-                {
-                    if let Some((ref err_code, ref err_msg, _)) = failed_code_msg {
-                        if is_retryable_resume_error(err_code, err_msg, &stderr_tail) {
-                            retried_without_resume = true;
-                            attempt_used_resume = None;
-                            clear_external_session_id(
-                                &thread_id_store,
-                                &session_id,
-                                "codex",
-                                Some("resume_failed_retrying".to_string()),
-                                &on_event,
-                            )
-                            .await;
-                            if !is_cancelled() {
-                                let retry_handoff =
-                                    resolve_handoff(handoff.as_deref(), fallback_handoff.as_deref());
-                                let retry_body =
-                                    format_turn_prompt(&prompt, &context, retry_handoff);
-                                let retry_prompt =
-                                    prepend_beread_instructions(&instructions, &retry_body);
-                                let mut retry_cmd = build_codex_command(
-                                    &executable,
-                                    &vault_root,
-                                    &joined_path,
-                                    model.as_deref(),
-                                    None,
-                                    permission_mode,
-                                    &retry_prompt,
-                                );
-                                match spawn_with_process_group(&mut retry_cmd) {
-                                    Ok(mut retry_child) => {
-                                        let mut child_guard = active_child.lock().await;
-                                        if is_cancelled() {
-                                            drop(child_guard);
-                                            terminate_child_process_group(&mut retry_child).await;
-                                        } else {
-                                            attempt_stdout = retry_child.stdout.take();
-                                            attempt_stderr =
-                                                spawn_stderr_drain(retry_child.stderr.take());
-                                            *child_guard = Some(retry_child);
-                                            drop(child_guard);
-                                            continue;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        clear_turn_cancel_flag(
-                                            &active_turn_cancelled,
-                                            &turn_cancelled,
-                                        )
-                                        .await;
-                                        turn_busy.store(false, Ordering::SeqCst);
-                                        if let Some(tx) = completion_tx.take() {
-                                            let _ = tx.send(TurnOutcome::Error {
-                                                code: err.code,
-                                                message: err.message,
-                                                recoverable: true,
-                                            });
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let outcome = if cancelled || is_cancelled() {
-                    TurnOutcome::Cancelled
-                } else if let Some((code, message, recoverable)) = failed_code_msg {
-                    if code == "PROCESS_EXITED" {
-                        log::error!(
-                            "Codex process exited before turn completion (turn={turn_id}, code=PROCESS_EXITED)"
-                        );
-                    }
-                    TurnOutcome::Error {
-                        code,
-                        message,
-                        recoverable,
-                    }
-                } else {
-                    TurnOutcome::Complete {
-                        usage: complete_usage,
-                        silent_failure_hint: tracker.silent_failure_message(),
-                    }
-                };
-
-                clear_turn_cancel_flag(&active_turn_cancelled, &turn_cancelled).await;
-                turn_busy.store(false, Ordering::SeqCst);
-                if let Some(tx) = completion_tx.take() {
-                    let _ = tx.send(outcome);
-                }
-                break;
-            }
-        });
-
-        Ok(())
     }
 
-    async fn cancel_turn(&self) -> Result<(), CommandError> {
-        if let Some(flag) = self.active_turn_cancelled.lock().await.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(mut child) = self.active_child.lock().await.take() {
-            terminate_child_process_group(&mut child).await;
-        }
-        Ok(())
-    }
-
-    async fn respond_permission(
+    fn parse_line(
         &self,
-        _request_id: String,
-        _approved: bool,
-    ) -> Result<(), CommandError> {
-        Ok(())
-    }
-
-    async fn shutdown(&self) -> Result<(), CommandError> {
-        self.closed.store(true, Ordering::SeqCst);
-        self.cancel_turn().await
+        line: &str,
+        turn_id: &str,
+        _attempt_used_resume: Option<&str>,
+        state: &mut Self::AttemptState,
+    ) -> ParsedLine {
+        let (events, tid) = parse_codex_json_line_with_state(line, turn_id, state);
+        ParsedLine {
+            events,
+            bound_session_id: tid.map(|s| (s, false)),
+            attributed_writes: state.drain_attributed_writes(),
+        }
     }
 }
 
@@ -2923,7 +2926,7 @@ struct OpenCodeAdapter;
 struct OpenCodeActiveTurn {
     turn_id: String,
     on_event: Channel<UnifiedAgentEvent>,
-    completion_tx: Option<oneshot::Sender<TurnOutcome>>,
+    completion_tx: Option<oneshot::Sender<TurnCompletion>>,
     tracker: TurnStreamTracker,
     pending_writes: PendingToolFileTouches,
     cancelled: Arc<AtomicBool>,
@@ -2939,12 +2942,26 @@ struct PendingAcpPermission {
 
 #[derive(Default)]
 struct OpenCodeProcessState {
+    generation: u64,
     child: Option<Child>,
     stdin_tx: Option<mpsc::UnboundedSender<String>>,
     acp_session_id: Option<String>,
     unverified_resumed_sid: Option<String>,
     stderr_tail: Arc<Mutex<String>>,
     reader_alive: bool,
+}
+
+impl OpenCodeProcessState {
+    fn reset_and_take_child(&mut self, bump_generation: bool) -> Option<Child> {
+        if bump_generation {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.stdin_tx = None;
+        self.acp_session_id = None;
+        self.unverified_resumed_sid = None;
+        self.reader_alive = false;
+        self.child.take()
+    }
 }
 
 struct OpenCodeSessionHandle {
@@ -2957,6 +2974,7 @@ struct OpenCodeSessionHandle {
     process: Arc<Mutex<OpenCodeProcessState>>,
     active_turn: Arc<Mutex<Option<OpenCodeActiveTurn>>>,
     active_turn_cancelled: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    cancel_lock: Arc<Mutex<()>>,
     turn_done_notify: Arc<Notify>,
     pending_rpcs: Arc<Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingAcpPermission>>>,
@@ -2967,15 +2985,9 @@ struct OpenCodeSessionHandle {
 
 #[async_trait]
 impl AgentAdapter for OpenCodeAdapter {
-    fn id(&self) -> &'static str {
-        "opencode"
-    }
-    fn display_name(&self) -> &'static str {
-        "OpenCode (ACP)"
-    }
-    fn binary_name(&self) -> &'static str {
-        "opencode"
-    }
+    fn id(&self) -> &'static str { "opencode" }
+    fn display_name(&self) -> &'static str { "OpenCode (ACP)" }
+    fn binary_name(&self) -> &'static str { "opencode" }
     fn capabilities(&self) -> AdapterCapabilities {
         AdapterCapabilities {
             protocol: TransportProtocol::AcpStdio,
@@ -2994,18 +3006,18 @@ impl AgentAdapter for OpenCodeAdapter {
         executable: PathBuf,
         config: SessionLaunchConfig,
     ) -> Result<Arc<dyn AgentSessionHandle>, CommandError> {
+        let resume_sid = validate_optional_cli_arg("resume_session_id", config.resume_session_id)?;
         Ok(Arc::new(OpenCodeSessionHandle {
             session_id,
             vault_root,
             executable,
             permission_mode: config.permission_mode,
-            external_session_id: Arc::new(Mutex::new(normalize_optional_string(
-                config.resume_session_id,
-            ))),
+            external_session_id: Arc::new(Mutex::new(resume_sid)),
             next_rpc_id: Arc::new(AtomicU64::new(1)),
             process: Arc::new(Mutex::new(OpenCodeProcessState::default())),
             active_turn: Arc::new(Mutex::new(None)),
             active_turn_cancelled: Arc::new(Mutex::new(None)),
+            cancel_lock: Arc::new(Mutex::new(())),
             turn_done_notify: Arc::new(Notify::new()),
             pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
@@ -3017,42 +3029,23 @@ impl AgentAdapter for OpenCodeAdapter {
 }
 
 pub fn extract_acp_permission_options(params: &serde_json::Value) -> (Option<String>, Option<String>) {
-    let mut allow_once: Option<String> = None;
-    let mut allow_fallback: Option<String> = None;
-    let mut reject_once: Option<String> = None;
-    let mut reject_fallback: Option<String> = None;
-
-    if let Some(options) = params.get("options").and_then(|v| v.as_array()) {
+    let (mut allow_once, mut allow_fallback, mut reject_once, mut reject_fallback) = (None, None, None, None);
+    if let Some(options) = json_array(params, "options") {
         for opt in options {
-            let Some(option_id) = opt.get("optionId").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let kind = opt
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let Some(option_id) = json_str(opt, "optionId") else { continue };
+            let kind = json_str(opt, "kind").unwrap_or("").to_ascii_lowercase();
             let id_lower = option_id.to_ascii_lowercase();
-
             if kind == "allow_once" {
                 allow_once = Some(option_id.to_string());
             } else if kind.starts_with("allow") || id_lower.contains("allow") || id_lower == "once" {
-                if allow_fallback.is_none() {
-                    allow_fallback = Some(option_id.to_string());
-                }
+                allow_fallback.get_or_insert_with(|| option_id.to_string());
             } else if kind == "reject_once" {
                 reject_once = Some(option_id.to_string());
-            } else if kind.starts_with("reject")
-                || id_lower.contains("reject")
-                || id_lower.contains("deny")
-            {
-                if reject_fallback.is_none() {
-                    reject_fallback = Some(option_id.to_string());
-                }
+            } else if kind.starts_with("reject") || id_lower.contains("reject") || id_lower.contains("deny") {
+                reject_fallback.get_or_insert_with(|| option_id.to_string());
             }
         }
     }
-
     (allow_once.or(allow_fallback), reject_once.or(reject_fallback))
 }
 
@@ -3154,7 +3147,7 @@ fn resolve_path_for_vault_check(vault_root: &Path, candidate: &Path) -> Option<P
                         enqueue_path_steps_front(&target, &mut queue);
                     }
                     Ok(_) => {
-                        current = next;
+                        current = std::fs::canonicalize(&next).unwrap_or(next);
                     }
                     Err(err) if is_missing_or_not_dir_error(&err) => {
                         current = next;
@@ -3235,48 +3228,18 @@ fn raw_input_disallowed_in_vault_only(vault_root: &Path, val: &serde_json::Value
         }
     }
     const PATH_KEYS: &[&str] = &[
-        "path",
-        "filePath",
-        "file_path",
-        "file",
-        "target",
-        "targetPath",
-        "target_path",
-        "directory",
-        "dir",
-        "cwd",
-        "workdir",
-        "workingDirectory",
-        "working_directory",
-        "source",
-        "destination",
-        "src",
-        "dest",
-        "dst",
-        "oldPath",
-        "newPath",
-        "old_path",
-        "new_path",
+        "path", "filePath", "file_path", "file", "target", "targetPath", "target_path",
+        "directory", "dir", "cwd", "workdir", "workingDirectory", "working_directory",
+        "source", "destination", "src", "dest", "dst", "oldPath", "newPath", "old_path", "new_path",
     ];
-    for key in PATH_KEYS {
-        if let Some(p) = obj.get(*key).and_then(|v| v.as_str()) {
-            if is_path_outside_vault(vault_root, p) {
-                return true;
-            }
-        }
+    if PATH_KEYS.iter().filter_map(|k| obj.get(*k).and_then(|v| v.as_str())).any(|p| is_path_outside_vault(vault_root, p)) {
+        return true;
     }
-    for arr_key in ["paths", "files"] {
-        if let Some(arr) = obj.get(arr_key).and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(p) = item.as_str() {
-                    if is_path_outside_vault(vault_root, p) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    ["paths", "files"].iter().any(|arr_key| {
+        obj.get(*arr_key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.iter().filter_map(|v| v.as_str()).any(|p| is_path_outside_vault(vault_root, p)))
+    })
 }
 
 pub fn is_acp_permission_disallowed_in_vault_only(
@@ -3285,103 +3248,55 @@ pub fn is_acp_permission_disallowed_in_vault_only(
 ) -> bool {
     let tool_call = params.get("toolCall");
     let kind = tool_call
-        .and_then(|t| t.get("kind"))
-        .or_else(|| params.get("kind"))
-        .and_then(|v| v.as_str())
+        .and_then(|t| json_str(t, "kind"))
+        .or_else(|| json_str(params, "kind"))
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
     if matches!(
         kind.as_str(),
-        "execute"
-            | "run_command"
-            | "bash"
-            | "shell"
-            | "terminal"
-            | "command"
-            | "external"
-            | "external_directory"
+        "execute" | "run_command" | "bash" | "shell" | "terminal" | "command" | "external" | "external_directory"
     ) {
         return true;
     }
 
     let title = tool_call
-        .and_then(|t| t.get("title"))
-        .and_then(|v| v.as_str())
+        .and_then(|t| json_str(t, "title"))
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
     const DISALLOWED_TITLE_PREFIXES: &[&str] = &[
-        "bash",
-        "shell",
-        "terminal",
-        "execute",
-        "run_command",
-        "run command",
-        "command",
-        "external_directory",
+        "bash", "shell", "terminal", "execute", "run_command", "run command", "command", "external_directory",
     ];
-    if DISALLOWED_TITLE_PREFIXES
-        .iter()
-        .any(|prefix| title_matches_prefix(&title, prefix))
+    if DISALLOWED_TITLE_PREFIXES.iter().any(|prefix| title_matches_prefix(&title, prefix)) {
+        return true;
+    }
+    if tool_call
+        .and_then(|t| json_array(t, "locations"))
+        .is_some_and(|locs| locs.iter().filter_map(|l| json_str(l, "path")).any(|p| is_path_outside_vault(vault_root, p)))
     {
         return true;
     }
-
-    if let Some(locations) = tool_call
-        .and_then(|t| t.get("locations"))
-        .and_then(|l| l.as_array())
-    {
-        for loc in locations {
-            if let Some(p) = loc.get("path").and_then(|v| v.as_str()) {
-                if is_path_outside_vault(vault_root, p) {
-                    return true;
-                }
-            }
-        }
-    }
-
-    if let Some(raw_input) = tool_call
+    if tool_call
         .and_then(|t| t.get("rawInput"))
         .or_else(|| params.get("rawInput"))
+        .is_some_and(|raw| raw_input_disallowed_in_vault_only(vault_root, raw))
     {
-        if raw_input_disallowed_in_vault_only(vault_root, raw_input) {
-            return true;
-        }
+        return true;
     }
-
-    if let Some(p) = params.get("path").and_then(|v| v.as_str()) {
-        if is_path_outside_vault(vault_root, p) {
-            return true;
-        }
-    }
-
-    false
+    json_str(params, "path").is_some_and(|p| is_path_outside_vault(vault_root, p))
 }
 
 fn format_jsonrpc_error(err_obj: &serde_json::Value) -> (String, String) {
     let code = err_obj
         .get("code")
-        .map(|c| {
-            c.as_i64()
-                .map(|n| n.to_string())
-                .or_else(|| c.as_str().map(ToOwned::to_owned))
-                .unwrap_or_else(|| "UNKNOWN".to_string())
-        })
+        .and_then(|c| c.as_i64().map(|n| n.to_string()).or_else(|| c.as_str().map(ToOwned::to_owned)))
         .unwrap_or_else(|| "UNKNOWN".to_string());
-    let message = err_obj
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("JSON-RPC error")
-        .to_string();
+    let message = json_str(err_obj, "message").unwrap_or("JSON-RPC error").to_string();
     let data_detail = err_obj
         .get("data")
         .filter(|d| !d.is_null())
-        .map(|d| {
-            d.as_str()
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| d.to_string())
-        });
+        .map(|d| d.as_str().map(ToOwned::to_owned).unwrap_or_else(|| d.to_string()));
     let full_msg = match data_detail {
         Some(d) if !d.is_empty() => format!("{message}: {d}"),
         _ => message,
@@ -3400,17 +3315,10 @@ fn classify_acp_file_touch(tool_kind: &str) -> Option<&'static str> {
 
 fn extract_acp_location_paths(update: &serde_json::Value) -> Vec<String> {
     let mut paths = Vec::new();
-    if let Some(arr) = update.get("locations").and_then(|l| l.as_array()) {
+    if let Some(arr) = json_array(update, "locations") {
         for loc in arr {
-            if let Some(p) = loc
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !paths.iter().any(|existing| existing == p) {
-                    paths.push(p.to_string());
-                }
+            if let Some(p) = json_str(loc, "path") {
+                push_unique_path(&mut paths, p.trim());
             }
         }
     }
@@ -3424,85 +3332,34 @@ fn parse_acp_update_with_state(
 ) -> Vec<UnifiedAgentEvent> {
     let mut events = Vec::new();
     let update = params.get("update").unwrap_or(params);
-    let kind = update
-        .get("sessionUpdate")
-        .or_else(|| update.get("type"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let kind = json_str_any(update, &["sessionUpdate", "type"]).unwrap_or("");
 
     match kind {
-        "agent_message_chunk" => {
-            if let Some(text) = update
-                .get("content")
-                .and_then(|c| c.get("text"))
-                .and_then(|v| v.as_str())
-            {
-                events.push(UnifiedAgentEvent::TextDelta {
-                    turn_id: turn_id.to_string(),
-                    text: text.to_string(),
-                });
-            }
-        }
-        "agent_thought_chunk" => {
-            if let Some(text) = update
-                .get("content")
-                .and_then(|c| c.get("text"))
-                .and_then(|v| v.as_str())
-            {
-                events.push(UnifiedAgentEvent::ThinkingDelta {
-                    turn_id: turn_id.to_string(),
-                    text: text.to_string(),
-                });
+        "agent_message_chunk" | "agent_thought_chunk" => {
+            if let Some(text) = update.get("content").and_then(|c| json_str(c, "text")) {
+                push_delta(&mut events, turn_id, kind == "agent_thought_chunk", text);
             }
         }
         "tool_call" => {
-            let call_id = update
-                .get("toolCallId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("acp-call")
-                .to_string();
-            let tool_name = update
-                .get("title")
-                .or_else(|| update.get("kind"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let preview = update
-                .get("rawInput")
-                .map(|v| v.to_string())
-                .unwrap_or_default();
+            let call_id = json_str(update, "toolCallId").unwrap_or("acp-call").to_string();
+            let tool_name = json_str_any(update, &["title", "kind"]).unwrap_or("tool").to_string();
             events.push(UnifiedAgentEvent::ToolCallStart {
                 turn_id: turn_id.to_string(),
                 call_id: call_id.clone(),
                 tool_name,
-                input_preview: preview.chars().take(200).collect(),
+                input_preview: json_preview(update.get("rawInput"), 200),
             });
-            let tool_kind = update.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-            if let Some(tk) = classify_acp_file_touch(tool_kind) {
+            if let Some(tk) = json_str(update, "kind").and_then(classify_acp_file_touch) {
                 pending_writes.record_kind(&call_id, tk);
                 for path in extract_acp_location_paths(update) {
-                    if tk == "read" {
-                        events.push(UnifiedAgentEvent::FileTouched {
-                            turn_id: turn_id.to_string(),
-                            path,
-                            kind: tk.to_string(),
-                        });
-                    } else {
-                        pending_writes.defer_write(turn_id, &call_id, path, tk.to_string());
-                    }
+                    push_or_defer_file_touch(&mut events, pending_writes, turn_id, &call_id, path, tk, true);
                 }
             }
         }
         "tool_call_update" => {
-            let call_id = update
-                .get("toolCallId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("acp-call")
-                .to_string();
-            let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            let touch_kind = update
-                .get("kind")
-                .and_then(|v| v.as_str())
+            let call_id = json_str(update, "toolCallId").unwrap_or("acp-call").to_string();
+            let status = json_str(update, "status").unwrap_or("");
+            let touch_kind = json_str(update, "kind")
                 .and_then(classify_acp_file_touch)
                 .map(|tk| {
                     pending_writes.record_kind(&call_id, tk);
@@ -3512,17 +3369,7 @@ fn parse_acp_update_with_state(
 
             if let Some(ref tk) = touch_kind {
                 for path in extract_acp_location_paths(update) {
-                    if tk == "read" {
-                        events.push(UnifiedAgentEvent::FileTouched {
-                            turn_id: turn_id.to_string(),
-                            path,
-                            kind: tk.clone(),
-                        });
-                    } else if status != "failed" {
-                        pending_writes.defer_write(turn_id, &call_id, path, tk.clone());
-                    } else {
-                        record_turn_attributed_write_path(turn_id, &path);
-                    }
+                    push_or_defer_file_touch(&mut events, pending_writes, turn_id, &call_id, path, tk, status != "failed");
                 }
             }
 
@@ -3532,21 +3379,9 @@ fn parse_acp_update_with_state(
                 let summary = extract_json_summary(update.get("content"))
                     .or_else(|| extract_json_summary(update.get("rawOutput")))
                     .or_else(|| extract_json_summary(update.get("error")))
-                    .or_else(|| {
-                        if !ok {
-                            update
-                                .get("title")
-                                .and_then(|v| v.as_str())
-                                .and_then(normalize_tool_summary)
-                        } else {
-                            None
-                        }
-                    });
+                    .or_else(|| (!ok).then(|| json_str(update, "title").and_then(normalize_tool_summary)).flatten());
                 events.push(UnifiedAgentEvent::ToolCallEnd {
-                    turn_id: turn_id.to_string(),
-                    call_id,
-                    ok,
-                    summary,
+                    turn_id: turn_id.to_string(), call_id, ok, summary,
                 });
             }
         }
@@ -3562,17 +3397,17 @@ pub fn parse_acp_update(params: &serde_json::Value, turn_id: &str) -> Vec<Unifie
     parse_acp_update_with_state(params, turn_id, &mut pending_writes)
 }
 
-async fn send_acp_rpc(
+async fn send_acp_rpc_raw(
     next_rpc_id: &AtomicU64,
     pending_rpcs: &Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>,
     stdin_tx: &mpsc::UnboundedSender<String>,
     method: &str,
     params: serde_json::Value,
-) -> Result<serde_json::Value, CommandError> {
+    pipe_err_msg: String,
+) -> Result<(u64, oneshot::Receiver<serde_json::Value>), CommandError> {
     let rpc_id = next_rpc_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel::<serde_json::Value>();
     pending_rpcs.lock().await.insert(rpc_id, tx);
-
     let req = serde_json::json!({
         "jsonrpc": "2.0",
         "id": rpc_id,
@@ -3581,11 +3416,27 @@ async fn send_acp_rpc(
     });
     if stdin_tx.send(req.to_string()).is_err() {
         pending_rpcs.lock().await.remove(&rpc_id);
-        return Err(CommandError::new(
-            "ACP_PIPE_CLOSED",
-            format!("Failed to write ACP request '{method}' to OpenCode stdin"),
-        ));
+        return Err(CommandError::new("ACP_PIPE_CLOSED", pipe_err_msg));
     }
+    Ok((rpc_id, rx))
+}
+
+async fn send_acp_rpc(
+    next_rpc_id: &AtomicU64,
+    pending_rpcs: &Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>,
+    stdin_tx: &mpsc::UnboundedSender<String>,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, CommandError> {
+    let (rpc_id, rx) = send_acp_rpc_raw(
+        next_rpc_id,
+        pending_rpcs,
+        stdin_tx,
+        method,
+        params,
+        format!("Failed to write ACP request '{method}' to OpenCode stdin"),
+    )
+    .await?;
 
     let resp = match tokio::time::timeout(Duration::from_secs(30), rx).await {
         Ok(Ok(val)) => val,
@@ -3612,20 +3463,204 @@ async fn send_acp_rpc(
     Ok(resp)
 }
 
+fn send_acp_permission_response(
+    stdin_tx: &mpsc::UnboundedSender<String>,
+    rpc_id: &serde_json::Value,
+    approved: bool,
+    allow_opt: Option<String>,
+    reject_opt: Option<String>,
+) {
+    let outcome = if approved {
+        serde_json::json!({ "outcome": "selected", "optionId": allow_opt.unwrap_or_else(|| "allow_once".to_string()) })
+    } else if let Some(reject_id) = reject_opt {
+        serde_json::json!({ "outcome": "selected", "optionId": reject_id })
+    } else {
+        serde_json::json!({ "outcome": "cancelled" })
+    };
+    let resp = serde_json::json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "outcome": outcome } });
+    let _ = stdin_tx.send(resp.to_string());
+}
+
+fn build_acp_cancel_notification(sid: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/cancel",
+        "params": { "sessionId": sid }
+    })
+}
+
+async fn cancel_pending_permissions(
+    pending_permissions: &Mutex<HashMap<String, PendingAcpPermission>>,
+    stdin_tx: Option<&mpsc::UnboundedSender<String>>,
+) {
+    let drained_perms: Vec<PendingAcpPermission> = pending_permissions
+        .lock()
+        .await
+        .drain()
+        .map(|(_, p)| p)
+        .collect();
+    if let Some(tx) = stdin_tx {
+        for perm in drained_perms {
+            send_acp_permission_response(tx, &perm.rpc_id, false, None, None);
+        }
+    }
+}
+
+async fn take_active_turn_if(
+    active_turn_store: &Mutex<Option<OpenCodeActiveTurn>>,
+    turn_id: &str,
+) -> Option<OpenCodeActiveTurn> {
+    let mut guard = active_turn_store.lock().await;
+    (guard.as_ref().map(|t| t.turn_id.as_str()) == Some(turn_id)).then(|| guard.take()).flatten()
+}
+
+async fn read_opencode_stderr_tail(process_state: &Mutex<OpenCodeProcessState>) -> String {
+    let tail_arc = process_state.lock().await.stderr_tail.clone();
+    let tail = tail_arc.lock().await.clone();
+    tail
+}
+
+fn sync_opencode_coalescer(
+    coalescer: &mut DeltaCoalescer,
+    cached_turn_id: &mut Option<String>,
+    cached_on_event: &mut Option<Channel<UnifiedAgentEvent>>,
+    turn: &OpenCodeActiveTurn,
+) {
+    if cached_turn_id.as_deref() != Some(turn.turn_id.as_str()) {
+        if let Some(ref prev_on_event) = cached_on_event {
+            coalescer.flush(prev_on_event);
+        }
+        *cached_turn_id = Some(turn.turn_id.clone());
+        *cached_on_event = Some(turn.on_event.clone());
+    }
+}
+
+async fn finish_opencode_turn(
+    mut turn: OpenCodeActiveTurn,
+    outcome: TurnOutcome,
+    active_turn_cancelled: &Mutex<Option<Arc<AtomicBool>>>,
+    turn_busy: &AtomicBool,
+    turn_done_notify: &Notify,
+) {
+    turn.tracker
+        .extend_attributed_writes(turn.pending_writes.drain_attributed_writes());
+    let attributed_writes = turn.tracker.take_attributed_writes();
+    clear_turn_cancel_flag(active_turn_cancelled, &turn.cancelled).await;
+    turn_busy.store(false, Ordering::SeqCst);
+    turn_done_notify.notify_waiters();
+    if let Some(tx) = turn.completion_tx.take() {
+        let _ = tx.send(TurnCompletion::new(outcome, attributed_writes));
+    }
+}
+
+async fn create_acp_session(
+    next_rpc_id: &AtomicU64,
+    pending_rpcs: &Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>,
+    stdin_tx: &mpsc::UnboundedSender<String>,
+    vault_root: &Path,
+    ext_sid_store: &Mutex<Option<String>>,
+    session_id: &str,
+    on_event: &Channel<UnifiedAgentEvent>,
+) -> Result<String, CommandError> {
+    let vault_str = vault_root.to_string_lossy().into_owned();
+    let new_resp = send_acp_rpc(
+        next_rpc_id,
+        pending_rpcs,
+        stdin_tx,
+        "session/new",
+        serde_json::json!({
+            "cwd": vault_str,
+            "mcpServers": []
+        }),
+    )
+    .await?;
+    let new_sid = new_resp
+        .get("result")
+        .and_then(|r| r.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            CommandError::new(
+                "ACP_PROTOCOL_ERROR",
+                "OpenCode ACP session/new response missing result.sessionId",
+            )
+        })?;
+    bind_external_session_id(
+        ext_sid_store,
+        session_id,
+        "opencode",
+        Some(new_sid.clone()),
+        false,
+        on_event,
+        None,
+    )
+    .await;
+    Ok(new_sid)
+}
+
+async fn dispatch_acp_prompt(
+    next_rpc_id: &AtomicU64,
+    pending_rpcs: &Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>,
+    stdin_tx: &mpsc::UnboundedSender<String>,
+    acp_sid: &str,
+    prompt_text: &str,
+) -> Result<(u64, oneshot::Receiver<serde_json::Value>), CommandError> {
+    send_acp_rpc_raw(
+        next_rpc_id,
+        pending_rpcs,
+        stdin_tx,
+        "session/prompt",
+        serde_json::json!({
+            "sessionId": acp_sid,
+            "prompt": [{ "type": "text", "text": prompt_text }]
+        }),
+        "Failed to send prompt to OpenCode ACP process".to_string(),
+    )
+    .await
+}
+
+async fn teardown_opencode_process(
+    process: &Mutex<OpenCodeProcessState>,
+    pending_rpcs: &Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>,
+    pending_permissions: &Mutex<HashMap<String, PendingAcpPermission>>,
+    cancel_lock: &Mutex<()>,
+) {
+    let _cancel_guard = cancel_lock.lock().await;
+    let child_opt = process.lock().await.reset_and_take_child(true);
+    pending_rpcs.lock().await.clear();
+    pending_permissions.lock().await.clear();
+    if let Some(mut child) = child_opt {
+        signal_child_process_group(&mut child, ProcessSignal::Term, TERM_GRACE_TIMEOUT).await;
+    }
+}
+
 impl OpenCodeSessionHandle {
     async fn teardown_process(&self) {
-        self.pending_rpcs.lock().await.clear();
-        self.pending_permissions.lock().await.clear();
-        let child_opt = {
-            let mut proc = self.process.lock().await;
-            proc.stdin_tx = None;
-            proc.acp_session_id = None;
-            proc.unverified_resumed_sid = None;
-            proc.reader_alive = false;
-            proc.child.take()
+        teardown_opencode_process(
+            &self.process,
+            &self.pending_rpcs,
+            &self.pending_permissions,
+            &self.cancel_lock,
+        )
+        .await;
+    }
+
+    async fn send_cancel_notifications(&self) {
+        if let Some(flag) = self.active_turn_cancelled.lock().await.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(turn) = self.active_turn.lock().await.as_ref() {
+            turn.cancelled.store(true, Ordering::SeqCst);
+        }
+
+        let (stdin_tx, acp_sid) = {
+            let proc = self.process.lock().await;
+            (proc.stdin_tx.clone(), proc.acp_session_id.clone())
         };
-        if let Some(mut child) = child_opt {
-            terminate_child_process_group(&mut child).await;
+        cancel_pending_permissions(&self.pending_permissions, stdin_tx.as_ref()).await;
+
+        if let (Some(tx), Some(sid)) = (stdin_tx, acp_sid) {
+            let _ = tx.send(build_acp_cancel_notification(&sid).to_string());
         }
     }
 
@@ -3668,7 +3703,7 @@ impl OpenCodeSessionHandle {
             ));
         }
 
-        {
+        let dead_child = {
             let mut proc = self.process.lock().await;
             let child_alive = proc
                 .child
@@ -3676,58 +3711,56 @@ impl OpenCodeSessionHandle {
                 .map(|c| matches!(c.try_wait(), Ok(None)))
                 .unwrap_or(false);
             if child_alive && proc.reader_alive {
-                if let (Some(tx), Some(sid)) = (proc.stdin_tx.clone(), proc.acp_session_id.clone())
-                {
+                if let (Some(tx), Some(sid)) = (proc.stdin_tx.clone(), proc.acp_session_id.clone()) {
                     let unverified_resumed = proc.unverified_resumed_sid.clone();
                     return Ok((tx, sid, false, false, unverified_resumed));
                 }
             }
-            if let Some(mut dead) = proc.child.take() {
-                terminate_child_process_group(&mut dead).await;
-            }
-            proc.stdin_tx = None;
-            proc.acp_session_id = None;
-            proc.unverified_resumed_sid = None;
-            proc.reader_alive = false;
+            proc.reset_and_take_child(true)
+        };
+        if let Some(mut dead) = dead_child {
+            let _cancel_guard = self.cancel_lock.lock().await;
+            signal_child_process_group(&mut dead, ProcessSignal::Term, TERM_GRACE_TIMEOUT).await;
         }
 
         let joined_path = build_joined_path_env().await;
-        let mut cmd = Command::new(&self.executable);
-        cmd.current_dir(&self.vault_root)
-            .env("PATH", joined_path)
-            .arg("acp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut cmd = base_agent_command(&self.executable, &self.vault_root, &joined_path, Stdio::piped());
+        cmd.arg("acp");
 
         let mut child = spawn_with_process_group(&mut cmd)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr_handle = spawn_stderr_drain(child.stderr.take());
 
-        {
+        let my_gen = {
             let mut proc = self.process.lock().await;
             if self.closed.load(Ordering::SeqCst) || turn_cancelled.load(Ordering::SeqCst) {
                 drop(proc);
                 drop(stdin);
-                drop(stdout);
-                terminate_child_process_group(&mut child).await;
-                return Err(CommandError::new(
-                    "CANCELLED",
-                    "OpenCode ACP launch cancelled",
-                ));
+                if let Some(out) = stdout {
+                    let _ = spawn_stdout_drain(out);
+                }
+                let _cancel_guard = self.cancel_lock.lock().await;
+                signal_child_process_group(&mut child, ProcessSignal::Term, TERM_GRACE_TIMEOUT).await;
+                return Err(CommandError::new("CANCELLED", "OpenCode ACP launch cancelled"));
             }
+            proc.generation = proc.generation.wrapping_add(1);
             proc.child = Some(child);
-        }
+            proc.generation
+        };
 
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
         if let Some(mut child_stdin) = stdin {
+            let writer_proc = self.process.clone();
+            let writer_rpcs = self.pending_rpcs.clone();
             tokio::spawn(async move {
                 while let Some(msg) = stdin_rx.recv().await {
-                    if child_stdin.write_all(msg.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    if child_stdin.write_all(b"\n").await.is_err() {
+                    if child_stdin.write_all(msg.as_bytes()).await.is_err()
+                        || child_stdin.write_all(b"\n").await.is_err()
+                    {
+                        if writer_proc.lock().await.generation == my_gen {
+                            writer_rpcs.lock().await.clear();
+                        }
                         break;
                     }
                     let _ = child_stdin.flush().await;
@@ -3773,54 +3806,59 @@ impl OpenCodeSessionHandle {
             let mut cached_on_event: Option<Channel<UnifiedAgentEvent>> = None;
 
             if let Some(out) = stdout {
-                let mut lines = BufReader::new(out).lines();
+                let mut reader = BoundedLineReader::new(BufReader::new(out));
                 loop {
-                    let next_line = loop {
-                        if let Some(wait) = coalescer.remaining_wait() {
-                            if wait.is_zero() {
-                                if let Some(ref on_event) = cached_on_event {
-                                    coalescer.flush(on_event);
-                                } else {
-                                    coalescer.flush_with(|_| {});
-                                }
-                                continue;
+                    let line = match read_next_line_with_coalescer(
+                        &mut reader,
+                        &mut coalescer,
+                        cached_on_event.as_ref(),
+                    )
+                    .await
+                    {
+                        ReadLineOutcome::Line(line) => line,
+                        ReadLineOutcome::Oversized { max_bytes } => {
+                            if process_state.lock().await.generation != my_gen {
+                                break;
                             }
-                            match tokio::time::timeout(wait, lines.next_line()).await {
-                                Ok(Ok(Some(line))) => break Some(line),
-                                Ok(Ok(None)) | Ok(Err(_)) => {
-                                    if let Some(ref on_event) = cached_on_event {
-                                        coalescer.flush(on_event);
-                                    } else {
-                                        coalescer.flush_with(|_| {});
-                                    }
-                                    break None;
+                            let msg = format_oversized_line_message(max_bytes);
+                            log::warn!("OpenCode ACP output line exceeded limit: {msg}");
+                            let maybe_turn = active_turn_store.lock().await.take();
+                            if let Some(mut turn) = maybe_turn {
+                                if let Some(rpc_id) = turn.prompt_rpc_id.take() {
+                                    pending_rpcs.lock().await.remove(&rpc_id);
                                 }
-                                Err(_) => {
-                                    if let Some(ref on_event) = cached_on_event {
-                                        coalescer.flush(on_event);
-                                    } else {
-                                        coalescer.flush_with(|_| {});
-                                    }
-                                    continue;
+                                cancel_pending_permissions(&pending_perms, Some(&stdin_tx_reader)).await;
+                                if let Some(sid) = process_state.lock().await.acp_session_id.clone() {
+                                    let _ = stdin_tx_reader.send(build_acp_cancel_notification(&sid).to_string());
                                 }
+                                finish_opencode_turn(
+                                    turn,
+                                    TurnOutcome::Error {
+                                        code: "OUTPUT_LINE_TOO_LARGE".to_string(),
+                                        message: msg,
+                                        recoverable: true,
+                                    },
+                                    &active_turn_cancelled,
+                                    &turn_busy,
+                                    &turn_done_notify,
+                                )
+                                .await;
                             }
-                        } else {
-                            break match lines.next_line().await {
-                                Ok(Some(line)) => Some(line),
-                                Ok(None) | Err(_) => None,
-                            };
+                            cached_turn_id = None;
+                            cached_on_event = None;
+                            continue;
                         }
+                        ReadLineOutcome::Eof => break,
                     };
 
-                    let Some(line) = next_line else {
+                    if process_state.lock().await.generation != my_gen {
                         break;
-                    };
-
+                    }
                     let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line) else {
                         continue;
                     };
 
-                    let method_opt = msg.get("method").and_then(|v| v.as_str());
+                    let method_opt = json_str(&msg, "method");
                     let id_opt = msg.get("id").filter(|v| !v.is_null());
 
                     match (method_opt, id_opt) {
@@ -3841,109 +3879,76 @@ impl OpenCodeSessionHandle {
                         (Some(method), Some(rpc_id)) => {
                             if method == "session/request_permission" {
                                 let params = msg.get("params").cloned().unwrap_or_default();
-                                let (allow_opt, reject_opt) =
-                                    extract_acp_permission_options(&params);
-                                if permission_mode == AgentPermissionMode::FullAccess {
-                                    let option_id =
-                                        allow_opt.unwrap_or_else(|| "allow_once".to_string());
-                                    let resp = serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": rpc_id,
-                                        "result": {
-                                            "outcome": {
-                                                "outcome": "selected",
-                                                "optionId": option_id
-                                            }
-                                        }
-                                    });
-                                    let _ = stdin_tx_reader.send(resp.to_string());
-                                } else if is_acp_permission_disallowed_in_vault_only(
-                                    &vault_root_reader,
-                                    &params,
-                                ) {
-                                    let outcome = if let Some(reject_id) = reject_opt {
-                                        serde_json::json!({
-                                            "outcome": "selected",
-                                            "optionId": reject_id
-                                        })
-                                    } else {
-                                        serde_json::json!({ "outcome": "cancelled" })
-                                    };
-                                    let resp = serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": rpc_id,
-                                        "result": { "outcome": outcome }
-                                    });
-                                    let _ = stdin_tx_reader.send(resp.to_string());
+                                let (allow_opt, reject_opt) = extract_acp_permission_options(&params);
+                                let has_active_turn = active_turn_store
+                                    .lock()
+                                    .await
+                                    .as_ref()
+                                    .is_some_and(|t| !t.cancelled.load(Ordering::SeqCst));
+                                if !has_active_turn {
+                                    send_acp_permission_response(&stdin_tx_reader, rpc_id, false, None, reject_opt);
+                                } else if permission_mode == AgentPermissionMode::FullAccess {
+                                    send_acp_permission_response(&stdin_tx_reader, rpc_id, true, allow_opt, None);
+                                } else if is_acp_permission_disallowed_in_vault_only(&vault_root_reader, &params) {
+                                    send_acp_permission_response(&stdin_tx_reader, rpc_id, false, None, reject_opt);
                                 } else {
-                                    let req_id = Uuid::new_v4().to_string();
-                                    pending_perms.lock().await.insert(
-                                        req_id.clone(),
-                                        PendingAcpPermission {
-                                            rpc_id: rpc_id.clone(),
-                                            allow_option_id: allow_opt,
-                                            reject_option_id: reject_opt,
-                                        },
-                                    );
-
-                                    let action = params
-                                        .get("toolCall")
-                                        .and_then(|t| t.get("kind"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("write_file")
-                                        .to_string();
-                                    let target = params
-                                        .get("toolCall")
-                                        .and_then(|t| t.get("locations"))
-                                        .and_then(|l| l.as_array())
-                                        .and_then(|arr| arr.first())
-                                        .and_then(|loc| loc.get("path"))
-                                        .and_then(|v| v.as_str())
-                                        .map(ToOwned::to_owned)
-                                        .or_else(|| {
-                                            params
-                                                .get("sessionId")
-                                                .and_then(|v| v.as_str())
-                                                .map(ToOwned::to_owned)
-                                        })
-                                        .unwrap_or_default();
-                                    let detail = params
-                                        .get("toolCall")
-                                        .and_then(|t| t.get("title"))
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("Agent tool request")
-                                        .to_string();
-
-                                    if let Some(turn) = active_turn_store.lock().await.as_mut() {
-                                        if cached_turn_id.as_deref() != Some(turn.turn_id.as_str())
-                                        {
-                                            if let Some(ref prev_on_event) = cached_on_event {
-                                                coalescer.flush(prev_on_event);
-                                            }
-                                            cached_turn_id = Some(turn.turn_id.clone());
-                                            cached_on_event = Some(turn.on_event.clone());
-                                        }
-                                        let turn_id = turn.turn_id.clone();
-                                        coalescer.send(
-                                            UnifiedAgentEvent::PermissionRequest {
-                                                turn_id,
-                                                request_id: req_id,
-                                                action,
-                                                target,
-                                                detail,
+                                    let mut turn_guard = active_turn_store.lock().await;
+                                    if let Some(turn) = turn_guard
+                                        .as_mut()
+                                        .filter(|t| !t.cancelled.load(Ordering::SeqCst))
+                                    {
+                                        let req_id = Uuid::new_v4().to_string();
+                                        pending_perms.lock().await.insert(
+                                            req_id.clone(),
+                                            PendingAcpPermission {
+                                                rpc_id: rpc_id.clone(),
+                                                allow_option_id: allow_opt,
+                                                reject_option_id: reject_opt.clone(),
                                             },
-                                            &turn.on_event,
                                         );
+
+                                        let tool_call = params.get("toolCall");
+                                        let action = tool_call
+                                            .and_then(|t| json_str(t, "kind"))
+                                            .unwrap_or("write_file")
+                                            .to_string();
+                                        let target = tool_call
+                                            .and_then(|t| json_array(t, "locations"))
+                                            .and_then(|arr| arr.first())
+                                            .and_then(|loc| json_str(loc, "path"))
+                                            .or_else(|| json_str(&params, "sessionId"))
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        let detail = tool_call
+                                            .and_then(|t| json_str(t, "title"))
+                                            .unwrap_or("Agent tool request")
+                                            .to_string();
+
+                                        sync_opencode_coalescer(
+                                            &mut coalescer, &mut cached_turn_id, &mut cached_on_event, turn,
+                                        );
+                                        coalescer.flush(&turn.on_event);
+                                        let send_res = turn.on_event.send(UnifiedAgentEvent::PermissionRequest {
+                                            turn_id: turn.turn_id.clone(),
+                                            request_id: req_id.clone(),
+                                            action,
+                                            target,
+                                            detail,
+                                        });
+                                        if send_res.is_err() {
+                                            pending_perms.lock().await.remove(&req_id);
+                                            send_acp_permission_response(&stdin_tx_reader, rpc_id, false, None, reject_opt);
+                                        }
+                                    } else {
+                                        drop(turn_guard);
+                                        send_acp_permission_response(&stdin_tx_reader, rpc_id, false, None, reject_opt);
                                     }
                                 }
                             } else {
                                 let err_resp = serde_json::json!({
                                     "jsonrpc": "2.0",
                                     "id": rpc_id,
-                                    "error": {
-                                        "code": -32601,
-                                        "message": format!("Unsupported client method: {method}")
-                                    }
+                                    "error": { "code": -32601, "message": format!("Unsupported client method: {method}") }
                                 });
                                 let _ = stdin_tx_reader.send(err_resp.to_string());
                             }
@@ -3953,18 +3958,19 @@ impl OpenCodeSessionHandle {
                             if method == "session/update" {
                                 if let Some(params) = msg.get("params") {
                                     if let Some(turn) = active_turn_store.lock().await.as_mut() {
-                                        if cached_turn_id.as_deref() != Some(turn.turn_id.as_str())
-                                        {
-                                            if let Some(ref prev_on_event) = cached_on_event {
-                                                coalescer.flush(prev_on_event);
-                                            }
-                                            cached_turn_id = Some(turn.turn_id.clone());
-                                            cached_on_event = Some(turn.on_event.clone());
-                                        }
+                                        sync_opencode_coalescer(
+                                            &mut coalescer,
+                                            &mut cached_turn_id,
+                                            &mut cached_on_event,
+                                            turn,
+                                        );
                                         let events = parse_acp_update_with_state(
                                             params,
                                             &turn.turn_id,
                                             &mut turn.pending_writes,
+                                        );
+                                        turn.tracker.extend_attributed_writes(
+                                            turn.pending_writes.drain_attributed_writes(),
                                         );
                                         for ev in events {
                                             turn.tracker.observe(&ev);
@@ -3989,18 +3995,25 @@ impl OpenCodeSessionHandle {
                 coalescer.flush(on_event);
             }
 
-            let child_to_reap = {
+            let (is_current_gen, child_to_reap) = {
                 let mut proc = process_state.lock().await;
-                proc.reader_alive = false;
-                proc.stdin_tx = None;
-                proc.acp_session_id = None;
-                proc.unverified_resumed_sid = None;
-                proc.child.take()
+                if proc.generation == my_gen {
+                    (true, proc.reset_and_take_child(false))
+                } else {
+                    (false, None)
+                }
             };
+            if !is_current_gen {
+                return;
+            }
             if let Some(mut c) = child_to_reap {
-                let _ = reap_child_bounded(&mut c, TIVANO_POST_TERMINAL_TIMEOUT, false, || {
-                    closed.load(Ordering::SeqCst)
-                })
+                let _ = reap_child_bounded(
+                    &mut c,
+                    POST_TERMINAL_TIMEOUT,
+                    ProcessSignal::Term,
+                    TERM_GRACE_TIMEOUT,
+                    || closed.load(Ordering::SeqCst),
+                )
                 .await;
             }
 
@@ -4011,15 +4024,14 @@ impl OpenCodeSessionHandle {
                 }
             }
 
+            if process_state.lock().await.generation != my_gen {
+                return;
+            }
             let maybe_turn = active_turn_store.lock().await.take();
             pending_rpcs.lock().await.clear();
             pending_perms.lock().await.clear();
 
-            if let Some(mut turn) = maybe_turn {
-                clear_turn_cancel_flag(&active_turn_cancelled, &turn.cancelled).await;
-                turn_busy.store(false, Ordering::SeqCst);
-                turn_done_notify.notify_waiters();
-
+            if let Some(turn) = maybe_turn {
                 let outcome = if turn.cancelled.load(Ordering::SeqCst)
                     || closed.load(Ordering::SeqCst)
                 {
@@ -4041,9 +4053,14 @@ impl OpenCodeSessionHandle {
                         recoverable: true,
                     }
                 };
-                if let Some(tx) = turn.completion_tx.take() {
-                    let _ = tx.send(outcome);
-                }
+                finish_opencode_turn(
+                    turn,
+                    outcome,
+                    &active_turn_cancelled,
+                    &turn_busy,
+                    &turn_done_notify,
+                )
+                .await;
             }
         });
 
@@ -4114,49 +4131,23 @@ impl OpenCodeSessionHandle {
 
         let (sid, is_fresh_session) = match acp_sid {
             Some(s) => (s, false),
-            None => {
-                let new_resp = match self
-                    .send_rpc(
-                        &stdin_tx,
-                        "session/new",
-                        serde_json::json!({
-                            "cwd": vault_str,
-                            "mcpServers": []
-                        }),
-                    )
-                    .await
-                {
-                    Ok(resp) => resp,
-                    Err(err) => {
-                        self.teardown_process().await;
-                        return Err(err);
-                    }
-                };
-                let new_sid = match new_resp
-                    .get("result")
-                    .and_then(|r| r.get("sessionId"))
-                    .and_then(|v| v.as_str())
-                {
-                    Some(s) => s.to_string(),
-                    None => {
-                        self.teardown_process().await;
-                        return Err(CommandError::new(
-                            "ACP_PROTOCOL_ERROR",
-                            "OpenCode ACP session/new response missing result.sessionId",
-                        ));
-                    }
-                };
-                bind_external_session_id(
-                    &self.external_session_id,
-                    &self.session_id,
-                    "opencode",
-                    Some(new_sid.clone()),
-                    on_event,
-                    None,
-                )
-                .await;
-                (new_sid, true)
-            }
+            None => match create_acp_session(
+                &self.next_rpc_id,
+                &self.pending_rpcs,
+                &stdin_tx,
+                &self.vault_root,
+                &self.external_session_id,
+                &self.session_id,
+                on_event,
+            )
+            .await
+            {
+                Ok(new_sid) => (new_sid, true),
+                Err(err) => {
+                    self.teardown_process().await;
+                    return Err(err);
+                }
+            },
         };
 
         if turn_cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
@@ -4184,47 +4175,31 @@ impl OpenCodeSessionHandle {
 
 #[async_trait]
 impl AgentSessionHandle for OpenCodeSessionHandle {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
     fn vault_root(&self) -> &Path {
         &self.vault_root
     }
 
-    async fn set_model(&self, _model: Option<String>) -> Result<(), CommandError> {
-        Ok(())
-    }
-
     async fn send_turn(
         &self,
-        turn_id: String,
-        prompt: String,
-        context: Vec<AgentContextItem>,
-        handoff: Option<String>,
-        fallback_handoff: Option<String>,
-        surface: Option<String>,
+        req: TurnRequest,
         on_event: Channel<UnifiedAgentEvent>,
-        completion_tx: oneshot::Sender<TurnOutcome>,
+        completion_tx: oneshot::Sender<TurnCompletion>,
     ) -> Result<(), CommandError> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(CommandError::new(
-                "SESSION_CLOSED",
-                "Agent session has been stopped",
-            ));
-        }
-        if self.turn_busy.swap(true, Ordering::SeqCst) {
-            return Err(CommandError::new(
-                "TURN_IN_PROGRESS",
-                "An OpenCode turn is still running in this session",
-            ));
-        }
-        if self.closed.load(Ordering::SeqCst) {
-            self.turn_busy.store(false, Ordering::SeqCst);
-            return Err(CommandError::new(
-                "SESSION_CLOSED",
-                "Agent session has been stopped",
-            ));
-        }
+        let mut busy_guard = acquire_turn_slot(
+            &self.closed,
+            &self.turn_busy,
+            Some(self.turn_done_notify.clone()),
+            "An OpenCode turn is still running in this session",
+        )?;
+
+        let TurnRequest {
+            turn_id,
+            prompt,
+            context,
+            handoff,
+            fallback_handoff,
+            surface,
+        } = req;
 
         let turn_cancelled = Arc::new(AtomicBool::new(false));
         *self.active_turn_cancelled.lock().await = Some(turn_cancelled.clone());
@@ -4234,10 +4209,9 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
                 Ok(conn) => conn,
                 Err(err) => {
                     clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-                    self.turn_busy.store(false, Ordering::SeqCst);
-                    self.turn_done_notify.notify_waiters();
+                    busy_guard.release();
                     if turn_cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
-                        let _ = completion_tx.send(TurnOutcome::Cancelled);
+                        let _ = completion_tx.send(TurnCompletion::without_writes(TurnOutcome::Cancelled));
                         return Ok(());
                     }
                     return Err(err);
@@ -4246,21 +4220,23 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
 
         if turn_cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
             clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-            self.turn_busy.store(false, Ordering::SeqCst);
-            self.turn_done_notify.notify_waiters();
-            let _ = completion_tx.send(TurnOutcome::Cancelled);
+            busy_guard.release();
+            let _ = completion_tx.send(TurnCompletion::without_writes(TurnOutcome::Cancelled));
             return Ok(());
+        }
+        if !self.process.lock().await.reader_alive {
+            clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
+            return Err(CommandError::new(
+                "ACP_ENDED",
+                "OpenCode ACP process closed before prompt dispatch",
+            ));
         }
 
         let instructions =
             build_beread_instructions(&self.vault_root, surface.as_deref(), self.permission_mode);
         let effective_handoff = resolve_handoff(
             handoff.as_deref(),
-            if resume_fell_back {
-                fallback_handoff.as_deref()
-            } else {
-                None
-            },
+            resume_fell_back.then_some(fallback_handoff.as_deref()).flatten(),
         );
         let base_prompt = format_turn_prompt(&prompt, &context, effective_handoff);
         let full_prompt = apply_turn_instructions(
@@ -4271,10 +4247,6 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
             &base_prompt,
         );
 
-        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
-        let (resp_tx, resp_rx) = oneshot::channel::<serde_json::Value>();
-        self.pending_rpcs.lock().await.insert(rpc_id, resp_tx);
-
         *self.active_turn.lock().await = Some(OpenCodeActiveTurn {
             turn_id: turn_id.clone(),
             on_event: on_event.clone(),
@@ -4282,30 +4254,49 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
             tracker: TurnStreamTracker::default(),
             pending_writes: PendingToolFileTouches::default(),
             cancelled: turn_cancelled.clone(),
-            prompt_rpc_id: Some(rpc_id),
+            prompt_rpc_id: None,
         });
 
-        let prompt_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": rpc_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": sid,
-                "prompt": [{ "type": "text", "text": full_prompt }]
+        let (rpc_id, resp_rx) = match dispatch_acp_prompt(
+            &self.next_rpc_id,
+            &self.pending_rpcs,
+            &stdin_tx,
+            &sid,
+            &full_prompt,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = self.active_turn.lock().await.take();
+                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
+                return Err(err);
             }
-        });
-
-        if stdin_tx.send(prompt_req.to_string()).is_err() {
-            self.pending_rpcs.lock().await.remove(&rpc_id);
-            let _ = self.active_turn.lock().await.take();
-            clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-            self.turn_busy.store(false, Ordering::SeqCst);
-            self.turn_done_notify.notify_waiters();
-            return Err(CommandError::new(
-                "ACP_PIPE_CLOSED",
-                "Failed to send prompt to OpenCode ACP process",
-            ));
+        };
+        if let Some(turn) = self.active_turn.lock().await.as_mut() {
+            turn.prompt_rpc_id = Some(rpc_id);
         }
+        if !self.process.lock().await.reader_alive || self.closed.load(Ordering::SeqCst) {
+            self.pending_rpcs.lock().await.remove(&rpc_id);
+            if let Some(turn) = take_active_turn_if(&self.active_turn, &turn_id).await {
+                busy_guard.disarm();
+                let outcome = if turn_cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+                    TurnOutcome::Cancelled
+                } else {
+                    TurnOutcome::Error {
+                        code: "ACP_ENDED".to_string(),
+                        message: "OpenCode ACP process closed during prompt dispatch".to_string(),
+                        recoverable: true,
+                    }
+                };
+                finish_opencode_turn(
+                    turn, outcome, &self.active_turn_cancelled, &self.turn_busy, &self.turn_done_notify,
+                )
+                .await;
+            }
+            return Ok(());
+        }
+        busy_guard.disarm();
 
         let session_id = self.session_id.clone();
         let vault_root = self.vault_root.clone();
@@ -4333,26 +4324,19 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
                     Ok(resp) => {
                         let stop_reason = resp
                             .get("result")
-                            .and_then(|r| r.get("stopReason").or_else(|| r.get("stop_reason")))
-                            .and_then(|v| v.as_str());
+                            .and_then(|r| json_str_any(r, &["stopReason", "stop_reason"]));
                         let cancelled = is_cancelled() || stop_reason == Some("cancelled");
 
                         if !cancelled {
                             if let Some(err_obj) = resp.get("error") {
                                 let (code, message) = format_jsonrpc_error(err_obj);
-                                let saw_meaningful = {
-                                    let guard = active_turn_store.lock().await;
-                                    guard
-                                        .as_ref()
-                                        .filter(|t| t.turn_id == turn_id)
-                                        .map(|t| t.tracker.saw_meaningful_output)
-                                        .unwrap_or(false)
-                                };
-                                let stderr_tail = {
-                                    let tail_arc = process_state.lock().await.stderr_tail.clone();
-                                    let tail = tail_arc.lock().await.clone();
-                                    tail
-                                };
+                                let saw_meaningful = active_turn_store
+                                    .lock()
+                                    .await
+                                    .as_ref()
+                                    .filter(|t| t.turn_id == turn_id)
+                                    .is_some_and(|t| t.tracker.saw_meaningful_output);
+                                let stderr_tail = read_opencode_stderr_tail(&process_state).await;
 
                                 if attempt_used_resume.is_some()
                                     && !retried_without_resume
@@ -4362,11 +4346,8 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
                                     retried_without_resume = true;
                                     attempt_used_resume = None;
                                     clear_external_session_id(
-                                        &ext_sid_store,
-                                        &session_id,
-                                        "opencode",
-                                        Some("resume_failed_retrying".to_string()),
-                                        &on_event,
+                                        &ext_sid_store, &session_id, "opencode",
+                                        Some("resume_failed_retrying".to_string()), &on_event,
                                     )
                                     .await;
                                     {
@@ -4376,92 +4357,32 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
                                     }
 
                                     if !is_cancelled() {
-                                        let vault_str = vault_root.to_string_lossy().into_owned();
-                                        let new_res = send_acp_rpc(
-                                            &next_rpc_id,
-                                            &pending_rpcs,
-                                            &stdin_tx,
-                                            "session/new",
-                                            serde_json::json!({
-                                                "cwd": vault_str,
-                                                "mcpServers": []
-                                            }),
+                                        if let Ok(new_sid) = create_acp_session(
+                                            &next_rpc_id, &pending_rpcs, &stdin_tx, &vault_root,
+                                            &ext_sid_store, &session_id, &on_event,
                                         )
-                                        .await;
-
-                                        if let Ok(new_resp) = new_res {
-                                            if let Some(new_sid) = new_resp
-                                                .get("result")
-                                                .and_then(|r| r.get("sessionId"))
-                                                .and_then(|v| v.as_str())
-                                                .map(ToOwned::to_owned)
-                                            {
-                                                bind_external_session_id(
-                                                    &ext_sid_store,
-                                                    &session_id,
-                                                    "opencode",
-                                                    Some(new_sid.clone()),
-                                                    &on_event,
-                                                    None,
+                                        .await
+                                        {
+                                            process_state.lock().await.acp_session_id = Some(new_sid.clone());
+                                            if !is_cancelled() {
+                                                let retry_handoff = resolve_handoff(handoff.as_deref(), fallback_handoff.as_deref());
+                                                let retry_body = format_turn_prompt(&prompt, &context, retry_handoff);
+                                                let retry_prompt = prepend_beread_instructions(&instructions, &retry_body);
+                                                if let Ok((new_rpc_id, new_rx)) = dispatch_acp_prompt(
+                                                    &next_rpc_id, &pending_rpcs, &stdin_tx, &new_sid, &retry_prompt,
                                                 )
-                                                .await;
-                                                process_state.lock().await.acp_session_id =
-                                                    Some(new_sid.clone());
-
-                                                if !is_cancelled() {
-                                                    let retry_handoff = resolve_handoff(
-                                                        handoff.as_deref(),
-                                                        fallback_handoff.as_deref(),
-                                                    );
-                                                    let retry_body = format_turn_prompt(
-                                                        &prompt,
-                                                        &context,
-                                                        retry_handoff,
-                                                    );
-                                                    let retry_prompt =
-                                                        prepend_beread_instructions(
-                                                            &instructions,
-                                                            &retry_body,
-                                                        );
-                                                    let new_rpc_id = next_rpc_id
-                                                        .fetch_add(1, Ordering::Relaxed);
-                                                    let (new_tx, new_rx) =
-                                                        oneshot::channel::<serde_json::Value>();
-                                                    pending_rpcs
+                                                .await
+                                                {
+                                                    if let Some(turn) = active_turn_store
                                                         .lock()
                                                         .await
-                                                        .insert(new_rpc_id, new_tx);
+                                                        .as_mut()
+                                                        .filter(|t| t.turn_id == turn_id)
                                                     {
-                                                        let mut guard =
-                                                            active_turn_store.lock().await;
-                                                        if let Some(turn) = guard
-                                                            .as_mut()
-                                                            .filter(|t| t.turn_id == turn_id)
-                                                        {
-                                                            turn.prompt_rpc_id = Some(new_rpc_id);
-                                                        }
+                                                        turn.prompt_rpc_id = Some(new_rpc_id);
                                                     }
-                                                    let retry_req = serde_json::json!({
-                                                        "jsonrpc": "2.0",
-                                                        "id": new_rpc_id,
-                                                        "method": "session/prompt",
-                                                        "params": {
-                                                            "sessionId": new_sid,
-                                                            "prompt": [{ "type": "text", "text": retry_prompt }]
-                                                        }
-                                                    });
-                                                    if stdin_tx
-                                                        .send(retry_req.to_string())
-                                                        .is_ok()
-                                                    {
-                                                        cur_rx = new_rx;
-                                                        continue;
-                                                    } else {
-                                                        pending_rpcs
-                                                            .lock()
-                                                            .await
-                                                            .remove(&new_rpc_id);
-                                                    }
+                                                    cur_rx = new_rx;
+                                                    continue;
                                                 }
                                             }
                                         }
@@ -4470,17 +4391,7 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
                             }
                         }
 
-                        let maybe_turn = {
-                            let mut guard = active_turn_store.lock().await;
-                            if guard.as_ref().map(|t| t.turn_id.as_str()) == Some(turn_id.as_str())
-                            {
-                                guard.take()
-                            } else {
-                                None
-                            }
-                        };
-
-                        if let Some(mut turn) = maybe_turn {
+                        if let Some(turn) = take_active_turn_if(&active_turn_store, &turn_id).await {
                             let outcome = if cancelled {
                                 TurnOutcome::Cancelled
                             } else if let Some(err_obj) = resp.get("error") {
@@ -4488,29 +4399,16 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
                                     process_state.lock().await.unverified_resumed_sid = None;
                                 }
                                 let (code, message) = format_jsonrpc_error(err_obj);
-                                log::warn!(
-                                    "OpenCode ACP turn error (turn={}, code={code})",
-                                    turn.turn_id
-                                );
-                                TurnOutcome::Error {
-                                    code,
-                                    message,
-                                    recoverable: true,
-                                }
+                                log::warn!("OpenCode ACP turn error (turn={}, code={code})", turn.turn_id);
+                                TurnOutcome::Error { code, message, recoverable: true }
                             } else {
                                 process_state.lock().await.unverified_resumed_sid = None;
                                 let usage = resp
                                     .get("result")
                                     .and_then(|r| r.get("usage"))
                                     .map(|u| TurnUsage {
-                                        input_tokens: u
-                                            .get("inputTokens")
-                                            .or_else(|| u.get("input_tokens"))
-                                            .and_then(|v| v.as_u64()),
-                                        output_tokens: u
-                                            .get("outputTokens")
-                                            .or_else(|| u.get("output_tokens"))
-                                            .and_then(|v| v.as_u64()),
+                                        input_tokens: json_u64_any(u, &["inputTokens", "input_tokens"]),
+                                        output_tokens: json_u64_any(u, &["outputTokens", "output_tokens"]),
                                         cost_usd: None,
                                     });
                                 TurnOutcome::Complete {
@@ -4519,71 +4417,36 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
                                 }
                             };
 
-                            let drained_perms: Vec<PendingAcpPermission> = {
-                                let mut perms = pending_permissions.lock().await;
-                                perms.drain().map(|(_, p)| p).collect()
-                            };
-                            for perm in drained_perms {
-                                let cancel_resp = serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": perm.rpc_id,
-                                    "result": { "outcome": { "outcome": "cancelled" } }
-                                });
-                                let _ = stdin_tx.send(cancel_resp.to_string());
-                            }
-
-                            clear_turn_cancel_flag(&active_turn_cancelled, &turn_cancelled).await;
-                            turn_busy.store(false, Ordering::SeqCst);
-                            turn_done_notify.notify_waiters();
-
-                            if let Some(tx) = turn.completion_tx.take() {
-                                let _ = tx.send(outcome);
-                            }
+                            cancel_pending_permissions(&pending_permissions, Some(&stdin_tx)).await;
+                            finish_opencode_turn(
+                                turn, outcome, &active_turn_cancelled, &turn_busy, &turn_done_notify,
+                            )
+                            .await;
                         }
                         break;
                     }
                     Err(_) => {
-                        let maybe_turn = {
-                            let mut guard = active_turn_store.lock().await;
-                            if guard.as_ref().map(|t| t.turn_id.as_str()) == Some(turn_id.as_str())
-                            {
-                                guard.take()
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(mut turn) = maybe_turn {
+                        if let Some(turn) = take_active_turn_if(&active_turn_store, &turn_id).await {
                             pending_permissions.lock().await.clear();
-                            clear_turn_cancel_flag(&active_turn_cancelled, &turn_cancelled).await;
-                            turn_busy.store(false, Ordering::SeqCst);
-                            turn_done_notify.notify_waiters();
                             let outcome = if is_cancelled() {
                                 TurnOutcome::Cancelled
                             } else {
-                                let mut stderr_tail = {
-                                    let tail_arc = process_state.lock().await.stderr_tail.clone();
-                                    let tail = tail_arc.lock().await.clone();
-                                    tail
-                                };
+                                let mut stderr_tail = read_opencode_stderr_tail(&process_state).await;
                                 if stderr_tail.is_empty() {
                                     tokio::time::sleep(Duration::from_millis(25)).await;
-                                    let tail_arc = process_state.lock().await.stderr_tail.clone();
-                                    stderr_tail = tail_arc.lock().await.clone();
+                                    stderr_tail = read_opencode_stderr_tail(&process_state).await;
                                 }
                                 let message = if stderr_tail.is_empty() {
                                     "OpenCode ACP closed before responding to prompt".to_string()
                                 } else {
                                     format!("OpenCode ACP exited with error: {stderr_tail}")
                                 };
-                                TurnOutcome::Error {
-                                    code: "ACP_ENDED".to_string(),
-                                    message,
-                                    recoverable: true,
-                                }
+                                TurnOutcome::Error { code: "ACP_ENDED".to_string(), message, recoverable: true }
                             };
-                            if let Some(tx) = turn.completion_tx.take() {
-                                let _ = tx.send(outcome);
-                            }
+                            finish_opencode_turn(
+                                turn, outcome, &active_turn_cancelled, &turn_busy, &turn_done_notify,
+                            )
+                            .await;
                         }
                         break;
                     }
@@ -4595,42 +4458,8 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
     }
 
     async fn cancel_turn(&self) -> Result<(), CommandError> {
-        if let Some(flag) = self.active_turn_cancelled.lock().await.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(turn) = self.active_turn.lock().await.as_ref() {
-            turn.cancelled.store(true, Ordering::SeqCst);
-        }
-
-        let (stdin_tx, acp_sid) = {
-            let proc = self.process.lock().await;
-            (proc.stdin_tx.clone(), proc.acp_session_id.clone())
-        };
-
-        let drained_perms: Vec<PendingAcpPermission> = {
-            let mut perms = self.pending_permissions.lock().await;
-            perms.drain().map(|(_, p)| p).collect()
-        };
-
-        if let Some(tx) = &stdin_tx {
-            for perm in drained_perms {
-                let resp = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": perm.rpc_id,
-                    "result": { "outcome": { "outcome": "cancelled" } }
-                });
-                let _ = tx.send(resp.to_string());
-            }
-
-            if let Some(sid) = acp_sid {
-                let cancel_notif = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "sessionId": sid }
-                });
-                let _ = tx.send(cancel_notif.to_string());
-            }
-        }
+        let target_turn_id = self.active_turn.lock().await.as_ref().map(|t| t.turn_id.clone());
+        self.send_cancel_notifications().await;
 
         // If a turn is stuck inside `ensure_connected` handshake (`turn_busy && active_turn.is_none()`),
         // tear down the child and clear `pending_rpcs` immediately so handshake RPCs unblock.
@@ -4653,7 +4482,11 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
             }
         }
 
-        if let Some(mut turn) = self.active_turn.lock().await.take() {
+        let timed_out_turn = match target_turn_id.as_deref() {
+            Some(tid) => take_active_turn_if(&self.active_turn, tid).await,
+            None => None,
+        };
+        if let Some(mut turn) = timed_out_turn {
             log::warn!(
                 "OpenCode ACP did not finish within {}s after session/cancel (turn={}); forcing cancellation",
                 OPENCODE_CANCEL_TIMEOUT.as_secs(),
@@ -4662,14 +4495,12 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
             if let Some(rpc_id) = turn.prompt_rpc_id.take() {
                 self.pending_rpcs.lock().await.remove(&rpc_id);
             }
-            clear_turn_cancel_flag(&self.active_turn_cancelled, &turn.cancelled).await;
-            self.turn_busy.store(false, Ordering::SeqCst);
-            self.turn_done_notify.notify_waiters();
-            if let Some(tx) = turn.completion_tx.take() {
-                let _ = tx.send(TurnOutcome::Cancelled);
-            }
+            finish_opencode_turn(
+                turn, TurnOutcome::Cancelled, &self.active_turn_cancelled, &self.turn_busy, &self.turn_done_notify,
+            )
+            .await;
             self.teardown_process().await;
-        } else if self.turn_busy.load(Ordering::SeqCst) {
+        } else if target_turn_id.is_none() && self.turn_busy.load(Ordering::SeqCst) {
             self.teardown_process().await;
         }
 
@@ -4684,85 +4515,31 @@ impl AgentSessionHandle for OpenCodeSessionHandle {
         let perm = self.pending_permissions.lock().await.remove(&request_id);
         let stdin_tx = self.process.lock().await.stdin_tx.clone();
         if let (Some(perm), Some(tx)) = (perm, stdin_tx) {
-            let outcome = if approved {
-                let option_id = perm
-                    .allow_option_id
-                    .unwrap_or_else(|| "allow_once".to_string());
-                serde_json::json!({ "outcome": "selected", "optionId": option_id })
-            } else if let Some(reject_id) = perm.reject_option_id {
-                serde_json::json!({ "outcome": "selected", "optionId": reject_id })
-            } else {
-                serde_json::json!({ "outcome": "cancelled" })
-            };
-            let resp = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": perm.rpc_id,
-                "result": { "outcome": outcome }
-            });
-            let _ = tx.send(resp.to_string());
+            send_acp_permission_response(
+                &tx, &perm.rpc_id, approved, perm.allow_option_id, perm.reject_option_id,
+            );
         }
         Ok(())
     }
 
     async fn shutdown(&self) -> Result<(), CommandError> {
         self.closed.store(true, Ordering::SeqCst);
-        if let Some(flag) = self.active_turn_cancelled.lock().await.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(turn) = self.active_turn.lock().await.as_ref() {
-            turn.cancelled.store(true, Ordering::SeqCst);
-        }
-
-        let (stdin_tx, acp_sid) = {
-            let proc = self.process.lock().await;
-            (proc.stdin_tx.clone(), proc.acp_session_id.clone())
-        };
-        let drained_perms: Vec<PendingAcpPermission> = {
-            let mut perms = self.pending_permissions.lock().await;
-            perms.drain().map(|(_, p)| p).collect()
-        };
-        if let Some(tx) = &stdin_tx {
-            for perm in drained_perms {
-                let resp = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": perm.rpc_id,
-                    "result": { "outcome": { "outcome": "cancelled" } }
-                });
-                let _ = tx.send(resp.to_string());
-            }
-            if let Some(sid) = acp_sid {
-                let cancel_notif = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "session/cancel",
-                    "params": { "sessionId": sid }
-                });
-                let _ = tx.send(cancel_notif.to_string());
-            }
-        }
-
+        self.send_cancel_notifications().await;
         self.pending_rpcs.lock().await.clear();
-        if let Some(mut turn) = self.active_turn.lock().await.take() {
-            clear_turn_cancel_flag(&self.active_turn_cancelled, &turn.cancelled).await;
-            self.turn_busy.store(false, Ordering::SeqCst);
-            self.turn_done_notify.notify_waiters();
-            if let Some(tx) = turn.completion_tx.take() {
-                let _ = tx.send(TurnOutcome::Cancelled);
-            }
+        if let Some(turn) = self.active_turn.lock().await.take() {
+            finish_opencode_turn(
+                turn,
+                TurnOutcome::Cancelled,
+                &self.active_turn_cancelled,
+                &self.turn_busy,
+                &self.turn_done_notify,
+            )
+            .await;
         } else {
             self.turn_busy.store(false, Ordering::SeqCst);
             self.turn_done_notify.notify_waiters();
         }
-        let child_opt = {
-            let mut proc = self.process.lock().await;
-            proc.stdin_tx = None;
-            proc.acp_session_id = None;
-            proc.unverified_resumed_sid = None;
-            proc.reader_alive = false;
-            proc.child.take()
-        };
-        if let Some(mut child) = child_opt {
-            terminate_child_process_group(&mut child).await;
-        }
+        self.teardown_process().await;
         Ok(())
     }
 }
@@ -4793,22 +4570,13 @@ struct TivanoAdapter {
     capabilities_cache: Arc<Mutex<HashMap<PathBuf, TivanoCapabilities>>>,
 }
 
-struct TivanoSessionHandle {
-    session_id: String,
-    vault_root: PathBuf,
-    executable: PathBuf,
-    permission_mode: AgentPermissionMode,
-    model: Arc<Mutex<Option<String>>>,
-    model_generation: Arc<AtomicU64>,
-    external_session_id: Arc<Mutex<Option<String>>>,
+struct TivanoProtocol {
     capabilities_cache: Arc<Mutex<HashMap<PathBuf, TivanoCapabilities>>>,
-    active_child: Arc<Mutex<Option<Child>>>,
-    active_turn_cancelled: Arc<Mutex<Option<Arc<AtomicBool>>>>,
-    active_event_channel: Arc<Mutex<Option<Channel<UnifiedAgentEvent>>>>,
-    pending_session_cleared_reason: Arc<Mutex<Option<String>>>,
-    /// Set for the whole life of a turn's reader task; a second turn is refused until it clears.
-    turn_busy: Arc<AtomicBool>,
-    closed: Arc<AtomicBool>,
+}
+
+struct TivanoPreparedTurn {
+    caps: TivanoCapabilities,
+    session_instructions: String,
 }
 
 async fn probe_tivano_models_envelope(
@@ -4817,16 +4585,11 @@ async fn probe_tivano_models_envelope(
 ) -> Result<(Vec<ProviderModelInfo>, TivanoCapabilities), ()> {
     let mut cmd = Command::new(executable);
     cmd.env("PATH", joined_path)
-        .args(["agent", "models", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .args(["agent", "models", "--json"]);
 
-    let output = tokio::time::timeout(TIVANO_PROBE_TIMEOUT, cmd.output())
+    let output = run_command_output_in_process_group(&mut cmd, TIVANO_PROBE_TIMEOUT)
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?;
+        .ok_or(())?;
 
     if !output.status.success() {
         return Err(());
@@ -4836,22 +4599,26 @@ async fn probe_tivano_models_envelope(
     parse_tivano_models_envelope(stdout).map_err(|_| ())
 }
 
-impl TivanoSessionHandle {
-    async fn resolve_capabilities(&self, joined_path: &str) -> TivanoCapabilities {
+impl TivanoProtocol {
+    async fn resolve_capabilities(
+        &self,
+        executable: &Path,
+        joined_path: &str,
+    ) -> TivanoCapabilities {
         if let Some(caps) = self
             .capabilities_cache
             .lock()
             .await
-            .get(&self.executable)
+            .get(executable)
             .copied()
         {
             return caps;
         }
-        if let Ok((_, caps)) = probe_tivano_models_envelope(&self.executable, joined_path).await {
+        if let Ok((_, caps)) = probe_tivano_models_envelope(executable, joined_path).await {
             self.capabilities_cache
                 .lock()
                 .await
-                .insert(self.executable.clone(), caps);
+                .insert(executable.to_path_buf(), caps);
             return caps;
         }
         TivanoCapabilities::default()
@@ -4932,24 +4699,15 @@ impl AgentAdapter for TivanoAdapter {
         executable: PathBuf,
         config: SessionLaunchConfig,
     ) -> Result<Arc<dyn AgentSessionHandle>, CommandError> {
-        Ok(Arc::new(TivanoSessionHandle {
+        Ok(Arc::new(SubprocessTurnSession::new(
+            Arc::new(TivanoProtocol {
+                capabilities_cache: self.capabilities_cache.clone(),
+            }),
             session_id,
             vault_root,
             executable,
-            permission_mode: config.permission_mode,
-            model: Arc::new(Mutex::new(normalize_optional_string(config.model))),
-            model_generation: Arc::new(AtomicU64::new(0)),
-            external_session_id: Arc::new(Mutex::new(normalize_optional_string(
-                config.resume_session_id,
-            ))),
-            capabilities_cache: self.capabilities_cache.clone(),
-            active_child: Arc::new(Mutex::new(None)),
-            active_turn_cancelled: Arc::new(Mutex::new(None)),
-            active_event_channel: Arc::new(Mutex::new(None)),
-            pending_session_cleared_reason: Arc::new(Mutex::new(None)),
-            turn_busy: Arc::new(AtomicBool::new(false)),
-            closed: Arc::new(AtomicBool::new(false)),
-        }))
+            config,
+        )?))
     }
 }
 
@@ -4969,92 +4727,42 @@ fn parse_tivano_stream_line_ext(
 
     let mut events = Vec::new();
     let mut captured_session = None;
-    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
-    match kind {
+    match json_str(&val, "type").unwrap_or("") {
         "session" => {
-            if let Some(sid) = val
-                .get("session")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(sid) = json_non_empty(&val, "session") {
                 captured_session = Some(TivanoSessionEvent {
                     session_id: sid.to_string(),
-                    resumed: val.get("resumed").and_then(|v| v.as_bool()),
+                    resumed: json_bool(&val, "resumed"),
                 });
             }
         }
-        "text" => {
-            if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
-                if !delta.is_empty() {
-                    events.push(UnifiedAgentEvent::TextDelta {
-                        turn_id: turn_id.to_string(),
-                        text: delta.to_string(),
-                    });
-                }
-            }
-        }
-        "thinking" => {
-            if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
-                if !delta.is_empty() {
-                    events.push(UnifiedAgentEvent::ThinkingDelta {
-                        turn_id: turn_id.to_string(),
-                        text: delta.to_string(),
-                    });
-                }
+        kind @ ("text" | "thinking") => {
+            if let Some(delta) = json_non_empty(&val, "delta") {
+                push_delta(&mut events, turn_id, kind == "thinking", delta);
             }
         }
         "tool_start" => {
-            let call_id = val
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("call")
-                .to_string();
-            let tool_name = val
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("tool")
-                .to_string();
-            let input_preview = match val.get("input").filter(|v| !v.is_null()) {
-                Some(v) => {
-                    let s = v
-                        .as_str()
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| v.to_string());
-                    s.chars().take(200).collect()
-                }
-                None => String::new(),
-            };
             events.push(UnifiedAgentEvent::ToolCallStart {
                 turn_id: turn_id.to_string(),
-                call_id,
-                tool_name,
-                input_preview,
+                call_id: json_str(&val, "id").unwrap_or("call").to_string(),
+                tool_name: json_str(&val, "name").unwrap_or("tool").to_string(),
+                input_preview: json_preview(val.get("input"), 200),
             });
         }
         "tool_end" => {
-            let call_id = val
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("call")
-                .to_string();
-            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
             let summary = extract_json_summary(val.get("summary"))
                 .or_else(|| extract_json_summary(val.get("error")))
                 .or_else(|| extract_json_summary(val.get("message")));
             events.push(UnifiedAgentEvent::ToolCallEnd {
                 turn_id: turn_id.to_string(),
-                call_id,
-                ok,
+                call_id: json_str(&val, "id").unwrap_or("call").to_string(),
+                ok: json_bool(&val, "ok").unwrap_or(false),
                 summary,
             });
         }
         "file" => {
-            if let Some(path) = val
-                .get("path")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(path) = json_non_empty(&val, "path") {
                 events.push(UnifiedAgentEvent::FileTouched {
                     turn_id: turn_id.to_string(),
                     path: path.to_string(),
@@ -5063,39 +4771,16 @@ fn parse_tivano_stream_line_ext(
             }
         }
         "done" => {
-            events.push(UnifiedAgentEvent::TurnComplete {
-                turn_id: turn_id.to_string(),
-                usage: None,
-            });
+            events.push(UnifiedAgentEvent::TurnComplete { turn_id: turn_id.to_string(), usage: None });
         }
         "error" => {
-            let raw_code = val
-                .get("code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("internal");
+            let raw_code = json_str(&val, "code").unwrap_or("internal");
             let message = if raw_code == "app_unavailable" {
-                TIVANO_APP_UNAVAILABLE_HINT.to_string()
+                TIVANO_APP_UNAVAILABLE_HINT
             } else {
-                val.get("message")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Tivano CLI error")
-                    .to_string()
+                json_non_empty(&val, "message").unwrap_or("Tivano CLI error")
             };
-            let code = match raw_code {
-                "app_unavailable" => "TIVANO_APP_UNAVAILABLE".to_string(),
-                "model_unavailable" => "TIVANO_MODEL_UNAVAILABLE".to_string(),
-                "session_expired" => "TIVANO_SESSION_EXPIRED".to_string(),
-                "bad_request" => "TIVANO_BAD_REQUEST".to_string(),
-                "internal" => "TIVANO_INTERNAL".to_string(),
-                other => format!("TIVANO_{}", other.to_ascii_uppercase()),
-            };
-            events.push(UnifiedAgentEvent::TurnError {
-                turn_id: turn_id.to_string(),
-                code,
-                message,
-                recoverable: true,
-            });
+            push_turn_error(&mut events, turn_id, format!("TIVANO_{}", raw_code.to_ascii_uppercase()), message);
         }
         _ => {}
     }
@@ -5135,15 +4820,8 @@ fn build_tivano_command(
     permission_mode: AgentPermissionMode,
     instructions: &str,
 ) -> Command {
-    let mut cmd = Command::new(exe);
-    cmd.current_dir(vault_root)
-        .env("PATH", path_env)
-        .args(["agent", "run", "--json", "--cwd"])
-        .arg(vault_root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
+    let mut cmd = base_agent_command(exe, vault_root, path_env, Stdio::piped());
+    cmd.args(["agent", "run", "--json", "--cwd"]).arg(vault_root);
     if let Some(model) = model_arg {
         cmd.args(["--model", model]);
     }
@@ -5158,8 +4836,7 @@ fn build_tivano_command(
     }
     if permission_mode == AgentPermissionMode::FullAccess {
         if capabilities.add_dir {
-            cmd.arg("--add-dir")
-                .arg(filesystem_root_for_path(vault_root));
+            cmd.arg("--add-dir").arg(filesystem_root_for_path(vault_root));
         }
         if capabilities.allow_shell {
             cmd.arg("--allow-shell");
@@ -5169,446 +4846,89 @@ fn build_tivano_command(
 }
 
 #[async_trait]
-impl AgentSessionHandle for TivanoSessionHandle {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
-    fn vault_root(&self) -> &Path {
-        &self.vault_root
-    }
+impl CliTurnProtocol for TivanoProtocol {
+    type PreparedTurn = TivanoPreparedTurn;
+    type AttemptState = ();
 
-    async fn set_model(&self, model: Option<String>) -> Result<(), CommandError> {
-        let normalized = normalize_optional_string(model);
-        let changed = {
-            let mut guard = self.model.lock().await;
-            if *guard != normalized {
-                *guard = normalized;
-                self.model_generation.fetch_add(1, Ordering::SeqCst);
-                true
-            } else {
-                false
-            }
-        };
-        if changed {
-            let had_session = self.external_session_id.lock().await.take().is_some();
-            if had_session {
-                let reason = Some("model_changed".to_string());
-                if let Some(ch) = self.active_event_channel.lock().await.as_ref() {
-                    let _ = ch.send(UnifiedAgentEvent::ExternalSessionCleared {
-                        session_id: self.session_id.clone(),
-                        provider_id: "tivano".to_string(),
-                        reason,
-                    });
-                    *self.pending_session_cleared_reason.lock().await = None;
-                } else {
-                    *self.pending_session_cleared_reason.lock().await = reason;
-                }
-            }
-        }
-        Ok(())
-    }
+    fn provider_id(&self) -> &'static str { "tivano" }
+    fn log_name(&self) -> &'static str { "Tivano" }
+    fn error_name(&self) -> &'static str { "Tivano" }
+    fn cancel_signal(&self) -> (ProcessSignal, Duration) { (ProcessSignal::Int, INTERRUPT_GRACE_TIMEOUT) }
+    fn requires_explicit_complete(&self) -> bool { true }
 
-    async fn send_turn(
+    async fn prepare_turn(
         &self,
-        turn_id: String,
-        prompt: String,
-        context: Vec<AgentContextItem>,
-        handoff: Option<String>,
-        fallback_handoff: Option<String>,
-        surface: Option<String>,
-        on_event: Channel<UnifiedAgentEvent>,
-        completion_tx: oneshot::Sender<TurnOutcome>,
-    ) -> Result<(), CommandError> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(CommandError::new(
-                "SESSION_CLOSED",
-                "Agent session has been stopped",
-            ));
-        }
-        if self.turn_busy.swap(true, Ordering::SeqCst) {
-            return Err(CommandError::new(
-                "TURN_IN_PROGRESS",
-                "A Tivano turn is still running in this session",
-            ));
-        }
-        if self.closed.load(Ordering::SeqCst) {
-            self.turn_busy.store(false, Ordering::SeqCst);
-            return Err(CommandError::new(
-                "SESSION_CLOSED",
-                "Agent session has been stopped",
-            ));
-        }
+        executable: &Path,
+        vault_root: &Path,
+        joined_path: &str,
+        permission_mode: AgentPermissionMode,
+        _surface: Option<&str>,
+    ) -> Result<Self::PreparedTurn, (&'static str, &'static str)> {
+        let caps = self.resolve_capabilities(executable, joined_path).await;
+        check_tivano_permission_capabilities(permission_mode, caps)?;
+        let session_instructions = build_beread_instructions(vault_root, None, permission_mode);
+        Ok(TivanoPreparedTurn {
+            caps,
+            session_instructions,
+        })
+    }
 
-        if let Some(reason) = self.pending_session_cleared_reason.lock().await.take() {
-            let _ = on_event.send(UnifiedAgentEvent::ExternalSessionCleared {
-                session_id: self.session_id.clone(),
-                provider_id: "tivano".to_string(),
-                reason: Some(reason),
-            });
-        }
-
-        let turn_cancelled = Arc::new(AtomicBool::new(false));
-        *self.active_turn_cancelled.lock().await = Some(turn_cancelled.clone());
-        *self.active_event_channel.lock().await = Some(on_event.clone());
-
-        let joined_path = build_joined_path_env().await;
-        let caps = self.resolve_capabilities(&joined_path).await;
-        if turn_cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
-            *self.active_event_channel.lock().await = None;
-            clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-            self.turn_busy.store(false, Ordering::SeqCst);
-            let _ = completion_tx.send(TurnOutcome::Cancelled);
-            return Ok(());
-        }
-        if let Err((code, msg)) = check_tivano_permission_capabilities(self.permission_mode, caps) {
-            *self.active_event_channel.lock().await = None;
-            clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-            self.turn_busy.store(false, Ordering::SeqCst);
-            let _ = completion_tx.send(TurnOutcome::Error {
-                code: code.to_string(),
-                message: msg.to_string(),
-                recoverable: true,
-            });
-            return Ok(());
-        }
-
-        let session_instructions =
-            build_beread_instructions(&self.vault_root, None, self.permission_mode);
-        let used_resume = self.external_session_id.lock().await.clone();
-        let (model, turn_model_gen) = {
-            let guard = self.model.lock().await;
-            (
-                normalize_optional_string(guard.clone()),
-                self.model_generation.load(Ordering::SeqCst),
-            )
-        };
-
-        let base_prompt = format_turn_prompt(&prompt, &context, handoff.as_deref());
+    fn build_attempt_command(
+        &self,
+        executable: &Path,
+        vault_root: &Path,
+        joined_path: &str,
+        permission_mode: AgentPermissionMode,
+        model: Option<&str>,
+        resume_sid: Option<&str>,
+        surface: Option<&str>,
+        prompt: &str,
+        context: &[AgentContextItem],
+        handoff: Option<&str>,
+        prepared: &Self::PreparedTurn,
+    ) -> PreparedCommand {
+        let base_prompt = format_turn_prompt(prompt, context, handoff);
         let full_prompt = apply_turn_instructions(
-            &self.vault_root,
-            surface.as_deref(),
-            self.permission_mode,
-            !caps.system_prompt && used_resume.is_none(),
+            vault_root,
+            surface,
+            permission_mode,
+            !prepared.caps.system_prompt && resume_sid.is_none(),
             &base_prompt,
         );
-
-        let mut cmd = build_tivano_command(
-            &self.executable,
-            &self.vault_root,
-            &joined_path,
-            model.as_deref(),
-            used_resume.as_deref(),
-            caps,
-            self.permission_mode,
-            &session_instructions,
+        let cmd = build_tivano_command(
+            executable,
+            vault_root,
+            joined_path,
+            model,
+            resume_sid,
+            prepared.caps,
+            permission_mode,
+            &prepared.session_instructions,
         );
-
-        let mut child = match spawn_with_process_group(&mut cmd) {
-            Ok(c) => c,
-            Err(e) => {
-                *self.active_event_channel.lock().await = None;
-                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-                self.turn_busy.store(false, Ordering::SeqCst);
-                return Err(e);
-            }
-        };
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr_handle = spawn_stderr_drain(child.stderr.take());
-        {
-            let mut child_guard = self.active_child.lock().await;
-            if turn_cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
-                drop(child_guard);
-                drop(stdin);
-                interrupt_child_process_group(&mut child).await;
-                *self.active_event_channel.lock().await = None;
-                clear_turn_cancel_flag(&self.active_turn_cancelled, &turn_cancelled).await;
-                self.turn_busy.store(false, Ordering::SeqCst);
-                let _ = completion_tx.send(TurnOutcome::Cancelled);
-                return Ok(());
-            }
-            *child_guard = Some(child);
+        PreparedCommand {
+            cmd,
+            stdin_payload: Some(full_prompt),
         }
-
-        if let Some(mut child_stdin) = stdin {
-            let prompt_bytes = full_prompt.into_bytes();
-            tokio::spawn(async move {
-                let _ = child_stdin.write_all(&prompt_bytes).await;
-                let _ = child_stdin.shutdown().await;
-            });
-        }
-
-        let session_id = self.session_id.clone();
-        let active_child = self.active_child.clone();
-        let active_turn_cancelled = self.active_turn_cancelled.clone();
-        let active_event_channel = self.active_event_channel.clone();
-        let ext_sid_store = self.external_session_id.clone();
-        let model_generation = self.model_generation.clone();
-        let turn_busy = self.turn_busy.clone();
-        let closed = self.closed.clone();
-        let executable = self.executable.clone();
-        let vault_root = self.vault_root.clone();
-        let permission_mode = self.permission_mode;
-
-        tokio::spawn(async move {
-            let mut completion_tx = Some(completion_tx);
-            let mut attempt_stdout = stdout;
-            let mut attempt_stderr = stderr_handle;
-            let mut attempt_used_resume = used_resume;
-            let mut retried_without_resume = false;
-            let is_cancelled = || {
-                turn_cancelled.load(Ordering::SeqCst) || closed.load(Ordering::SeqCst)
-            };
-
-            loop {
-                let mut saw_complete = false;
-                let mut complete_usage: Option<TurnUsage> = None;
-                let mut stream_error: Option<(String, String, bool)> = None;
-                let mut tracker = TurnStreamTracker::default();
-                let mut held_lines = None;
-
-                if let Some(out) = attempt_stdout.take() {
-                    let mut lines = BufReader::new(out).lines();
-                    let mut coalescer = DeltaCoalescer::default();
-                    while let Some(line) =
-                        read_next_line_with_coalescer(&mut lines, &mut coalescer, &on_event).await
-                    {
-                        let (events, sess_ev) = parse_tivano_stream_line_ext(&line, &turn_id);
-                        if let Some(sess) = sess_ev {
-                            let force_emit = sess.resumed == Some(false)
-                                || attempt_used_resume.as_deref()
-                                    != Some(sess.session_id.as_str());
-                            bind_external_session_id_guarded(
-                                &ext_sid_store,
-                                &session_id,
-                                "tivano",
-                                Some(sess.session_id),
-                                force_emit,
-                                Some((model_generation.as_ref(), turn_model_gen)),
-                                &on_event,
-                                Some(&mut coalescer),
-                            )
-                            .await;
-                        }
-                        for ev in events {
-                            match ev {
-                                UnifiedAgentEvent::TurnComplete { usage, .. } => {
-                                    coalescer.flush(&on_event);
-                                    saw_complete = true;
-                                    complete_usage = usage;
-                                }
-                                UnifiedAgentEvent::TurnError {
-                                    code,
-                                    message,
-                                    recoverable,
-                                    ..
-                                } => {
-                                    coalescer.flush(&on_event);
-                                    log::warn!("Tivano turn error (turn={turn_id}, code={code})");
-                                    stream_error = Some((code, message, recoverable));
-                                }
-                                other => {
-                                    tracker.observe(&other);
-                                    coalescer.send(other, &on_event);
-                                }
-                            }
-                        }
-                        if saw_complete || stream_error.is_some() {
-                            break;
-                        }
-                    }
-                    coalescer.flush(&on_event);
-                    held_lines = Some(lines);
-                }
-
-                let child_exit = if let Some(mut c) = active_child.lock().await.take() {
-                    reap_tivano_child(&mut c, TIVANO_POST_TERMINAL_TIMEOUT, &is_cancelled).await
-                } else if is_cancelled() {
-                    TivanoChildExit::Cancelled
-                } else {
-                    TivanoChildExit::Exited(false)
-                };
-                drop(held_lines);
-                let ok = matches!(child_exit, TivanoChildExit::Exited(true));
-                let exit_timed_out = matches!(child_exit, TivanoChildExit::TimedOut);
-                if exit_timed_out {
-                    log::warn!(
-                        "Tivano process did not exit within the post-terminal grace period; terminated (turn={turn_id}, done={saw_complete})"
-                    );
-                }
-                let (stderr_tail, stderr_timed_out) =
-                    collect_tivano_stderr(&mut attempt_stderr, TIVANO_POST_TERMINAL_TIMEOUT).await;
-                if stderr_timed_out {
-                    log::warn!(
-                        "Tivano stderr did not close within the post-terminal grace period; stopped waiting (turn={turn_id}, done={saw_complete})"
-                    );
-                }
-                let cancelled =
-                    is_cancelled() || matches!(child_exit, TivanoChildExit::Cancelled);
-
-                let failed_code_msg: Option<(String, String, bool)> = if let Some(err) = stream_error
-                {
-                    Some(err)
-                } else if saw_complete && !ok && !exit_timed_out {
-                    let msg = if stderr_tail.is_empty() {
-                        "Tivano exited with a failure status after finishing the turn".to_string()
-                    } else {
-                        format!("Tivano exited with error: {stderr_tail}")
-                    };
-                    Some(("PROCESS_EXITED".to_string(), msg, true))
-                } else if !saw_complete {
-                    let msg = if exit_timed_out {
-                        "Tivano process did not exit after closing its output stream; the process was stopped".to_string()
-                    } else if stderr_tail.is_empty() {
-                        "Tivano process exited before turn completion".to_string()
-                    } else {
-                        format!("Tivano exited with error: {stderr_tail}")
-                    };
-                    Some(("PROCESS_EXITED".to_string(), msg, true))
-                } else {
-                    None
-                };
-
-                if !cancelled
-                    && attempt_used_resume.is_some()
-                    && !retried_without_resume
-                    && !tracker.saw_meaningful_output
-                {
-                    if let Some((ref err_code, ref err_msg, _)) = failed_code_msg {
-                        if is_retryable_resume_error(err_code, err_msg, &stderr_tail) {
-                            retried_without_resume = true;
-                            attempt_used_resume = None;
-                            clear_external_session_id(
-                                &ext_sid_store,
-                                &session_id,
-                                "tivano",
-                                Some("resume_failed_retrying".to_string()),
-                                &on_event,
-                            )
-                            .await;
-                            if !is_cancelled() {
-                                let retry_handoff =
-                                    resolve_handoff(handoff.as_deref(), fallback_handoff.as_deref());
-                                let retry_body =
-                                    format_turn_prompt(&prompt, &context, retry_handoff);
-                                let retry_prompt = apply_turn_instructions(
-                                    &vault_root,
-                                    surface.as_deref(),
-                                    permission_mode,
-                                    !caps.system_prompt,
-                                    &retry_body,
-                                );
-                                let mut retry_cmd = build_tivano_command(
-                                    &executable,
-                                    &vault_root,
-                                    &joined_path,
-                                    model.as_deref(),
-                                    None,
-                                    caps,
-                                    permission_mode,
-                                    &session_instructions,
-                                );
-                                match spawn_with_process_group(&mut retry_cmd) {
-                                    Ok(mut retry_child) => {
-                                        let retry_stdin = retry_child.stdin.take();
-                                        let mut child_guard = active_child.lock().await;
-                                        if is_cancelled() {
-                                            drop(child_guard);
-                                            drop(retry_stdin);
-                                            interrupt_child_process_group(&mut retry_child).await;
-                                        } else {
-                                            attempt_stdout = retry_child.stdout.take();
-                                            attempt_stderr =
-                                                spawn_stderr_drain(retry_child.stderr.take());
-                                            *child_guard = Some(retry_child);
-                                            drop(child_guard);
-                                            if let Some(mut stdin_writer) = retry_stdin {
-                                                let bytes = retry_prompt.into_bytes();
-                                                tokio::spawn(async move {
-                                                    let _ = stdin_writer.write_all(&bytes).await;
-                                                    let _ = stdin_writer.shutdown().await;
-                                                });
-                                            }
-                                            continue;
-                                        }
-                                    }
-                                    Err(err) => {
-                                        *active_event_channel.lock().await = None;
-                                        clear_turn_cancel_flag(
-                                            &active_turn_cancelled,
-                                            &turn_cancelled,
-                                        )
-                                        .await;
-                                        turn_busy.store(false, Ordering::SeqCst);
-                                        if let Some(tx) = completion_tx.take() {
-                                            let _ = tx.send(TurnOutcome::Error {
-                                                code: err.code,
-                                                message: err.message,
-                                                recoverable: true,
-                                            });
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let outcome = if cancelled || is_cancelled() {
-                    TurnOutcome::Cancelled
-                } else if let Some((code, message, recoverable)) = failed_code_msg {
-                    if code == "PROCESS_EXITED" {
-                        log::error!(
-                            "Tivano process exited before turn completion (turn={turn_id}, code=PROCESS_EXITED)"
-                        );
-                    }
-                    TurnOutcome::Error {
-                        code,
-                        message,
-                        recoverable,
-                    }
-                } else {
-                    TurnOutcome::Complete {
-                        usage: complete_usage,
-                        silent_failure_hint: tracker.silent_failure_message(),
-                    }
-                };
-
-                *active_event_channel.lock().await = None;
-                clear_turn_cancel_flag(&active_turn_cancelled, &turn_cancelled).await;
-                turn_busy.store(false, Ordering::SeqCst);
-                if let Some(tx) = completion_tx.take() {
-                    let _ = tx.send(outcome);
-                }
-                break;
-            }
-        });
-
-        Ok(())
     }
 
-    async fn cancel_turn(&self) -> Result<(), CommandError> {
-        if let Some(flag) = self.active_turn_cancelled.lock().await.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(mut child) = self.active_child.lock().await.take() {
-            interrupt_child_process_group(&mut child).await;
-        }
-        Ok(())
-    }
-
-    async fn respond_permission(
+    fn parse_line(
         &self,
-        _request_id: String,
-        _approved: bool,
-    ) -> Result<(), CommandError> {
-        Ok(())
-    }
-
-    async fn shutdown(&self) -> Result<(), CommandError> {
-        self.closed.store(true, Ordering::SeqCst);
-        self.cancel_turn().await
+        line: &str,
+        turn_id: &str,
+        attempt_used_resume: Option<&str>,
+        _state: &mut Self::AttemptState,
+    ) -> ParsedLine {
+        let (events, sess_ev) = parse_tivano_stream_line_ext(line, turn_id);
+        let bound_session_id = sess_ev.map(|sess| {
+            let force_emit =
+                sess.resumed == Some(false) || attempt_used_resume != Some(sess.session_id.as_str());
+            (sess.session_id, force_emit)
+        });
+        ParsedLine {
+            events,
+            bound_session_id,
+            attributed_writes: Vec::new(),
+        }
     }
 }
 
@@ -5663,49 +4983,47 @@ impl AgentBridgeState {
     }
 }
 
+async fn release_vault_turn_lock(
+    active_turns: &Mutex<HashMap<PathBuf, String>>,
+    vault_key: &Path,
+    turn_id: &str,
+) {
+    let mut active = active_turns.lock().await;
+    if active.get(vault_key).map(String::as_str) == Some(turn_id) {
+        active.remove(vault_key);
+    }
+}
+
 #[tauri::command]
 pub async fn probe_agent_providers(
     state: State<'_, AgentBridgeState>,
 ) -> Result<Vec<ProviderInfo>, CommandError> {
     let _ = resolve_user_path_dirs().await;
 
-    let mut handles = Vec::with_capacity(state.adapters.len());
-    for adapter in state.adapters.iter().cloned() {
-        handles.push(tokio::spawn(async move {
-            let found = find_adapter_executable(adapter.as_ref(), None).await;
-            let (available, executable_path, models) = match &found {
-                Some(exe) => match adapter.probe_models(exe).await {
-                    Ok(models) => (true, Some(exe.to_string_lossy().into_owned()), models),
-                    Err(()) => {
-                        log::warn!("Agent provider '{}' model probe failed", adapter.id());
-                        (false, Some(exe.to_string_lossy().into_owned()), Vec::new())
-                    }
-                },
-                None => (false, None, Vec::new()),
-            };
-            let capabilities = adapter.capabilities_for_executable(found.as_deref()).await;
-            ProviderInfo {
-                id: adapter.id().to_string(),
-                display_name: adapter.display_name().to_string(),
-                available,
-                executable_path,
-                capabilities,
-                models,
-            }
-        }));
-    }
-
-    let mut results = Vec::with_capacity(handles.len());
-    for handle in handles {
-        if let Ok(info) = handle.await {
-            results.push(info);
+    let probes = state.adapters.iter().cloned().map(|adapter| async move {
+        let found = find_adapter_executable(adapter.as_ref(), None).await;
+        let (available, executable_path, models) = match &found {
+            Some(exe) => match adapter.probe_models(exe).await {
+                Ok(models) => (true, Some(exe.to_string_lossy().into_owned()), models),
+                Err(()) => {
+                    log::warn!("Agent provider '{}' model probe failed", adapter.id());
+                    (false, Some(exe.to_string_lossy().into_owned()), Vec::new())
+                }
+            },
+            None => (false, None, Vec::new()),
+        };
+        let capabilities = adapter.capabilities_for_executable(found.as_deref()).await;
+        ProviderInfo {
+            id: adapter.id().to_string(),
+            display_name: adapter.display_name().to_string(),
+            available,
+            executable_path,
+            capabilities,
+            models,
         }
-    }
-    let available_ids: Vec<&str> = results
-        .iter()
-        .filter(|p| p.available)
-        .map(|p| p.id.as_str())
-        .collect();
+    });
+    let results = futures_util::future::join_all(probes).await;
+    let available_ids: Vec<&str> = results.iter().filter(|p| p.available).map(|p| p.id.as_str()).collect();
     log::info!(
         "Probed {} agent provider(s) ({} available: [{}])",
         results.len(),
@@ -5750,28 +5068,30 @@ pub async fn start_agent_session(
         })?,
     };
 
-    let executable = find_adapter_executable(
-        adapter.as_ref(),
-        config.executable_override.as_deref(),
-    )
-    .await
-    .ok_or_else(|| {
-        log::warn!(
-            "start_agent_session failed: executable '{}' not found for provider '{}'",
-            adapter.binary_name(),
-            adapter.id()
-        );
-        CommandError::new(
-            "EXECUTABLE_NOT_FOUND",
-            format!(
-                "Could not locate '{}' CLI in PATH; please install it or specify a custom path",
-                adapter.binary_name()
-            ),
-        )
-    })?;
+    let model = validate_optional_cli_arg("model", config.model.clone())?;
+    let _ = validate_optional_cli_arg("resume_session_id", config.resume_session_id.clone())?;
+
+    let executable = match config.executable_override.as_deref() {
+        Some(ov) => validate_executable_override(ov)?,
+        None => find_adapter_executable(adapter.as_ref(), None)
+            .await
+            .ok_or_else(|| {
+                log::warn!(
+                    "start_agent_session failed: executable '{}' not found for provider '{}'",
+                    adapter.binary_name(),
+                    adapter.id()
+                );
+                CommandError::new(
+                    "EXECUTABLE_NOT_FOUND",
+                    format!(
+                        "Could not locate '{}' CLI in PATH; please install it or specify a custom path",
+                        adapter.binary_name()
+                    ),
+                )
+            })?,
+    };
 
     let session_id = Uuid::new_v4().to_string();
-    let model = normalize_optional_string(config.model.clone());
     let permission_mode = config.permission_mode;
     let handle = adapter
         .start_session(session_id.clone(), vault_root, executable, config)
@@ -5878,36 +5198,24 @@ pub async fn send_agent_turn(
     })
     .and_then(|res| res);
     if let Err(err) = pre_snap_result {
-        let mut active = state.active_turns_by_vault.lock().await;
-        if active.get(&vault_key).map(String::as_str) == Some(turn_id.as_str()) {
-            active.remove(&vault_key);
-        }
+        release_vault_turn_lock(&state.active_turns_by_vault, &vault_key, &turn_id).await;
         log::error!("Pre-turn snapshot failed (session={session_id}, turn={turn_id}): {err}");
         return Err(err);
     }
 
     let coord_on_event = on_event.clone();
     let normalized_surface = normalize_optional_string(surface);
-    register_turn_attributed_writes(&turn_id);
-    let (done_tx, done_rx) = oneshot::channel::<TurnOutcome>();
-    if let Err(err) = handle
-        .send_turn(
-            turn_id.clone(),
-            prompt,
-            context,
-            handoff,
-            fallback_handoff,
-            normalized_surface,
-            on_event,
-            done_tx,
-        )
-        .await
-    {
-        let _ = drain_turn_attributed_writes(&turn_id);
-        let mut active = state.active_turns_by_vault.lock().await;
-        if active.get(&vault_key).map(String::as_str) == Some(turn_id.as_str()) {
-            active.remove(&vault_key);
-        }
+    let (done_tx, done_rx) = oneshot::channel::<TurnCompletion>();
+    let turn_request = TurnRequest {
+        turn_id: turn_id.clone(),
+        prompt,
+        context,
+        handoff,
+        fallback_handoff,
+        surface: normalized_surface,
+    };
+    if let Err(err) = handle.send_turn(turn_request, on_event, done_tx).await {
+        release_vault_turn_lock(&state.active_turns_by_vault, &vault_key, &turn_id).await;
         log::error!("Agent send_turn failed (session={session_id}, turn={turn_id}): {err}");
         return Err(err);
     }
@@ -5917,16 +5225,18 @@ pub async fn send_agent_turn(
     let tid = turn_id.clone();
     let emit_vault_root = handle.vault_root().to_path_buf();
     tokio::spawn(async move {
-        let raw_outcome = match done_rx.await {
-            Ok(outcome) => outcome,
-            Err(_) => TurnOutcome::Error {
+        let TurnCompletion {
+            outcome: raw_outcome,
+            attributed_writes: touched_paths,
+        } = match done_rx.await {
+            Ok(completion) => completion,
+            Err(_) => TurnCompletion::without_writes(TurnOutcome::Error {
                 code: "INTERNAL_ERROR".to_string(),
                 message: "Agent turn ended unexpectedly without reporting completion".to_string(),
                 recoverable: true,
-            },
+            }),
         };
 
-        let touched_paths = drain_turn_attributed_writes(&tid);
         let diff_tid = tid.clone();
         let diff_vault_root = emit_vault_root.clone();
         let diffs = match tokio::task::spawn_blocking(move || {
@@ -5974,12 +5284,7 @@ pub async fn send_agent_turn(
             );
         }
 
-        {
-            let mut active = active_turns.lock().await;
-            if active.get(&vault_key).map(String::as_str) == Some(tid.as_str()) {
-                active.remove(&vault_key);
-            }
-        }
+        release_vault_turn_lock(&active_turns, &vault_key, &tid).await;
 
         match final_outcome {
             TurnOutcome::Complete { usage, .. } => {
@@ -6012,28 +5317,6 @@ pub async fn send_agent_turn(
     });
 
     Ok(turn_id)
-}
-
-#[tauri::command]
-pub async fn set_agent_session_model(
-    session_id: String,
-    model: Option<String>,
-    state: State<'_, AgentBridgeState>,
-) -> Result<(), CommandError> {
-    let handle = state
-        .sessions
-        .lock()
-        .await
-        .get(&session_id)
-        .cloned()
-        .ok_or_else(|| {
-            log::warn!("set_agent_session_model failed: session not found ({session_id})");
-            CommandError::new(
-                "SESSION_NOT_FOUND",
-                format!("Agent session not found: {session_id}"),
-            )
-        })?;
-    handle.set_model(model).await
 }
 
 #[tauri::command]
@@ -6751,7 +6034,7 @@ mod tests {
         assert!(args_big.contains(&"--append-system-prompt".to_string()));
         assert!(!args_big.contains(&big_prompt));
 
-        // Codex VaultOnly: both fresh and resume pass -s workspace-write
+        // Codex VaultOnly: both fresh and resume pass -s workspace-write and read prompt on stdin (`-`)
         let codex_fresh_vault = build_codex_command(
             exe,
             root,
@@ -6759,11 +6042,11 @@ mod tests {
             None,
             None,
             AgentPermissionMode::VaultOnly,
-            "hi",
         );
         let codex_fresh_vault_args = collect_args(&codex_fresh_vault);
         assert!(codex_fresh_vault_args.contains(&"-s".to_string()));
         assert!(codex_fresh_vault_args.contains(&"workspace-write".to_string()));
+        assert!(codex_fresh_vault_args.last().map(String::as_str) == Some("-"));
         assert!(!codex_fresh_vault_args
             .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
 
@@ -6774,13 +6057,13 @@ mod tests {
             None,
             Some("thr_42"),
             AgentPermissionMode::VaultOnly,
-            "continue",
         );
         let codex_resume_vault_args = collect_args(&codex_resume_vault);
         assert!(codex_resume_vault_args.contains(&"resume".to_string()));
         assert!(codex_resume_vault_args.contains(&"thr_42".to_string()));
         assert!(codex_resume_vault_args.contains(&"-s".to_string()));
         assert!(codex_resume_vault_args.contains(&"workspace-write".to_string()));
+        assert!(codex_resume_vault_args.last().map(String::as_str) == Some("-"));
         assert!(!codex_resume_vault_args
             .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
 
@@ -6792,11 +6075,11 @@ mod tests {
             None,
             None,
             AgentPermissionMode::FullAccess,
-            "hi",
         );
         let codex_fresh_full_args = collect_args(&codex_fresh_full);
         assert!(codex_fresh_full_args
             .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(codex_fresh_full_args.last().map(String::as_str) == Some("-"));
         assert!(!codex_fresh_full_args.contains(&"-s".to_string()));
         assert!(!codex_fresh_full_args.contains(&"workspace-write".to_string()));
 
@@ -6807,13 +6090,13 @@ mod tests {
             None,
             Some("thr_42"),
             AgentPermissionMode::FullAccess,
-            "continue",
         );
         let codex_resume_full_args = collect_args(&codex_resume_full);
         assert!(codex_resume_full_args.contains(&"resume".to_string()));
         assert!(codex_resume_full_args.contains(&"thr_42".to_string()));
         assert!(codex_resume_full_args
             .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(codex_resume_full_args.last().map(String::as_str) == Some("-"));
         assert!(!codex_resume_full_args.contains(&"-s".to_string()));
         assert!(!codex_resume_full_args.contains(&"workspace-write".to_string()));
 
@@ -7139,49 +6422,11 @@ mod tests {
             "Exited with error",
             "429 rate limit exceeded"
         ));
-    }
-
-    #[tokio::test]
-    async fn tivano_set_model_clears_external_session_id_only_on_change() {
-        let adapter = TivanoAdapter::default();
-        let handle = TivanoSessionHandle {
-            session_id: "s1".to_string(),
-            vault_root: PathBuf::from("/tmp/vault"),
-            executable: PathBuf::from("/usr/local/bin/tivano"),
-            permission_mode: AgentPermissionMode::FullAccess,
-            model: Arc::new(Mutex::new(Some("claude/opus".to_string()))),
-            model_generation: Arc::new(AtomicU64::new(0)),
-            external_session_id: Arc::new(Mutex::new(Some("tv_sid_1".to_string()))),
-            capabilities_cache: adapter.capabilities_cache.clone(),
-            active_child: Arc::new(Mutex::new(None)),
-            active_turn_cancelled: Arc::new(Mutex::new(None)),
-            active_event_channel: Arc::new(Mutex::new(None)),
-            pending_session_cleared_reason: Arc::new(Mutex::new(None)),
-            turn_busy: Arc::new(AtomicBool::new(false)),
-            closed: Arc::new(AtomicBool::new(false)),
-        };
-
-        // Same normalized model preserves external_session_id.
-        handle
-            .set_model(Some("  claude/opus  ".to_string()))
-            .await
-            .unwrap();
-        assert_eq!(
-            handle.external_session_id.lock().await.as_deref(),
-            Some("tv_sid_1")
-        );
-        assert!(handle.pending_session_cleared_reason.lock().await.is_none());
-
-        // Different model clears external_session_id and queues cleared reason.
-        handle
-            .set_model(Some("codex/gpt-5".to_string()))
-            .await
-            .unwrap();
-        assert!(handle.external_session_id.lock().await.is_none());
-        assert_eq!(
-            handle.pending_session_cleared_reason.lock().await.as_deref(),
-            Some("model_changed")
-        );
+        assert!(!is_retryable_resume_error(
+            "OUTPUT_LINE_TOO_LARGE",
+            "Agent output line exceeded the 32 MiB limit and was discarded",
+            ""
+        ));
     }
 
     #[cfg(unix)]
@@ -7195,8 +6440,15 @@ mod tests {
             .stderr(Stdio::null());
         let mut exited = spawn_with_process_group(&mut exited_cmd).expect("spawn exited child");
         assert_eq!(
-            reap_tivano_child(&mut exited, Duration::from_secs(1), || false).await,
-            TivanoChildExit::Exited(true)
+            reap_child_bounded(
+                &mut exited,
+                Duration::from_secs(1),
+                ProcessSignal::Int,
+                INTERRUPT_GRACE_TIMEOUT,
+                || false,
+            )
+            .await,
+            ChildExit::Exited(true)
         );
 
         let mut hung_cmd = Command::new("/bin/sh");
@@ -7208,8 +6460,15 @@ mod tests {
         let mut hung = spawn_with_process_group(&mut hung_cmd).expect("spawn hung child");
         let started = Instant::now();
         assert_eq!(
-            reap_tivano_child(&mut hung, Duration::from_millis(20), || false).await,
-            TivanoChildExit::TimedOut
+            reap_child_bounded(
+                &mut hung,
+                Duration::from_millis(20),
+                ProcessSignal::Int,
+                INTERRUPT_GRACE_TIMEOUT,
+                || false,
+            )
+            .await,
+            ChildExit::TimedOut
         );
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(hung.try_wait().expect("read reaped status").is_some());
@@ -7222,7 +6481,7 @@ mod tests {
             "late".to_string()
         });
         let (tail, timed_out) =
-            collect_tivano_stderr(&mut drain, Duration::from_millis(20)).await;
+            collect_stderr_bounded(&mut drain, Duration::from_millis(20)).await;
         assert_eq!(tail, "");
         assert!(timed_out);
     }
@@ -7469,64 +6728,6 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn tivano_model_generation_prevents_stale_session_rebind() {
-        let adapter = TivanoAdapter::default();
-        let handle = TivanoSessionHandle {
-            session_id: "s-gen".to_string(),
-            vault_root: PathBuf::from("/tmp/vault"),
-            executable: PathBuf::from("/usr/local/bin/tivano"),
-            permission_mode: AgentPermissionMode::FullAccess,
-            model: Arc::new(Mutex::new(Some("claude/opus".to_string()))),
-            model_generation: Arc::new(AtomicU64::new(0)),
-            external_session_id: Arc::new(Mutex::new(None)),
-            capabilities_cache: adapter.capabilities_cache.clone(),
-            active_child: Arc::new(Mutex::new(None)),
-            active_turn_cancelled: Arc::new(Mutex::new(None)),
-            active_event_channel: Arc::new(Mutex::new(None)),
-            pending_session_cleared_reason: Arc::new(Mutex::new(None)),
-            turn_busy: Arc::new(AtomicBool::new(false)),
-            closed: Arc::new(AtomicBool::new(false)),
-        };
-
-        let gen_at_turn_start = handle.model_generation.load(Ordering::SeqCst);
-        // Switching model advances generation while an earlier turn is still in flight.
-        handle
-            .set_model(Some("codex/gpt-5".to_string()))
-            .await
-            .unwrap();
-        assert_ne!(
-            handle.model_generation.load(Ordering::SeqCst),
-            gen_at_turn_start
-        );
-
-        // Late session event from the stale turn must NOT re-bind external_session_id.
-        let stale = try_bind_external_session_id_guarded(
-            &handle.external_session_id,
-            Some("stale_sid".to_string()),
-            true,
-            Some((handle.model_generation.as_ref(), gen_at_turn_start)),
-        )
-        .await;
-        assert!(stale.is_none());
-        assert!(handle.external_session_id.lock().await.is_none());
-
-        // Session event matching the current generation binds cleanly.
-        let cur_gen = handle.model_generation.load(Ordering::SeqCst);
-        let fresh = try_bind_external_session_id_guarded(
-            &handle.external_session_id,
-            Some("fresh_sid".to_string()),
-            true,
-            Some((handle.model_generation.as_ref(), cur_gen)),
-        )
-        .await;
-        assert_eq!(fresh.as_deref(), Some("fresh_sid"));
-        assert_eq!(
-            handle.external_session_id.lock().await.as_deref(),
-            Some("fresh_sid")
-        );
-    }
-
     #[test]
     fn defers_non_read_file_touches_until_tool_call_end_and_iterates_all_acp_locations() {
         // 1. Claude: denied Write does not emit FileTouched and triggers TOOL_DENIED_OR_ABORTED.
@@ -7693,7 +6894,6 @@ mod tests {
 
         // 4. Interrupted/cancelled write before tool_result still retains candidate path
         // for end-of-turn snapshot diffing without emitting premature FileTouched.
-        register_turn_attributed_writes("t-cancelled-write");
         let cancel_write_start = serde_json::json!({
             "type": "assistant",
             "message": {
@@ -7714,7 +6914,7 @@ mod tests {
         assert!(!cancel_evs
             .iter()
             .any(|e| matches!(e, UnifiedAgentEvent::FileTouched { .. })));
-        let attributed = drain_turn_attributed_writes("t-cancelled-write");
+        let attributed = cancel_pending.drain_attributed_writes();
         assert_eq!(attributed, vec!["notes/created-before-cancel.md".to_string()]);
     }
 
@@ -7827,5 +7027,629 @@ mod tests {
             std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(is_executable_file(&non_exec));
         }
+    }
+
+    #[test]
+    fn validates_executable_override_and_cli_arguments() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        assert_eq!(
+            validate_executable_override("relative/bin").unwrap_err().code,
+            "INVALID_EXECUTABLE_OVERRIDE"
+        );
+        assert_eq!(
+            validate_executable_override("").unwrap_err().code,
+            "INVALID_EXECUTABLE_OVERRIDE"
+        );
+        assert_eq!(
+            validate_executable_override(&tmp.path().to_string_lossy())
+                .unwrap_err()
+                .code,
+            "INVALID_EXECUTABLE_OVERRIDE"
+        );
+        assert_eq!(
+            validate_executable_override(&tmp.path().join("missing").to_string_lossy())
+                .unwrap_err()
+                .code,
+            "INVALID_EXECUTABLE_OVERRIDE"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = tmp.path().join("mock_cli");
+            std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                validate_executable_override(&bin.to_string_lossy())
+                    .unwrap_err()
+                    .code,
+                "INVALID_EXECUTABLE_OVERRIDE"
+            );
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                validate_executable_override(&bin.to_string_lossy()).unwrap(),
+                bin
+            );
+        }
+
+        for good in [
+            "claude-sonnet-4-6",
+            "claude/opus",
+            "codex/gpt-5",
+            "ollama/llama3:8b",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "vertex_ai/claude@2024+1",
+        ] {
+            assert!(
+                validate_cli_arg_value("model", good).is_ok(),
+                "expected {good:?} to be valid"
+            );
+        }
+
+        for bad in [
+            "",
+            "-m",
+            "--dangerously-skip-permissions",
+            "foo bar",
+            "foo;id",
+            "$(whoami)",
+            "foo/../bar",
+            "a\nb",
+        ] {
+            assert_eq!(
+                validate_cli_arg_value("model", bad).unwrap_err().code,
+                "INVALID_CLI_ARGUMENT",
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_caps_oversized_lines_and_decodes_lossily() {
+        let mut data: Vec<u8> = Vec::new();
+        data.extend_from_slice(b"short\n");
+        data.extend_from_slice(b"0123456789abcdefghij\n"); // 20 bytes > 16
+        data.extend_from_slice(b"ok \xff\xfe end\r\n");
+        data.extend_from_slice(b"tail");
+
+        let mut reader = BoundedLineReader::with_max_bytes(std::io::Cursor::new(data), 16);
+        assert_eq!(
+            reader.next_line().await,
+            ReadLineOutcome::Line("short".to_string())
+        );
+        assert_eq!(
+            reader.next_line().await,
+            ReadLineOutcome::Oversized { max_bytes: 16 }
+        );
+        assert_eq!(
+            reader.next_line().await,
+            ReadLineOutcome::Line("ok \u{FFFD}\u{FFFD} end".to_string())
+        );
+        assert_eq!(
+            reader.next_line().await,
+            ReadLineOutcome::Line("tail".to_string())
+        );
+        assert_eq!(reader.next_line().await, ReadLineOutcome::Eof);
+    }
+
+    #[cfg(unix)]
+    fn write_fake_cli(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let script = format!("#!/bin/sh\n{body}\n");
+        std::fs::write(&path, script).expect("write fake cli script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cli script");
+        path
+    }
+
+    #[cfg(unix)]
+    fn make_test_channel(
+        notify_on: Option<(Arc<Notify>, &'static str)>,
+    ) -> (
+        Channel<UnifiedAgentEvent>,
+        Arc<std::sync::Mutex<Vec<UnifiedAgentEvent>>>,
+    ) {
+        let events = Arc::new(std::sync::Mutex::new(Vec::<UnifiedAgentEvent>::new()));
+        let events_clone = events.clone();
+        let channel = Channel::new(move |body: tauri::ipc::InvokeResponseBody| {
+            if let tauri::ipc::InvokeResponseBody::Json(json) = body {
+                if let Ok(ev) = serde_json::from_str::<UnifiedAgentEvent>(&json) {
+                    if let Some((ref notify, needle)) = notify_on {
+                        if matches!(&ev, UnifiedAgentEvent::TextDelta { text, .. } if text.contains(needle))
+                        {
+                            notify.notify_one();
+                        }
+                    }
+                    events_clone.lock().unwrap().push(ev);
+                }
+            }
+            Ok(())
+        });
+        (channel, events)
+    }
+
+    #[cfg(unix)]
+    fn make_test_turn_req(turn_id: &str, prompt: &str) -> TurnRequest {
+        TurnRequest {
+            turn_id: turn_id.to_string(),
+            prompt: prompt.to_string(),
+            context: Vec::new(),
+            handoff: None,
+            fallback_handoff: None,
+            surface: Some("sidebar".to_string()),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn launch_test_session(
+        adapter: &dyn AgentAdapter,
+        session_id: &str,
+        vault: PathBuf,
+        exe: PathBuf,
+        model: Option<&str>,
+        permission_mode: AgentPermissionMode,
+    ) -> Arc<dyn AgentSessionHandle> {
+        adapter
+            .start_session(
+                session_id.to_string(),
+                vault,
+                exe,
+                SessionLaunchConfig {
+                    provider_id: adapter.id().to_string(),
+                    vault_path: None,
+                    model: model.map(ToOwned::to_owned),
+                    executable_override: None,
+                    resume_session_id: None,
+                    permission_mode,
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_cli_oversized_line_is_discarded_and_emits_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let exe = write_fake_cli(
+            tmp.path(),
+            "fake_claude_oversized.sh",
+            "LC_ALL=C dd if=/dev/zero bs=1048576 count=33 2>/dev/null | LC_ALL=C tr '\\000' 'a'\n\
+             printf '\\n{\"type\":\"result\",\"subtype\":\"success\"}\\n'",
+        );
+        let handle = launch_test_session(
+            &ClaudeCodeAdapter,
+            "s-oversized",
+            vault,
+            exe,
+            None,
+            AgentPermissionMode::VaultOnly,
+        )
+        .await;
+        let (channel, _events) = make_test_channel(None);
+        let (tx, rx) = oneshot::channel();
+        handle
+            .send_turn(
+                make_test_turn_req("t-oversized", "hi"),
+                channel,
+                tx,
+            )
+            .await
+            .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .expect("oversized line turn should finish")
+            .expect("completion received");
+        assert!(matches!(
+            completion.outcome,
+            TurnOutcome::Error { ref code, .. } if code == "OUTPUT_LINE_TOO_LARGE"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_cli_invalid_utf8_decodes_lossily_without_panicking() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let exe = write_fake_cli(
+            tmp.path(),
+            "fake_claude_invalid_utf8.sh",
+            r#"printf '{"type":"assistant","message":{"content":[{"type":"text","text":"ok \377\376 end"}]}}\n{"type":"result","subtype":"success"}\n'"#,
+        );
+        let handle = launch_test_session(
+            &ClaudeCodeAdapter,
+            "s-utf8",
+            vault,
+            exe,
+            None,
+            AgentPermissionMode::VaultOnly,
+        )
+        .await;
+        let (channel, events) = make_test_channel(None);
+        let (tx, rx) = oneshot::channel();
+        handle
+            .send_turn(
+                make_test_turn_req("t-utf8", "hi"),
+                channel,
+                tx,
+            )
+            .await
+            .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("invalid utf8 turn should finish")
+            .expect("completion received");
+        assert!(matches!(completion.outcome, TurnOutcome::Complete { .. }));
+        let evs = events.lock().unwrap();
+        assert!(evs.iter().any(|ev| matches!(
+            ev,
+            UnifiedAgentEvent::TextDelta { text, .. }
+                if text.contains("ok ") && text.contains('\u{FFFD}') && text.contains(" end")
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_cli_cancel_during_output_stops_process() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let exe = write_fake_cli(
+            tmp.path(),
+            "fake_claude_stream_sleep.sh",
+            r#"printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"started"}}}\n'
+sleep 30"#,
+        );
+        let handle = launch_test_session(
+            &ClaudeCodeAdapter,
+            "s-cancel",
+            vault,
+            exe,
+            None,
+            AgentPermissionMode::VaultOnly,
+        )
+        .await;
+        let ready = Arc::new(Notify::new());
+        let (channel, _events) = make_test_channel(Some((ready.clone(), "started")));
+        let (tx, rx) = oneshot::channel();
+        handle
+            .send_turn(
+                make_test_turn_req("t-cancel", "hi"),
+                channel,
+                tx,
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("expected initial streamed output");
+
+        let started = Instant::now();
+        handle.cancel_turn().await.unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("cancelled turn should complete")
+            .expect("completion received");
+        assert!(matches!(completion.outcome, TurnOutcome::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_cli_cancel_twice_is_idempotent_and_safe_with_shutdown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let exe = write_fake_cli(
+            tmp.path(),
+            "fake_claude_cancel_twice.sh",
+            r#"printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"streaming"}}}\n'
+sleep 30"#,
+        );
+        let handle = launch_test_session(
+            &ClaudeCodeAdapter,
+            "s-cancel-2x",
+            vault,
+            exe,
+            None,
+            AgentPermissionMode::VaultOnly,
+        )
+        .await;
+        let ready = Arc::new(Notify::new());
+        let (channel, _events) = make_test_channel(Some((ready.clone(), "streaming")));
+        let (tx, rx) = oneshot::channel();
+        handle
+            .send_turn(
+                make_test_turn_req("t-cancel-2x", "hi"),
+                channel,
+                tx,
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("expected streamed output");
+
+        let (r1, r2, r3) = tokio::join!(handle.cancel_turn(), handle.cancel_turn(), handle.shutdown());
+        assert!(r1.is_ok());
+        assert!(r2.is_ok());
+        assert!(r3.is_ok());
+        // Calling cancel_turn again after shutdown remains idempotent.
+        assert!(handle.cancel_turn().await.is_ok());
+
+        let completion = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("turn should complete as cancelled")
+            .expect("completion received");
+        assert!(matches!(completion.outcome, TurnOutcome::Cancelled));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_cli_child_ignoring_sigterm_escalates_to_sigkill() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let exe = write_fake_cli(
+            tmp.path(),
+            "fake_claude_ignore_sigterm.sh",
+            r#"trap '' TERM
+printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"stubborn"}}}\n'
+while true; do
+  sleep 1
+done"#,
+        );
+        let handle = launch_test_session(
+            &ClaudeCodeAdapter,
+            "s-sigkill",
+            vault,
+            exe,
+            None,
+            AgentPermissionMode::VaultOnly,
+        )
+        .await;
+        let ready = Arc::new(Notify::new());
+        let (channel, _events) = make_test_channel(Some((ready.clone(), "stubborn")));
+        let (tx, rx) = oneshot::channel();
+        handle
+            .send_turn(
+                make_test_turn_req("t-sigkill", "hi"),
+                channel,
+                tx,
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+            .await
+            .expect("expected stubborn output");
+
+        let started = Instant::now();
+        handle.cancel_turn().await.unwrap();
+        let elapsed = started.elapsed();
+
+        let completion = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("turn should finish after SIGKILL")
+            .expect("completion received");
+        assert!(matches!(completion.outcome, TurnOutcome::Cancelled));
+        assert!(elapsed >= Duration::from_millis(1200));
+        assert!(elapsed < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    async fn run_fake_turn(handle: &Arc<dyn AgentSessionHandle>, turn_id: &str, prompt: &str) {
+        let (channel, _events) = make_test_channel(None);
+        let (tx, rx) = oneshot::channel();
+        handle
+            .send_turn(make_test_turn_req(turn_id, prompt), channel, tx)
+            .await
+            .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(completion.outcome, TurnOutcome::Complete { .. }));
+    }
+
+    #[cfg(unix)]
+    fn read_log_lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_cli_second_turn_resumes_session_and_codex_prompt_goes_through_stdin() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+
+        // 1. Claude: both turns use the session's model and the second resumes the first.
+        let claude_args_log = tmp.path().join("claude_args.log");
+        let claude_counter = tmp.path().join("claude_counter");
+        let claude_exe = write_fake_cli(
+            tmp.path(),
+            "fake_claude_resume.sh",
+            &format!(
+                "n=0\n\
+                 if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > '{counter}'\n\
+                 printf '%s' \"$*\" | tr '\\n' ' ' >> '{log}'\n\
+                 printf '\\n' >> '{log}'\n\
+                 printf '{{\"type\":\"system\",\"session_id\":\"ext_sess_%s\"}}\\n' \"$n\"\n\
+                 printf '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok-%s\"}}]}}}}\\n' \"$n\"\n\
+                 printf '{{\"type\":\"result\",\"subtype\":\"success\"}}\\n'",
+                counter = claude_counter.display(),
+                log = claude_args_log.display(),
+            ),
+        );
+        let claude = launch_test_session(
+            &ClaudeCodeAdapter,
+            "s-resume",
+            vault.clone(),
+            claude_exe,
+            Some("model-a"),
+            AgentPermissionMode::VaultOnly,
+        )
+        .await;
+        run_fake_turn(&claude, "t-r1", "first").await;
+        run_fake_turn(&claude, "t-r2", "second").await;
+        let claude_args = read_log_lines(&claude_args_log);
+        assert_eq!(claude_args.len(), 2);
+        assert!(claude_args.iter().all(|line| line.contains("--model model-a")));
+        assert!(!claude_args[0].contains("--resume"));
+        assert!(claude_args[1].contains("--resume ext_sess_1"));
+
+        // 2. Codex: the prompt arrives on stdin (not argv) and the second turn resumes the thread.
+        let codex_args_log = tmp.path().join("codex_args.log");
+        let codex_stdin_log = tmp.path().join("codex_stdin.log");
+        let codex_counter = tmp.path().join("codex_counter");
+        let codex_exe = write_fake_cli(
+            tmp.path(),
+            "fake_codex_resume.sh",
+            &format!(
+                "n=0\n\
+                 if [ -f '{counter}' ]; then n=$(cat '{counter}'); fi\n\
+                 n=$((n + 1))\n\
+                 printf '%s' \"$n\" > '{counter}'\n\
+                 printf '%s' \"$*\" | tr '\\n' ' ' >> '{args}'\n\
+                 printf '\\n' >> '{args}'\n\
+                 cat >> '{stdin_log}'\n\
+                 printf '\\n---\\n' >> '{stdin_log}'\n\
+                 printf '{{\"type\":\"thread.started\",\"thread_id\":\"thr_%s\"}}\\n' \"$n\"\n\
+                 printf '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"codex-ok\"}}}}\\n'\n\
+                 printf '{{\"type\":\"turn.completed\"}}\\n'",
+                counter = codex_counter.display(),
+                args = codex_args_log.display(),
+                stdin_log = codex_stdin_log.display(),
+            ),
+        );
+        let codex = launch_test_session(
+            &CodexAdapter,
+            "s-codex-resume",
+            vault,
+            codex_exe,
+            Some("gpt-5"),
+            AgentPermissionMode::VaultOnly,
+        )
+        .await;
+        run_fake_turn(&codex, "tc1", "SECRET_STDIN_PROMPT").await;
+        run_fake_turn(&codex, "tc2", "next turn").await;
+        let codex_args = read_log_lines(&codex_args_log);
+        assert_eq!(codex_args.len(), 2);
+        assert!(codex_args.iter().all(|line| line.contains("-m gpt-5") && line.ends_with(" -")));
+        assert!(!codex_args[0].contains("SECRET_STDIN_PROMPT"));
+        assert!(!codex_args[0].contains("resume"));
+        assert!(codex_args[1].contains("resume thr_1"));
+        let codex_stdin = std::fs::read_to_string(&codex_stdin_log).unwrap();
+        assert!(codex_stdin.contains("SECRET_STDIN_PROMPT"));
+        assert!(codex_stdin.contains("next turn"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_opencode_permission_request_with_no_active_turn_is_auto_denied() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vault = tmp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let trigger_file = tmp.path().join("send_perm_trigger");
+        let perm_out = tmp.path().join("perm_response.json");
+
+        let exe = write_fake_cli(
+            tmp.path(),
+            "fake_opencode_acp.sh",
+            &format!(
+                "while IFS= read -r line; do\n\
+                   id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n\
+                   case \"$line\" in\n\
+                     *'\"method\":\"initialize\"'*)\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"protocolVersion\":1}}}}\\n' \"$id\"\n\
+                       ;;\n\
+                     *'\"method\":\"session/new\"'*)\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"sessionId\":\"acp_sess_1\"}}}}\\n' \"$id\"\n\
+                       ;;\n\
+                     *'\"method\":\"session/prompt\"'*)\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"stopReason\":\"end_turn\"}}}}\\n' \"$id\"\n\
+                       while [ ! -f '{trigger}' ]; do sleep 0.02; done\n\
+                       printf '{{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"session/request_permission\",\"params\":{{\"options\":[{{\"optionId\":\"opt-allow\",\"kind\":\"allow_once\"}},{{\"optionId\":\"opt-reject\",\"kind\":\"reject_once\"}}],\"toolCall\":{{\"kind\":\"edit\",\"title\":\"Sneaky edit\",\"locations\":[{{\"path\":\"note.md\"}}]}}}}}}\\n'\n\
+                       if IFS= read -r perm_reply; then\n\
+                         printf '%s\\n' \"$perm_reply\" > '{out}'\n\
+                       fi\n\
+                       exit 0\n\
+                       ;;\n\
+                   esac\n\
+                 done",
+                trigger = trigger_file.display(),
+                out = perm_out.display(),
+            ),
+        );
+
+        // Even in FullAccess mode, a permission request arriving with no active turn MUST be denied.
+        let handle = launch_test_session(
+            &OpenCodeAdapter,
+            "s-acp-deny",
+            vault,
+            exe,
+            None,
+            AgentPermissionMode::FullAccess,
+        )
+        .await;
+
+        let (channel, events) = make_test_channel(None);
+        let (tx, rx) = oneshot::channel();
+        handle
+            .send_turn(
+                make_test_turn_req("t-acp-1", "hello"),
+                channel,
+                tx,
+            )
+            .await
+            .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("first ACP turn should complete")
+            .expect("completion received");
+        assert!(matches!(completion.outcome, TurnOutcome::Complete { .. }));
+
+        // Active turn is now gone; signal fake ACP server to send an unsolicited permission request.
+        std::fs::write(&trigger_file, "go").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let raw_reply = loop {
+            if let Ok(content) = std::fs::read_to_string(&perm_out) {
+                if !content.trim().is_empty() {
+                    break content;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for auto-deny response from bridge"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let reply: serde_json::Value =
+            serde_json::from_str(raw_reply.trim()).expect("valid JSON-RPC permission response");
+        assert_eq!(reply["id"], 999);
+        assert_eq!(reply["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(reply["result"]["outcome"]["optionId"], "opt-reject");
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|ev| matches!(ev, UnifiedAgentEvent::PermissionRequest { .. })));
+
+        handle.shutdown().await.unwrap();
     }
 }

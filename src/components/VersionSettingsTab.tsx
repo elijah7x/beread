@@ -15,6 +15,18 @@ import {
   ExternalRevealIcon,
 } from './ChromeIcons';
 import BeReadAppIcon from './BeReadAppIcon';
+import {
+  SettingsBadge,
+  SettingsBulletList,
+  SettingsButton,
+  SettingsEmptyState,
+  SettingsNotice,
+  SettingsPanel,
+  SettingsRow,
+  SettingsSection,
+  SettingsSegmentedSelect,
+  SettingsToggle,
+} from './SettingsPrimitives';
 
 interface VersionSettingsTabProps {
   isOpen?: boolean;
@@ -24,69 +36,57 @@ interface VersionSettingsTabProps {
 type ReleaseCategoryKey = 'features' | 'fixes' | 'improvements';
 
 const AUTO_CHECK_STALE_MS = 10 * 60 * 1000;
+const AUTO_CHECK_DEFER_MS = 180;
+const AUTO_CHECK_COOLDOWN_MS = 60 * 1000;
 const DEV_DIAGNOSTICS_UNLOCK_CLICKS = 5;
 const DEV_DIAGNOSTICS_CLICK_WINDOW_MS = 2500;
 
-const PROGRESS_PHASES = new Set([
-  'preparing',
-  'downloading',
-  'verifying',
-  'staging',
-  'handoff',
-  'celebrating',
-]);
+let lastAutoCheckTriggerAt = 0;
 
-const ACTIVE_TRANSFER_PHASES = new Set([
-  'preparing',
-  'downloading',
-  'verifying',
-  'staging',
-  'handoff',
-]);
+const PROGRESS_STAGE_LABELS: Record<string, string> = {
+  preparing: '准备中',
+  downloading: '下载中',
+  verifying: '准备安装',
+  staging: '准备安装',
+  handoff: '准备重启',
+  celebrating: '已更新',
+};
 
-const CHANNEL_OPTIONS: Array<{ id: UpdateChannel; label: string }> = [
-  { id: 'stable', label: 'Stable' },
-  { id: 'preview', label: 'Preview' },
-  { id: 'beta', label: 'Beta' },
+const CHANNEL_META: Record<
+  UpdateChannel,
+  { label: string; desc: string; rank: number }
+> = {
+  stable: {
+    label: '正式版',
+    desc: '仅接收经过完整验证的正式版更新，适合日常主力使用。',
+    rank: 0,
+  },
+  preview: {
+    label: '预览版',
+    desc: '接收正式版与候选预览版，提前体验接近发布的改进。',
+    rank: 1,
+  },
+  beta: {
+    label: '测试版',
+    desc: '接收正式版、预览版与早期测试版，最快尝鲜新特性。',
+    rank: 2,
+  },
+};
+
+const CHANNEL_OPTIONS: Array<{ id: UpdateChannel; label: string }> = (
+  ['stable', 'preview', 'beta'] as const
+).map((id) => ({ id, label: CHANNEL_META[id].label }));
+
+const RELEASE_CATEGORY_META: ReadonlyArray<[ReleaseCategoryKey, string]> = [
+  ['features', '新功能'],
+  ['fixes', '问题修复'],
+  ['improvements', '优化改进'],
 ];
-
-function channelIncludes(
-  subscription: UpdateChannel,
-  candidate: UpdateChannel
-): boolean {
-  if (subscription === 'beta') return true;
-  if (subscription === 'preview') {
-    return candidate === 'stable' || candidate === 'preview';
-  }
-  return candidate === 'stable';
-}
-
-function getChannelLabel(channel: UpdateChannel): string {
-  switch (channel) {
-    case 'beta':
-      return 'Beta';
-    case 'preview':
-      return 'Preview';
-    case 'stable':
-      return 'Stable';
-  }
-}
-
-function getChannelDescription(channel: UpdateChannel): string {
-  switch (channel) {
-    case 'stable':
-      return '仅接收经过完整验证的正式版更新，适合日常主力使用。';
-    case 'preview':
-      return '接收正式版与候选预览版，提前体验接近发布的改进。';
-    case 'beta':
-      return '接收正式版、预览版与早期测试版，最快尝鲜新特性。';
-  }
-}
 
 function formatVersionLabel(version: string | null | undefined): string {
   const trimmed = (version ?? '').trim();
   if (!trimmed) return 'v0.1.0';
-  return trimmed.startsWith('v') || trimmed.startsWith('V')
+  return trimmed[0] === 'v' || trimmed[0] === 'V'
     ? `v${trimmed.slice(1)}`
     : `v${trimmed}`;
 }
@@ -96,10 +96,7 @@ function formatReleaseDate(value: string | null | undefined): string | null {
   const parsed = Date.parse(value);
   if (Number.isNaN(parsed)) return value;
   const d = new Date(parsed);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function parseTimestampMs(value: string | number | null | undefined): number | null {
@@ -126,24 +123,6 @@ function normalizeProgressPercent(
   return 0;
 }
 
-function getProgressStageLabel(phase: string): string {
-  switch (phase) {
-    case 'preparing':
-      return '准备中';
-    case 'downloading':
-      return '下载中';
-    case 'verifying':
-    case 'staging':
-      return '准备安装';
-    case 'handoff':
-      return '准备重启';
-    case 'celebrating':
-      return '已更新';
-    default:
-      return '处理中';
-  }
-}
-
 function extractEntryBulletLines(body: string): string[] {
   const digest = parseReleaseNotes(body);
   const categorized = [
@@ -151,8 +130,7 @@ function extractEntryBulletLines(body: string): string[] {
     ...digest.fixes,
     ...digest.improvements,
   ];
-  if (categorized.length > 0) return categorized;
-  return digest.fallbackLines;
+  return categorized.length > 0 ? categorized : digest.fallbackLines;
 }
 
 export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
@@ -163,17 +141,9 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
   const isCheckingUpdate = useAppMetaStore((s) => s.isCheckingUpdate);
   const isInstallingUpdate = useAppMetaStore((s) => s.isInstallingUpdate);
   const updateActionError = useAppMetaStore((s) => s.updateActionError);
-  const checkForUpdates = useAppMetaStore((s) => s.checkForUpdates);
-  const installAvailableUpdate = useAppMetaStore((s) => s.installAvailableUpdate);
-  const setAutoUpdateEnabled = useAppMetaStore((s) => s.setAutoUpdateEnabled);
-  const setUpdateChannel = useAppMetaStore((s) => s.setUpdateChannel);
-  const dismissWhatsNew = useAppMetaStore((s) => s.dismissWhatsNew);
-  const openReleasePage = useAppMetaStore((s) => s.openReleasePage);
 
   const isDirty = useVaultStore((s) => s.isDirty);
-  const hasAnyDirtyTab = useVaultStore((s) =>
-    Object.values(s.tabDocs).some((doc) => Boolean(doc?.isDirty))
-  );
+  const hasAnyDirtyTab = useVaultStore((s) => s.hasAnyDirtyTab);
   const hasPendingBlockEdit = useAppMetaStore((s) => s.hasPendingBlockEdit);
   const hasAnyUnsavedEdits = isDirty || hasPendingBlockEdit || hasAnyDirtyTab;
   const isStreaming = useAgentStore((s) => s.isStreaming);
@@ -184,35 +154,27 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
   );
   const [changelogOpen, setChangelogOpen] = useState(false);
 
-  const autoCheckDoneForOpenRef = useRef(false);
   const versionClickCountRef = useRef(0);
   const versionClickResetTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
-    if (!isOpen) {
-      versionClickCountRef.current = 0;
-      if (versionClickResetTimerRef.current !== null) {
-        window.clearTimeout(versionClickResetTimerRef.current);
-        versionClickResetTimerRef.current = null;
-      }
-    }
-  }, [isOpen]);
-
-  useEffect(() => {
-    return () => {
-      if (versionClickResetTimerRef.current !== null) {
-        window.clearTimeout(versionClickResetTimerRef.current);
-        versionClickResetTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const handleVersionBadgeClick = () => {
-    if (!onUnlockDiagnostics) return;
+  const clearVersionClickTimer = () => {
     if (versionClickResetTimerRef.current !== null) {
       window.clearTimeout(versionClickResetTimerRef.current);
       versionClickResetTimerRef.current = null;
     }
+  };
+
+  useEffect(() => {
+    if (!isOpen) {
+      versionClickCountRef.current = 0;
+      clearVersionClickTimer();
+    }
+    return clearVersionClickTimer;
+  }, [isOpen]);
+
+  const handleVersionBadgeClick = () => {
+    if (!onUnlockDiagnostics) return;
+    clearVersionClickTimer();
     versionClickCountRef.current += 1;
     if (versionClickCountRef.current >= DEV_DIAGNOSTICS_UNLOCK_CLICKS) {
       versionClickCountRef.current = 0;
@@ -246,11 +208,12 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
   );
 
   const isChecking = isCheckingUpdate || checkStatus === 'checking';
-  const isInProgress = PROGRESS_PHASES.has(installPhase);
+  const isInProgress = installPhase in PROGRESS_STAGE_LABELS;
   const isChannelSwitchDisabled =
-    isInstallingUpdate || ACTIVE_TRANSFER_PHASES.has(installPhase);
+    isInstallingUpdate || (isInProgress && installPhase !== 'celebrating');
   const showBuildOrChannelBadge = runningChannel !== 'stable' || currentBuild > 0;
-  const showGraduationNotice = !channelIncludes(updateChannel, runningChannel);
+  const showGraduationNotice =
+    CHANNEL_META[runningChannel].rank > CHANNEL_META[updateChannel].rank;
   const expectedStagedId =
     availableUpdate && availableUpdate.build && availableUpdate.build > 0
       ? `${availableUpdate.version}-b${availableUpdate.build}`
@@ -277,77 +240,88 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
   }, [hasAnyUnsavedEdits, isStreaming]);
 
   const hasBlockers = blockers.length > 0;
-  const blockerTooltip = blockers.join('；');
+  const hasUpdateState = Boolean(updateState);
 
-  // Auto-check on mount / open if updates are allowed and stale (>10m) or never checked
+  // Defer background auto-check off the initial paint frame and deduplicate across tab switches
   useEffect(() => {
-    if (!isOpen) {
-      autoCheckDoneForOpenRef.current = false;
-      return;
-    }
-    if (autoCheckDoneForOpenRef.current) return;
-    if (!updateState || !allowsAppUpdates) return;
+    if (!isOpen) return;
+    if (!hasUpdateState || !allowsAppUpdates) return;
     if (isChecking || isInProgress) return;
 
-    const lastMs = parseTimestampMs(lastCheckedAt);
-    const isStale = lastMs === null || Date.now() - lastMs > AUTO_CHECK_STALE_MS;
-    autoCheckDoneForOpenRef.current = true;
-    if (isStale) {
-      void checkForUpdates(false);
-    }
-  }, [
-    isOpen,
-    updateState,
-    allowsAppUpdates,
-    isChecking,
-    isInProgress,
-    lastCheckedAt,
-    checkForUpdates,
-  ]);
+    const now = Date.now();
+    if (now - lastAutoCheckTriggerAt < AUTO_CHECK_COOLDOWN_MS) return;
 
-  // Reset selected release category when availableUpdate changes
+    const lastMs = parseTimestampMs(lastCheckedAt);
+    const isStale = lastMs === null || now - lastMs > AUTO_CHECK_STALE_MS;
+    if (!isStale) return;
+
+    const timerId = window.setTimeout(() => {
+      const triggerAt = Date.now();
+      if (triggerAt - lastAutoCheckTriggerAt < AUTO_CHECK_COOLDOWN_MS) return;
+
+      const latest = useAppMetaStore.getState();
+      const latestUpdateState = latest.updateState;
+      const latestPhase = latestUpdateState?.installProgress?.phase ?? 'idle';
+      if (
+        !latestUpdateState ||
+        !latestUpdateState.allowsAppUpdates ||
+        latest.isCheckingUpdate ||
+        latestUpdateState.checkStatus === 'checking' ||
+        latestPhase in PROGRESS_STAGE_LABELS
+      ) {
+        return;
+      }
+
+      const latestLastMs = parseTimestampMs(latestUpdateState.lastCheckedAt);
+      const stillStale =
+        latestLastMs === null || triggerAt - latestLastMs > AUTO_CHECK_STALE_MS;
+      if (!stillStale) return;
+
+      lastAutoCheckTriggerAt = triggerAt;
+      void latest.checkForUpdates(false);
+    }, AUTO_CHECK_DEFER_MS);
+
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [isOpen, hasUpdateState, allowsAppUpdates, isChecking, isInProgress, lastCheckedAt]);
+
   useEffect(() => {
     setSelectedCategory(null);
   }, [availableUpdate?.version]);
 
-  const releaseDigest = useMemo(() => {
-    if (!availableUpdate?.body) return null;
-    return parseReleaseNotes(availableUpdate.body);
-  }, [availableUpdate?.body]);
+  const releaseDigest = useMemo(
+    () => (availableUpdate?.body ? parseReleaseNotes(availableUpdate.body) : null),
+    [availableUpdate?.body]
+  );
 
-  const whatsNewRawBody = useMemo(() => {
-    if (!whatsNew) return '';
-    return whatsNew.entries
-      .map((entry) => entry.body.trim())
-      .filter(Boolean)
-      .join('\n\n');
-  }, [whatsNew]);
+  const whatsNewRawBody = useMemo(
+    () =>
+      whatsNew
+        ? whatsNew.entries
+            .map((entry) => entry.body.trim())
+            .filter(Boolean)
+            .join('\n\n')
+        : '',
+    [whatsNew]
+  );
 
-  const whatsNewItems = useMemo(() => {
-    if (!whatsNewRawBody) return [];
-    return extractEntryBulletLines(whatsNewRawBody);
-  }, [whatsNewRawBody]);
+  const whatsNewItems = useMemo(
+    () => (whatsNewRawBody ? extractEntryBulletLines(whatsNewRawBody) : []),
+    [whatsNewRawBody]
+  );
 
-  const releaseCategories = useMemo(() => {
-    if (!releaseDigest) return [];
-    return [
-      {
-        key: 'features' as const,
-        label: '新功能',
-        items: releaseDigest.features,
-      },
-      {
-        key: 'fixes' as const,
-        label: '问题修复',
-        items: releaseDigest.fixes,
-      },
-      {
-        key: 'improvements' as const,
-        label: '优化改进',
-        items: releaseDigest.improvements,
-      },
-    ];
-  }, [releaseDigest]);
+  const releaseCategories = useMemo(
+    () =>
+      releaseDigest
+        ? RELEASE_CATEGORY_META.map(([key, label]) => ({
+            key,
+            label,
+            items: releaseDigest[key],
+          }))
+        : [],
+    [releaseDigest]
+  );
 
   const hasCategorizedReleaseItems = releaseCategories.some(
     (cat) => cat.items.length > 0
@@ -355,48 +329,46 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
 
   const selectedCategoryItems = useMemo(() => {
     if (!selectedCategory) return [];
-    const match = releaseCategories.find((cat) => cat.key === selectedCategory);
-    return match ? match.items : [];
+    return (
+      releaseCategories.find((cat) => cat.key === selectedCategory)?.items ?? []
+    );
   }, [releaseCategories, selectedCategory]);
 
   const fallbackReleaseItems = useMemo(() => {
     if (!releaseDigest) return [];
-    if (releaseDigest.fallbackLines.length > 0) {
-      return releaseDigest.fallbackLines;
-    }
+    if (releaseDigest.fallbackLines.length > 0) return releaseDigest.fallbackLines;
     return (availableUpdate?.body ?? '')
       .split(/\r?\n/)
       .map((line) => line.replace(/^[-*•]\s*/, '').trim())
       .filter(Boolean);
   }, [releaseDigest, availableUpdate?.body]);
 
-  const honestStatusText = useMemo(() => {
-    if (isChecking) return '检查中…';
-    if (combinedError || checkStatus === 'failed') return '检查失败';
-    if (availableUpdate) return `发现新版本 ${formatVersionLabel(availableUpdate.version)}`;
-    if (lastCheckedAt || checkStatus === 'upToDate') return '未发现更新';
-    return '尚未检查';
-  }, [isChecking, combinedError, checkStatus, availableUpdate, lastCheckedAt]);
+  const honestStatusText = isChecking
+    ? '检查中…'
+    : combinedError || checkStatus === 'failed'
+      ? '检查失败'
+      : availableUpdate
+        ? `发现新版本 ${formatVersionLabel(availableUpdate.version)}`
+        : lastCheckedAt || checkStatus === 'upToDate'
+          ? '未发现更新'
+          : '尚未检查';
 
   const progressPercent = normalizeProgressPercent(
     installPhase,
     installProgress?.fraction
   );
-  const progressStageLabel = getProgressStageLabel(installPhase);
-
+  const progressStageLabel = PROGRESS_STAGE_LABELS[installPhase] ?? '处理中';
   const releaseDateText = formatReleaseDate(availableUpdate?.publishedAt);
   const assetSizeText =
     typeof availableUpdate?.assetSize === 'number' && availableUpdate.assetSize > 0
       ? formatBytes(availableUpdate.assetSize)
       : null;
-
   const lastCheckedText = lastCheckedAt ? formatCheckTimestamp(lastCheckedAt) : null;
 
   return (
-    <div className="beread-settings-panel" role="tabpanel">
-      <div className="beread-version-header">
-        <h2 className="beread-settings-page-title">版本</h2>
-
+    <SettingsPanel
+      title="版本"
+      headerExtra={
         <div className="beread-version-chrome-pills">
           <div
             className="beread-version-pill is-identity"
@@ -409,15 +381,13 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
               {formatVersionLabel(currentVersion)}
             </span>
             {showBuildOrChannelBadge && (
-              <span
+              <SettingsBadge
                 className={`beread-version-channel-badge is-${runningChannel}`}
               >
-                {runningChannel !== 'stable'
-                  ? getChannelLabel(runningChannel)
-                  : null}
+                {runningChannel !== 'stable' ? CHANNEL_META[runningChannel].label : null}
                 {runningChannel !== 'stable' && currentBuild > 0 ? ' · ' : null}
                 {currentBuild > 0 ? `b${currentBuild}` : null}
-              </span>
+              </SettingsBadge>
             )}
           </div>
 
@@ -443,9 +413,11 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
               type="button"
               className="beread-version-pill is-action"
               disabled={hasBlockers}
-              title={hasBlockers ? blockerTooltip : undefined}
+              title={hasBlockers ? blockers.join('；') : undefined}
               onClick={() => {
-                void installAvailableUpdate(hasAnyUnsavedEdits, isStreaming);
+                void useAppMetaStore
+                  .getState()
+                  .installAvailableUpdate(hasAnyUnsavedEdits, isStreaming);
               }}
             >
               {isStaged ? '立即重启更新' : '更新并重启'}
@@ -461,8 +433,8 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
             </div>
           )}
         </div>
-      </div>
-
+      }
+    >
       {whatsNew && (
         <div className="beread-whats-new-banner" role="status">
           <div className="beread-whats-new-top">
@@ -488,7 +460,7 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
                 className="beread-whats-new-close"
                 aria-label="关闭更新提示"
                 onClick={() => {
-                  void dismissWhatsNew();
+                  void useAppMetaStore.getState().dismissWhatsNew();
                 }}
               >
                 <CloseIcon size={12} />
@@ -499,11 +471,7 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
           {whatsNewExpanded && (
             <div className="beread-whats-new-body">
               {whatsNewItems.length > 0 ? (
-                <ul className="beread-release-detail-list">
-                  {whatsNewItems.map((item, idx) => (
-                    <li key={`${idx}-${item}`}>{item}</li>
-                  ))}
-                </ul>
+                <SettingsBulletList items={whatsNewItems} keyPrefix="whats-new" />
               ) : (
                 <p className="beread-whats-new-plain">{whatsNewRawBody}</p>
               )}
@@ -513,280 +481,239 @@ export const VersionSettingsTab: React.FC<VersionSettingsTabProps> = ({
       )}
 
       {availableUpdate && (
-        <div className="beread-settings-section">
-          <h3 className="beread-settings-section-title">发现新版本</h3>
-          <div className="beread-settings-card">
-            <div className="beread-release-header">
-              <div className="beread-release-header-info">
-                <div className="beread-release-title-row">
-                  <span className="beread-release-version">
-                    BeRead {formatVersionLabel(availableUpdate.version)}
-                  </span>
-                  {isStaged && (
-                    <span className="beread-release-staged-badge">已就绪</span>
-                  )}
-                </div>
-                <div className="beread-release-meta">
-                  {releaseDateText && <span>发布于 {releaseDateText}</span>}
-                  {assetSizeText && <span>{assetSizeText}</span>}
-                </div>
-              </div>
-
-              {availableUpdate.releaseUrl && (
-                <button
-                  type="button"
-                  className="beread-mac-btn"
-                  onClick={() => {
-                    void openReleasePage(availableUpdate.releaseUrl);
-                  }}
-                >
-                  <ExternalRevealIcon size={13} />
-                  <span>手动下载</span>
-                </button>
-              )}
-            </div>
-
-            {hasCategorizedReleaseItems ? (
-              <div className="beread-release-body">
-                <div className="beread-release-cards-grid">
-                  {releaseCategories.map((cat) => {
-                    const active = selectedCategory === cat.key;
-                    const disabled = cat.items.length === 0;
-                    return (
-                      <button
-                        key={cat.key}
-                        type="button"
-                        disabled={disabled}
-                        aria-expanded={active}
-                        className={`beread-release-card is-${cat.key}${
-                          active ? ' is-active' : ''
-                        }`}
-                        onClick={() =>
-                          setSelectedCategory((prev) =>
-                            prev === cat.key ? null : cat.key
-                          )
-                        }
-                      >
-                        <span className="beread-release-card-label">
-                          {cat.label}
-                        </span>
-                        <span className="beread-release-card-count">
-                          {cat.items.length}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {selectedCategory && selectedCategoryItems.length > 0 && (
-                  <ul className="beread-release-detail-list">
-                    {selectedCategoryItems.map((item, idx) => (
-                      <li key={`${selectedCategory}-${idx}`}>{item}</li>
-                    ))}
-                  </ul>
+        <SettingsSection title="发现新版本">
+          <div className="beread-release-header">
+            <div className="beread-release-header-info">
+              <div className="beread-release-title-row">
+                <span className="beread-release-version">
+                  BeRead {formatVersionLabel(availableUpdate.version)}
+                </span>
+                {isStaged && (
+                  <SettingsBadge className="beread-release-staged-badge">
+                    已就绪
+                  </SettingsBadge>
                 )}
               </div>
-            ) : fallbackReleaseItems.length > 0 ? (
-              <div className="beread-release-body">
-                <ul className="beread-release-detail-list">
-                  {fallbackReleaseItems.map((item, idx) => (
-                    <li key={`fallback-${idx}`}>{item}</li>
-                  ))}
-                </ul>
+              <div className="beread-release-meta">
+                {releaseDateText && <span>发布于 {releaseDateText}</span>}
+                {assetSizeText && <span>{assetSizeText}</span>}
               </div>
-            ) : null}
+            </div>
 
-            {hasBlockers && (
-              <div className="beread-blocker-notice" role="status">
-                {blockers.map((reason) => (
-                  <div key={reason} className="beread-blocker-notice-line">
-                    {reason}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {userFacingError && (
-              <div className="beread-blocker-notice is-error" role="alert">
-                <div className="beread-blocker-notice-line">{userFacingError}</div>
-              </div>
+            {availableUpdate.releaseUrl && (
+              <SettingsButton
+                onClick={() => {
+                  void useAppMetaStore
+                    .getState()
+                    .openReleasePage(availableUpdate.releaseUrl);
+                }}
+              >
+                <ExternalRevealIcon size={13} />
+                <span>手动下载</span>
+              </SettingsButton>
             )}
           </div>
-        </div>
+
+          {hasCategorizedReleaseItems ? (
+            <div className="beread-release-body">
+              <div className="beread-release-cards-grid">
+                {releaseCategories.map((cat) => {
+                  const active = selectedCategory === cat.key;
+                  return (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      disabled={cat.items.length === 0}
+                      aria-expanded={active}
+                      className={`beread-release-card is-${cat.key}${
+                        active ? ' is-active' : ''
+                      }`}
+                      onClick={() =>
+                        setSelectedCategory((prev) =>
+                          prev === cat.key ? null : cat.key
+                        )
+                      }
+                    >
+                      <span className="beread-release-card-label">
+                        {cat.label}
+                      </span>
+                      <span className="beread-release-card-count">
+                        {cat.items.length}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {selectedCategory && selectedCategoryItems.length > 0 && (
+                <SettingsBulletList
+                  items={selectedCategoryItems}
+                  keyPrefix={selectedCategory}
+                />
+              )}
+            </div>
+          ) : fallbackReleaseItems.length > 0 ? (
+            <div className="beread-release-body">
+              <SettingsBulletList
+                items={fallbackReleaseItems}
+                keyPrefix="fallback"
+              />
+            </div>
+          ) : null}
+
+          <SettingsNotice lines={blockers} />
+          <SettingsNotice tone="error" lines={userFacingError} />
+        </SettingsSection>
       )}
 
-      <div className="beread-settings-section">
-        <h3 className="beread-settings-section-title">版本信息</h3>
-        <div className="beread-settings-card">
-          <div className="beread-about-hero">
-            <div className="beread-about-app-icon" aria-hidden="true">
-              <BeReadAppIcon size={68} />
-            </div>
-            <h3 className="beread-about-app-name">BeRead</h3>
-            <p className="beread-about-version" onClick={handleVersionBadgeClick}>
-              版本 {currentVersion}
-            </p>
-            <p className="beread-about-tagline">Written by AI, made to BeRead.</p>
+      <SettingsSection title="版本信息">
+        <div className="beread-about-hero">
+          <div className="beread-about-app-icon" aria-hidden="true">
+            <BeReadAppIcon size={68} />
           </div>
+          <h3 className="beread-about-app-name">BeRead</h3>
+          <p className="beread-about-version" onClick={handleVersionBadgeClick}>
+            版本 {currentVersion}
+          </p>
+          <p className="beread-about-tagline">Written by AI, made to BeRead.</p>
+        </div>
 
-          <div className="beread-changelog-disclosure">
-            <button
-              type="button"
-              className="beread-changelog-toggle"
-              aria-expanded={changelogOpen}
-              onClick={() => setChangelogOpen((v) => !v)}
-            >
-              <div className="beread-settings-row-info">
-                <div className="beread-settings-row-label">更新日志</div>
-                <div className="beread-settings-row-desc">
-                  {changelogEntries.length > 0
-                    ? `共 ${changelogEntries.length} 个版本记录`
-                    : '查看版本变更历史'}
-                </div>
-              </div>
-              <span
-                className={`beread-changelog-chevron${
-                  changelogOpen ? ' is-open' : ''
-                }`}
-                aria-hidden="true"
-              >
-                <ChevronRightSmallIcon size={12} />
-              </span>
-            </button>
-
-            {changelogOpen && (
-              <div className="beread-changelog-content">
-                {changelogEntries.length === 0 ? (
-                  <div className="beread-changelog-empty">暂无更新记录</div>
-                ) : (
-                  changelogEntries.map((entry, idx) => {
-                    const entryLines = extractEntryBulletLines(entry.body);
-                    return (
-                      <div
-                        key={`${entry.version}-${idx}`}
-                        className="beread-changelog-entry"
-                      >
-                        <div className="beread-changelog-entry-head">
-                          <span className="beread-changelog-entry-ver">
-                            {formatVersionLabel(entry.version)}
-                          </span>
-                          {entry.date && (
-                            <span className="beread-changelog-entry-date">
-                              {entry.date}
-                            </span>
-                          )}
-                        </div>
-                        {entryLines.length > 0 ? (
-                          <ul className="beread-release-detail-list">
-                            {entryLines.map((line, i) => (
-                              <li key={`${entry.version}-${i}`}>{line}</li>
-                            ))}
-                          </ul>
-                        ) : entry.body ? (
-                          <p className="beread-changelog-entry-notes">
-                            {entry.body}
-                          </p>
-                        ) : null}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="beread-settings-row">
+        <div className="beread-changelog-disclosure">
+          <button
+            type="button"
+            className="beread-changelog-toggle"
+            aria-expanded={changelogOpen}
+            onClick={() => setChangelogOpen((v) => !v)}
+          >
             <div className="beread-settings-row-info">
-              <div className="beread-settings-row-label">软件更新</div>
+              <div className="beread-settings-row-label">更新日志</div>
               <div className="beread-settings-row-desc">
-                {honestStatusText}
-                {lastCheckedText ? ` · 上次检查：${lastCheckedText}` : ''}
+                {changelogEntries.length > 0
+                  ? `共 ${changelogEntries.length} 个版本记录`
+                  : '查看版本变更历史'}
               </div>
-              {!availableUpdate && userFacingError && (
-                <div className="beread-settings-row-error">{userFacingError}</div>
+            </div>
+            <span
+              className={`beread-changelog-chevron${
+                changelogOpen ? ' is-open' : ''
+              }`}
+              aria-hidden="true"
+            >
+              <ChevronRightSmallIcon size={12} />
+            </span>
+          </button>
+
+          {changelogOpen && (
+            <div className="beread-changelog-content">
+              {changelogEntries.length === 0 ? (
+                <SettingsEmptyState className="beread-changelog-empty">
+                  暂无更新记录
+                </SettingsEmptyState>
+              ) : (
+                changelogEntries.map((entry, idx) => {
+                  const entryLines = extractEntryBulletLines(entry.body);
+                  return (
+                    <div
+                      key={`${entry.version}-${idx}`}
+                      className="beread-changelog-entry"
+                    >
+                      <div className="beread-changelog-entry-head">
+                        <span className="beread-changelog-entry-ver">
+                          {formatVersionLabel(entry.version)}
+                        </span>
+                        {entry.date && (
+                          <span className="beread-changelog-entry-date">
+                            {entry.date}
+                          </span>
+                        )}
+                      </div>
+                      {entryLines.length > 0 ? (
+                        <SettingsBulletList
+                          items={entryLines}
+                          keyPrefix={entry.version}
+                        />
+                      ) : entry.body ? (
+                        <p className="beread-changelog-entry-notes">
+                          {entry.body}
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })
               )}
             </div>
-            <button
-              type="button"
-              className="beread-mac-btn"
-              disabled={isChecking || isInProgress}
-              onClick={() => {
-                void checkForUpdates(true);
-              }}
-            >
-              {isChecking ? '检查中…' : '立即检查'}
-            </button>
-          </div>
+          )}
+        </div>
 
-          <div className="beread-settings-row is-align-top">
-            <div className="beread-settings-row-info">
-              <div className="beread-settings-row-label">更新渠道</div>
-              <div className="beread-settings-row-desc">
-                {getChannelDescription(updateChannel)}
-              </div>
+        <SettingsRow
+          label="软件更新"
+          description={`${honestStatusText}${lastCheckedText ? ` · 上次检查：${lastCheckedText}` : ''}`}
+          extraInfo={
+            !availableUpdate && userFacingError ? (
+              <div className="beread-settings-row-error">{userFacingError}</div>
+            ) : null
+          }
+        >
+          <SettingsButton
+            disabled={isChecking || isInProgress}
+            onClick={() => {
+              void useAppMetaStore.getState().checkForUpdates(true);
+            }}
+          >
+            {isChecking ? '检查中…' : '立即检查'}
+          </SettingsButton>
+        </SettingsRow>
+
+        <SettingsRow
+          alignTop
+          label="更新渠道"
+          description={CHANNEL_META[updateChannel].desc}
+          extraInfo={
+            <>
               {showGraduationNotice && (
                 <div className="beread-channel-graduation-notice" role="status">
-                  当前运行 {getChannelLabel(runningChannel)} 版本，已选择{' '}
-                  {getChannelLabel(updateChannel)} 渠道。BeRead 不会降级，待有更新的{' '}
-                  {getChannelLabel(updateChannel)} 版本发布后将自动平滑切换。
+                  当前运行 {CHANNEL_META[runningChannel].label} 版本，已选择{' '}
+                  {CHANNEL_META[updateChannel].label} 渠道。BeRead 不会降级，待有更新的{' '}
+                  {CHANNEL_META[updateChannel].label} 版本发布后将自动平滑切换。
                 </div>
               )}
               <div className="beread-channel-footnote">
-                版本渠道按 Beta → Preview → Stable 单向演进，同版本不回退。
+                版本渠道按 测试版 → 预览版 → 正式版 单向演进，同版本不回退。
               </div>
-            </div>
-            <div
-              className="beread-mac-segmented"
-              role="radiogroup"
-              aria-label="更新渠道"
-            >
-              {CHANNEL_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={updateChannel === opt.id}
-                  disabled={isChannelSwitchDisabled}
-                  className={`beread-mac-segmented-btn${
-                    updateChannel === opt.id ? ' is-active' : ''
-                  }`}
-                  onClick={() => {
-                    if (updateChannel === opt.id || isChannelSwitchDisabled) return;
-                    void setUpdateChannel(opt.id);
-                  }}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
+            </>
+          }
+        >
+          <SettingsSegmentedSelect
+            options={CHANNEL_OPTIONS}
+            value={updateChannel}
+            ariaLabel="更新渠道"
+            disabled={isChannelSwitchDisabled}
+            onChange={(nextChannel) => {
+              if (nextChannel === updateChannel || isChannelSwitchDisabled) return;
+              void useAppMetaStore.getState().setUpdateChannel(nextChannel);
+            }}
+          />
+        </SettingsRow>
 
-          <div className="beread-settings-row">
-            <div className="beread-settings-row-info">
-              <div className="beread-settings-row-label">自动更新</div>
-              <div className="beread-settings-row-desc">
-                {allowsAppUpdates
-                  ? '定期在后台检查新版本并在有更新时提醒'
-                  : '当前安装版本暂不支持应用内自动更新'}
-              </div>
-            </div>
-            <button
-              type="button"
-              className="beread-mac-switch"
-              role="switch"
-              aria-checked={allowsAppUpdates && autoUpdateEnabled}
-              aria-label="自动更新"
-              disabled={!allowsAppUpdates}
-              onClick={() => {
-                if (!allowsAppUpdates) return;
-                void setAutoUpdateEnabled(!autoUpdateEnabled);
-              }}
-            >
-              <span className="beread-mac-switch-knob" />
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+        <SettingsRow
+          label="自动更新"
+          description={
+            allowsAppUpdates
+              ? '定期在后台检查新版本并在有更新时提醒'
+              : '当前安装版本暂不支持应用内自动更新'
+          }
+        >
+          <SettingsToggle
+            checked={allowsAppUpdates && autoUpdateEnabled}
+            ariaLabel="自动更新"
+            disabled={!allowsAppUpdates}
+            onChange={(nextEnabled) => {
+              if (!allowsAppUpdates) return;
+              void useAppMetaStore.getState().setAutoUpdateEnabled(nextEnabled);
+            }}
+          />
+        </SettingsRow>
+      </SettingsSection>
+    </SettingsPanel>
   );
 };

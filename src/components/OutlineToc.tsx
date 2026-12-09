@@ -1,9 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PinIcon } from './ChromeIcons';
-import {
-  extractDocumentOutline,
-  type OutlineHeadingItem,
-} from '../utils/outlineParser';
+import { extractDocumentOutline, type OutlineHeadingItem } from '../utils/outlineParser';
+import { HIGHER_OVERLAY_SELECTORS, useOverlayDismiss } from '../utils/overlayUtils';
 import '../styles/outlineAndFind.css';
 import { useAgentStore } from '../stores/agentStore';
 
@@ -17,13 +15,7 @@ export interface OutlineTocProps {
 
 const MAX_VISIBLE_TICKS = 36;
 const HOVER_CLOSE_DELAY_MS = 120;
-
-function getTickWidthPx(level: OutlineHeadingItem['level']): number {
-  if (level === 1) return 16;
-  if (level === 2) return 12;
-  if (level === 3) return 9;
-  return 6;
-}
+const TICK_WIDTH_BY_LEVEL = [16, 12, 9] as const;
 
 interface TickEntry {
   heading: OutlineHeadingItem;
@@ -44,6 +36,12 @@ function selectVisibleTicks(headings: OutlineHeadingItem[]): TickEntry[] {
   return result;
 }
 
+function blurIfPointerClick(event: React.MouseEvent<HTMLButtonElement>): void {
+  if (event.detail !== 0) {
+    event.currentTarget.blur();
+  }
+}
+
 const OutlineTocInner: React.FC<OutlineTocProps> = ({
   content,
   activeHeadingId,
@@ -54,8 +52,7 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
   const headings = useMemo(() => extractDocumentOutline(content), [content]);
   const assistantOpen = useAgentStore((s) => s.assistantOpen);
   const assistantLayout = useAgentStore((s) => s.assistantLayout);
-  const suppressForFloatingAssistant =
-    assistantOpen && assistantLayout === 'floating';
+  const suppressForFloatingAssistant = assistantOpen && assistantLayout === 'floating';
 
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
@@ -65,13 +62,25 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
   const closeTimerRef = useRef<number | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  useEffect(() => {
-    return () => {
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-      }
-    };
-  }, []);
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const setHoverOpen = (next: boolean) => {
+    clearCloseTimer();
+    setHovered(next);
+  };
+
+  const getFocusedRailElement = (): HTMLElement | null => {
+    const rail = railRef.current;
+    const active = document.activeElement;
+    return rail && active instanceof HTMLElement && rail.contains(active) ? active : null;
+  };
+
+  useEffect(() => () => clearCloseTimer(), []);
 
   const activeIdx = useMemo(() => {
     if (headings.length === 0) return -1;
@@ -84,11 +93,8 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
     if (activeLine != null) {
       let matched = 0;
       for (let i = 0; i < headings.length; i++) {
-        if (headings[i].line <= activeLine) {
-          matched = i;
-        } else {
-          break;
-        }
+        if (headings[i].line <= activeLine) matched = i;
+        else break;
       }
       return matched;
     }
@@ -96,14 +102,13 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
     return 0;
   }, [headings, activeHeadingId, activeLine]);
 
-  const minLevel = useMemo(() => {
-    if (headings.length === 0) return 1;
-    let min = 6;
-    for (const h of headings) {
-      if (h.level < min) min = h.level;
-    }
-    return min;
-  }, [headings]);
+  const minLevel = useMemo(
+    () =>
+      headings.length === 0
+        ? 1
+        : headings.reduce((min, h) => (h.level < min ? h.level : min), 6),
+    [headings]
+  );
 
   const visibleTicks = useMemo(() => selectVisibleTicks(headings), [headings]);
 
@@ -133,94 +138,41 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
     itemRefs.current[activeIdx]?.scrollIntoView({ block: 'nearest' });
   }, [isOpen, activeIdx]);
 
-  useEffect(() => {
-    if (!isOpen || pinned) return;
-
-    const dismiss = () => {
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-        closeTimerRef.current = null;
-      }
-      const rail = railRef.current;
-      const active = document.activeElement;
-      if (rail && active instanceof HTMLElement && rail.contains(active)) {
-        active.blur();
-      }
-      setHovered(false);
-    };
-
-    const handleOutsidePointerDown = (event: Event) => {
-      const rail = railRef.current;
-      if (!rail) return;
-      const target = event.target;
-      if (target instanceof Node && !rail.contains(target)) {
-        dismiss();
-      }
-    };
-
-    const handleWindowBlur = () => {
-      dismiss();
-    };
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (event.isComposing || event.keyCode === 229) return;
-      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-      if (
-        document.querySelector(
-          '.beread-context-menu, .beread-popover-menu, .beread-modal-backdrop, .beread-vault-switcher, .beread-find-bar, .beread-settings-overlay.is-open'
-        )
-      ) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      const shouldRestoreFocus = railRef.current?.contains(document.activeElement);
-      dismiss();
+  useOverlayDismiss({
+    enabled: isOpen && !pinned,
+    containerRef: railRef,
+    onDismiss: (reason) => {
+      const focusedInside = getFocusedRailElement();
+      const shouldRestoreFocus = reason === 'escape' && focusedInside !== null;
+      focusedInside?.blur();
+      setHoverOpen(false);
       if (shouldRestoreFocus) {
         tickButtonRef.current?.focus({ preventScroll: true });
       }
-    };
-
-    document.addEventListener('pointerdown', handleOutsidePointerDown, true);
-    document.addEventListener('mousedown', handleOutsidePointerDown, true);
-    document.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
-      document.removeEventListener('mousedown', handleOutsidePointerDown, true);
-      document.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [isOpen, pinned]);
+    },
+    dismissOnOutsidePointerDown: true,
+    dismissOnOutsideMouseDown: true,
+    dismissOnEscape: true,
+    escapeCapture: false,
+    requirePlainEscape: true,
+    ignoreDefaultPreventedEscape: true,
+    higherOverlaySelector: HIGHER_OVERLAY_SELECTORS.outline,
+    dismissOnBlur: true,
+    dismissOnResize: false,
+  });
 
   if (hidden || headings.length < 2) {
     return null;
   }
 
-  const clearCloseTimer = () => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  };
-
   const hasKeyboardFocusInsideRail = (): boolean => {
-    const rail = railRef.current;
-    const active = document.activeElement;
-    if (!rail || !(active instanceof HTMLElement) || !rail.contains(active)) {
-      return false;
-    }
+    const focusedInside = getFocusedRailElement();
+    if (!focusedInside) return false;
     try {
-      return active.matches(':focus-visible');
+      return focusedInside.matches(':focus-visible');
     } catch {
       return false;
     }
-  };
-
-  const handleMouseEnter = () => {
-    clearCloseTimer();
-    setHovered(true);
   };
 
   const handleMouseLeave = () => {
@@ -237,13 +189,7 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
     const nextTarget = event.relatedTarget;
     if (nextTarget instanceof Node && event.currentTarget.contains(nextTarget)) return;
     if (event.currentTarget.matches(':hover')) return;
-    clearCloseTimer();
-    setHovered(false);
-  };
-
-  const handleTogglePin = () => {
-    clearCloseTimer();
-    setPinned((prev) => !prev);
+    setHoverOpen(false);
   };
 
   return (
@@ -252,7 +198,7 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
       className={`beread-outline-rail${isOpen ? ' is-open' : ''}${pinned ? ' is-pinned' : ''}`}
       aria-label="文档目录"
       aria-hidden={suppressForFloatingAssistant && !isOpen ? true : undefined}
-      onMouseEnter={handleMouseEnter}
+      onMouseEnter={() => setHoverOpen(true)}
       onMouseLeave={handleMouseLeave}
       onFocus={clearCloseTimer}
       onBlur={handleBlur}
@@ -265,21 +211,15 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
         aria-expanded={isOpen}
         aria-hidden={isOpen || suppressForFloatingAssistant}
         tabIndex={isOpen || suppressForFloatingAssistant ? -1 : 0}
-        onClick={() => {
-          clearCloseTimer();
-          setHovered(true);
-        }}
+        onClick={() => setHoverOpen(true)}
       >
-        {visibleTicks.map((tick, slot) => {
-          const isActive = slot === activeTickSlot;
-          return (
-            <span
-              key={`${tick.heading.id}:${tick.heading.line}:${slot}`}
-              className={`beread-outline-tick${isActive ? ' is-active' : ''}`}
-              style={{ width: `${getTickWidthPx(tick.heading.level)}px` }}
-            />
-          );
-        })}
+        {visibleTicks.map((tick, slot) => (
+          <span
+            key={`${tick.heading.id}:${tick.heading.line}:${slot}`}
+            className={`beread-outline-tick${slot === activeTickSlot ? ' is-active' : ''}`}
+            style={{ width: `${TICK_WIDTH_BY_LEVEL[tick.heading.level - 1] ?? 6}px` }}
+          />
+        ))}
       </button>
 
       {isOpen && (
@@ -299,10 +239,9 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
               aria-pressed={pinned}
               title={pinned ? '取消固定目录' : '固定目录'}
               onClick={(e) => {
-                if (e.detail !== 0) {
-                  e.currentTarget.blur();
-                }
-                handleTogglePin();
+                blurIfPointerClick(e);
+                clearCloseTimer();
+                setPinned((prev) => !prev);
               }}
             >
               <PinIcon size={12} />
@@ -326,9 +265,7 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
                   aria-current={isActive ? 'location' : undefined}
                   title={item.text}
                   onClick={(e) => {
-                    if (e.detail !== 0) {
-                      e.currentTarget.blur();
-                    }
+                    blurIfPointerClick(e);
                     onSelectHeading(item);
                   }}
                 >

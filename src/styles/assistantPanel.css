@@ -45,19 +45,12 @@
   width: var(--ai-sidebar-w);
   max-width: calc(100vw - 32px);
   height: min(580px, calc(100vh - 76px));
-  border-radius: var(--beread-radius-panel, 22px);
-  background-color: var(--beread-ai-panel-bg, rgba(238, 241, 246, 0.91));
-  backdrop-filter: var(--beread-ai-panel-backdrop, blur(28px) saturate(1.38));
-  -webkit-backdrop-filter: var(--beread-ai-panel-backdrop, blur(28px) saturate(1.38));
+  border-radius: var(--beread-radius-panel);
+  background-color: var(--beread-ai-panel-bg);
+  backdrop-filter: var(--beread-ai-panel-backdrop);
+  -webkit-backdrop-filter: var(--beread-ai-panel-backdrop);
   border: 0;
-  box-shadow: var(
-    --beread-ai-panel-shadow,
-    0 0 0 0.5px rgba(26, 40, 62, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.42),
-    0 24px 56px -12px rgba(15, 28, 48, 0.24),
-    0 6px 18px -4px rgba(15, 28, 48, 0.10)
-  );
+  box-shadow: var(--beread-ai-panel-shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -71,7 +64,9 @@
   transition:
     transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    visibility 0ms linear 200ms;
+    visibility 0ms linear 200ms,
+    backdrop-filter 0ms linear 200ms,
+    -webkit-backdrop-filter 0ms linear 200ms;
 }
 
 .beread-assistant-panel.is-open {
@@ -82,7 +77,9 @@
   transition:
     transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    visibility 0ms linear 0ms;
+    visibility 0ms linear 0ms,
+    backdrop-filter 0ms linear 0ms,
+    -webkit-backdrop-filter 0ms linear 0ms;
 }
 
 /* Avoid keeping backdrop-filter or background animations active while collapsed */
@@ -117,18 +114,14 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  border-radius: var(--beread-radius-tray, 16px);
-  background-color: var(--beread-ai-panel-bg-solid, #eef1f6);
+  border-radius: var(--beread-radius-tray);
+  background-color: var(--beread-ai-panel-bg-solid);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   border: 1px solid rgba(26, 40, 62, 0.10);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.72),
-    var(
-      --beread-shadow-tray,
-      0 8px 24px -6px rgba(15, 23, 42, 0.07),
-      0 1px 3px rgba(15, 23, 42, 0.04)
-    );
+    var(--beread-shadow-tray);
   opacity: 1;
   visibility: visible;
   transform: none;
@@ -136,16 +129,25 @@
   transition: none;
 }
 
+.beread-assistant-panel.is-docked:not(.is-open) {
+  position: fixed;
+  right: 16px;
+  bottom: 14px;
+  width: var(--ai-sidebar-w);
+  height: min(580px, calc(100vh - 76px));
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
 [data-color-mode='dark'] .beread-assistant-panel.is-docked {
-  background-color: var(--beread-ai-panel-bg-solid, #20242c);
   border-color: rgba(190, 212, 244, 0.10);
   box-shadow:
     inset 0 1px 0 rgba(210, 228, 255, 0.10),
-    var(
-      --beread-shadow-tray,
-      0 12px 30px -6px rgba(0, 0, 0, 0.48),
-      0 2px 6px rgba(0, 0, 0, 0.28)
-    );
+    var(--beread-shadow-tray);
 }
 
 .beread-assistant-panel.is-docked .beread-assistant-header {
@@ -181,11 +183,8 @@
   height: 46px;
   min-height: 46px;
   padding: 8px 12px 8px 14px;
-  background: var(
-    --beread-ai-panel-header-bg,
-    linear-gradient(180deg, rgba(255, 255, 255, 0.46) 0%, rgba(255, 255, 255, 0.04) 100%)
-  );
-  border-bottom: 1px solid var(--beread-ai-panel-header-border, rgba(26, 40, 62, 0.075));
+  background: var(--beread-ai-panel-header-bg);
+  border-bottom: 1px solid var(--beread-ai-panel-header-border);
   user-select: none;
   flex-shrink: 0;
 }
@@ -220,7 +219,7 @@
 
 .beread-history-trigger:hover,
 .beread-history-trigger.is-open {
-  background-color: var(--beread-bg-control-hover, var(--beread-bg-hover, rgba(0, 0, 0, 0.055)));
+  background-color: var(--beread-bg-control-hover);
 }
 
 .beread-history-trigger:focus-visible {
@@ -258,7 +257,7 @@
   height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  background-color: var(--beread-bg-control-fill, rgba(68, 82, 97, 0.07));
+  background-color: var(--beread-bg-control-fill);
   color: var(--beread-text-tertiary);
   font-size: 10.5px;
   font-weight: 500;
@@ -304,7 +303,7 @@
 }
 
 .beread-assistant-icon-btn:hover:not(:disabled) {
-  background-color: var(--beread-bg-control-hover, var(--beread-bg-hover, rgba(0, 0, 0, 0.055)));
+  background-color: var(--beread-bg-control-hover);
   color: var(--beread-text-primary);
 }
 
@@ -319,11 +318,26 @@
 }
 
 /* --------------------------------------------------------------------------
-   History Popover (Unified 12px Tivano PopoverMenu)
+   Shared Popover Surface & History Popover (Unified 12px Tivano PopoverMenu)
    -------------------------------------------------------------------------- */
 
-.beread-history-popover {
+.beread-history-popover,
+.beread-model-menu,
+.beread-assistant-mention-popover {
   position: absolute;
+  padding: 6px;
+  border-radius: var(--beread-radius-md);
+  background-color: var(--beread-bg-popover);
+  backdrop-filter: var(--beread-backdrop-popover);
+  -webkit-backdrop-filter: var(--beread-backdrop-popover);
+  border: 0;
+  box-shadow:
+    inset 0 0 0 1px var(--beread-rim-floating),
+    var(--beread-shadow-popover);
+  animation: beread-fade-slide-up 150ms var(--beread-ease-open) both;
+}
+
+.beread-history-popover {
   top: calc(100% + 4px);
   left: 10px;
   right: 10px;
@@ -332,21 +346,8 @@
   flex-direction: column;
   gap: 4px;
   max-height: 360px;
-  padding: 6px;
-  border-radius: var(--beread-radius-md);
-  background-color: var(--beread-bg-popover, rgba(255, 255, 255, 0.94));
-  backdrop-filter: var(--beread-backdrop-popover, blur(22px) saturate(1.25));
-  -webkit-backdrop-filter: var(--beread-backdrop-popover, blur(22px) saturate(1.25));
-  border: 0;
-  box-shadow:
-    inset 0 0 0 1px var(--beread-rim-floating),
-    var(
-      --beread-shadow-popover,
-      0 2px 6px rgba(0, 0, 0, 0.06),
-      0 10px 26px rgba(0, 0, 0, 0.12)
-    );
   overflow: hidden;
-  animation: beread-fade-slide-down 150ms var(--beread-ease-open) both;
+  animation-name: beread-fade-slide-down;
 }
 
 .beread-history-popover-head {
@@ -355,7 +356,7 @@
   justify-content: space-between;
   gap: 8px;
   padding: 2px 2px 6px;
-  border-bottom: 1px solid var(--beread-rim-subtle, var(--beread-border-subtle, rgba(68, 82, 97, 0.08)));
+  border-bottom: 1px solid var(--beread-rim-subtle);
 }
 
 .beread-history-tabs {
@@ -363,7 +364,7 @@
   align-items: center;
   padding: 2px;
   border-radius: 8px;
-  background-color: var(--beread-bg-control-fill, var(--beread-bg-control-track, rgba(15, 23, 42, 0.06)));
+  background-color: var(--beread-bg-control-fill);
 }
 
 .beread-history-tab {
@@ -388,9 +389,9 @@
 }
 
 .beread-history-tab.is-active {
-  background-color: var(--beread-bg-control-thumb, #ffffff);
+  background-color: var(--beread-bg-control-thumb);
   color: var(--beread-text-primary);
-  box-shadow: var(--beread-shadow-button, 0 1px 1.5px rgba(0, 0, 0, 0.06));
+  box-shadow: var(--beread-shadow-button);
 }
 
 .beread-history-list {
@@ -412,11 +413,11 @@
 }
 
 .beread-history-item:hover {
-  background-color: var(--beread-row-hover, var(--beread-bg-hover, rgba(0, 0, 0, 0.048)));
+  background-color: var(--beread-row-hover);
 }
 
 .beread-history-item.is-active {
-  background-color: var(--beread-row-active, var(--beread-bg-selected, rgba(0, 0, 0, 0.085)));
+  background-color: var(--beread-row-active);
 }
 
 .beread-history-item-btn {
@@ -499,7 +500,7 @@
   height: 17px;
   padding: 0 5px;
   border-radius: 4px;
-  background-color: var(--beread-bg-control-fill, var(--beread-bg-muted, rgba(0, 0, 0, 0.045)));
+  background-color: var(--beread-bg-control-fill);
   color: var(--beread-text-secondary);
   font-size: 10px;
   overflow: hidden;
@@ -590,12 +591,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background-color: var(--beread-ai-panel-badge-bg, #ffffff);
-  box-shadow: var(
-    --beread-ai-panel-badge-shadow,
-    0 2px 8px -2px rgba(15, 28, 48, 0.08),
-    inset 0 0 0 1px rgba(26, 40, 62, 0.07)
-  );
+  background-color: var(--beread-ai-panel-badge-bg);
+  box-shadow: var(--beread-ai-panel-badge-shadow);
   color: var(--beread-text-primary);
   flex-shrink: 0;
 }
@@ -619,7 +616,7 @@
   font-size: 11px;
   padding: 1px 5px;
   border-radius: 4px;
-  background-color: var(--beread-bg-control-fill, var(--beread-bg-muted, rgba(0, 0, 0, 0.05)));
+  background-color: var(--beread-bg-control-fill);
   color: var(--beread-text-secondary);
 }
 
@@ -652,7 +649,7 @@
   height: 20px;
   padding: 0 6px;
   border-radius: 6px;
-  background-color: var(--beread-bg-control-fill, var(--beread-bg-muted, rgba(0, 0, 0, 0.05)));
+  background-color: var(--beread-bg-control-fill);
   color: var(--beread-text-secondary);
   font-size: 10.5px;
   overflow: hidden;
@@ -669,8 +666,8 @@
   max-width: 100%;
   padding: 9px 14px;
   border-radius: 18px 18px 5px 18px;
-  background-color: var(--beread-ai-panel-user-bg, rgba(58, 133, 247, 0.14));
-  border: 1px solid var(--beread-ai-panel-user-border, rgba(58, 133, 247, 0.14));
+  background-color: var(--beread-ai-panel-user-bg);
+  border: 1px solid var(--beread-ai-panel-user-border);
   color: var(--beread-text-primary);
   font-size: 13.5px;
   line-height: 1.55;
@@ -693,13 +690,13 @@
   content: '';
   flex: 1;
   height: 1px;
-  background-color: var(--beread-rim-subtle, var(--beread-border-subtle, rgba(68, 82, 97, 0.08)));
+  background-color: var(--beread-rim-subtle);
 }
 
 .beread-assistant-msg-notice-pill {
   padding: 2px 8px;
   border-radius: 999px;
-  background-color: var(--beread-bg-control-fill, var(--beread-bg-muted, rgba(0, 0, 0, 0.045)));
+  background-color: var(--beread-bg-control-fill);
   color: var(--beread-text-tertiary);
   white-space: nowrap;
   overflow: hidden;
@@ -750,7 +747,7 @@
 }
 
 .beread-assistant-thinking-toggle:hover {
-  background-color: var(--beread-row-hover, var(--beread-bg-hover, rgba(0, 0, 0, 0.045)));
+  background-color: var(--beread-row-hover);
   color: var(--beread-text-secondary);
 }
 
@@ -766,7 +763,7 @@
 .beread-assistant-thinking-body {
   margin-left: 6px;
   padding: 4px 10px 4px 12px;
-  border-left: 1px solid var(--beread-border-default, rgba(0, 0, 0, 0.1));
+  border-left: 1px solid var(--beread-border-default);
   color: var(--beread-text-secondary);
   font-size: 12px;
   line-height: 1.55;
@@ -806,7 +803,7 @@
 }
 
 .beread-tool-group-toggle:hover {
-  background-color: var(--beread-row-hover, var(--beread-bg-hover, rgba(0, 0, 0, 0.045)));
+  background-color: var(--beread-row-hover);
   color: var(--beread-text-secondary);
 }
 
@@ -858,7 +855,7 @@
   height: 17px;
   padding: 0 5px;
   border-radius: 999px;
-  background-color: var(--beread-bg-control-fill, rgba(68, 82, 97, 0.07));
+  background-color: var(--beread-bg-control-fill);
   color: var(--beread-text-tertiary);
   font-size: 10.5px;
   font-weight: 500;
@@ -872,7 +869,7 @@
   gap: 2px;
   margin-left: 6px;
   padding: 2px 0 2px 12px;
-  border-left: 1px solid var(--beread-border-default, rgba(0, 0, 0, 0.1));
+  border-left: 1px solid var(--beread-border-default);
 }
 
 .beread-tool-step {
@@ -907,7 +904,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--beread-status-added, var(--beread-text-tertiary));
+  color: var(--beread-status-added);
   opacity: 0.85;
   flex-shrink: 0;
 }
@@ -926,7 +923,7 @@
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  border: 1.4px solid var(--beread-border-default, rgba(0, 0, 0, 0.12));
+  border: 1.4px solid var(--beread-border-default);
   border-top-color: var(--beread-accent-primary);
   animation: beread-spin 800ms linear infinite;
 }
@@ -968,6 +965,12 @@
   margin-bottom: 0;
 }
 
+.beread-assistant-body > .beread-assistant-stream-block:not(:last-child) > p:last-child,
+.beread-assistant-body > .beread-assistant-stream-block:not(:last-child) > ul:last-child,
+.beread-assistant-body > .beread-assistant-stream-block:not(:last-child) > ol:last-child {
+  margin-bottom: 8px;
+}
+
 .beread-assistant-body ul,
 .beread-assistant-body ol {
   margin: 4px 0 8px;
@@ -983,15 +986,15 @@
   font-size: 12px;
   padding: 1px 4px;
   border-radius: 4px;
-  background-color: var(--beread-bg-control-fill, var(--beread-bg-muted, rgba(0, 0, 0, 0.05)));
+  background-color: var(--beread-bg-control-fill);
 }
 
 .beread-assistant-body pre {
   margin: 6px 0;
   padding: 8px 10px;
   border-radius: 10px;
-  background-color: var(--beread-bg-control-fill, var(--beread-bg-code, rgba(0, 0, 0, 0.04)));
-  border: 1px solid var(--beread-rim-subtle, var(--beread-border-subtle, rgba(68, 82, 97, 0.08)));
+  background-color: var(--beread-bg-control-fill);
+  border: 1px solid var(--beread-rim-subtle);
   overflow-x: auto;
   font-size: 12px;
 }
@@ -1019,9 +1022,9 @@
   padding: 1px 7px 1px 5px;
   margin: 1px 2px;
   border-radius: 6px;
-  background-color: var(--beread-accent-soft, rgba(58, 133, 247, 0.1));
+  background-color: var(--beread-accent-soft);
   box-shadow: inset 0 0 0 1px
-    color-mix(in srgb, var(--beread-accent-primary, #3a85f7) 20%, transparent);
+    color-mix(in srgb, var(--beread-accent-primary) 20%, transparent);
   color: var(--beread-accent-primary);
   font-size: 12.5px;
   line-height: 1.45;
@@ -1036,13 +1039,9 @@
 
 .beread-assistant-body a.beread-ai-file-chip:hover {
   text-decoration: none;
-  background-color: color-mix(
-    in srgb,
-    var(--beread-accent-primary, #3a85f7) 16%,
-    transparent
-  );
+  background-color: color-mix(in srgb, var(--beread-accent-primary) 16%, transparent);
   box-shadow: inset 0 0 0 1px
-    color-mix(in srgb, var(--beread-accent-primary, #3a85f7) 36%, transparent);
+    color-mix(in srgb, var(--beread-accent-primary) 36%, transparent);
 }
 
 .beread-assistant-body a.beread-ai-file-chip:focus-visible {
@@ -1078,7 +1077,7 @@
   flex-shrink: 0;
   padding-left: 4px;
   border-left: 1px solid
-    color-mix(in srgb, var(--beread-accent-primary, #3a85f7) 22%, transparent);
+    color-mix(in srgb, var(--beread-accent-primary) 22%, transparent);
   font-family: var(--beread-font-mono);
   font-size: 10.5px;
   font-weight: 500;
@@ -1136,7 +1135,7 @@
   gap: 8px;
   margin-top: 4px;
   padding-top: 8px;
-  border-top: 1px solid var(--beread-rim-subtle, var(--beread-border-subtle, rgba(68, 82, 97, 0.08)));
+  border-top: 1px solid var(--beread-rim-subtle);
 }
 
 .beread-assistant-diff-list {
@@ -1148,12 +1147,8 @@
 .beread-assistant-diff-file {
   border: 0;
   border-radius: var(--beread-radius-md);
-  background-color: var(--beread-ai-panel-card-bg, rgba(255, 255, 255, 0.88));
-  box-shadow: var(
-    --beread-ai-panel-card-shadow,
-    0 1px 3px rgba(15, 28, 48, 0.05),
-    inset 0 0 0 1px rgba(26, 40, 62, 0.075)
-  );
+  background-color: var(--beread-ai-panel-card-bg);
+  box-shadow: var(--beread-ai-panel-card-shadow);
   overflow: hidden;
 }
 
@@ -1172,7 +1167,7 @@
   flex-direction: column;
   gap: 5px;
   padding: 8px 10px;
-  border-bottom: 1px solid var(--beread-rim-subtle, var(--beread-border-subtle, rgba(68, 82, 97, 0.08)));
+  border-bottom: 1px solid var(--beread-rim-subtle);
 }
 
 .beread-assistant-diff-block:last-child {
@@ -1223,7 +1218,7 @@
   height: 19px;
   padding: 0 5px;
   border-radius: 5px;
-  background-color: var(--beread-bg-control-hover, rgba(68, 82, 97, 0.07));
+  background-color: var(--beread-bg-control-hover);
   color: var(--beread-text-tertiary);
   font-family: var(--beread-font-mono);
   font-size: 10px;
@@ -1240,7 +1235,7 @@
   padding: 0 8px;
   border-radius: 6px;
   border: 0;
-  background-color: var(--beread-bg-control-hover, rgba(68, 82, 97, 0.07));
+  background-color: var(--beread-bg-control-hover);
   color: var(--beread-text-secondary);
   font-family: inherit;
   font-size: 11px;
@@ -1305,7 +1300,7 @@
   height: 24px;
   padding: 0 9px;
   border-radius: 7px;
-  border: 1px solid var(--beread-rim-subtle, var(--beread-border-default, rgba(68, 82, 97, 0.12)));
+  border: 1px solid var(--beread-rim-subtle);
   background: transparent;
   color: var(--beread-text-secondary);
   font-family: inherit;
@@ -1387,7 +1382,7 @@
   padding: 0 9px;
   border-radius: 7px;
   border: 0;
-  background-color: var(--beread-bg-control-fill, rgba(68, 82, 97, 0.08));
+  background-color: var(--beread-bg-control-fill);
   color: var(--beread-text-secondary);
   font-family: inherit;
   font-size: 11px;
@@ -1396,7 +1391,7 @@
 }
 
 .beread-ai-error-btn:hover:not(:disabled) {
-  background-color: var(--beread-bg-control-hover, rgba(68, 82, 97, 0.14));
+  background-color: var(--beread-bg-control-hover);
   color: var(--beread-text-primary);
 }
 
@@ -1421,13 +1416,9 @@
   gap: 6px;
   padding: 10px 12px;
   border-radius: var(--beread-radius-lg);
-  background-color: var(--beread-ai-panel-card-bg, rgba(255, 255, 255, 0.88));
+  background-color: var(--beread-ai-panel-card-bg);
   border: 0;
-  box-shadow: var(
-    --beread-ai-panel-card-shadow,
-    0 1px 3px rgba(15, 28, 48, 0.05),
-    inset 0 0 0 1px rgba(26, 40, 62, 0.075)
-  );
+  box-shadow: var(--beread-ai-panel-card-shadow);
 }
 
 .beread-permission-header {
@@ -1486,7 +1477,7 @@
   padding: 0 11px;
   border-radius: 7px;
   border: 0;
-  background-color: var(--beread-bg-control-fill, rgba(68, 82, 97, 0.08));
+  background-color: var(--beread-bg-control-fill);
   color: var(--beread-text-secondary);
   font-family: inherit;
   font-size: 11.5px;
@@ -1514,8 +1505,8 @@
 .beread-ai-setup-hint {
   padding: 8px 11px;
   border-radius: 12px;
-  background-color: var(--beread-bg-control-fill, rgba(68, 82, 97, 0.06));
-  border: 1px solid var(--beread-rim-subtle, var(--beread-border-subtle, rgba(68, 82, 97, 0.08)));
+  background-color: var(--beread-bg-control-fill);
+  border: 1px solid var(--beread-rim-subtle);
   color: var(--beread-text-secondary);
   font-size: 11.5px;
   line-height: 1.5;
@@ -1526,7 +1517,7 @@
   font-size: 11px;
   padding: 0 4px;
   border-radius: 4px;
-  background-color: var(--beread-bg-control-hover, rgba(68, 82, 97, 0.08));
+  background-color: var(--beread-bg-control-hover);
   color: var(--beread-text-primary);
 }
 
@@ -1547,25 +1538,17 @@
   gap: 4px;
   padding: 8px 10px 8px;
   border-radius: 17px;
-  background-color: var(--beread-ai-panel-composer-bg, #ffffff);
-  border: 1px solid var(--beread-ai-panel-composer-border, rgba(26, 40, 62, 0.10));
-  box-shadow: var(
-    --beread-ai-panel-composer-shadow,
-    0 5px 16px -4px rgba(15, 28, 48, 0.10),
-    0 1px 3px rgba(15, 28, 48, 0.06)
-  );
+  background-color: var(--beread-ai-panel-composer-bg);
+  border: 1px solid var(--beread-ai-panel-composer-border);
+  box-shadow: var(--beread-ai-panel-composer-shadow);
   transition:
     border-color 140ms var(--beread-ease-snappy),
     box-shadow 140ms var(--beread-ease-snappy);
 }
 
 .beread-composer-card:focus-within {
-  border-color: var(--beread-ai-panel-composer-focus-border, rgba(58, 133, 247, 0.55));
-  box-shadow: var(
-    --beread-ai-panel-composer-focus-shadow,
-    0 0 0 3.5px rgba(58, 133, 247, 0.16),
-    0 6px 18px -4px rgba(58, 133, 247, 0.16)
-  );
+  border-color: var(--beread-ai-panel-composer-focus-border);
+  box-shadow: var(--beread-ai-panel-composer-focus-shadow);
 }
 
 .beread-chips-tray {
@@ -1582,7 +1565,7 @@
   height: 22px;
   padding: 0 4px 0 7px;
   border-radius: 6px;
-  background-color: var(--beread-bg-control-hover, rgba(68, 82, 97, 0.085));
+  background-color: var(--beread-bg-control-hover);
   color: var(--beread-text-secondary);
   font-size: 11.5px;
   max-width: 100%;
@@ -1594,7 +1577,7 @@
 
 .beread-ctx-chip.is-html,
 .beread-ctx-chip.is-selection {
-  background-color: var(--beread-accent-soft, rgba(58, 133, 247, 0.12));
+  background-color: var(--beread-accent-soft);
   color: var(--beread-text-primary);
 }
 
@@ -1630,7 +1613,7 @@
 }
 
 .beread-ctx-chip-x:hover {
-  background-color: var(--beread-row-active, var(--beread-bg-hover-strong, rgba(0, 0, 0, 0.08)));
+  background-color: var(--beread-row-active);
   color: var(--beread-text-primary);
 }
 
@@ -1694,7 +1677,7 @@
 
 .beread-mention-trigger-btn:hover,
 .beread-mention-trigger-btn.is-active {
-  background-color: var(--beread-bg-control-hover, rgba(68, 82, 97, 0.085));
+  background-color: var(--beread-bg-control-hover);
   color: var(--beread-text-primary);
 }
 
@@ -1721,9 +1704,9 @@
   max-width: 100%;
   height: 26px;
   padding: 0 9px;
-  border: 1px solid var(--beread-ai-panel-pill-border, rgba(26, 40, 62, 0.08));
+  border: 1px solid var(--beread-ai-panel-pill-border);
   border-radius: 999px;
-  background-color: var(--beread-ai-panel-pill-bg, rgba(238, 241, 246, 0.92));
+  background-color: var(--beread-ai-panel-pill-bg);
   color: var(--beread-text-secondary);
   font-family: inherit;
   font-size: 12px;
@@ -1740,7 +1723,7 @@
 .beread-model-capsule.is-open,
 .beread-permission-capsule:hover:not(:disabled),
 .beread-permission-capsule.is-open {
-  background-color: var(--beread-ai-panel-pill-hover-bg, rgba(226, 232, 240, 0.96));
+  background-color: var(--beread-ai-panel-pill-hover-bg);
   color: var(--beread-text-primary);
 }
 
@@ -1773,7 +1756,6 @@
 }
 
 .beread-model-menu {
-  position: absolute;
   left: -26px;
   bottom: calc(100% + 10px);
   z-index: 90;
@@ -1781,21 +1763,7 @@
   max-width: calc(100vw - 64px);
   max-height: min(360px, calc(100vh - 150px));
   overflow-y: auto;
-  padding: 6px;
-  border-radius: var(--beread-radius-md);
-  background-color: var(--beread-bg-popover, rgba(255, 255, 255, 0.94));
-  backdrop-filter: var(--beread-backdrop-popover, blur(22px) saturate(1.25));
-  -webkit-backdrop-filter: var(--beread-backdrop-popover, blur(22px) saturate(1.25));
-  border: 0;
-  box-shadow:
-    inset 0 0 0 1px var(--beread-rim-floating),
-    var(
-      --beread-shadow-popover,
-      0 2px 6px rgba(0, 0, 0, 0.06),
-      0 10px 26px rgba(0, 0, 0, 0.12)
-    );
   transform-origin: bottom left;
-  animation: beread-fade-slide-up 150ms var(--beread-ease-open) both;
 }
 
 .beread-menu-section-title {
@@ -1838,11 +1806,11 @@
 }
 
 .beread-menu-row:hover:not(:disabled) {
-  background-color: var(--beread-row-hover, var(--beread-bg-hover, rgba(0, 0, 0, 0.048)));
+  background-color: var(--beread-row-hover);
 }
 
 .beread-menu-row.is-selected {
-  background-color: var(--beread-row-active, var(--beread-bg-selected, rgba(0, 0, 0, 0.085)));
+  background-color: var(--beread-row-active);
   font-weight: 500;
 }
 
@@ -1883,7 +1851,7 @@
   color: var(--beread-text-tertiary);
   padding: 1px 6px;
   border-radius: 5px;
-  background-color: var(--beread-bg-control-fill, rgba(68, 82, 97, 0.07));
+  background-color: var(--beread-bg-control-fill);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1896,7 +1864,7 @@
 .beread-menu-divider {
   height: 1px;
   margin: 5px 4px;
-  background-color: var(--beread-rim-subtle, var(--beread-border-subtle, rgba(68, 82, 97, 0.08)));
+  background-color: var(--beread-rim-subtle);
 }
 
 .beread-permission-capsule-wrap {
@@ -1960,7 +1928,7 @@
   border-radius: 999px;
   background-color: var(--beread-action-bg);
   color: var(--beread-on-action);
-  box-shadow: var(--beread-ai-panel-send-shadow, 0 2px 6px rgba(47, 114, 220, 0.28));
+  box-shadow: var(--beread-ai-panel-send-shadow);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2003,30 +1971,16 @@
 /* @ Mention Popover (Unified 12px Tivano PopoverMenu) */
 
 .beread-assistant-mention-popover {
-  position: absolute;
   left: 10px;
   right: 10px;
   bottom: calc(100% + 2px);
   z-index: 95;
   max-height: 220px;
   overflow-y: auto;
-  padding: 6px;
-  border-radius: var(--beread-radius-md);
-  background-color: var(--beread-bg-popover, rgba(255, 255, 255, 0.94));
-  backdrop-filter: var(--beread-backdrop-popover, blur(22px) saturate(1.25));
-  -webkit-backdrop-filter: var(--beread-backdrop-popover, blur(22px) saturate(1.25));
-  border: 0;
-  box-shadow:
-    inset 0 0 0 1px var(--beread-rim-floating),
-    var(
-      --beread-shadow-popover,
-      0 2px 6px rgba(0, 0, 0, 0.06),
-      0 10px 26px rgba(0, 0, 0, 0.12)
-    );
   display: flex;
   flex-direction: column;
   gap: 1px;
-  animation: beread-fade-slide-up 140ms var(--beread-ease-open) both;
+  animation-duration: 140ms;
 }
 
 .beread-assistant-mention-item {
@@ -2048,11 +2002,11 @@
 }
 
 .beread-assistant-mention-item:hover {
-  background-color: var(--beread-row-hover, var(--beread-bg-hover, rgba(0, 0, 0, 0.048)));
+  background-color: var(--beread-row-hover);
 }
 
 .beread-assistant-mention-item.is-active {
-  background-color: var(--beread-row-active, var(--beread-bg-selected, rgba(0, 0, 0, 0.085)));
+  background-color: var(--beread-row-active);
 }
 
 .beread-assistant-mention-path {
@@ -2072,6 +2026,9 @@
 .beread-assistant-layer[data-ai-typing='true'] .beread-header-stream-dot,
 .beread-assistant-layer[data-ai-typing='true'] .beread-thinking-dots i,
 .beread-assistant-layer[data-ai-typing='true'] .beread-step-spinner,
+.beread-assistant-dock[data-ai-typing='true'] .beread-header-stream-dot,
+.beread-assistant-dock[data-ai-typing='true'] .beread-thinking-dots i,
+.beread-assistant-dock[data-ai-typing='true'] .beread-step-spinner,
 html[data-ai-typing='true'] .beread-header-stream-dot,
 html[data-ai-typing='true'] .beread-thinking-dots i,
 html[data-ai-typing='true'] .beread-step-spinner {
@@ -2080,14 +2037,14 @@ html[data-ai-typing='true'] .beread-step-spinner {
 
 @media (prefers-reduced-transparency: reduce) {
   .beread-assistant-panel {
-    background-color: var(--beread-ai-panel-bg-solid, #eef1f6);
+    background-color: var(--beread-ai-panel-bg-solid);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
 
   .beread-assistant-diff-file,
   .beread-permission-card {
-    background-color: var(--beread-ai-panel-badge-bg, #ffffff);
+    background-color: var(--beread-ai-panel-badge-bg);
   }
 }
 

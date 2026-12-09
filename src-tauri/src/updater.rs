@@ -1,109 +1,58 @@
-//! In-app update engine, concurrent static feed checker, GitHub Releases fallback,
-//! macOS DMG/codesign verification, detached install handoff, and What's New parser.
+//! In-app update engine backed by `tauri-plugin-updater` (Minisign-verified),
+//! supporting BeRead's 3-channel cumulative release model, per-build versioning,
+//! background staging, install-on-quit, and embedded `CHANGELOG.md` What's New.
 
 use crate::CommandError;
-use futures_util::future::join_all;
-use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, ACCEPT, RETRY_AFTER};
-use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::fmt::{self, Write as FmtWrite};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::io::AsyncWriteExt;
+use tauri::{AppHandle, Emitter, Manager, State, Url};
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex as AsyncMutex;
-use tokio::time::{sleep, timeout, Duration, Instant};
+use tokio::time::{sleep, Duration, Instant};
 
 const EMBEDDED_CHANGELOG: &str = include_str!("../../CHANGELOG.md");
 
-const DEFAULT_FEED_URLS: [&str; 2] = [
-    "https://elijah7x.github.io/beread/updates-v2.json",
-    "https://raw.githubusercontent.com/elijah7x/beread/gh-pages/updates-v2.json",
-];
-const GITHUB_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/elijah7x/beread/releases?per_page=50";
 const ALLOWED_GITHUB_REPO_PREFIX: &str = "https://github.com/elijah7x/beread/";
-const ALLOWED_GITHUB_DOWNLOAD_PATH_PREFIX: &str = "/elijah7x/beread/releases/download/";
-const EXPECTED_BUNDLE_ID: &str = "app.beread.desktop";
-const APP_BUNDLE_NAME: &str = "BeRead.app";
-const MIN_FEED_SCHEMA_VERSION: u32 = 1;
-const MAX_FEED_SCHEMA_VERSION: u32 = 2;
-
-const MAX_FEED_BYTES: usize = 1024 * 1024;
-const MAX_GITHUB_API_BYTES: usize = 4 * 1024 * 1024;
-const MAX_CHECKSUM_FILE_BYTES: usize = 64 * 1024;
-const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
-
-const FEED_SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
-const GITHUB_API_TIMEOUT: Duration = Duration::from_secs(10);
-const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
-const BACKGROUND_INITIAL_DELAY: Duration = Duration::from_secs(8);
-const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
-const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
-const PROGRESS_EMIT_MIN_DELTA: f64 = 0.01;
-
 const UPDATER_STATE_FILE: &str = "updater_state.json";
 const UPDATES_DIR_NAME: &str = "Updates";
-const LAST_INSTALL_ERROR_FILE: &str = "last_install_error.txt";
+const STAGED_ARCHIVE_NAME: &str = "update.tar.gz";
 const UPDATER_EVENT_NAME: &str = "updater:state-changed";
 
 const ENV_PREVIEW_UPDATE: &str = "BEREAD_PREVIEW_UPDATE";
 const ENV_UPDATE_FEED_URL: &str = "BEREAD_UPDATE_FEED_URL";
 
-static FEED_HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-static DOWNLOAD_HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+const BACKGROUND_INITIAL_DELAY: Duration = Duration::from_secs(8);
+const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+const PROGRESS_EMIT_MIN_DELTA: f64 = 0.01;
 
-fn shared_http_client() -> Result<&'static Client, String> {
-    FEED_HTTP_CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .user_agent(format!("BeRead/{}", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(GITHUB_API_TIMEOUT)
-                .build()
-                .map_err(|e| format!("初始化网络客户端失败: {e}"))
-        })
-        .as_ref()
-        .map_err(|e| e.clone())
-}
-
-fn shared_download_http_client() -> Result<&'static Client, String> {
-    DOWNLOAD_HTTP_CLIENT
-        .get_or_init(|| {
-            let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("下载重定向次数过多");
-                }
-                let allowed_origin = custom_feed_url()
-                    .as_deref()
-                    .and_then(AllowedOrigin::from_https_url);
-                if is_allowed_asset_redirect_url(attempt.url(), allowed_origin.as_ref()) {
-                    attempt.follow()
-                } else {
-                    attempt.error("下载重定向目标不在允许的域名白名单内")
-                }
-            });
-
-            Client::builder()
-                .user_agent(format!("BeRead/{}", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(Duration::from_secs(15))
-                .redirect(redirect_policy)
-                .build()
-                .map_err(|e| format!("初始化下载客户端失败: {e}"))
-        })
-        .as_ref()
-        .map_err(|e| e.clone())
-}
+const STABLE_ENDPOINTS: &[&str] = &[
+    "https://elijah7x.github.io/beread/latest.json",
+    "https://github.com/elijah7x/beread/releases/latest/download/latest.json",
+    "https://raw.githubusercontent.com/elijah7x/beread/gh-pages/latest.json",
+];
+const PREVIEW_ENDPOINTS: &[&str] = &[
+    "https://elijah7x.github.io/beread/latest-preview.json",
+    "https://raw.githubusercontent.com/elijah7x/beread/gh-pages/latest-preview.json",
+];
+const BETA_ENDPOINTS: &[&str] = &[
+    "https://elijah7x.github.io/beread/latest-beta.json",
+    "https://raw.githubusercontent.com/elijah7x/beread/gh-pages/latest-beta.json",
+];
 
 // ---------------------------------------------------------------------------
-// Update Channels, 4-Tier Total-Order Version Model & Per-Build Tag Parsing
+// Update Channels & 4-Tier Total-Order Version Model
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -123,16 +72,9 @@ impl UpdateChannel {
         }
     }
 
-    /// Cumulative channel subscription set:
-    /// - `Allowed(stable)  = {stable}`
-    /// - `Allowed(preview) = {stable, preview}`
-    /// - `Allowed(beta)    = {stable, preview, beta}`
+    /// Cumulative subscription: Stable={Stable}, Preview={Stable,Preview}, Beta={Stable,Preview,Beta}.
     pub fn includes(self, candidate: UpdateChannel) -> bool {
-        match self {
-            Self::Stable => matches!(candidate, Self::Stable),
-            Self::Preview => matches!(candidate, Self::Stable | Self::Preview),
-            Self::Beta => matches!(candidate, Self::Stable | Self::Preview | Self::Beta),
-        }
+        candidate.rank() >= self.rank()
     }
 
     pub fn as_str(self) -> &'static str {
@@ -190,14 +132,9 @@ impl fmt::Display for PrereleaseIdent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionChannel {
-    /// Non-standard historical prerelease (accepted only by lenient local parser;
-    /// always rejected for remote candidates).
     LegacyPrerelease(Vec<PrereleaseIdent>),
-    /// Canonical `X.Y.Z-beta.N` (`N >= 1`).
     Beta(u64),
-    /// Canonical `X.Y.Z-preview.N` (`N >= 1`).
     Preview(u64),
-    /// Canonical `X.Y.Z`.
     Stable,
 }
 
@@ -219,38 +156,15 @@ impl VersionChannel {
             Self::LegacyPrerelease(_) => None,
         }
     }
-
-    #[allow(dead_code)]
-    pub fn channel_rank(&self) -> Option<u8> {
-        self.update_channel().map(UpdateChannel::rank)
-    }
-
-    #[allow(dead_code)]
-    pub fn prerelease_num(&self) -> u64 {
-        match self {
-            Self::Beta(n) | Self::Preview(n) => *n,
-            Self::Stable | Self::LegacyPrerelease(_) => 0,
-        }
-    }
 }
 
 impl Ord for VersionChannel {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.sort_tier()
-            .cmp(&other.sort_tier())
-            .then_with(|| match (self, other) {
-                (Self::Beta(a), Self::Beta(b)) | (Self::Preview(a), Self::Preview(b)) => a.cmp(b),
-                (Self::LegacyPrerelease(a), Self::LegacyPrerelease(b)) => {
-                    for (ia, ib) in a.iter().zip(b.iter()) {
-                        let ord = ia.cmp(ib);
-                        if ord != Ordering::Equal {
-                            return ord;
-                        }
-                    }
-                    a.len().cmp(&b.len())
-                }
-                _ => Ordering::Equal,
-            })
+        self.sort_tier().cmp(&other.sort_tier()).then_with(|| match (self, other) {
+            (Self::Beta(a), Self::Beta(b)) | (Self::Preview(a), Self::Preview(b)) => a.cmp(b),
+            (Self::LegacyPrerelease(a), Self::LegacyPrerelease(b)) => a.cmp(b),
+            _ => Ordering::Equal,
+        })
     }
 }
 
@@ -272,14 +186,7 @@ pub struct AppVersion {
 
 impl AppVersion {
     pub fn new_stable(major: u64, minor: u64, patch: u64) -> Self {
-        Self {
-            major,
-            minor,
-            patch,
-            extra4: 0,
-            channel: VersionChannel::Stable,
-            build: 0,
-        }
+        Self { major, minor, patch, extra4: 0, channel: VersionChannel::Stable, build: 0 }
     }
 
     pub fn with_build(mut self, build: u64) -> Self {
@@ -287,157 +194,61 @@ impl AppVersion {
         self
     }
 
-    /// Formats the canonical staging directory & `staged_version` identifier, preserving
-    /// positive build numbers (`<version>-b<build>`) so same-marketing-version higher builds
-    /// (e.g. `0.2.0` build `104` -> `0.2.0-b105`) remain distinguishable across quit/restart.
     pub fn staged_id(&self) -> String {
-        if self.build > 0 {
-            format!("{self}-b{}", self.build)
-        } else {
-            self.to_string()
-        }
+        if self.build > 0 { format!("{self}-b{}", self.build) } else { self.to_string() }
     }
 
-    /// Strict validation for remote release candidates.
-    /// Accepts ONLY `X.Y.Z`, `X.Y.Z-preview.N`, and `X.Y.Z-beta.N` with `N >= 1`
-    /// and no leading zeros, no `v` prefix, no `+metadata`, and no non-standard suffixes.
+    /// Strict validation for remote releases: ONLY `X.Y.Z`, `X.Y.Z-preview.N`, `X.Y.Z-beta.N` (N >= 1).
     pub fn parse_strict(raw: &str) -> Result<Self, String> {
-        if raw.is_empty() || raw != raw.trim() {
+        if raw.is_empty() || raw != raw.trim() || raw.contains('+') {
             return Err(format!("严格版本号格式无效: {raw}"));
         }
-        if raw.contains('+') {
-            return Err(format!("发布版本号不允许包含构建元数据: {raw}"));
-        }
-
-        let (core, pre_part) = match raw.split_once('-') {
-            Some((c, p)) => (c, Some(p)),
-            None => (raw, None),
-        };
-
-        let mut core_parts = core.split('.');
-        let major_str = core_parts
-            .next()
-            .ok_or_else(|| format!("无效版本号: {raw}"))?;
-        let minor_str = core_parts
-            .next()
-            .ok_or_else(|| format!("无效版本号: {raw}"))?;
-        let patch_str = core_parts
-            .next()
-            .ok_or_else(|| format!("无效版本号: {raw}"))?;
-        if core_parts.next().is_some() {
+        let (core, pre_part) = raw.split_once('-').map_or((raw, None), |(c, p)| (c, Some(p)));
+        let segs: Vec<&str> = core.split('.').collect();
+        if segs.len() != 3 {
             return Err(format!("严格版本号仅允许 3 段数字: {raw}"));
         }
-
-        let major = parse_semver_num(major_str, raw)?;
-        let minor = parse_semver_num(minor_str, raw)?;
-        let patch = parse_semver_num(patch_str, raw)?;
-
         let channel = match pre_part {
             None => VersionChannel::Stable,
             Some(pre) => parse_canonical_prerelease(pre, raw)?,
         };
-
         Ok(Self {
-            major,
-            minor,
-            patch,
+            major: parse_semver_num(segs[0], raw)?,
+            minor: parse_semver_num(segs[1], raw)?,
+            patch: parse_semver_num(segs[2], raw)?,
             extra4: 0,
             channel,
             build: 0,
         })
     }
 
-    /// Lenient parser for local/historical data (`updater_state.json`, `CHANGELOG.md`, `Info.plist`).
-    /// Accepts optional leading `v`/`V`, ignores `+buildmeta`, accepts 2-segment (`X.Y`),
-    /// 3-segment (`X.Y.Z`), and 4-segment (`X.Y.Z.W`), and preserves legacy prerelease tags.
+    /// Lenient parser for local/historical strings (`updater_state.json`, `CHANGELOG.md`, package version).
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
-        let without_v = trimmed
-            .strip_prefix('v')
-            .or_else(|| trimmed.strip_prefix('V'))
-            .unwrap_or(trimmed);
+        let without_v = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
         if without_v.is_empty() {
             return Err("版本号为空".to_string());
         }
-
-        // Ignore optional SemVer build metadata (+...)
         let without_build = without_v.split('+').next().unwrap_or(without_v);
-        let (core, pre_part) = match without_build.split_once('-') {
-            Some((c, p)) => (c, Some(p)),
-            None => (without_build, None),
-        };
-
-        let core_segments: Vec<&str> = core.split('.').collect();
-        let (major, minor, patch, extra4) = match core_segments.as_slice() {
-            [maj, min] => (
-                parse_semver_num(maj, raw)?,
-                parse_semver_num(min, raw)?,
-                0,
-                0,
-            ),
-            [maj, min, pat] => (
-                parse_semver_num(maj, raw)?,
-                parse_semver_num(min, raw)?,
-                parse_semver_num(pat, raw)?,
-                0,
-            ),
-            [maj, min, pat, ex4] => (
-                parse_semver_num(maj, raw)?,
-                parse_semver_num(min, raw)?,
-                parse_semver_num(pat, raw)?,
-                parse_semver_num(ex4, raw)?,
+        let (core, pre_part) =
+            without_build.split_once('-').map_or((without_build, None), |(c, p)| (c, Some(p)));
+        let segs: Vec<&str> = core.split('.').collect();
+        let (major, minor, patch, extra4) = match segs.as_slice() {
+            [a, b] => (parse_semver_num(a, raw)?, parse_semver_num(b, raw)?, 0, 0),
+            [a, b, c] => (parse_semver_num(a, raw)?, parse_semver_num(b, raw)?, parse_semver_num(c, raw)?, 0),
+            [a, b, c, d] => (
+                parse_semver_num(a, raw)?,
+                parse_semver_num(b, raw)?,
+                parse_semver_num(c, raw)?,
+                parse_semver_num(d, raw)?,
             ),
             _ => return Err(format!("无效版本号: {raw}")),
         };
-
         let channel = match pre_part {
             None => VersionChannel::Stable,
-            Some(pre) => {
-                if let Ok(canonical) = parse_canonical_prerelease(pre, raw) {
-                    canonical
-                } else {
-                    if pre.is_empty() {
-                        return Err(format!("无效预发布版本标识: {raw}"));
-                    }
-                    let segments: Vec<&str> = pre.split('.').collect();
-                    // Explicitly reject malformed canonical channels such as `-beta.0`, `-beta.02`,
-                    // `-preview.0`, `-preview.01` instead of falling back to LegacyPrerelease.
-                    if segments.len() == 2
-                        && matches!(segments[0], "beta" | "preview")
-                        && !segments[1].is_empty()
-                        && segments[1].bytes().all(|b| b.is_ascii_digit())
-                    {
-                        parse_positive_num(segments[1], raw)?;
-                    }
-                    let mut idents = Vec::new();
-                    for seg in segments {
-                        if seg.is_empty()
-                            || !seg
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                        {
-                            return Err(format!("无效预发布版本标识: {raw}"));
-                        }
-                        if seg.bytes().all(|b| b.is_ascii_digit()) {
-                            let num = parse_semver_num(seg, raw)?;
-                            idents.push(PrereleaseIdent::Numeric(num));
-                        } else {
-                            idents.push(PrereleaseIdent::AlphaNumeric(seg.to_string()));
-                        }
-                    }
-                    VersionChannel::LegacyPrerelease(idents)
-                }
-            }
+            Some(pre) => parse_canonical_prerelease(pre, raw).or_else(|_| parse_legacy_prerelease(pre, raw))?,
         };
-
-        Ok(Self {
-            major,
-            minor,
-            patch,
-            extra4,
-            channel,
-            build: 0,
-        })
+        Ok(Self { major, minor, patch, extra4, channel, build: 0 })
     }
 
     pub fn is_prerelease(&self) -> bool {
@@ -448,149 +259,22 @@ impl AppVersion {
         self.channel.update_channel()
     }
 
-    #[allow(dead_code)]
-    pub fn channel_rank(&self) -> Option<u8> {
-        self.channel.channel_rank()
-    }
-
-    #[allow(dead_code)]
-    pub fn prerelease_num(&self) -> u64 {
-        self.channel.prerelease_num()
-    }
-
     pub fn same_marketing_version(&self, other: &Self) -> bool {
-        self.major == other.major
-            && self.minor == other.minor
-            && self.patch == other.patch
-            && self.extra4 == other.extra4
-            && self.channel == other.channel
+        (self.major, self.minor, self.patch, self.extra4, &self.channel)
+            == (other.major, other.minor, other.patch, other.extra4, &other.channel)
     }
-}
-
-fn parse_semver_num(segment: &str, raw: &str) -> Result<u64, String> {
-    if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("无效版本号: {raw}"));
-    }
-    if segment.len() > 1 && segment.starts_with('0') {
-        return Err(format!("版本号不允许前导零: {raw}"));
-    }
-    segment
-        .parse::<u64>()
-        .map_err(|_| format!("无效版本号数值: {raw}"))
-}
-
-fn parse_positive_num(segment: &str, raw: &str) -> Result<u64, String> {
-    let n = parse_semver_num(segment, raw)?;
-    if n == 0 {
-        return Err(format!("序号/构建号必须大于等于 1: {raw}"));
-    }
-    Ok(n)
-}
-
-fn parse_canonical_prerelease(pre: &str, raw: &str) -> Result<VersionChannel, String> {
-    let mut parts = pre.split('.');
-    let label = parts
-        .next()
-        .ok_or_else(|| format!("无效预发布版本标识: {raw}"))?;
-    let num_str = parts
-        .next()
-        .ok_or_else(|| format!("预发布版本缺少序号: {raw}"))?;
-    if parts.next().is_some() {
-        return Err(format!("规范预发布版本仅允许单个序号段: {raw}"));
-    }
-    let num = parse_positive_num(num_str, raw)?;
-    match label {
-        "beta" => Ok(VersionChannel::Beta(num)),
-        "preview" => Ok(VersionChannel::Preview(num)),
-        _ => Err(format!("不支持的预发布渠道标识 '{label}': {raw}")),
-    }
-}
-
-/// Parses a canonical per-build Git tag `v<version>-b<build>` or legacy `v<version>` (build = 0).
-/// Strictly validates `<version>` (`X.Y.Z`, `X.Y.Z-preview.N`, or `X.Y.Z-beta.N`) and
-/// rejects non-standard tags (`-alpha`, `-rc`, leading zeros, `build == 0`, etc.).
-pub fn parse_release_tag(tag: &str) -> Result<AppVersion, String> {
-    let rest = tag
-        .strip_prefix('v')
-        .ok_or_else(|| format!("发布标签必须以小写 v 开头: {tag}"))?;
-    if let Some((ver_part, build_part)) = rest.rsplit_once("-b") {
-        if !build_part.is_empty() && build_part.bytes().all(|b| b.is_ascii_digit()) {
-            let build = parse_positive_num(build_part, tag)?;
-            let ver = AppVersion::parse_strict(ver_part)?;
-            return Ok(ver.with_build(build));
-        }
-    }
-    let ver = AppVersion::parse_strict(rest)?;
-    Ok(ver.with_build(0))
-}
-
-fn parse_staged_identifier(raw: &str) -> Result<AppVersion, String> {
-    let trimmed = raw.trim();
-    let without_v = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    parse_release_tag(&format!("v{without_v}")).or_else(|_| AppVersion::parse(trimmed))
-}
-
-fn is_version_eligible_for_channel(
-    candidate: &AppVersion,
-    current_ver: &AppVersion,
-    channel: UpdateChannel,
-) -> bool {
-    *candidate > *current_ver
-        && candidate
-            .update_channel()
-            .map(|ch| channel.includes(ch))
-            .unwrap_or(false)
-}
-
-fn is_staged_identifier_eligible(
-    staged_ver_str: &str,
-    current_ver: &AppVersion,
-    channel: UpdateChannel,
-) -> bool {
-    parse_staged_identifier(staged_ver_str)
-        .map(|ver| is_version_eligible_for_channel(&ver, current_ver, channel))
-        .unwrap_or(false)
-}
-
-/// Enforces bidirectional symmetry between a GitHub Release's `prerelease` flag and
-/// the parsed canonical version channel (`false <=> stable`, `true <=> preview | beta`).
-fn validate_release_symmetry(
-    prerelease_flag: bool,
-    parsed: &AppVersion,
-) -> Result<UpdateChannel, String> {
-    let channel = parsed
-        .update_channel()
-        .ok_or_else(|| format!("非规范发布版本渠道: {parsed}"))?;
-    let expected_prerelease = !matches!(channel, UpdateChannel::Stable);
-    if prerelease_flag != expected_prerelease {
-        return Err(format!(
-            "发布对称性校验失败: prerelease={} 与版本渠道 {} 不一致 ({})",
-            prerelease_flag,
-            channel.as_str(),
-            parsed
-        ));
-    }
-    Ok(channel)
-}
-
-fn current_app_build() -> u64 {
-    option_env!("BEREAD_BUILD_NUMBER")
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 impl Ord for AppVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.major
-            .cmp(&other.major)
-            .then_with(|| self.minor.cmp(&other.minor))
-            .then_with(|| self.patch.cmp(&other.patch))
-            .then_with(|| self.extra4.cmp(&other.extra4))
-            .then_with(|| self.channel.cmp(&other.channel))
-            .then_with(|| self.build.cmp(&other.build))
+        (self.major, self.minor, self.patch, self.extra4, &self.channel, self.build).cmp(&(
+            other.major,
+            other.minor,
+            other.patch,
+            other.extra4,
+            &other.channel,
+            other.build,
+        ))
     }
 }
 
@@ -602,33 +286,126 @@ impl PartialOrd for AppVersion {
 
 impl fmt::Display for AppVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
         if self.extra4 > 0 {
-            write!(f, "{}.{}.{}.{}", self.major, self.minor, self.patch, self.extra4)?;
-        } else {
-            write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
+            write!(f, ".{}", self.extra4)?;
         }
         match &self.channel {
-            VersionChannel::Stable => {}
-            VersionChannel::Preview(n) => write!(f, "-preview.{n}")?,
-            VersionChannel::Beta(n) => write!(f, "-beta.{n}")?,
-            VersionChannel::LegacyPrerelease(idents) => {
-                if !idents.is_empty() {
-                    f.write_char('-')?;
-                    for (idx, ident) in idents.iter().enumerate() {
-                        if idx > 0 {
-                            f.write_char('.')?;
-                        }
-                        write!(f, "{ident}")?;
+            VersionChannel::Stable => Ok(()),
+            VersionChannel::Preview(n) => write!(f, "-preview.{n}"),
+            VersionChannel::Beta(n) => write!(f, "-beta.{n}"),
+            VersionChannel::LegacyPrerelease(idents) if !idents.is_empty() => {
+                f.write_char('-')?;
+                for (i, id) in idents.iter().enumerate() {
+                    if i > 0 {
+                        f.write_char('.')?;
                     }
+                    write!(f, "{id}")?;
                 }
+                Ok(())
             }
+            VersionChannel::LegacyPrerelease(_) => Ok(()),
         }
-        Ok(())
     }
 }
 
+fn parse_semver_num(seg: &str, raw: &str) -> Result<u64, String> {
+    if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("无效版本号: {raw}"));
+    }
+    if seg.len() > 1 && seg.starts_with('0') {
+        return Err(format!("版本号不允许前导零: {raw}"));
+    }
+    seg.parse::<u64>().map_err(|_| format!("无效版本号数值: {raw}"))
+}
+
+fn parse_positive_num(seg: &str, raw: &str) -> Result<u64, String> {
+    let n = parse_semver_num(seg, raw)?;
+    if n == 0 {
+        return Err(format!("序号/构建号必须大于等于 1: {raw}"));
+    }
+    Ok(n)
+}
+
+fn parse_canonical_prerelease(pre: &str, raw: &str) -> Result<VersionChannel, String> {
+    let parts: Vec<&str> = pre.split('.').collect();
+    let [label, num_str] = parts.as_slice() else {
+        return Err(format!("规范预发布版本仅允许单个序号段: {raw}"));
+    };
+    let num = parse_positive_num(num_str, raw)?;
+    match *label {
+        "beta" => Ok(VersionChannel::Beta(num)),
+        "preview" => Ok(VersionChannel::Preview(num)),
+        _ => Err(format!("不支持的预发布渠道标识 '{label}': {raw}")),
+    }
+}
+
+fn parse_legacy_prerelease(pre: &str, raw: &str) -> Result<VersionChannel, String> {
+    if pre.is_empty() {
+        return Err(format!("无效预发布版本标识: {raw}"));
+    }
+    let segments: Vec<&str> = pre.split('.').collect();
+    if segments.len() == 2
+        && matches!(segments[0], "beta" | "preview")
+        && !segments[1].is_empty()
+        && segments[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        parse_positive_num(segments[1], raw)?;
+    }
+    let mut idents = Vec::with_capacity(segments.len());
+    for seg in segments {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(format!("无效预发布版本标识: {raw}"));
+        }
+        if seg.bytes().all(|b| b.is_ascii_digit()) {
+            idents.push(PrereleaseIdent::Numeric(parse_semver_num(seg, raw)?));
+        } else {
+            idents.push(PrereleaseIdent::AlphaNumeric(seg.to_string()));
+        }
+    }
+    Ok(VersionChannel::LegacyPrerelease(idents))
+}
+
+/// Parses canonical `v<version>-b<build>` or legacy `v<version>` (build = 0).
+pub fn parse_release_tag(tag: &str) -> Result<AppVersion, String> {
+    let rest = tag.strip_prefix('v').ok_or_else(|| format!("发布标签必须以小写 v 开头: {tag}"))?;
+    if let Some((ver_part, build_part)) = rest.rsplit_once("-b") {
+        if !build_part.is_empty() && build_part.bytes().all(|b| b.is_ascii_digit()) {
+            let build = parse_positive_num(build_part, tag)?;
+            return Ok(AppVersion::parse_strict(ver_part)?.with_build(build));
+        }
+    }
+    Ok(AppVersion::parse_strict(rest)?.with_build(0))
+}
+
+fn parse_staged_identifier(raw: &str) -> Result<AppVersion, String> {
+    let trimmed = raw.trim();
+    let without_v = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    parse_release_tag(&format!("v{without_v}")).or_else(|_| AppVersion::parse(trimmed))
+}
+
+fn is_version_eligible_for_channel(
+    candidate: &AppVersion,
+    current_ver: &AppVersion,
+    channel: UpdateChannel,
+) -> bool {
+    *candidate > *current_ver && candidate.update_channel().is_some_and(|ch| channel.includes(ch))
+}
+
+fn is_staged_identifier_eligible(s: &str, cur: &AppVersion, ch: UpdateChannel) -> bool {
+    parse_staged_identifier(s).is_ok_and(|v| is_version_eligible_for_channel(&v, cur, ch))
+}
+
+fn is_cached_update_eligible(info: &AvailableUpdateInfo, cur: &AppVersion, ch: UpdateChannel) -> bool {
+    parse_cached_update_version(info).is_some_and(|v| is_version_eligible_for_channel(&v, cur, ch))
+}
+
+fn current_app_build() -> u64 {
+    option_env!("BEREAD_BUILD_NUMBER").and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
 // ---------------------------------------------------------------------------
-// Public IPC DTOs (camelCase)
+// Public IPC DTOs (camelCase — exact match to src/types.ts)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,10 +430,8 @@ pub enum UpdateCheckStatus {
 #[serde(rename_all = "camelCase")]
 pub enum UpdateInstallPhase {
     Idle,
-    Preparing,
     Downloading,
     Verifying,
-    Staging,
     Ready,
     Handoff,
     Celebrating,
@@ -669,18 +444,27 @@ pub struct AvailableUpdateInfo {
     pub version: String,
     #[serde(default)]
     pub build: u64,
+    #[serde(default)]
     pub tag_name: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub body: String,
+    #[serde(default)]
     pub published_at: Option<String>,
+    #[serde(default)]
     pub release_url: String,
+    #[serde(default)]
     pub asset_name: String,
+    #[serde(default)]
     pub download_url: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub download_urls: Vec<String>,
-    pub asset_size: u64,
+    #[serde(default)]
+    pub asset_size: Option<u64>,
+    #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
     pub prerelease: bool,
+    #[serde(default)]
     pub source: String,
 }
 
@@ -696,26 +480,27 @@ pub struct UpdateInstallProgressInfo {
 }
 
 impl UpdateInstallProgressInfo {
+    fn simple(phase: UpdateInstallPhase, target_version: Option<String>, fraction: f64, message: Option<String>) -> Self {
+        Self { phase, target_version, downloaded_bytes: 0, total_bytes: None, fraction, message }
+    }
+
+    fn with_bytes(
+        phase: UpdateInstallPhase,
+        target_version: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+        fraction: f64,
+        message: String,
+    ) -> Self {
+        Self { phase, target_version: Some(target_version), downloaded_bytes, total_bytes, fraction, message: Some(message) }
+    }
+
     fn idle() -> Self {
-        Self {
-            phase: UpdateInstallPhase::Idle,
-            target_version: None,
-            downloaded_bytes: 0,
-            total_bytes: None,
-            fraction: 0.0,
-            message: None,
-        }
+        Self::simple(UpdateInstallPhase::Idle, None, 0.0, None)
     }
 
     fn ready(version: String) -> Self {
-        Self {
-            phase: UpdateInstallPhase::Ready,
-            target_version: Some(version),
-            downloaded_bytes: 0,
-            total_bytes: None,
-            fraction: 1.0,
-            message: Some("更新包已就绪，重启后立即安装".to_string()),
-        }
+        Self::simple(UpdateInstallPhase::Ready, Some(version), 1.0, Some("更新包已就绪，重启后立即安装".to_string()))
     }
 }
 
@@ -736,41 +521,6 @@ pub struct WhatsNewInfo {
     pub dismissed: bool,
 }
 
-fn serialize_arc<S, T>(val: &Arc<T>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-    T: Serialize,
-{
-    val.as_ref().serialize(serializer)
-}
-
-fn deserialize_arc<'de, D, T>(deserializer: D) -> Result<Arc<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Arc::new)
-}
-
-fn serialize_opt_arc<S, T>(val: &Option<Arc<T>>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-    T: Serialize,
-{
-    match val {
-        Some(v) => serializer.serialize_some(v.as_ref()),
-        None => serializer.serialize_none(),
-    }
-}
-
-fn deserialize_opt_arc<'de, D, T>(deserializer: D) -> Result<Option<Arc<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(|opt| opt.map(Arc::new))
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppUpdateSnapshot {
@@ -787,28 +537,15 @@ pub struct AppUpdateSnapshot {
     pub available_update: Option<AvailableUpdateInfo>,
     pub staged_version: Option<String>,
     pub install_progress: UpdateInstallProgressInfo,
-    #[serde(
-        serialize_with = "serialize_opt_arc",
-        deserialize_with = "deserialize_opt_arc"
-    )]
-    pub whats_new: Option<Arc<WhatsNewInfo>>,
-    #[serde(serialize_with = "serialize_arc", deserialize_with = "deserialize_arc")]
-    pub changelog_entries: Arc<Vec<WhatsNewEntry>>,
+    pub whats_new: Option<WhatsNewInfo>,
+    pub changelog_entries: Vec<WhatsNewEntry>,
     pub open_version_page_on_launch: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StorageUsageInfo {
-    pub dir_path: String,
-    pub total_bytes: u64,
-    pub cleanable_bytes: u64,
-    pub file_count: u64,
-    pub cleanable_count: u64,
-}
+pub use crate::chat_sessions::StorageUsageInfo;
 
 // ---------------------------------------------------------------------------
-// Persisted state
+// Persisted State & Runtime State
 // ---------------------------------------------------------------------------
 
 fn default_true() -> bool {
@@ -826,7 +563,7 @@ struct PersistedUpdaterState {
     last_checked_at: Option<String>,
     #[serde(default)]
     cached_update: Option<AvailableUpdateInfo>,
-    #[serde(default)]
+    #[serde(default, alias = "lastKnownVersion")]
     last_installed_version: Option<String>,
     #[serde(default)]
     previous_version: Option<String>,
@@ -856,14 +593,13 @@ struct UpdaterInner {
     current_build: u64,
     edition: AppEdition,
     allows_app_updates: bool,
-    integrity_blocked: bool,
     check_status: UpdateCheckStatus,
     last_error: Option<String>,
     preview_update_override: Option<AvailableUpdateInfo>,
     staged_version: Option<String>,
     install_progress: Option<UpdateInstallProgressInfo>,
-    changelog_entries: Arc<Vec<WhatsNewEntry>>,
-    cached_whats_new: Option<Arc<WhatsNewInfo>>,
+    changelog_entries: Vec<WhatsNewEntry>,
+    cached_whats_new: Option<WhatsNewInfo>,
     open_version_page_on_launch: bool,
     persisted: PersistedUpdaterState,
     state_path: PathBuf,
@@ -873,6 +609,7 @@ struct UpdaterInner {
 #[derive(Clone)]
 pub struct UpdaterState {
     inner: Arc<Mutex<UpdaterInner>>,
+    active_update: Arc<Mutex<Option<(String, Update)>>>,
     check_lock: Arc<AsyncMutex<()>>,
     stage_lock: Arc<AsyncMutex<()>>,
     handoff_launched: Arc<AtomicBool>,
@@ -888,6 +625,43 @@ impl Default for UpdaterState {
 }
 
 impl UpdaterState {
+    fn lock_inner(&self) -> MutexGuard<'_, UpdaterInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_active_update(&self, value: Option<(String, Update)>) {
+        *self.active_update.lock().unwrap_or_else(|e| e.into_inner()) = value;
+    }
+
+    fn get_active_update(&self) -> Option<(String, Update)> {
+        self.active_update.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn get_active_update_matching(&self, staged_id: &str) -> Option<Update> {
+        self.active_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|(id, u)| (id == staged_id).then(|| u.clone()))
+    }
+
+    fn clear_active_update_if_ineligible(&self, current_ver: &AppVersion, channel: UpdateChannel) {
+        let mut guard = self.active_update.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|(id, _)| !is_staged_identifier_eligible(id, current_ver, channel)) {
+            *guard = None;
+        }
+    }
+
+    fn update_and_emit(&self, app: &AppHandle, f: impl FnOnce(&mut UpdaterInner)) -> AppUpdateSnapshot {
+        let snap = {
+            let mut guard = self.lock_inner();
+            f(&mut guard);
+            guard.to_snapshot()
+        };
+        emit_snapshot(app, &snap);
+        snap
+    }
+
     pub fn new() -> Self {
         let current_version_str = env!("CARGO_PKG_VERSION").to_string();
         let current_build = current_app_build();
@@ -896,9 +670,7 @@ impl UpdaterState {
             .with_build(current_build);
 
         let edition = detect_edition(&current_ver);
-        let default_channel = current_ver
-            .update_channel()
-            .unwrap_or(UpdateChannel::Stable);
+        let default_channel = current_ver.update_channel().unwrap_or(UpdateChannel::Stable);
         let preview_env = read_env_non_empty(ENV_PREVIEW_UPDATE);
         let allows_app_updates = edition != AppEdition::Dev || preview_env.is_some();
 
@@ -915,96 +687,66 @@ impl UpdaterState {
         }
         let effective_channel = persisted.update_channel.unwrap_or(default_channel);
 
-        // Track version progression across launches
         match persisted.last_installed_version.clone() {
             None => {
-                // First installation: do not mark What's New as unread
                 persisted.last_installed_version = Some(current_version_str.clone());
                 persisted.seen_whats_new_version = Some(current_version_str.clone());
                 dirty = true;
             }
             Some(prev) if prev != current_version_str => {
-                let upgraded = AppVersion::parse(&prev)
-                    .map(|prev_ver| current_ver > prev_ver)
-                    .unwrap_or(false);
-                if upgraded {
+                if AppVersion::parse(&prev).is_ok_and(|pv| current_ver > pv) {
                     persisted.previous_version = Some(prev);
-                    persisted.last_installed_version = Some(current_version_str.clone());
                 } else {
-                    persisted.last_installed_version = Some(current_version_str.clone());
                     persisted.seen_whats_new_version = Some(current_version_str.clone());
                 }
+                persisted.last_installed_version = Some(current_version_str.clone());
                 dirty = true;
             }
             Some(_) => {}
         }
 
-        // Prune stale or channel-incompatible cached_update <= current_version
-        if let Some(ref cached) = persisted.cached_update {
-            let still_eligible = parse_cached_update_version(cached)
-                .map(|v| {
-                    v > current_ver
-                        && v.update_channel()
-                            .map(|ch| effective_channel.includes(ch))
-                            .unwrap_or(false)
-                })
-                .unwrap_or(false);
-            if !still_eligible {
-                persisted.cached_update = None;
-                dirty = true;
-            }
+        if persisted.cached_update.as_ref().is_some_and(|c| !is_cached_update_eligible(c, &current_ver, effective_channel)) {
+            persisted.cached_update = None;
+            dirty = true;
         }
 
-        // Check if we just relaunched from an in-app update (success or handoff failure)
-        let mut install_progress = None;
-        let mut open_version_page_on_launch = false;
-        let mut startup_last_error: Option<String> = consume_last_install_error(&updates_dir);
-        if let Some(pending) = persisted.pending_relaunch_version.clone() {
-            let matches_current = parse_staged_identifier(&pending)
-                .map(|v| {
-                    v.same_marketing_version(&current_ver)
-                        && (v.build == 0 || current_ver.build == 0 || v.build == current_ver.build)
-                })
-                .unwrap_or(pending == current_version_str);
-            persisted.pending_relaunch_version = None;
-            dirty = true;
-            if matches_current {
-                startup_last_error = None;
-                install_progress = Some(UpdateInstallProgressInfo {
-                    phase: UpdateInstallPhase::Celebrating,
-                    target_version: Some(current_version_str.clone()),
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    fraction: 1.0,
-                    message: Some(format!("已成功更新至 v{current_version_str}")),
-                });
-                open_version_page_on_launch = true;
+        let mut startup_last_error = None;
+        let (install_progress, open_version_page_on_launch) =
+            if let Some(pending) = persisted.pending_relaunch_version.take() {
+                dirty = true;
+                let matches = parse_staged_identifier(&pending).map_or_else(
+                    |_| pending == current_version_str,
+                    |v| {
+                        v.same_marketing_version(&current_ver)
+                            && (v.build == 0 || current_ver.build == 0 || v.build == current_ver.build)
+                    },
+                );
+                if matches {
+                    (
+                        Some(UpdateInstallProgressInfo::simple(
+                            UpdateInstallPhase::Celebrating,
+                            Some(current_version_str.clone()),
+                            1.0,
+                            Some(format!("已成功更新至 v{current_version_str}")),
+                        )),
+                        true,
+                    )
+                } else {
+                    let msg = "上次更新未能完成，请稍后重试".to_string();
+                    startup_last_error = Some(msg.clone());
+                    (
+                        Some(UpdateInstallProgressInfo::simple(
+                            UpdateInstallPhase::Failed,
+                            Some(pending),
+                            0.0,
+                            Some(msg),
+                        )),
+                        true,
+                    )
+                }
             } else {
-                let err_msg = startup_last_error
-                    .clone()
-                    .unwrap_or_else(|| "上次更新未能完成，请稍后重试".to_string());
-                startup_last_error = Some(err_msg.clone());
-                install_progress = Some(UpdateInstallProgressInfo {
-                    phase: UpdateInstallPhase::Failed,
-                    target_version: Some(pending),
-                    downloaded_bytes: 0,
-                    total_bytes: None,
-                    fraction: 0.0,
-                    message: Some(err_msg),
-                });
-                open_version_page_on_launch = true;
-            }
-        } else if let Some(ref err_msg) = startup_last_error {
-            install_progress = Some(UpdateInstallProgressInfo {
-                phase: UpdateInstallPhase::Failed,
-                target_version: None,
-                downloaded_bytes: 0,
-                total_bytes: None,
-                fraction: 0.0,
-                message: Some(err_msg.clone()),
-            });
-            open_version_page_on_launch = true;
-        }
+                (None, false)
+            };
 
         if dirty {
             if let Err(err) = save_persisted_state(&state_path, &persisted) {
@@ -1012,32 +754,19 @@ impl UpdaterState {
             }
         }
 
-        let changelog_entries = Arc::new(parse_changelog(EMBEDDED_CHANGELOG));
+        let changelog_entries = parse_changelog(EMBEDDED_CHANGELOG);
         let cached_whats_new = build_whats_new(
             &changelog_entries,
             persisted.previous_version.as_deref(),
             &current_version_str,
             persisted.seen_whats_new_version.as_deref(),
-        )
-        .map(Arc::new);
-        // Defer staged-version directory walk to start_background_loop() right after window.show()
-        // so UpdaterState::new() stays lightweight during cold start.
-        let staged_version = None;
-
-        // Optional dev-mode preview update injection when BEREAD_PREVIEW_UPDATE=<semver>
-        // is set without a custom feed URL
-        let preview_update_override = if edition == AppEdition::Dev
-            && read_env_non_empty(ENV_UPDATE_FEED_URL).is_none()
-        {
-            preview_env
-                .as_deref()
-                .and_then(|v| build_preview_override(v, &current_ver))
+        );
+        let preview_update_override = if edition == AppEdition::Dev && custom_endpoint_url().is_none() {
+            preview_env.as_deref().and_then(|v| build_preview_override(v, &current_ver))
         } else {
             None
         };
-
-        let check_status = if preview_update_override.is_some() || persisted.cached_update.is_some()
-        {
+        let check_status = if preview_update_override.is_some() || persisted.cached_update.is_some() {
             UpdateCheckStatus::UpdateAvailable
         } else if persisted.last_checked_at.is_some() {
             UpdateCheckStatus::UpToDate
@@ -1045,27 +774,25 @@ impl UpdaterState {
             UpdateCheckStatus::NeverChecked
         };
 
-        let inner = UpdaterInner {
-            current_version: current_version_str,
-            current_build,
-            edition,
-            allows_app_updates,
-            integrity_blocked: false,
-            check_status,
-            last_error: startup_last_error,
-            preview_update_override,
-            staged_version,
-            install_progress,
-            changelog_entries,
-            cached_whats_new,
-            open_version_page_on_launch,
-            persisted,
-            state_path,
-            updates_dir,
-        };
-
         Self {
-            inner: Arc::new(Mutex::new(inner)),
+            inner: Arc::new(Mutex::new(UpdaterInner {
+                current_version: current_version_str,
+                current_build,
+                edition,
+                allows_app_updates,
+                check_status,
+                last_error: startup_last_error,
+                preview_update_override,
+                staged_version: None,
+                install_progress,
+                changelog_entries,
+                cached_whats_new,
+                open_version_page_on_launch,
+                persisted,
+                state_path,
+                updates_dir,
+            })),
+            active_update: Arc::new(Mutex::new(None)),
             check_lock: Arc::new(AsyncMutex::new(())),
             stage_lock: Arc::new(AsyncMutex::new(())),
             handoff_launched: Arc::new(AtomicBool::new(false)),
@@ -1076,8 +803,7 @@ impl UpdaterState {
     }
 
     pub fn snapshot(&self) -> AppUpdateSnapshot {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.to_snapshot()
+        self.lock_inner().to_snapshot()
     }
 }
 
@@ -1089,77 +815,48 @@ impl UpdaterInner {
     }
 
     fn running_channel(&self) -> UpdateChannel {
-        self.current_app_version()
-            .update_channel()
-            .unwrap_or(UpdateChannel::Stable)
+        self.current_app_version().update_channel().unwrap_or(UpdateChannel::Stable)
     }
 
     fn effective_update_channel(&self) -> UpdateChannel {
-        self.persisted
-            .update_channel
-            .unwrap_or_else(|| self.running_channel())
+        self.persisted.update_channel.unwrap_or_else(|| self.running_channel())
     }
 
     fn apply_update_channel(&mut self, channel: UpdateChannel) -> AppUpdateSnapshot {
         self.persisted.update_channel = Some(channel);
         let current_ver = self.current_app_version();
 
-        let is_info_eligible = |info: &AvailableUpdateInfo| -> bool {
-            parse_cached_update_version(info)
-                .map(|v| {
-                    v > current_ver
-                        && v.update_channel()
-                            .map(|ch| channel.includes(ch))
-                            .unwrap_or(false)
-                })
-                .unwrap_or(false)
-        };
-
         let mut cleared_candidate = false;
-        if let Some(ref cached) = self.persisted.cached_update {
-            if !is_info_eligible(cached) {
-                self.persisted.cached_update = None;
+        for slot in [&mut self.persisted.cached_update, &mut self.preview_update_override] {
+            if slot.as_ref().is_some_and(|u| !is_cached_update_eligible(u, &current_ver, channel)) {
+                *slot = None;
                 cleared_candidate = true;
             }
         }
-        if let Some(ref preview_override) = self.preview_update_override {
-            if !is_info_eligible(preview_override) {
-                self.preview_update_override = None;
-                cleared_candidate = true;
-            }
+        if self
+            .persisted
+            .pending_relaunch_version
+            .as_deref()
+            .is_some_and(|p| !is_staged_identifier_eligible(p, &current_ver, channel))
+        {
+            self.persisted.pending_relaunch_version = None;
         }
 
-        if let Some(ref pending) = self.persisted.pending_relaunch_version {
-            if !is_staged_identifier_eligible(pending, &current_ver, channel) {
-                self.persisted.pending_relaunch_version = None;
-            }
-        }
-
-        let purged_staged =
-            purge_incompatible_staged_artifacts(&self.updates_dir, &current_ver, channel);
-        let next_staged =
-            detect_staged_version_for_channel(&self.updates_dir, &current_ver, channel);
+        let purged = purge_incompatible_staged_artifacts(&self.updates_dir, &current_ver, channel);
+        let next_staged = detect_staged_version_for_channel(&self.updates_dir, &current_ver, channel);
         let staged_cleared = self.staged_version.is_some() && next_staged != self.staged_version;
         self.staged_version = next_staged;
 
-        if purged_staged || staged_cleared || cleared_candidate {
-            if self.staged_version.is_none() {
-                if let Some(ref progress) = self.install_progress {
-                    if matches!(
-                        progress.phase,
-                        UpdateInstallPhase::Ready | UpdateInstallPhase::Failed
-                    ) {
-                        self.install_progress = None;
-                    }
-                }
-            }
+        if (purged || staged_cleared || cleared_candidate)
+            && self.staged_version.is_none()
+            && self.install_progress.as_ref().is_some_and(|p| {
+                matches!(p.phase, UpdateInstallPhase::Ready | UpdateInstallPhase::Failed)
+            })
+        {
+            self.install_progress = None;
         }
-
         if self.effective_available_update().is_none()
-            && (cleared_candidate
-                || purged_staged
-                || staged_cleared
-                || self.check_status == UpdateCheckStatus::UpdateAvailable)
+            && (cleared_candidate || purged || staged_cleared || self.check_status == UpdateCheckStatus::UpdateAvailable)
         {
             self.check_status = UpdateCheckStatus::UpToDate;
             self.last_error = None;
@@ -1170,10 +867,7 @@ impl UpdaterInner {
     }
 
     fn effective_available_update(&self) -> Option<AvailableUpdateInfo> {
-        self.persisted
-            .cached_update
-            .clone()
-            .or_else(|| self.preview_update_override.clone())
+        self.persisted.cached_update.clone().or_else(|| self.preview_update_override.clone())
     }
 
     fn refresh_whats_new(&mut self) {
@@ -1182,18 +876,15 @@ impl UpdaterInner {
             self.persisted.previous_version.as_deref(),
             &self.current_version,
             self.persisted.seen_whats_new_version.as_deref(),
-        )
-        .map(Arc::new);
+        );
     }
 
     fn to_snapshot(&self) -> AppUpdateSnapshot {
-        let install_progress = match &self.install_progress {
-            Some(progress) => progress.clone(),
-            None => match &self.staged_version {
-                Some(staged) => UpdateInstallProgressInfo::ready(staged.clone()),
-                None => UpdateInstallProgressInfo::idle(),
-            },
-        };
+        let install_progress = self.install_progress.clone().unwrap_or_else(|| {
+            self.staged_version
+                .clone()
+                .map_or_else(UpdateInstallProgressInfo::idle, UpdateInstallProgressInfo::ready)
+        });
         AppUpdateSnapshot {
             current_version: self.current_version.clone(),
             current_build: self.current_build,
@@ -1209,7 +900,7 @@ impl UpdaterInner {
             staged_version: self.staged_version.clone(),
             install_progress,
             whats_new: self.cached_whats_new.clone(),
-            changelog_entries: Arc::clone(&self.changelog_entries),
+            changelog_entries: self.changelog_entries.clone(),
             open_version_page_on_launch: self.open_version_page_on_launch,
         }
     }
@@ -1232,10 +923,7 @@ fn detect_edition(current: &AppVersion) -> AppEdition {
 }
 
 fn read_env_non_empty(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    std::env::var(key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn parse_cached_update_version(cached: &AvailableUpdateInfo) -> Option<AppVersion> {
@@ -1257,38 +945,111 @@ fn build_preview_override(raw_version: &str, current: &AppVersion) -> Option<Ava
     }
     let version = parsed.to_string();
     let tag_name = format!("v{version}");
-    let asset_name = format!("BeRead_{version}_aarch64.dmg");
-    let download_url = format!(
-        "https://github.com/elijah7x/beread/releases/download/{tag_name}/{asset_name}"
-    );
+    let asset_name = format!("BeRead_{version}_aarch64.app.tar.gz");
     Some(AvailableUpdateInfo {
         version: version.clone(),
         build: parsed.build,
         tag_name: tag_name.clone(),
         name: format!("BeRead {version}"),
-        body: format!(
-            "### 联调预览版本\n- 通过环境变量 `{ENV_PREVIEW_UPDATE}={version}` 注入的测试更新。"
-        ),
+        body: format!("### 联调预览版本\n- 通过环境变量 `{ENV_PREVIEW_UPDATE}={version}` 注入的测试更新。"),
         published_at: Some(utc_now_iso8601()),
         release_url: format!("{ALLOWED_GITHUB_REPO_PREFIX}releases/tag/{tag_name}"),
-        asset_name,
-        download_url: download_url.clone(),
-        download_urls: vec![download_url],
-        asset_size: 0,
+        asset_name: asset_name.clone(),
+        download_url: format!("{ALLOWED_GITHUB_REPO_PREFIX}releases/download/{tag_name}/{asset_name}"),
+        asset_size: None,
         sha256: None,
         prerelease: parsed.is_prerelease(),
         source: "preview-env".to_string(),
     })
 }
 
-fn load_persisted_state(path: &Path) -> PersistedUpdaterState {
-    match fs::read_to_string(path) {
-        Ok(content) => serde_json::from_str(&content).unwrap_or_else(|err| {
-            log::warn!("updater: failed to parse updater_state.json, resetting defaults: {err}");
-            PersistedUpdaterState::default()
-        }),
-        Err(_) => PersistedUpdaterState::default(),
+fn emit_snapshot(app: &AppHandle, snapshot: &AppUpdateSnapshot) {
+    if let Err(err) = app.emit(UPDATER_EVENT_NAME, snapshot) {
+        log::debug!("updater: failed to emit {UPDATER_EVENT_NAME}: {err}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// File Persistence & Staging Directory Helpers
+// ---------------------------------------------------------------------------
+
+fn load_persisted_state(path: &Path) -> PersistedUpdaterState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| {
+            serde_json::from_str(&s)
+                .map_err(|e| log::warn!("updater: failed to parse updater_state.json: {e}"))
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("无效更新目录路径: {}", dir.display()));
+        }
+    } else {
+        if let Some(parent) = dir.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建更新目录父路径失败: {e}"))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir) {
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(format!("创建更新目录失败: {e}"));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(dir).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    }
+    let meta = fs::symlink_metadata(dir).map_err(|e| format!("读取更新目录元数据失败: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("更新目录校验失败: {}", dir.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("设置更新目录权限失败: {e}"))?;
+    }
+    Ok(())
+}
+
+fn write_file_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    use std::io::Write as IoWrite;
+    let parent = path.parent().ok_or_else(|| format!("无法确定目标文件目录: {}", path.display()))?;
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    let res: Result<(), String> = (|| {
+        let mut f = opts.open(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
+        f.write_all(bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+        f.sync_all().map_err(|e| format!("同步临时文件失败: {e}"))?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("设置临时文件权限失败: {e}"))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("原子替换目标文件失败: {e}"))
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn save_persisted_state(path: &Path, state: &PersistedUpdaterState) -> Result<(), String> {
@@ -1296,13 +1057,10 @@ fn save_persisted_state(path: &Path, state: &PersistedUpdaterState) -> Result<()
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
     let payload = serde_json::to_vec_pretty(state).map_err(|e| format!("序列化更新状态失败: {e}"))?;
-    let tmp_path = path.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4()));
-    fs::write(&tmp_path, &payload).map_err(|e| format!("写入临时更新状态失败: {e}"))?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("保存更新状态失败: {err}"));
+    if fs::read(path).ok().as_deref() == Some(payload.as_slice()) {
+        return Ok(());
     }
-    Ok(())
+    write_file_atomic_mode(path, &payload, 0o600).map_err(|e| format!("保存更新状态失败: {e}"))
 }
 
 fn detect_staged_version_for_channel(
@@ -1310,29 +1068,17 @@ fn detect_staged_version_for_channel(
     current_ver: &AppVersion,
     channel: UpdateChannel,
 ) -> Option<String> {
-    let entries = fs::read_dir(updates_dir).ok()?;
     let mut best: Option<(AppVersion, String)> = None;
-    for entry in entries.flatten() {
+    for entry in fs::read_dir(updates_dir).ok()?.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        if !path.is_dir() || name.starts_with('.') || !path.join(STAGED_ARCHIVE_NAME).is_file() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        let Ok(ver) = parse_staged_identifier(name) else {
-            continue;
-        };
-        if !is_version_eligible_for_channel(&ver, current_ver, channel) {
-            continue;
-        }
-        if !path.join(APP_BUNDLE_NAME).is_dir() {
-            continue;
-        }
-        if best.as_ref().map(|(b, _)| ver > *b).unwrap_or(true) {
+        let Ok(ver) = parse_staged_identifier(name) else { continue };
+        if is_version_eligible_for_channel(&ver, current_ver, channel)
+            && best.as_ref().map_or(true, |(b, _)| ver > *b)
+        {
             best = Some((ver, name.to_string()));
         }
     }
@@ -1344,181 +1090,94 @@ fn purge_incompatible_staged_artifacts(
     current_ver: &AppVersion,
     channel: UpdateChannel,
 ) -> bool {
-    let Ok(entries) = fs::read_dir(updates_dir) else {
-        return false;
-    };
-    let mut purged_any = false;
+    let Ok(entries) = fs::read_dir(updates_dir) else { return false };
+    let mut purged = false;
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name == LAST_INSTALL_ERROR_FILE || name == "install.log" {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        if !path.is_dir() {
             continue;
         }
-        if path.is_dir() {
-            if name.starts_with(".stage-") {
-                if fs::remove_dir_all(&path).is_ok() {
-                    purged_any = true;
-                }
-                continue;
-            }
-            if name.starts_with('.') {
-                continue;
-            }
-            let eligible = is_staged_identifier_eligible(name, current_ver, channel);
-            if !eligible && fs::remove_dir_all(&path).is_ok() {
-                purged_any = true;
-            }
+        let stale = name.starts_with(".stage-")
+            || (!name.starts_with('.')
+                && (!path.join(STAGED_ARCHIVE_NAME).is_file()
+                    || !is_staged_identifier_eligible(name, current_ver, channel)));
+        if stale && fs::remove_dir_all(&path).is_ok() {
+            purged = true;
         }
     }
-    purged_any
-}
-
-fn emit_snapshot(app: &AppHandle, snapshot: &AppUpdateSnapshot) {
-    if let Err(err) = app.emit(UPDATER_EVENT_NAME, snapshot) {
-        log::debug!("updater: failed to emit {UPDATER_EVENT_NAME}: {err}");
-    }
+    purged
 }
 
 // ---------------------------------------------------------------------------
-// CHANGELOG parsing & What's New
+// CHANGELOG Parsing & What's New
 // ---------------------------------------------------------------------------
 
 pub fn parse_changelog(markdown: &str) -> Vec<WhatsNewEntry> {
     let mut entries = Vec::new();
-    let mut current_version: Option<String> = None;
-    let mut current_date: Option<String> = None;
-    let mut current_lines: Vec<&str> = Vec::new();
-
+    let mut cur: Option<(String, Option<String>)> = None;
+    let mut lines: Vec<&str> = Vec::new();
+    let flush = |out: &mut Vec<WhatsNewEntry>, cur: &mut Option<(String, Option<String>)>, buf: &mut Vec<&str>| {
+        if let Some((version, date)) = cur.take() {
+            let start = buf.iter().position(|l| !l.trim().is_empty()).unwrap_or(buf.len());
+            let end = buf.iter().rposition(|l| !l.trim().is_empty()).map_or(start, |i| i + 1);
+            let body = if start >= end { String::new() } else { buf[start..end].join("\n") };
+            out.push(WhatsNewEntry { version, date, body });
+            buf.clear();
+        }
+    };
     for line in markdown.lines() {
         if let Some(heading) = line.strip_prefix("## ") {
-            if let Some(ver) = current_version.take() {
-                entries.push(WhatsNewEntry {
-                    version: ver,
-                    date: current_date.take(),
-                    body: trim_blank_edges(&current_lines),
-                });
-                current_lines.clear();
-            }
-            if let Some((ver, date)) = parse_changelog_heading(heading) {
-                current_version = Some(ver);
-                current_date = date;
-            }
-            continue;
-        }
-        if current_version.is_some() {
-            current_lines.push(line);
+            flush(&mut entries, &mut cur, &mut lines);
+            let trimmed = heading.trim();
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            cur = parts.next().and_then(|tok| {
+                let ver = AppVersion::parse(tok.trim().trim_start_matches('[').trim_end_matches(']')).ok()?;
+                let date = parts
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_start_matches(['-', '–', '—'])
+                    .trim()
+                    .trim_start_matches('(')
+                    .trim_end_matches(')')
+                    .trim();
+                Some((ver.to_string(), (!date.is_empty()).then(|| date.to_string())))
+            });
+        } else if cur.is_some() {
+            lines.push(line);
         }
     }
-
-    if let Some(ver) = current_version.take() {
-        entries.push(WhatsNewEntry {
-            version: ver,
-            date: current_date.take(),
-            body: trim_blank_edges(&current_lines),
-        });
-    }
-
+    flush(&mut entries, &mut cur, &mut lines);
     entries
 }
 
-fn parse_changelog_heading(heading: &str) -> Option<(String, Option<String>)> {
-    let trimmed = heading.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Extract first whitespace-delimited token as version (handling optional [v0.1.0])
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let raw_ver_token = parts.next()?.trim();
-    let rest = parts.next().unwrap_or("").trim();
-
-    let clean_ver = raw_ver_token
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let parsed_ver = AppVersion::parse(clean_ver).ok()?;
-
-    let date = if rest.is_empty() {
-        None
-    } else {
-        let stripped = rest
-            .trim_start_matches('-')
-            .trim_start_matches('–')
-            .trim_start_matches('—')
-            .trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
-            .trim();
-        if stripped.is_empty() {
-            None
-        } else {
-            Some(stripped.to_string())
-        }
-    };
-
-    Some((parsed_ver.to_string(), date))
-}
-
-fn trim_blank_edges(lines: &[&str]) -> String {
-    let start = lines
-        .iter()
-        .position(|l| !l.trim().is_empty())
-        .unwrap_or(lines.len());
-    let end = lines
-        .iter()
-        .rposition(|l| !l.trim().is_empty())
-        .map(|i| i + 1)
-        .unwrap_or(start);
-    if start >= end {
-        String::new()
-    } else {
-        lines[start..end].join("\n")
-    }
-}
-
 fn build_whats_new(
-    changelog_entries: &[WhatsNewEntry],
+    changelog: &[WhatsNewEntry],
     previous_version: Option<&str>,
     current_version: &str,
-    seen_whats_new_version: Option<&str>,
+    seen_version: Option<&str>,
 ) -> Option<WhatsNewInfo> {
     let from_str = previous_version?;
     let from_ver = AppVersion::parse(from_str).ok()?;
-    let current_ver = AppVersion::parse(current_version).ok()?;
-    if current_ver <= from_ver {
+    let cur_ver = AppVersion::parse(current_version).ok()?;
+    if cur_ver <= from_ver {
         return None;
     }
-
-    let mut matched: Vec<WhatsNewEntry> = changelog_entries
+    let mut matched: Vec<WhatsNewEntry> = changelog
         .iter()
-        .filter(|entry| {
-            AppVersion::parse(&entry.version)
-                .map(|v| v > from_ver && v <= current_ver)
-                .unwrap_or(false)
-        })
+        .filter(|e| AppVersion::parse(&e.version).is_ok_and(|v| v > from_ver && v <= cur_ver))
         .cloned()
         .collect();
-
     if matched.is_empty() {
-        if let Some(exact) = changelog_entries.iter().find(|entry| {
-            AppVersion::parse(&entry.version)
-                .map(|v| v == current_ver)
-                .unwrap_or(false)
-        }) {
+        if let Some(exact) = changelog.iter().find(|e| AppVersion::parse(&e.version).is_ok_and(|v| v == cur_ver)) {
             matched.push(exact.clone());
         }
     }
-
     if matched.is_empty() {
         return None;
     }
-
-    let dismissed = seen_whats_new_version
-        .and_then(|seen| AppVersion::parse(seen).ok())
-        .map(|seen_ver| seen_ver >= current_ver)
-        .unwrap_or(false);
-
+    let dismissed = seen_version.and_then(|s| AppVersion::parse(s).ok()).is_some_and(|v| v >= cur_ver);
     Some(WhatsNewInfo {
         from_version: Some(from_str.to_string()),
         to_version: current_version.to_string(),
@@ -1528,445 +1187,168 @@ fn build_whats_new(
 }
 
 // ---------------------------------------------------------------------------
-// URL Allowlist & Origin Validation
+// URL Validation, OS Version Detection & Manifest Helpers
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AllowedOrigin {
-    scheme: String,
-    host: String,
-    port: Option<u16>,
-}
-
-impl AllowedOrigin {
-    fn from_https_url(raw: &str) -> Option<Self> {
-        let parsed = Url::parse(raw.trim()).ok()?;
-        if parsed.scheme() != "https" {
-            return None;
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return None;
-        }
-        let host = parsed.host_str()?.to_ascii_lowercase();
-        Some(Self {
-            scheme: "https".to_string(),
-            host,
-            port: parsed.port_or_known_default(),
-        })
-    }
-
-    fn matches(&self, url: &Url) -> bool {
-        if url.scheme() != self.scheme {
-            return false;
-        }
-        if !url.username().is_empty() || url.password().is_some() {
-            return false;
-        }
-        let Some(host) = url.host_str() else {
-            return false;
-        };
-        host.eq_ignore_ascii_case(&self.host) && url.port_or_known_default() == self.port
-    }
-}
-
-fn custom_feed_url() -> Option<String> {
-    let raw = read_env_non_empty(ENV_UPDATE_FEED_URL)?;
-    if AllowedOrigin::from_https_url(&raw).is_some() {
-        Some(raw)
-    } else {
-        log::warn!("updater: ignoring non-HTTPS {ENV_UPDATE_FEED_URL}: {raw}");
-        None
-    }
-}
-
-pub fn is_allowed_feed_download_url(raw_url: &str, custom_feed: Option<&str>) -> bool {
-    if raw_url.contains("..") {
-        return false;
-    }
-    let Ok(url) = Url::parse(raw_url.trim()) else {
-        return false;
-    };
-    if url.scheme() != "https" {
-        return false;
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-
-    // Official GitHub Releases download path
-    if host.eq_ignore_ascii_case("github.com")
-        && url.port().is_none()
-        && url.path().starts_with(ALLOWED_GITHUB_DOWNLOAD_PATH_PREFIX)
-        && !url.path().contains("..")
-    {
-        return true;
-    }
-
-    // Same-origin HTTPS as BEREAD_UPDATE_FEED_URL
-    if let Some(cf) = custom_feed {
-        if let Some(origin) = AllowedOrigin::from_https_url(cf) {
-            if origin.matches(&url) {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn is_allowed_asset_redirect_url(url: &Url, custom_origin: Option<&AllowedOrigin>) -> bool {
-    if url.scheme() != "https" {
-        return false;
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host_lower = host.to_ascii_lowercase();
-
-    if url.port().is_none() {
-        if host_lower == "github.com"
-            && url.path().starts_with(ALLOWED_GITHUB_DOWNLOAD_PATH_PREFIX)
-            && !url.path().contains("..")
-        {
-            return true;
-        }
-        if host_lower == "objects.githubusercontent.com"
-            || host_lower == "release-assets.githubusercontent.com"
-        {
-            return true;
-        }
-    }
-
-    if let Some(origin) = custom_origin {
-        if origin.matches(url) {
-            return true;
-        }
-    }
-
-    false
-}
 
 pub fn is_allowed_release_page_url(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
     if !trimmed.starts_with(ALLOWED_GITHUB_REPO_PREFIX) || trimmed.contains("..") {
         return false;
     }
-    let Ok(url) = Url::parse(trimmed) else {
-        return false;
-    };
-    url.scheme() == "https"
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url
-            .host_str()
-            .map(|h| h.eq_ignore_ascii_case("github.com"))
-            .unwrap_or(false)
-        && url.path().starts_with("/elijah7x/beread/")
+    Url::parse(trimmed).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.port().is_none()
+            && u.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+            && u.path().starts_with("/elijah7x/beread/")
+    })
 }
 
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-// ---------------------------------------------------------------------------
-// Static Feed Schema (v2 & v1) & Multi-Source Reconciliation
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct UpdateFeedDocument {
-    #[serde(alias = "schemaVersion")]
-    schema_version: u32,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    latest: Option<FeedReleaseItem>,
-    #[serde(default)]
-    releases: Vec<FeedReleaseItem>,
-    // Optional flat-v1 top-level fields
-    #[serde(default)]
-    version: Option<String>,
-    #[serde(default)]
-    build: Option<u64>,
-    #[allow(dead_code)]
-    #[serde(default, alias = "minimumSystemVersion")]
-    minimum_system_version: Option<String>,
-    #[serde(default, alias = "tagName")]
-    tag_name: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default, alias = "body")]
-    notes: Option<String>,
-    #[serde(default, alias = "publishedAt")]
-    published_at: Option<String>,
-    #[serde(default, alias = "releaseUrl")]
-    release_url: Option<String>,
-    #[serde(default, alias = "assetName")]
-    asset_name: Option<String>,
-    #[serde(default, alias = "downloadUrl", alias = "url")]
-    download_url: Option<String>,
-    #[serde(default, alias = "assetSize", alias = "asset_size")]
-    size: Option<u64>,
-    #[serde(default)]
-    sha256: Option<String>,
-    #[serde(default)]
-    platform: Option<String>,
-    #[serde(default)]
-    arch: Option<String>,
-    #[serde(default)]
-    prerelease: bool,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct FeedAssetItem {
-    #[serde(default, alias = "assetName")]
-    name: Option<String>,
-    #[serde(
-        default,
-        alias = "browser_download_url",
-        alias = "downloadUrl",
-        alias = "url"
-    )]
-    download_url: Option<String>,
-    #[serde(default, alias = "downloadUrls")]
-    download_urls: Vec<String>,
-    #[serde(alias = "asset_size", alias = "assetSize")]
-    size: u64,
-    sha256: String,
-    #[serde(default)]
-    platform: Option<String>,
-    #[serde(default)]
-    arch: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct FeedReleaseItem {
-    version: String,
-    #[serde(default)]
-    build: Option<u64>,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default, alias = "tagName")]
-    tag_name: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default, alias = "notes")]
-    body: Option<String>,
-    #[serde(default, alias = "publishedAt")]
-    published_at: Option<String>,
-    #[serde(default, alias = "releaseUrl")]
-    release_url: Option<String>,
-    #[serde(default)]
-    assets: Vec<FeedAssetItem>,
-    #[serde(default, alias = "assetName")]
-    asset_name: Option<String>,
-    #[serde(default, alias = "downloadUrl", alias = "url")]
-    download_url: Option<String>,
-    #[serde(default, alias = "assetSize", alias = "size")]
-    asset_size: Option<u64>,
-    #[serde(default)]
-    sha256: Option<String>,
-    #[serde(default)]
-    platform: Option<String>,
-    #[serde(default)]
-    arch: Option<String>,
-    #[serde(default)]
-    prerelease: bool,
-}
-
-fn infer_asset_platform(asset_name: &str) -> &'static str {
-    let lower = asset_name.to_ascii_lowercase();
-    if lower.ends_with(".dmg") || lower.ends_with(".app.tar.gz") || lower.ends_with(".pkg") {
-        "macos"
-    } else if lower.ends_with(".msi") || lower.ends_with(".exe") {
-        "windows"
-    } else if lower.ends_with(".appimage") || lower.ends_with(".deb") || lower.ends_with(".rpm") {
-        "linux"
-    } else {
-        "macos"
+fn is_allowed_custom_endpoint_url(raw: &str, allow_local_http: bool) -> Option<Url> {
+    let url = Url::parse(raw.trim()).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
     }
-}
-
-fn normalize_arch_token(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "aarch64" | "arm64" | "apple-silicon" => Some("aarch64"),
-        "x86_64" | "x64" | "amd64" | "intel" => Some("x86_64"),
-        "universal" | "all" | "all-arch" => Some("universal"),
+    match url.scheme() {
+        "https" => Some(url),
+        "http" if allow_local_http => {
+            let host = url.host_str()?;
+            (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1").then_some(url)
+        }
         _ => None,
     }
 }
 
-fn infer_asset_arch(asset_name: &str) -> &'static str {
-    let lower = asset_name.to_ascii_lowercase();
-    if lower.contains("universal") || lower.contains("all-arch") {
-        "universal"
-    } else if lower.contains("aarch64") || lower.contains("arm64") || lower.contains("apple-silicon")
-    {
-        "aarch64"
-    } else if lower.contains("x86_64")
-        || lower.contains("x64")
-        || lower.contains("amd64")
-        || lower.contains("intel")
-    {
-        "x86_64"
-    } else {
-        "universal"
+fn custom_endpoint_url() -> Option<Url> {
+    let preview_flag = read_env_non_empty(ENV_PREVIEW_UPDATE).as_deref() == Some("1");
+    if !cfg!(debug_assertions) && !preview_flag {
+        return None;
     }
+    let raw = read_env_non_empty(ENV_UPDATE_FEED_URL)?;
+    let parsed = is_allowed_custom_endpoint_url(&raw, cfg!(debug_assertions));
+    if parsed.is_none() {
+        log::warn!("updater: ignoring disallowed {ENV_UPDATE_FEED_URL}: {raw}");
+    }
+    parsed
 }
 
-fn select_feed_asset_for_target(
-    item: &FeedReleaseItem,
-    norm_ver: &str,
-    target_os: &str,
-    target_arch: &str,
-    custom_feed: Option<&str>,
-    source_label: &str,
-) -> Option<(String, Vec<String>, u64, String)> {
-    let target_platform = match target_os {
-        "macos" => "macos",
-        "windows" => "windows",
-        "linux" => "linux",
-        other => other,
-    };
-
-    let mut pool: Vec<FeedAssetItem> = item.assets.clone();
-    if pool.is_empty() {
-        if let (Some(dl), Some(size), Some(sha)) = (
-            item.download_url.clone(),
-            item.asset_size,
-            item.sha256.clone(),
-        ) {
-            pool.push(FeedAssetItem {
-                name: item.asset_name.clone(),
-                download_url: Some(dl),
-                download_urls: Vec::new(),
-                size,
-                sha256: sha,
-                platform: item.platform.clone(),
-                arch: item.arch.clone(),
-            });
-        }
+fn endpoint_groups_for_channel(
+    user_channel: UpdateChannel,
+    custom_url: Option<Url>,
+) -> Vec<(&'static str, Vec<Url>)> {
+    if let Some(url) = custom_url {
+        return vec![("custom-feed", vec![url])];
     }
+    let parse_urls = |list: &[&str]| list.iter().filter_map(|s| Url::parse(s).ok()).collect();
+    let mut groups = vec![("stable", parse_urls(STABLE_ENDPOINTS))];
+    if user_channel.includes(UpdateChannel::Preview) {
+        groups.push(("preview", parse_urls(PREVIEW_ENDPOINTS)));
+    }
+    if user_channel.includes(UpdateChannel::Beta) {
+        groups.push(("beta", parse_urls(BETA_ENDPOINTS)));
+    }
+    groups
+}
 
-    let mut best: Option<(i32, (String, Vec<String>, u64, String))> = None;
-    for asset in pool {
-        if asset.size == 0 {
-            continue;
-        }
-        let sha = asset.sha256.trim().to_ascii_lowercase();
-        if !is_valid_sha256_hex(&sha) {
-            continue;
-        }
+fn parse_os_version(raw: &str) -> Option<(u64, u64, u64)> {
+    let parts: Vec<&str> = raw.trim().split('.').collect();
+    if parts.is_empty() || parts.len() > 3 || parts[0].is_empty() {
+        return None;
+    }
+    let mut nums = [0u64; 3];
+    for (i, seg) in parts.iter().enumerate() {
+        nums[i] = parse_semver_num(seg, raw).ok()?;
+    }
+    Some((nums[0], nums[1], nums[2]))
+}
 
-        let mut allowed_urls: Vec<String> = Vec::new();
-        for raw_url in asset
-            .download_url
-            .iter()
-            .chain(asset.download_urls.iter())
-        {
-            let trimmed = raw_url.trim();
-            if trimmed.is_empty() {
-                continue;
+fn meets_minimum_system_version(current_os: Option<&str>, min_os: Option<&str>) -> Result<bool, String> {
+    let Some(min_raw) = min_os.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(true) };
+    let min_ver = parse_os_version(min_raw).ok_or_else(|| format!("无效的 minimum_system_version: {min_raw}"))?;
+    let Some(cur_raw) = current_os.map(str::trim).filter(|s| !s.is_empty()) else { return Ok(true) };
+    let cur_ver = parse_os_version(cur_raw).ok_or_else(|| format!("无法解析当前系统版本: {cur_raw}"))?;
+    Ok(cur_ver >= min_ver)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_system_version_plist(xml: &str) -> Option<String> {
+    let ver = xml
+        .split_once("<key>ProductVersion</key>")?.1
+        .split_once("<string>")?.1
+        .split_once("</string>")?.0
+        .trim();
+    parse_os_version(ver).map(|_| ver.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn read_sysctl_osproductversion() -> Option<String> {
+    use std::ffi::CString;
+    let name = CString::new("kern.osproductversion").ok()?;
+    let mut len: libc::size_t = 0;
+    // SAFETY: Querying sysctl buffer length with null output buffer.
+    let rc = unsafe { libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) };
+    if rc != 0 || len == 0 || len > 128 {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    // SAFETY: `buf` has length `len` bytes for receiving `kern.osproductversion`.
+    let rc = unsafe {
+        libc::sysctlbyname(name.as_ptr(), buf.as_mut_ptr().cast::<libc::c_void>(), &mut len, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(len);
+    if buf.last() == Some(&0) {
+        buf.pop();
+    }
+    let ver = String::from_utf8(buf).ok()?.trim().to_string();
+    parse_os_version(&ver).map(|_| ver)
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_version() -> Option<String> {
+    static MACOS_VERSION: OnceLock<Option<String>> = OnceLock::new();
+    MACOS_VERSION
+        .get_or_init(|| {
+            read_sysctl_osproductversion().or_else(|| {
+                fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
+                    .ok()
+                    .and_then(|xml| parse_system_version_plist(&xml))
+            })
+        })
+        .clone()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn current_macos_version() -> Option<String> {
+    None
+}
+
+fn raw_json_str<'a>(raw: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| raw.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+}
+
+fn extract_update_build(raw_json: &serde_json::Value, download_url: &Url, base_ver: &AppVersion) -> u64 {
+    if let Some(build) = raw_json.get("build").and_then(|v| v.as_u64()).filter(|&b| b > 0) {
+        return build;
+    }
+    if let Some(tag) = raw_json_str(raw_json, &["tag_name", "tagName"]) {
+        if let Ok(v) = parse_release_tag(tag) {
+            if v.same_marketing_version(base_ver) && v.build > 0 {
+                return v.build;
             }
-            if !is_allowed_feed_download_url(trimmed, custom_feed) {
-                log::warn!(
-                    "updater: rejected disallowed download URL from {}: {}",
-                    source_label,
-                    trimmed
-                );
-                continue;
-            }
-            if !allowed_urls.iter().any(|existing| existing == trimmed) {
-                allowed_urls.push(trimmed.to_string());
-            }
-        }
-        if allowed_urls.is_empty() {
-            continue;
-        }
-
-        let primary_url = &allowed_urls[0];
-        let asset_name = asset
-            .name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| infer_asset_name(primary_url, norm_ver));
-
-        let platform = asset
-            .platform
-            .as_deref()
-            .map(|p| p.trim().to_ascii_lowercase())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| infer_asset_platform(&asset_name).to_string());
-        if platform != target_platform {
-            continue;
-        }
-
-        let arch = asset
-            .arch
-            .as_deref()
-            .and_then(normalize_arch_token)
-            .unwrap_or_else(|| infer_asset_arch(&asset_name));
-
-        let arch_score = if arch == target_arch {
-            30
-        } else if arch == "universal" {
-            20
-        } else {
-            // Wrong architecture: skip
-            continue;
-        };
-
-        let lower_name = asset_name.to_ascii_lowercase();
-        let format_score = if lower_name.ends_with(".dmg") {
-            100
-        } else if lower_name.ends_with(".app.tar.gz") {
-            50
-        } else {
-            10
-        };
-        let score = format_score + arch_score;
-
-        if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
-            best = Some((score, (asset_name, allowed_urls, asset.size, sha)));
         }
     }
-
-    best.map(|(_, selected)| selected)
-}
-
-#[derive(Debug, Clone)]
-struct FeedCandidate {
-    source_priority: usize,
-    source_label: String,
-    is_static_feed: bool,
-    channel: UpdateChannel,
-    parsed_version: AppVersion,
-    info: AvailableUpdateInfo,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum FeedReconcileError {
-    IntegrityConflict(String),
-}
-
-fn extract_build_from_download_url(raw_url: &str, expected_ver: &AppVersion) -> u64 {
-    let Ok(url) = Url::parse(raw_url.trim()) else {
-        return 0;
-    };
-    let Some(segments) = url.path_segments() else {
-        return 0;
-    };
-    let segs: Vec<&str> = segments.collect();
-    for window in segs.windows(3) {
-        if window[0] == "releases" && window[1] == "download" {
-            if let Ok(tag_ver) = parse_release_tag(window[2]) {
-                if tag_ver.same_marketing_version(expected_ver) && tag_ver.build > 0 {
-                    return tag_ver.build;
+    if let Some(segments) = download_url.path_segments() {
+        let segs: Vec<&str> = segments.collect();
+        for w in segs.windows(3) {
+            if w[0] == "releases" && w[1] == "download" {
+                if let Ok(v) = parse_release_tag(w[2]) {
+                    if v.same_marketing_version(base_ver) && v.build > 0 {
+                        return v.build;
+                    }
                 }
             }
         }
@@ -1974,1888 +1356,54 @@ fn extract_build_from_download_url(raw_url: &str, expected_ver: &AppVersion) -> 
     0
 }
 
-fn parse_feed_document(
-    bytes: &[u8],
-    source_priority: usize,
-    source_label: &str,
-    custom_feed: Option<&str>,
-) -> Result<Option<FeedCandidate>, String> {
-    parse_feed_document_for_target(
-        bytes,
-        source_priority,
-        source_label,
-        custom_feed,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-    )
-}
-
-fn parse_feed_document_for_target(
-    bytes: &[u8],
-    source_priority: usize,
-    source_label: &str,
-    custom_feed: Option<&str>,
-    target_os: &str,
-    target_arch: &str,
-) -> Result<Option<FeedCandidate>, String> {
-    let doc: UpdateFeedDocument =
-        serde_json::from_slice(bytes).map_err(|e| format!("解析更新源 JSON 失败: {e}"))?;
-    if doc.schema_version < MIN_FEED_SCHEMA_VERSION || doc.schema_version > MAX_FEED_SCHEMA_VERSION
-    {
-        return Err(format!(
-            "不支持的更新源 schema_version: {}（仅支持 {}..={}）",
-            doc.schema_version, MIN_FEED_SCHEMA_VERSION, MAX_FEED_SCHEMA_VERSION
-        ));
-    }
-
-    if let Some(ref ch) = doc.channel {
-        if !ch.trim().eq_ignore_ascii_case("stable") {
-            log::warn!(
-                "updater: rejecting non-stable static feed document from {} (channel={})",
-                source_label,
-                ch
-            );
-            return Ok(None);
-        }
-    }
-
-    let mut items = doc.releases;
-    if let Some(latest) = doc.latest {
-        items.push(latest);
-    }
-    if items.is_empty() && doc.schema_version == 1 {
-        if let Some(flat_version) = doc.version {
-            items.push(FeedReleaseItem {
-                version: flat_version,
-                build: doc.build,
-                channel: doc.channel.clone(),
-                tag_name: doc.tag_name,
-                name: doc.name,
-                body: doc.notes,
-                published_at: doc.published_at,
-                release_url: doc.release_url,
-                assets: Vec::new(),
-                asset_name: doc.asset_name,
-                download_url: doc.download_url,
-                asset_size: doc.size,
-                sha256: doc.sha256,
-                platform: doc.platform,
-                arch: doc.arch,
-                prerelease: doc.prerelease,
-            });
-        }
-    }
-
-    let mut best: Option<FeedCandidate> = None;
-    for item in items {
-        let mut parsed_version = match AppVersion::parse_strict(item.version.trim()) {
-            Ok(v) => v,
-            Err(err) => {
-                log::warn!(
-                    "updater: discarding invalid version '{}' from {}: {err}",
-                    item.version,
-                    source_label
-                );
-                continue;
-            }
-        };
-
-        // Static feeds strictly carry Stable releases only.
-        let channel_field_non_stable = item
-            .channel
-            .as_deref()
-            .map(|c| !c.trim().eq_ignore_ascii_case("stable"))
-            .unwrap_or(false);
-        if item.prerelease
-            || parsed_version.update_channel() != Some(UpdateChannel::Stable)
-            || channel_field_non_stable
-        {
-            log::warn!(
-                "updater: rejecting non-stable static feed entry '{}' from {}",
-                item.version,
-                source_label
-            );
-            continue;
-        }
-
-        let explicit_tag = item
-            .tag_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let tag_build = if let Some(tag) = explicit_tag {
-            match parse_release_tag(tag) {
-                Ok(tag_ver) if tag_ver.same_marketing_version(&parsed_version) => tag_ver.build,
-                Ok(_) => {
-                    log::warn!(
-                        "updater: discarding static feed entry with mismatched tag '{}' for version '{}' from {}",
-                        tag,
-                        parsed_version,
-                        source_label
-                    );
-                    continue;
-                }
-                Err(err) => {
-                    log::warn!(
-                        "updater: discarding static feed entry with invalid tag '{}' from {}: {err}",
-                        tag,
-                        source_label
-                    );
-                    continue;
-                }
-            }
-        } else {
-            0
-        };
-
-        let explicit_build = match item.build {
-            Some(0) => {
-                log::warn!(
-                    "updater: discarding static feed entry '{}' with non-positive build=0 from {}",
-                    parsed_version,
-                    source_label
-                );
-                continue;
-            }
-            Some(b) => {
-                if tag_build > 0 && b != tag_build {
-                    log::warn!(
-                        "updater: discarding static feed entry '{}' with conflicting build ({} vs tag {}) from {}",
-                        parsed_version,
-                        b,
-                        tag_build,
-                        source_label
-                    );
-                    continue;
-                }
-                Some(b)
-            }
-            None => None,
-        };
-
-        let norm_ver = parsed_version.to_string();
-        let Some((asset_name, download_urls, asset_size, sha)) = select_feed_asset_for_target(
-            &item,
-            &norm_ver,
-            target_os,
-            target_arch,
-            custom_feed,
-            source_label,
-        ) else {
-            continue;
-        };
-
-        let resolved_build = if let Some(b) = explicit_build {
-            b
-        } else if tag_build > 0 {
-            tag_build
-        } else if doc.schema_version == 1 {
-            extract_build_from_download_url(&download_urls[0], &parsed_version)
-        } else {
-            0
-        };
-        parsed_version.build = resolved_build;
-
-        let tag_name = explicit_tag.map(str::to_string).unwrap_or_else(|| {
-            if resolved_build > 0 {
-                format!("v{norm_ver}-b{resolved_build}")
-            } else {
-                format!("v{norm_ver}")
-            }
-        });
-        let release_url = item
-            .release_url
-            .filter(|u| is_allowed_release_page_url(u))
-            .unwrap_or_else(|| format!("{ALLOWED_GITHUB_REPO_PREFIX}releases/tag/{tag_name}"));
-        let name = item
-            .name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("BeRead {norm_ver}"));
-        let primary_download_url = download_urls[0].clone();
-
-        let info = AvailableUpdateInfo {
-            version: norm_ver,
-            build: resolved_build,
-            tag_name,
-            name,
-            body: item.body.unwrap_or_default(),
-            published_at: item.published_at,
-            release_url,
-            asset_name,
-            download_url: primary_download_url,
-            download_urls,
-            asset_size,
-            sha256: Some(sha),
-            prerelease: false,
-            source: source_label.to_string(),
-        };
-
-        let replace = match best.as_ref() {
-            None => true,
-            Some(prev) => parsed_version > prev.parsed_version,
-        };
-        if replace {
-            best = Some(FeedCandidate {
-                source_priority,
-                source_label: source_label.to_string(),
-                is_static_feed: true,
-                channel: UpdateChannel::Stable,
-                parsed_version,
-                info,
-            });
-        }
-    }
-
-    Ok(best)
-}
-
-fn infer_asset_name(download_url: &str, version: &str) -> String {
-    Url::parse(download_url)
-        .ok()
-        .and_then(|u| {
-            u.path_segments()
-                .and_then(|mut s| s.next_back())
-                .filter(|seg| !seg.is_empty())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_else(|| format!("BeRead_{version}.dmg"))
-}
-
-fn short_sha_prefix(sha: Option<&str>) -> &str {
-    match sha {
-        Some(s) if s.len() >= 8 => &s[..8],
-        Some(s) if !s.is_empty() => s,
-        _ => "<none>",
-    }
-}
-
-fn candidates_metadata_conflict(a: &FeedCandidate, b: &FeedCandidate) -> bool {
-    if a.info.asset_size != b.info.asset_size {
-        return true;
-    }
-    match (a.info.sha256.as_deref(), b.info.sha256.as_deref()) {
-        (Some(sa), Some(sb)) => !sa.eq_ignore_ascii_case(sb),
-        (Some(_), None) | (None, Some(_)) => a.is_static_feed && b.is_static_feed,
-        (None, None) => false,
-    }
-}
-
-/// Reconcile candidates from multiple concurrent update sources (static mirrors + GitHub Releases).
-///
-/// Groups candidates by `(version, build)` and fails closed if two sources report the same
-/// `(version, build)` with conflicting `sha256` or `asset_size`. When sources agree, merges and
-/// deduplicates `download_urls` in priority order for multi-mirror download fallback.
-fn reconcile_feed_candidates(
-    candidates: Vec<FeedCandidate>,
-) -> Result<Option<FeedCandidate>, FeedReconcileError> {
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-
-    let mut groups: BTreeMap<AppVersion, Vec<FeedCandidate>> = BTreeMap::new();
-    for cand in candidates {
-        groups
-            .entry(cand.parsed_version.clone())
-            .or_default()
-            .push(cand);
-    }
-
-    let Some((max_version, mut top)) = groups.pop_last() else {
-        return Ok(None);
-    };
-
-    // If a fallback v1 static feed produced `build == 0` for the exact same marketing version as
-    // the highest explicit `build > 0` candidate, verify consistency and merge or fail closed.
-    if max_version.build > 0 {
-        let legacy_key = max_version.clone().with_build(0);
-        if let Some(legacy_group) = groups.remove(&legacy_key) {
-            let reference = top[0].clone();
-            for legacy in legacy_group {
-                if !candidates_metadata_conflict(&reference, &legacy) {
-                    top.push(legacy);
-                } else if legacy.is_static_feed {
-                    log::error!(
-                        "updater: metadata conflict between {} (v{} b{}, sha={}..., size={}) and v1 static {} (sha={}..., size={})",
-                        reference.source_label,
-                        max_version,
-                        max_version.build,
-                        short_sha_prefix(reference.info.sha256.as_deref()),
-                        reference.info.asset_size,
-                        legacy.source_label,
-                        short_sha_prefix(legacy.info.sha256.as_deref()),
-                        legacy.info.asset_size,
-                    );
-                    return Err(FeedReconcileError::IntegrityConflict(format!(
-                        "检测到版本 v{} (build {}) 在不同更新源中的校验值或文件大小不一致（{} vs {}），已拒绝此次更新以确保安全",
-                        max_version, max_version.build, reference.source_label, legacy.source_label
-                    )));
-                }
-            }
-        }
-    }
-
-    top.sort_by_key(|c| c.source_priority);
-
-    let canonical_idx = top
+fn build_available_update_info(update: &Update, ver: &AppVersion, group_label: &str) -> AvailableUpdateInfo {
+    let version = ver.to_string();
+    let tag_name = raw_json_str(&update.raw_json, &["tag_name", "tagName"])
+        .map(str::to_string)
+        .unwrap_or_else(|| if ver.build > 0 { format!("v{version}-b{}", ver.build) } else { format!("v{version}") });
+    let name = raw_json_str(&update.raw_json, &["name"])
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("BeRead {version}"));
+    let published_at = raw_json_str(&update.raw_json, &["pub_date", "published_at", "publishedAt"]).map(str::to_string);
+    let release_url = raw_json_str(&update.raw_json, &["release_url", "releaseUrl"])
+        .filter(|u| is_allowed_release_page_url(u))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{ALLOWED_GITHUB_REPO_PREFIX}releases/tag/{tag_name}"));
+    let asset_name = raw_json_str(&update.raw_json, &["asset_name", "assetName"])
+        .map(str::to_string)
+        .or_else(|| update.download_url.path_segments().and_then(|mut s| s.next_back()).filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| format!("BeRead_{version}.app.tar.gz"));
+    let platform_key = format!("{}-{}", update.target, std::env::consts::ARCH);
+    let asset_size = ["asset_size", "assetSize", "size"]
         .iter()
-        .position(|c| c.info.sha256.is_some())
-        .unwrap_or(0);
-    let canonical = top[canonical_idx].clone();
-
-    for other in &top {
-        if candidates_metadata_conflict(&canonical, other) {
-            log::error!(
-                "updater: metadata conflict for v{} (build {}): {} (sha={}..., size={}) vs {} (sha={}..., size={})",
-                max_version,
-                max_version.build,
-                canonical.source_label,
-                short_sha_prefix(canonical.info.sha256.as_deref()),
-                canonical.info.asset_size,
-                other.source_label,
-                short_sha_prefix(other.info.sha256.as_deref()),
-                other.info.asset_size,
-            );
-            return Err(FeedReconcileError::IntegrityConflict(format!(
-                "检测到版本 v{} (build {}) 在不同更新源中的校验值或文件大小不一致（{} vs {}），已拒绝此次更新以确保安全",
-                max_version, max_version.build, canonical.source_label, other.source_label
-            )));
-        }
-    }
-
-    // Merge and deduplicate download URLs in priority order.
-    let mut merged_urls: Vec<String> = Vec::new();
-    for entry in &top {
-        let urls = if !entry.info.download_urls.is_empty() {
-            entry.info.download_urls.as_slice()
-        } else {
-            std::slice::from_ref(&entry.info.download_url)
-        };
-        for u in urls {
-            let trimmed = u.trim();
-            if !trimmed.is_empty() && !merged_urls.iter().any(|existing| existing == trimmed) {
-                merged_urls.push(trimmed.to_string());
-            }
-        }
-    }
-
-    let mut winner = canonical;
-    if !merged_urls.is_empty() {
-        winner.info.download_url = merged_urls[0].clone();
-        winner.info.download_urls = merged_urls;
-    }
-
-    Ok(Some(winner))
-}
-
-fn static_feed_probe_urls(url: &str) -> (String, Option<String>) {
-    if let Some(prefix) = url.strip_suffix("/updates-v2.json") {
-        (url.to_string(), Some(format!("{prefix}/updates.json")))
-    } else if let Some(prefix) = url.strip_suffix("/updates.json") {
-        (format!("{prefix}/updates-v2.json"), Some(url.to_string()))
-    } else {
-        (url.to_string(), None)
-    }
-}
-
-async fn read_bounded_body(
-    response: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if let Some(len) = response.content_length() {
-        if len > max_bytes as u64 {
-            return Err(format!("响应体超过上限（{max_bytes} 字节）"));
-        }
-    }
-    let mut buf = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("读取响应流失败: {e}"))?;
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(format!("响应体超过上限（{max_bytes} 字节）"));
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
-}
-
-enum StaticFeedOutcome {
-    Candidates(Vec<FeedCandidate>),
-    Empty,
-    AllFailed(String),
-}
-
-async fn fetch_static_feeds(custom_feed: Option<&str>) -> StaticFeedOutcome {
-    let mut sources: Vec<(usize, String, String)> = Vec::new();
-    if let Some(cf) = custom_feed {
-        sources.push((0, "custom-feed".to_string(), cf.to_string()));
-    }
-    for url in DEFAULT_FEED_URLS {
-        if sources.iter().any(|(_, _, existing)| existing == url) {
-            continue;
-        }
-        let idx = sources.len();
-        sources.push((idx, "static-feed".to_string(), url.to_string()));
-    }
-
-    let client = match shared_http_client() {
-        Ok(c) => c,
-        Err(e) => return StaticFeedOutcome::AllFailed(e),
-    };
-
-    let custom_feed_owned = custom_feed.map(|s| s.to_string());
-    let tasks = sources.into_iter().map(|(priority, label, url)| {
-        let custom_ref = custom_feed_owned.clone();
-        let (primary_url, fallback_url) = static_feed_probe_urls(&url);
-        async move {
-            let result = timeout(FEED_SOURCE_TIMEOUT, async {
-                let mut active_url = primary_url.as_str();
-                let mut resp = client
-                    .get(active_url)
-                    .header(ACCEPT, "application/json")
-                    .send()
-                    .await
-                    .map_err(|e| format!("请求 {active_url} 失败: {e}"))?;
-
-                if resp.status() == StatusCode::NOT_FOUND {
-                    if let Some(ref fb_url) = fallback_url {
-                        log::debug!(
-                            "updater: static v2 feed {active_url} returned HTTP 404, falling back to {fb_url}"
-                        );
-                        active_url = fb_url.as_str();
-                        resp = client
-                            .get(active_url)
-                            .header(ACCEPT, "application/json")
-                            .send()
-                            .await
-                            .map_err(|e| format!("请求 {active_url} 失败: {e}"))?;
-                    }
-                }
-
-                if !resp.status().is_success() {
-                    return Err(format!("更新源 {active_url} 返回 HTTP {}", resp.status()));
-                }
-                let bytes = read_bounded_body(resp, MAX_FEED_BYTES).await?;
-                parse_feed_document(&bytes, priority, &label, custom_ref.as_deref())
-            })
-            .await;
-
-            match result {
-                Ok(inner) => inner,
-                Err(_) => Err(format!("请求更新源超时（2 秒）: {primary_url}")),
-            }
-        }
-    });
-
-    let results = join_all(tasks).await;
-    let mut candidates = Vec::new();
-    let mut errors = Vec::new();
-    let mut any_ok = false;
-
-    for res in results {
-        match res {
-            Ok(Some(cand)) => {
-                any_ok = true;
-                candidates.push(cand);
-            }
-            Ok(None) => {
-                any_ok = true;
-            }
-            Err(err) => {
-                log::debug!("updater: static feed source failed: {err}");
-                errors.push(err);
-            }
-        }
-    }
-
-    if !any_ok {
-        return StaticFeedOutcome::AllFailed(
-            errors
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "无法连接到更新服务器".to_string()),
-        );
-    }
-
-    if candidates.is_empty() {
-        StaticFeedOutcome::Empty
-    } else {
-        StaticFeedOutcome::Candidates(candidates)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// GitHub Releases API Fallback
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    body: Option<String>,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    published_at: Option<String>,
-    html_url: String,
-    #[serde(default)]
-    assets: Vec<GitHubAsset>,
-}
-
-#[derive(Debug, Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
-    #[serde(default)]
-    digest: Option<String>,
-}
-
-fn extract_body_meta_build(body: &str) -> Option<Result<u64, String>> {
-    let marker = "<!-- beread-meta:";
-    let start = body.find(marker)?;
-    let after = &body[start + marker.len()..];
-    let end = after.find("-->")?;
-    let json_str = after[..end].trim();
-    let val: serde_json::Value = match serde_json::from_str(json_str) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(format!("beread-meta JSON 无效: {e}"))),
-    };
-    let build_val = val.get("build")?;
-    match build_val.as_u64() {
-        Some(b) if b >= 1 => Some(Ok(b)),
-        _ => Some(Err("beread-meta build 必须为正整数".to_string())),
-    }
-}
-
-fn select_github_release_candidate_for_arch<'a>(
-    releases: &'a [GitHubRelease],
-    user_channel: UpdateChannel,
-    custom_feed: Option<&str>,
-    target_arch: &str,
-) -> Option<(AppVersion, UpdateChannel, &'a GitHubRelease, &'a GitHubAsset)> {
-    let mut best_release: Option<(AppVersion, UpdateChannel, &'a GitHubRelease, &'a GitHubAsset)> =
-        None;
-
-    for rel in releases {
-        if rel.draft {
-            continue;
-        }
-
-        let mut parsed_ver = match parse_release_tag(&rel.tag_name) {
-            Ok(v) => v,
-            Err(err) => {
-                log::debug!(
-                    "updater: skipping non-canonical GitHub release tag '{}': {err}",
-                    rel.tag_name
-                );
-                continue;
-            }
-        };
-
-        if let Some(body) = rel.body.as_deref() {
-            if let Some(meta_res) = extract_body_meta_build(body) {
-                match meta_res {
-                    Ok(meta_build) => {
-                        if parsed_ver.build > 0 && parsed_ver.build != meta_build {
-                            log::warn!(
-                                "updater: discarding GitHub release '{}' with conflicting body build ({meta_build} vs tag {})",
-                                rel.tag_name,
-                                parsed_ver.build
-                            );
-                            continue;
-                        }
-                        if parsed_ver.build == 0 {
-                            parsed_ver.build = meta_build;
-                        }
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "updater: discarding GitHub release '{}' with malformed beread-meta: {err}",
-                            rel.tag_name
-                        );
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let channel = match validate_release_symmetry(rel.prerelease, &parsed_ver) {
-            Ok(ch) => ch,
-            Err(err) => {
-                log::warn!(
-                    "updater: discarding asymmetric GitHub release '{}': {err}",
-                    rel.tag_name
-                );
-                continue;
-            }
-        };
-
-        if !user_channel.includes(channel) {
-            continue;
-        }
-
-        let Some(asset) = select_macos_asset_for_arch(&rel.assets, target_arch) else {
-            continue;
-        };
-        if asset.size == 0 || !is_allowed_feed_download_url(&asset.browser_download_url, custom_feed)
-        {
-            continue;
-        }
-
-        let replace = best_release
-            .as_ref()
-            .map(|(best_v, _, _, _)| parsed_ver > *best_v)
-            .unwrap_or(true);
-        if replace {
-            best_release = Some((parsed_ver, channel, rel, asset));
-        }
-    }
-
-    best_release
-}
-
-async fn fetch_github_releases_fallback(
-    user_channel: UpdateChannel,
-    custom_feed: Option<&str>,
-) -> Result<Option<FeedCandidate>, String> {
-    let client = shared_http_client()?;
-
-    let resp = timeout(GITHUB_API_TIMEOUT, async {
-        client
-            .get(GITHUB_RELEASES_API_URL)
-            .header(ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .await
-    })
-    .await
-    .map_err(|_| "请求 GitHub Releases 超时，请检查网络连接后重试".to_string())?
-    .map_err(|e| format!("无法连接 GitHub Releases: {e}"))?;
-
-    let status = resp.status();
-    let headers = resp.headers().clone();
-
-    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::FORBIDDEN {
-        let body_text = read_bounded_body(resp, 64 * 1024)
-            .await
-            .map(|b| String::from_utf8_lossy(&b).to_string())
-            .unwrap_or_default();
-        if status == StatusCode::TOO_MANY_REQUESTS
-            || is_github_rate_limited(&headers, &body_text)
-        {
-            return Err(format_rate_limit_message(&headers));
-        }
-        return Err(format!("GitHub Releases 请求被拒绝（HTTP {}）", status.as_u16()));
-    }
-
-    if !status.is_success() {
-        return Err(format!("GitHub Releases 返回异常状态（HTTP {}）", status.as_u16()));
-    }
-
-    let bytes = timeout(
-        GITHUB_API_TIMEOUT,
-        read_bounded_body(resp, MAX_GITHUB_API_BYTES),
-    )
-    .await
-    .map_err(|_| "读取 GitHub Releases 响应超时".to_string())??;
-
-    let releases: Vec<GitHubRelease> =
-        serde_json::from_slice(&bytes).map_err(|e| format!("解析 GitHub Releases 失败: {e}"))?;
-
-    let Some((parsed_ver, channel, rel, asset)) = select_github_release_candidate_for_arch(
-        &releases,
-        user_channel,
-        custom_feed,
-        std::env::consts::ARCH,
-    ) else {
-        return Ok(None);
-    };
-
-    let body = rel.body.clone().unwrap_or_default();
-    let sha256 = resolve_github_asset_sha256(client, rel, asset, &body, custom_feed).await;
-
-    let release_url = if is_allowed_release_page_url(&rel.html_url) {
-        rel.html_url.clone()
-    } else {
-        format!("{ALLOWED_GITHUB_REPO_PREFIX}releases/tag/{}", rel.tag_name)
-    };
-
-    let norm_ver = parsed_ver.to_string();
-    let name = rel
-        .name
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("BeRead {norm_ver}"));
-    let download_url = asset.browser_download_url.clone();
-
-    Ok(Some(FeedCandidate {
-        source_priority: 100,
-        source_label: "github-releases".to_string(),
-        is_static_feed: false,
-        channel,
-        parsed_version: parsed_ver.clone(),
-        info: AvailableUpdateInfo {
-            version: norm_ver,
-            build: parsed_ver.build,
-            tag_name: rel.tag_name.clone(),
-            name,
-            body,
-            published_at: rel.published_at.clone(),
-            release_url,
-            asset_name: asset.name.clone(),
-            download_url: download_url.clone(),
-            download_urls: vec![download_url],
-            asset_size: asset.size,
-            sha256,
-            prerelease: !matches!(channel, UpdateChannel::Stable),
-            source: "github-releases".to_string(),
-        },
-    }))
-}
-
-fn select_macos_asset_for_arch<'a>(
-    assets: &'a [GitHubAsset],
-    target_arch: &str,
-) -> Option<&'a GitHubAsset> {
-    let arch_tokens: &[&str] = match target_arch {
-        "aarch64" => &["aarch64", "arm64", "apple-silicon"],
-        "x86_64" => &["x86_64", "x64", "intel"],
-        _ => &[],
-    };
-
-    let mut best: Option<(i32, &GitHubAsset)> = None;
-    for asset in assets {
-        let lower = asset.name.to_ascii_lowercase();
-        let is_dmg = lower.ends_with(".dmg");
-        let is_app_tar = lower.ends_with(".app.tar.gz");
-        if !is_dmg && !is_app_tar {
-            continue;
-        }
-        let mut score = if is_dmg { 100 } else { 50 };
-        if arch_tokens.iter().any(|t| lower.contains(t)) {
-            score += 30;
-        } else if lower.contains("universal") {
-            score += 20;
-        } else if (target_arch == "aarch64"
-            && (lower.contains("x86_64") || lower.contains("x64") || lower.contains("intel")))
-            || (target_arch == "x86_64"
-                && (lower.contains("aarch64") || lower.contains("arm64")))
-        {
-            // Wrong architecture: skip
-            continue;
-        }
-        if best.map(|(s, _)| score > s).unwrap_or(true) {
-            best = Some((score, asset));
-        }
-    }
-    best.map(|(_, a)| a)
-}
-
-async fn resolve_github_asset_sha256(
-    client: &Client,
-    rel: &GitHubRelease,
-    asset: &GitHubAsset,
-    body: &str,
-    custom_feed: Option<&str>,
-) -> Option<String> {
-    // 1. Native GitHub asset digest ("sha256:<hex>")
-    if let Some(digest) = asset.digest.as_deref() {
-        let cleaned = digest
-            .trim()
-            .strip_prefix("sha256:")
-            .unwrap_or(digest.trim())
-            .to_ascii_lowercase();
-        if is_valid_sha256_hex(&cleaned) {
-            return Some(cleaned);
-        }
-    }
-
-    // 2. Companion checksum asset (<asset>.sha256 / SHA256SUMS / checksums.txt)
-    let target_sha_name = format!("{}.sha256", asset.name).to_ascii_lowercase();
-    let checksum_asset = rel.assets.iter().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        lower == target_sha_name
-            || lower == "sha256sums"
-            || lower == "sha256sums.txt"
-            || lower == "checksums.txt"
-    });
-    if let Some(cs_asset) = checksum_asset {
-        if is_allowed_feed_download_url(&cs_asset.browser_download_url, custom_feed) {
-            if let Ok(Ok(resp)) = timeout(
-                Duration::from_secs(5),
-                client.get(&cs_asset.browser_download_url).send(),
-            )
-            .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = read_bounded_body(resp, MAX_CHECKSUM_FILE_BYTES).await {
-                        let text = String::from_utf8_lossy(&bytes);
-                        if let Some(hash) = extract_sha256_from_text(&text, &asset.name) {
-                            return Some(hash);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Fallback: parse explicit sha256 from release body
-    extract_sha256_from_text(body, &asset.name)
-}
-
-fn extract_sha256_from_text(text: &str, asset_name: &str) -> Option<String> {
-    // Prefer a line mentioning the asset name
-    for line in text.lines() {
-        if line.contains(asset_name) {
-            if let Some(hash) = find_sha256_token(line) {
-                return Some(hash);
-            }
-        }
-    }
-    // Single-file .sha256 format (e.g. just "<64-hex>")
-    let trimmed = text.trim();
-    if let Some(first_token) = trimmed.split_whitespace().next() {
-        let cleaned = first_token.trim_matches('`').to_ascii_lowercase();
-        if is_valid_sha256_hex(&cleaned) && text.lines().count() <= 2 {
-            return Some(cleaned);
-        }
-    }
-    None
-}
-
-fn find_sha256_token(line: &str) -> Option<String> {
-    for raw_tok in line.split(|c: char| c.is_whitespace() || c == ':' || c == '=' || c == '`') {
-        let cleaned = raw_tok.trim().to_ascii_lowercase();
-        if is_valid_sha256_hex(&cleaned) {
-            return Some(cleaned);
-        }
-    }
-    None
-}
-
-fn is_github_rate_limited(headers: &HeaderMap, body: &str) -> bool {
-    if headers.contains_key(RETRY_AFTER) {
-        return true;
-    }
-    if headers
-        .get("x-ratelimit-remaining")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim() == "0")
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    body.to_ascii_lowercase().contains("rate limit")
-}
-
-fn format_rate_limit_message(headers: &HeaderMap) -> String {
-    if let Some(retry_after) = headers
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-    {
-        return format!(
-            "GitHub API 请求频率受限，请{}后再试",
-            format_wait_duration_zh(retry_after)
-        );
-    }
-
-    if let Some(reset_epoch) = headers
-        .get("x-ratelimit-reset")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-    {
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if reset_epoch > now_secs {
-            let wait_secs = reset_epoch - now_secs;
-            return format!(
-                "GitHub API 请求频率受限，预计{}后恢复（{}）",
-                format_wait_duration_zh(wait_secs),
-                unix_secs_to_iso8601(reset_epoch)
-            );
-        }
-    }
-
-    "GitHub API 请求频率受限，请稍后再试".to_string()
-}
-
-fn format_wait_duration_zh(secs: u64) -> String {
-    if secs < 60 {
-        format!("约 {} 秒", secs.max(1))
-    } else if secs < 3600 {
-        let mins = (secs + 59) / 60;
-        format!("约 {mins} 分钟")
-    } else {
-        let hours = secs / 3600;
-        let mins = (secs % 3600 + 59) / 60;
-        if mins == 0 {
-            format!("约 {hours} 小时")
-        } else {
-            format!("约 {hours} 小时 {mins} 分钟")
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Core Check Orchestration
-// ---------------------------------------------------------------------------
-
-async fn perform_check(app: &AppHandle, state: &UpdaterState, manual: bool) -> AppUpdateSnapshot {
-    let _check_guard = state.check_lock.lock().await;
-
-    let (_current_ver, edition, user_channel, _allows_app_updates, prev_cached) = {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.allows_app_updates && !manual {
-            return guard.to_snapshot();
-        }
-        guard.check_status = UpdateCheckStatus::Checking;
-        guard.last_error = None;
-        let snap = guard.to_snapshot();
-        emit_snapshot(app, &snap);
-        (
-            guard.current_app_version(),
-            guard.edition,
-            guard.effective_update_channel(),
-            guard.allows_app_updates,
-            guard.persisted.cached_update.clone(),
-        )
-    };
-
-    let custom_feed = custom_feed_url();
-
-    // If dev preview override without custom feed, just confirm preview state
-    if edition == AppEdition::Dev && custom_feed.is_none() {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.preview_update_override.is_some() {
-            guard.check_status = UpdateCheckStatus::UpdateAvailable;
-            guard.persisted.last_checked_at = Some(utc_now_iso8601());
-            guard.persist();
-            let snap = guard.to_snapshot();
-            emit_snapshot(app, &snap);
-            return snap;
-        }
-    }
-
-    let cached_ver = prev_cached.as_ref().and_then(parse_cached_update_version);
-    let mut all_candidates: Vec<FeedCandidate> = Vec::new();
-    let mut static_err: Option<String> = None;
-    let mut fallback_error: Option<String> = None;
-
-    if user_channel == UpdateChannel::Stable {
-        let static_outcome = fetch_static_feeds(custom_feed.as_deref()).await;
-        let need_github_fallback = match static_outcome {
-            StaticFeedOutcome::Candidates(cands) => {
-                // Fail-closed immediately if static sources conflict with each other.
-                match reconcile_feed_candidates(cands.clone()) {
-                    Ok(Some(static_best)) => {
-                        let behind_cache = cached_ver
-                            .as_ref()
-                            .map(|cv| static_best.parsed_version < *cv)
-                            .unwrap_or(false);
-                        all_candidates.extend(cands);
-                        behind_cache
-                    }
-                    Ok(None) => cached_ver.is_some(),
-                    Err(FeedReconcileError::IntegrityConflict(err_msg)) => {
-                        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        apply_integrity_conflict_lockdown(&mut guard, err_msg);
-                        let snap = guard.to_snapshot();
-                        emit_snapshot(app, &snap);
-                        return snap;
-                    }
-                }
-            }
-            StaticFeedOutcome::Empty => cached_ver.is_some(),
-            StaticFeedOutcome::AllFailed(err) => {
-                static_err = Some(err);
-                true
-            }
-        };
-
-        if need_github_fallback {
-            log::info!(
-                "updater: falling back to GitHub Releases API (channel={}, static_candidates={})",
-                user_channel.as_str(),
-                all_candidates.len()
-            );
-            match fetch_github_releases_fallback(user_channel, custom_feed.as_deref()).await {
-                Ok(Some(gh_cand)) => all_candidates.push(gh_cand),
-                Ok(None) => {}
-                Err(err) => {
-                    log::warn!("updater: GitHub Releases fallback failed: {err}");
-                    fallback_error = Some(err);
-                }
-            }
-        }
-    } else {
-        // Preview / Beta channels concurrently query static feeds (Stable) and GitHub Releases API.
-        let (static_outcome, gh_res) = tokio::join!(
-            fetch_static_feeds(custom_feed.as_deref()),
-            fetch_github_releases_fallback(user_channel, custom_feed.as_deref()),
-        );
-
-        match static_outcome {
-            StaticFeedOutcome::Candidates(cands) => all_candidates.extend(cands),
-            StaticFeedOutcome::Empty => {}
-            StaticFeedOutcome::AllFailed(err) => static_err = Some(err),
-        }
-
-        match gh_res {
-            Ok(Some(gh_cand)) => all_candidates.push(gh_cand),
-            Ok(None) => {}
-            Err(err) => {
-                log::warn!("updater: GitHub Releases query failed: {err}");
-                fallback_error = Some(err);
-            }
-        }
-    }
-
-    let now_iso = utc_now_iso8601();
-    let snapshot = {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        commit_check_candidates(
-            &mut guard,
-            all_candidates,
-            static_err,
-            fallback_error,
-            manual,
-            now_iso,
-        )
-    };
-
-    emit_snapshot(app, &snapshot);
-    snapshot
-}
-
-fn commit_check_candidates(
-    inner: &mut UpdaterInner,
-    all_candidates: Vec<FeedCandidate>,
-    static_err: Option<String>,
-    fallback_error: Option<String>,
-    manual: bool,
-    now_iso: String,
-) -> AppUpdateSnapshot {
-    // 1. Validate cross-source integrity across all fetched candidates first (fail-closed).
-    if let Err(FeedReconcileError::IntegrityConflict(err_msg)) =
-        reconcile_feed_candidates(all_candidates.clone())
-    {
-        apply_integrity_conflict_lockdown(inner, err_msg);
-        return inner.to_snapshot();
-    }
-
-    // 2. Re-read the live subscribed channel under lock so an in-flight check started on
-    //    Beta/Preview cannot overwrite state with an ineligible prerelease after the user
-    //    switched to a more stable channel.
-    let live_channel = inner.effective_update_channel();
-    let current_ver = inner.current_app_version();
-    let eligible_for_channel: Vec<FeedCandidate> = all_candidates
-        .into_iter()
-        .filter(|cand| live_channel.includes(cand.channel))
-        .collect();
-
-    let best_candidate = match reconcile_feed_candidates(eligible_for_channel) {
-        Ok(winner) => winner,
-        Err(FeedReconcileError::IntegrityConflict(err_msg)) => {
-            apply_integrity_conflict_lockdown(inner, err_msg);
-            return inner.to_snapshot();
-        }
-    };
-
-    if let Some(winner) = best_candidate {
-        inner.integrity_blocked = false;
-        if is_version_eligible_for_channel(&winner.parsed_version, &current_ver, live_channel) {
-            inner.persisted.cached_update = Some(winner.info);
-            inner.check_status = UpdateCheckStatus::UpdateAvailable;
-        } else {
-            inner.persisted.cached_update = None;
-            inner.check_status = UpdateCheckStatus::UpToDate;
-        }
-        inner.persisted.last_checked_at = Some(now_iso);
-        inner.last_error = if manual { fallback_error } else { None };
-        inner.persist();
-    } else if let Some(err) = fallback_error.or(static_err) {
-        // Network/API failure: preserve existing cached_update only if still eligible for live_channel!
-        if let Some(ref cached) = inner.persisted.cached_update {
-            let still_eligible = parse_cached_update_version(cached)
-                .map(|v| is_version_eligible_for_channel(&v, &current_ver, live_channel))
-                .unwrap_or(false);
-            if !still_eligible {
-                inner.persisted.cached_update = None;
-                inner.persist();
-            }
-        }
-        inner.check_status = UpdateCheckStatus::Failed;
-        inner.last_error = Some(err);
-    } else {
-        inner.integrity_blocked = false;
-        inner.persisted.cached_update = None;
-        inner.persisted.last_checked_at = Some(now_iso);
-        inner.check_status = UpdateCheckStatus::UpToDate;
-        inner.last_error = None;
-        inner.persist();
-    }
-
-    // Refresh staged_version against current live channel
-    inner.staged_version = if inner.integrity_blocked {
-        None
-    } else {
-        detect_staged_version_for_channel(&inner.updates_dir, &current_ver, live_channel)
-    };
-    inner.to_snapshot()
-}
-
-fn apply_integrity_conflict_lockdown(inner: &mut UpdaterInner, err_msg: String) {
-    inner.integrity_blocked = true;
-    inner.check_status = UpdateCheckStatus::Failed;
-    inner.last_error = Some(err_msg);
-    inner.persisted.cached_update = None;
-    inner.persisted.pending_relaunch_version = None;
-    inner.staged_version = None;
-    inner.install_progress = None;
-    inner.persist();
-    purge_staged_artifacts(&inner.updates_dir);
-}
-
-fn purge_staged_artifacts(updates_dir: &Path) {
-    let Ok(entries) = fs::read_dir(updates_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.file_name().and_then(|s| s.to_str()) == Some(LAST_INSTALL_ERROR_FILE) {
-            continue;
-        }
-        if path.is_dir() {
-            let _ = fs::remove_dir_all(&path);
-        } else {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
-fn consume_last_install_error(updates_dir: &Path) -> Option<String> {
-    let path = updates_dir.join(LAST_INSTALL_ERROR_FILE);
-    let raw = fs::read(&path).ok()?;
-    let _ = fs::remove_file(&path);
-    let bounded = &raw[..raw.len().min(4096)];
-    let text = String::from_utf8_lossy(bounded).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Background Scheduler
-// ---------------------------------------------------------------------------
-
-pub fn start_background_loop(app_handle: AppHandle) {
-    let Some(state) = app_handle.try_state::<UpdaterState>() else {
-        log::warn!("updater: UpdaterState not registered; background loop skipped");
-        return;
-    };
-    let state = state.inner().clone();
-    let (edition, updates_dir, current_ver, user_channel) = {
-        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            guard.edition,
-            guard.updates_dir.clone(),
-            guard.current_app_version(),
-            guard.effective_update_channel(),
-        )
-    };
-
-    // Perform initial staged-version detection off the main thread immediately after window.show().
-    {
-        let detect_state = state.clone();
-        let detect_app = app_handle.clone();
-        tauri::async_runtime::spawn(async move {
-            let detected = tokio::task::spawn_blocking(move || {
-                detect_staged_version_for_channel(&updates_dir, &current_ver, user_channel)
-            })
-            .await
-            .ok()
-            .flatten();
-
-            if let Some(staged) = detected {
-                let maybe_snap = {
-                    let mut guard = detect_state
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let live_channel = guard.effective_update_channel();
-                    let live_current = guard.current_app_version();
-                    if !guard.integrity_blocked
-                        && guard.staged_version.is_none()
-                        && is_staged_identifier_eligible(&staged, &live_current, live_channel)
-                    {
-                        guard.staged_version = Some(staged);
-                        Some(guard.to_snapshot())
-                    } else {
-                        None
-                    }
-                };
-                if let Some(snap) = maybe_snap {
-                    emit_snapshot(&detect_app, &snap);
-                }
-            }
+        .find_map(|k| update.raw_json.get(*k).and_then(|v| v.as_u64()).filter(|&n| n > 0))
+        .or_else(|| {
+            let platforms = update.raw_json.get("platforms")?;
+            platforms
+                .get(&platform_key)
+                .or_else(|| platforms.get(&update.target))
+                .and_then(|e| e.get("size"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0)
         });
-    }
-
-    if edition == AppEdition::Dev {
-        log::debug!("updater: background loop disabled in {edition:?} edition");
-        return;
-    }
-
-    tauri::async_runtime::spawn(async move {
-        sleep(BACKGROUND_INITIAL_DELAY).await;
-        loop {
-            let should_check = {
-                let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.allows_app_updates && guard.persisted.auto_update_enabled
-            };
-
-            if should_check {
-                let snapshot = perform_check(&app_handle, &state, false).await;
-                let blocked = {
-                    let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.integrity_blocked
-                };
-                if snapshot.auto_update_enabled
-                    && !blocked
-                    && snapshot.check_status == UpdateCheckStatus::UpdateAvailable
-                {
-                    if let Some(update) = snapshot.available_update {
-                        let expected_staged_id = parse_cached_update_version(&update)
-                            .map(|v| v.staged_id())
-                            .unwrap_or_else(|| update.version.clone());
-                        let already_staged = snapshot.staged_version.as_deref()
-                            == Some(expected_staged_id.as_str());
-                        if !already_staged && update.sha256.is_some() {
-                            if let Ok(_stage_guard) = state.stage_lock.try_lock() {
-                                log::info!(
-                                    "updater: starting silent background staging for v{}",
-                                    update.version
-                                );
-                                if let Err(err) =
-                                    download_and_stage_update(&app_handle, &state, &update, true)
-                                        .await
-                                {
-                                    log::warn!(
-                                        "updater: silent background staging for v{} failed: {}",
-                                        update.version,
-                                        err
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            sleep(BACKGROUND_CHECK_INTERVAL).await;
-        }
-    });
-}
-
-// ---------------------------------------------------------------------------
-// Streaming Download, SHA-256 Verification, DMG Mount & CodeSign Validation
-// ---------------------------------------------------------------------------
-
-async fn download_and_stage_update(
-    app: &AppHandle,
-    state: &UpdaterState,
-    update: &AvailableUpdateInfo,
-    silent_background: bool,
-) -> Result<PathBuf, String> {
-    let parsed_target = AppVersion::parse(&update.version)
-        .map_err(|e| format!("目标版本号无效: {e}"))?
-        .with_build(update.build);
-    let expected_sha = update
-        .sha256
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| is_valid_sha256_hex(s))
-        .ok_or_else(|| {
-            "该版本缺少有效的 SHA-256 校验值，无法安全安装，请前往发布页手动下载".to_string()
-        })?;
-
-    let custom_feed = custom_feed_url();
-    let candidate_urls: Vec<String> = if !update.download_urls.is_empty() {
-        update.download_urls.clone()
-    } else {
-        vec![update.download_url.clone()]
-    };
-    let allowed_urls: Vec<String> = candidate_urls
-        .into_iter()
-        .filter(|u| is_allowed_feed_download_url(u, custom_feed.as_deref()))
-        .collect();
-    if allowed_urls.is_empty() {
-        return Err("更新包下载地址不在安全白名单域名内，已拒绝下载".to_string());
-    }
-
-    let updates_dir = {
-        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.updates_dir.clone()
-    };
-    fs::create_dir_all(&updates_dir).map_err(|e| format!("创建更新缓存目录失败: {e}"))?;
-
-    let emit_progress = |phase: UpdateInstallPhase,
-                         downloaded: u64,
-                         total: Option<u64>,
-                         fraction: Option<f64>,
-                         message: String| {
-        if silent_background
-            && !state.foreground_progress_active.load(AtomicOrdering::SeqCst)
-        {
-            return;
-        }
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.install_progress = Some(UpdateInstallProgressInfo {
-            phase,
-            target_version: Some(update.version.clone()),
-            downloaded_bytes: downloaded,
-            total_bytes: total,
-            fraction: fraction.unwrap_or(0.0),
-            message: Some(message),
-        });
-        let snap = guard.to_snapshot();
-        drop(guard);
-        emit_snapshot(app, &snap);
-    };
-
-    let total_hint = (update.asset_size > 0).then_some(update.asset_size);
-    emit_progress(
-        UpdateInstallPhase::Downloading,
-        0,
-        total_hint,
-        Some(0.0),
-        format!("正在下载 BeRead v{}…", update.version),
-    );
-
-    let client = shared_download_http_client()?;
-
-    let mut chosen_resp: Option<reqwest::Response> = None;
-    let mut last_connect_err: Option<String> = None;
-    for url in &allowed_urls {
-        match timeout(DOWNLOAD_CHUNK_TIMEOUT, client.get(url).send()).await {
-            Ok(Ok(r)) if r.status().is_success() => {
-                chosen_resp = Some(r);
-                break;
-            }
-            Ok(Ok(r)) => {
-                last_connect_err = Some(format!("下载更新包失败（HTTP {}）", r.status().as_u16()));
-            }
-            Ok(Err(e)) => {
-                last_connect_err = Some(format!("下载更新包失败: {e}"));
-            }
-            Err(_) => {
-                last_connect_err = Some("连接更新包下载服务器超时".to_string());
-            }
-        }
-    }
-    let resp = chosen_resp
-        .ok_or_else(|| last_connect_err.unwrap_or_else(|| "下载更新包失败".to_string()))?;
-
-    let total_bytes = resp
-        .content_length()
-        .filter(|&len| len > 0)
-        .or(total_hint);
-    if let Some(len) = total_bytes {
-        if len > MAX_DOWNLOAD_BYTES {
-            return Err("更新包体积超出安全上限，已中止下载".to_string());
-        }
-    }
-
-    let safe_asset_name: String = update
-        .asset_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let tmp_download_path =
-        updates_dir.join(format!(".tmp-{}-{safe_asset_name}", uuid::Uuid::new_v4()));
-
-    let download_res: Result<(u64, String), String> = async {
-        let mut file = tokio::fs::File::create(&tmp_download_path)
-            .await
-            .map_err(|e| format!("创建临时下载文件失败: {e}"))?;
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut last_emit_time = Instant::now();
-        let mut last_emit_fraction: f64 = 0.0;
-        let mut stream = resp.bytes_stream();
-
-        while let Some(chunk_opt) = timeout(DOWNLOAD_CHUNK_TIMEOUT, stream.next())
-            .await
-            .map_err(|_| "下载更新包数据流超时".to_string())?
-        {
-            let chunk = chunk_opt.map_err(|e| format!("下载更新包中断: {e}"))?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            if downloaded > MAX_DOWNLOAD_BYTES {
-                return Err("更新包体积超出安全上限，已中止下载".to_string());
-            }
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("写入临时更新包失败: {e}"))?;
-            hasher.update(&chunk);
-
-            let fraction = total_bytes
-                .filter(|&t| t > 0)
-                .map(|t| (downloaded as f64 / t as f64).clamp(0.0, 1.0));
-            let frac_val = fraction.unwrap_or(0.0);
-            let should_emit = last_emit_time.elapsed() >= PROGRESS_EMIT_INTERVAL
-                || (frac_val - last_emit_fraction).abs() >= PROGRESS_EMIT_MIN_DELTA;
-            if should_emit {
-                last_emit_time = Instant::now();
-                last_emit_fraction = frac_val;
-                emit_progress(
-                    UpdateInstallPhase::Downloading,
-                    downloaded,
-                    total_bytes,
-                    fraction,
-                    format!("正在下载 BeRead v{}…", update.version),
-                );
-            }
-        }
-
-        file.flush()
-            .await
-            .map_err(|e| format!("刷新临时下载文件失败: {e}"))?;
-        file.sync_all()
-            .await
-            .map_err(|e| format!("同步临时下载文件失败: {e}"))?;
-        drop(file);
-
-        let digest_bytes = hasher.finalize();
-        let mut actual_sha = String::with_capacity(64);
-        for b in digest_bytes {
-            let _ = write!(&mut actual_sha, "{b:02x}");
-        }
-        Ok((downloaded, actual_sha))
-    }
-    .await;
-
-    let (downloaded_bytes, actual_sha) = match download_res {
-        Ok(ok) => ok,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_download_path);
-            return Err(err);
-        }
-    };
-
-    emit_progress(
-        UpdateInstallPhase::Verifying,
-        downloaded_bytes,
-        total_bytes.or(Some(downloaded_bytes)),
-        Some(1.0),
-        "正在校验安装包完整性与签名…".to_string(),
-    );
-
-    if update.asset_size > 0 && downloaded_bytes != update.asset_size {
-        let _ = fs::remove_file(&tmp_download_path);
-        return Err(format!(
-            "安装包大小不匹配（预期 {} 字节，实际 {} 字节），已中止安装",
-            update.asset_size, downloaded_bytes
-        ));
-    }
-
-    if actual_sha != expected_sha {
-        let _ = fs::remove_file(&tmp_download_path);
-        return Err("安装包 SHA-256 校验失败，已中止安装".to_string());
-    }
-
-    // Extract & verify macOS app bundle into a temporary staging directory first
-    let norm_version = parsed_target.staged_id();
-    let temp_stage_dir =
-        updates_dir.join(format!(".stage-{norm_version}-{}", uuid::Uuid::new_v4()));
-    let temp_staged_app = temp_stage_dir.join(APP_BUNDLE_NAME);
-    fs::create_dir_all(&temp_stage_dir).map_err(|e| {
-        let _ = fs::remove_file(&tmp_download_path);
-        format!("创建临时暂存目录失败: {e}")
-    })?;
-
-    let extract_res =
-        extract_archive_to_app(&tmp_download_path, &update.asset_name, &temp_staged_app).await;
-    // Always delete temporary DMG / archive immediately after extraction
-    let _ = fs::remove_file(&tmp_download_path);
-
-    if let Err(err) = extract_res {
-        let _ = fs::remove_dir_all(&temp_stage_dir);
-        return Err(err);
-    }
-
-    if let Err(err) = verify_staged_app(&temp_staged_app, &parsed_target).await {
-        let _ = fs::remove_dir_all(&temp_stage_dir);
-        return Err(err);
-    }
-
-    // Atomically promote verified stage directory to Updates/<version>
-    let final_stage_dir = updates_dir.join(&norm_version);
-    if final_stage_dir.exists() {
-        let _ = fs::remove_dir_all(&final_stage_dir);
-    }
-    if let Err(err) = fs::rename(&temp_stage_dir, &final_stage_dir) {
-        let _ = fs::remove_dir_all(&temp_stage_dir);
-        return Err(format!("提交暂存更新包失败: {err}"));
-    }
-
-    let final_staged_app = final_stage_dir.join(APP_BUNDLE_NAME);
-    {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let live_channel = guard.effective_update_channel();
-        let live_current = guard.current_app_version();
-        if guard.integrity_blocked
-            || !is_version_eligible_for_channel(&parsed_target, &live_current, live_channel)
-        {
-            drop(guard);
-            let _ = fs::remove_dir_all(&final_stage_dir);
-            return Err("更新渠道已变更或版本不兼容，已取消暂存该更新包".to_string());
-        }
-        guard.staged_version = Some(norm_version);
-        if silent_background && !state.foreground_progress_active.load(AtomicOrdering::SeqCst) {
-            guard.install_progress = None;
-        }
-        let snap = guard.to_snapshot();
-        drop(guard);
-        emit_snapshot(app, &snap);
-    }
-
-    log::info!(
-        "updater: staged verified BeRead v{} at {}",
-        update.version,
-        final_staged_app.display()
-    );
-    Ok(final_staged_app)
-}
-
-#[cfg(target_os = "macos")]
-async fn extract_archive_to_app(
-    archive_path: &Path,
-    asset_name: &str,
-    dest_app: &Path,
-) -> Result<(), String> {
-    let lower = asset_name.to_ascii_lowercase();
-    if lower.ends_with(".dmg") {
-        let mount_dir = tempfile::Builder::new()
-            .prefix("beread-dmg-")
-            .tempdir()
-            .map_err(|e| format!("创建临时挂载点失败: {e}"))?;
-        let mount_path = mount_dir.path().to_path_buf();
-
-        let attach_out = tokio::process::Command::new("/usr/bin/hdiutil")
-            .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
-            .arg(&mount_path)
-            .arg(archive_path)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| format!("执行 hdiutil attach 失败: {e}"))?;
-
-        if !attach_out.status.success() {
-            let stderr = String::from_utf8_lossy(&attach_out.stderr);
-            return Err(format!("挂载 DMG 安装包失败: {}", stderr.trim()));
-        }
-
-        let copy_res: Result<(), String> = async {
-            let src_app = locate_app_bundle(&mount_path)
-                .ok_or_else(|| format!("DMG 镜像中未找到 {APP_BUNDLE_NAME}"))?;
-            let ditto_out = tokio::process::Command::new("/usr/bin/ditto")
-                .arg(&src_app)
-                .arg(dest_app)
-                .stdin(Stdio::null())
-                .output()
-                .await
-                .map_err(|e| format!("执行 ditto 复制应用包失败: {e}"))?;
-            if !ditto_out.status.success() {
-                let stderr = String::from_utf8_lossy(&ditto_out.stderr);
-                return Err(format!("复制更新应用包失败: {}", stderr.trim()));
-            }
-            Ok(())
-        }
-        .await;
-
-        // Always detach DMG immediately
-        let detach = tokio::process::Command::new("/usr/bin/hdiutil")
-            .args(["detach", "-quiet"])
-            .arg(&mount_path)
-            .stdin(Stdio::null())
-            .output()
-            .await;
-        if !detach.map(|o| o.status.success()).unwrap_or(false) {
-            let _ = tokio::process::Command::new("/usr/bin/hdiutil")
-                .args(["detach", "-force", "-quiet"])
-                .arg(&mount_path)
-                .stdin(Stdio::null())
-                .output()
-                .await;
-        }
-
-        copy_res
-    } else if lower.ends_with(".app.tar.gz") || lower.ends_with(".tar.gz") {
-        let extract_dir = tempfile::Builder::new()
-            .prefix("beread-tar-")
-            .tempdir()
-            .map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-        let tar_out = tokio::process::Command::new("/usr/bin/tar")
-            .arg("-xzf")
-            .arg(archive_path)
-            .arg("-C")
-            .arg(extract_dir.path())
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| format!("执行 tar 解压失败: {e}"))?;
-        if !tar_out.status.success() {
-            let stderr = String::from_utf8_lossy(&tar_out.stderr);
-            return Err(format!("解压更新包失败: {}", stderr.trim()));
-        }
-        let src_app = locate_app_bundle(extract_dir.path())
-            .ok_or_else(|| format!("压缩包中未找到 {APP_BUNDLE_NAME}"))?;
-        let ditto_out = tokio::process::Command::new("/usr/bin/ditto")
-            .arg(&src_app)
-            .arg(dest_app)
-            .stdin(Stdio::null())
-            .output()
-            .await
-            .map_err(|e| format!("复制更新应用包失败: {e}"))?;
-        if !ditto_out.status.success() {
-            let stderr = String::from_utf8_lossy(&ditto_out.stderr);
-            return Err(format!("复制更新应用包失败: {}", stderr.trim()));
-        }
-        Ok(())
-    } else {
-        Err(format!("不支持的安装包格式: {asset_name}"))
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn extract_archive_to_app(
-    _archive_path: &Path,
-    _asset_name: &str,
-    _dest_app: &Path,
-) -> Result<(), String> {
-    Err("自动更新安装目前仅支持 macOS 平台".to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn locate_app_bundle(root: &Path) -> Option<PathBuf> {
-    let direct = root.join(APP_BUNDLE_NAME);
-    if direct.is_dir() {
-        return Some(direct);
-    }
-    let entries = fs::read_dir(root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.eq_ignore_ascii_case(APP_BUNDLE_NAME))
-                .unwrap_or(false)
-            {
-                return Some(path);
-            }
-            let nested = path.join(APP_BUNDLE_NAME);
-            if nested.is_dir() {
-                return Some(nested);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "macos")]
-#[derive(Debug, Clone)]
-struct CodeSignInfo {
-    team_id: Option<String>,
-    is_developer_id: bool,
-}
-
-#[cfg(target_os = "macos")]
-async fn read_codesign_info(app_path: &Path) -> Result<CodeSignInfo, String> {
-    let out = tokio::process::Command::new("/usr/bin/codesign")
-        .args(["-dv", "--verbose=4"])
-        .arg(app_path)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("读取代码签名信息失败: {e}"))?;
-
-    if !out.status.success() {
-        return Ok(CodeSignInfo {
-            team_id: None,
-            is_developer_id: false,
-        });
-    }
-
-    // `codesign -dv` prints metadata to stderr
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
-    Ok(parse_codesign_info(&combined))
-}
-
-#[cfg(target_os = "macos")]
-fn parse_codesign_info(output: &str) -> CodeSignInfo {
-    let mut team_id: Option<String> = None;
-    let mut is_developer_id = false;
-    for line in output.lines() {
-        if let Some(val) = line.strip_prefix("TeamIdentifier=") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("not set") {
-                team_id = Some(trimmed.to_string());
-            }
-        } else if let Some(val) = line.strip_prefix("Authority=") {
-            if val.trim().starts_with("Developer ID Application:") {
-                is_developer_id = true;
-            }
-        }
-    }
-    CodeSignInfo {
-        team_id,
-        is_developer_id,
+    AvailableUpdateInfo {
+        version,
+        build: ver.build,
+        tag_name,
+        name,
+        body: update.body.clone().unwrap_or_default(),
+        published_at,
+        release_url,
+        asset_name,
+        download_url: update.download_url.to_string(),
+        asset_size,
+        sha256: raw_json_str(&update.raw_json, &["sha256"]).map(str::to_string),
+        prerelease: ver.is_prerelease(),
+        source: format!("tauri-updater:{group_label}"),
     }
 }
 
 #[cfg(target_os = "macos")]
-async fn verify_staged_app(staged_app: &Path, expected_version: &AppVersion) -> Result<(), String> {
-    // 1. Validate Info.plist CFBundleIdentifier and version
-    let info_plist = staged_app.join("Contents").join("Info.plist");
-    if !info_plist.is_file() {
-        return Err("更新包缺少 Contents/Info.plist，已拒绝安装".to_string());
-    }
-
-    let plutil_out = tokio::process::Command::new("/usr/bin/plutil")
-        .args(["-convert", "json", "-o", "-"])
-        .arg(&info_plist)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("读取更新包 Info.plist 失败: {e}"))?;
-    if !plutil_out.status.success() {
-        let stderr = String::from_utf8_lossy(&plutil_out.stderr);
-        return Err(format!("解析更新包 Info.plist 失败: {}", stderr.trim()));
-    }
-
-    let plist_json: serde_json::Value = serde_json::from_slice(&plutil_out.stdout)
-        .map_err(|e| format!("解析 Info.plist JSON 失败: {e}"))?;
-
-    let bundle_id = plist_json
-        .get("CFBundleIdentifier")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if bundle_id != EXPECTED_BUNDLE_ID {
-        return Err(format!(
-            "更新包 Bundle ID 不匹配（预期 {EXPECTED_BUNDLE_ID}，实际 {bundle_id}），已拒绝安装"
-        ));
-    }
-
-    let plist_ver_str = plist_json
-        .get("CFBundleShortVersionString")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let plist_ver = AppVersion::parse(plist_ver_str)
-        .map_err(|_| format!("更新包 Info.plist 版本号无效: {plist_ver_str}"))?;
-    if !plist_ver.same_marketing_version(expected_version) {
-        return Err(format!(
-            "更新包版本不匹配（预期 v{expected_version}，实际 v{plist_ver}），已拒绝安装"
-        ));
-    }
-    if expected_version.build > 0 {
-        let plist_build = plist_json
-            .get("CFBundleVersion")
-            .and_then(|v| {
-                v.as_str()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .or_else(|| v.as_u64())
-            })
-            .unwrap_or(0);
-        if plist_build != expected_version.build {
-            return Err(format!(
-                "更新包构建号不匹配（预期 build {}，实际 build {}），已拒绝安装",
-                expected_version.build, plist_build
-            ));
-        }
-    }
-
-    // 2. Verify deep strict codesign
-    let verify_out = tokio::process::Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(staged_app)
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("执行 codesign 校验失败: {e}"))?;
-    if !verify_out.status.success() {
-        let stderr = String::from_utf8_lossy(&verify_out.stderr);
-        return Err(format!("更新包代码签名校验失败: {}", stderr.trim()));
-    }
-
-    // 3. If current running app is Developer ID signed, enforce matching TeamIdentifier + spctl
-    if let Some(current_app) = current_app_bundle_path() {
-        let current_sign = read_codesign_info(&current_app).await?;
-        if current_sign.is_developer_id {
-            let expected_team = current_sign.team_id.ok_or_else(|| {
-                "当前应用缺少 Developer ID TeamIdentifier，无法完成签名比对".to_string()
-            })?;
-            let staged_sign = read_codesign_info(staged_app).await?;
-            if !staged_sign.is_developer_id
-                || staged_sign.team_id.as_deref() != Some(expected_team.as_str())
-            {
-                return Err(format!(
-                    "更新包签名团队与当前应用不一致（预期 {expected_team}，实际 {:?}），已拒绝安装",
-                    staged_sign.team_id
-                ));
-            }
-
-            let spctl_out = tokio::process::Command::new("/usr/sbin/spctl")
-                .args(["--assess", "--type", "execute", "-vv"])
-                .arg(staged_app)
-                .stdin(Stdio::null())
-                .output()
-                .await
-                .map_err(|e| format!("执行 spctl 公证评估失败: {e}"))?;
-            if !spctl_out.status.success() {
-                let stderr = String::from_utf8_lossy(&spctl_out.stderr);
-                return Err(format!(
-                    "更新包未通过 macOS Gatekeeper 安全评估: {}",
-                    stderr.trim()
-                ));
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn verify_staged_app(
-    _staged_app: &Path,
-    _expected_version: &AppVersion,
-) -> Result<(), String> {
-    Err("自动更新安装目前仅支持 macOS 平台".to_string())
-}
-
-// ---------------------------------------------------------------------------
-// Detached Install Handoff Script (macOS)
-// ---------------------------------------------------------------------------
-
 fn current_app_bundle_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let macos_dir = exe.parent()?;
@@ -3867,318 +1415,476 @@ fn current_app_bundle_path() -> Option<PathBuf> {
         return None;
     }
     let app_dir = contents_dir.parent()?;
-    if app_dir.extension()?.to_str()? != "app" {
-        return None;
-    }
-    Some(app_dir.to_path_buf())
+    (app_dir.extension()?.to_str()? == "app").then(|| app_dir.to_path_buf())
 }
 
+#[cfg(target_os = "macos")]
 fn check_target_bundle_writable(target_app: &Path) -> Result<PathBuf, String> {
     let target_str = target_app.to_string_lossy();
     if target_str.contains("/AppTranslocation/") || target_str.starts_with("/Volumes/") {
-        return Err(
-            "BeRead 当前位于只读位置或磁盘映像中，请先将 BeRead.app 拖入「应用程序」文件夹后再更新"
-                .to_string(),
-        );
+        return Err("BeRead 当前位于只读位置或磁盘映像中，请先将 BeRead.app 拖入「应用程序」文件夹后再更新".to_string());
     }
-
-    let parent_dir = target_app
-        .parent()
-        .ok_or_else(|| "无法定位应用安装目录".to_string())?;
-    let probe_path = parent_dir.join(format!(".beread-write-probe-{}", uuid::Uuid::new_v4()));
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe_path)
-    {
+    let parent = target_app.parent().ok_or_else(|| "无法定位应用安装目录".to_string())?;
+    let probe = parent.join(format!(".beread-write-probe-{}", uuid::Uuid::new_v4()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(_) => {
-            let _ = fs::remove_file(&probe_path);
-            Ok(parent_dir.to_path_buf())
+            let _ = fs::remove_file(&probe);
+            Ok(parent.to_path_buf())
         }
-        Err(err) => Err(format!(
-            "无法写入应用所在目录 {}（{}），请检查权限或前往发布页手动更新",
-            parent_dir.display(),
-            err
-        )),
+        Err(e) => Err(format!("无法写入应用所在目录 {}（{}），请检查权限或前往发布页手动更新", parent.display(), e)),
     }
 }
 
-fn shell_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+// ---------------------------------------------------------------------------
+// Channel-Aware Update Check & Minisign-Verified Staging
+// ---------------------------------------------------------------------------
+
+fn is_ignorable_channel_error(err: &tauri_plugin_updater::Error, is_optional: bool) -> bool {
+    matches!(
+        err,
+        tauri_plugin_updater::Error::ReleaseNotFound
+            | tauri_plugin_updater::Error::TargetNotFound(_)
+            | tauri_plugin_updater::Error::TargetsNotFound(_)
+    ) || (is_optional && err.to_string().contains("404"))
 }
 
-#[cfg(target_os = "macos")]
-fn read_codesign_team_id_sync(app_path: &Path) -> Option<String> {
-    let out = std::process::Command::new("/usr/bin/codesign")
-        .args(["-dv", "--verbose=4"])
-        .arg(app_path)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn finalize_channel_query_outcome<T>(
+    best: Option<T>,
+    any_succeeded: bool,
+    first_hard_err: Option<String>,
+    last_err: Option<String>,
+) -> Result<Option<T>, String> {
+    if let Some(err) = first_hard_err {
+        return Err(err);
     }
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stderr),
-        String::from_utf8_lossy(&out.stdout)
-    );
-    let info = parse_codesign_info(&combined);
-    if info.is_developer_id {
-        info.team_id
+    if best.is_some() || any_succeeded {
+        Ok(best)
     } else {
-        None
+        Err(last_err.unwrap_or_else(|| "无法连接到更新服务器，请稍后重试".to_string()))
     }
 }
 
-#[cfg(target_os = "macos")]
-fn spawn_install_handoff_script(
-    updates_dir: &Path,
-    target_app: &Path,
-    staged_app: &Path,
-    target_version: &str,
-    relaunch: bool,
-) -> Result<(), String> {
-    let parent_dir = check_target_bundle_writable(target_app)?;
-    if !staged_app.is_dir() {
-        return Err(format!("暂存更新包不存在: {}", staged_app.display()));
-    }
-    let stage_dir = staged_app
-        .parent()
-        .ok_or_else(|| "无法确定暂存目录".to_string())?;
-    let app_name = target_app
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(APP_BUNDLE_NAME);
-    let pid = std::process::id();
-    let install_token = format!("{pid}-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let backup_app = parent_dir.join(format!(".{app_name}.updater-backup-{install_token}"));
-    let incoming_app = parent_dir.join(format!(".{app_name}.updater-incoming-{install_token}"));
-    let expected_team_id = read_codesign_team_id_sync(target_app).unwrap_or_default();
+async fn query_channel_updates(
+    app: &AppHandle,
+    current_ver: &AppVersion,
+    user_channel: UpdateChannel,
+) -> Result<Option<(AppVersion, &'static str, Update)>, String> {
+    let groups = endpoint_groups_for_channel(user_channel, custom_endpoint_url());
+    let current_os = current_macos_version();
+    let mut best: Option<(AppVersion, &'static str, Update)> = None;
+    let mut any_succeeded = false;
+    let mut first_hard_err: Option<String> = None;
+    let mut last_err: Option<String> = None;
 
-    fs::create_dir_all(updates_dir).map_err(|e| format!("创建更新脚本目录失败: {e}"))?;
-    let script_path = updates_dir.join(format!("install-{target_version}-{pid}.sh"));
-    let log_path = updates_dir.join("install.log");
-    let last_error_path = updates_dir.join(LAST_INSTALL_ERROR_FILE);
+    for (group_label, urls) in groups {
+        if urls.is_empty() {
+            continue;
+        }
+        let current_no_build = current_ver.clone().with_build(0);
+        let updater = app
+            .updater_builder()
+            .endpoints(urls)
+            .map_err(|e| format!("更新源地址无效 ({group_label}): {e}"))?
+            .timeout(CHECK_TIMEOUT)
+            .version_comparator(move |_cur, remote| {
+                let Ok(candidate) = AppVersion::parse_strict(&remote.version.to_string()) else {
+                    return false;
+                };
+                candidate.update_channel().is_some_and(|ch| user_channel.includes(ch))
+                    && candidate >= current_no_build
+            })
+            .build()
+            .map_err(|e| format!("初始化更新检查器失败 ({group_label}): {e}"))?;
 
-    let script = format!(
-        r#"#!/bin/sh
-set -eu
-LOG_FILE={log_file}
-exec >> "$LOG_FILE" 2>&1
-
-PID={pid}
-TARGET_APP={target_app}
-BACKUP_APP={backup_app}
-INCOMING_APP={incoming_app}
-STAGED_APP={staged_app}
-STAGE_DIR={stage_dir}
-RELAUNCH={relaunch}
-EXPECTED_TEAM_ID={expected_team_id}
-SCRIPT_PATH={script_path}
-LAST_ERROR_FILE={last_error_file}
-CREATED_INCOMING=0
-MOVED_TO_BACKUP=0
-
-fail_and_recover() {{
-  ERR_MSG="$1"
-  echo "Update handoff failed: $ERR_MSG"
-  printf '%s\n' "$ERR_MSG" > "$LAST_ERROR_FILE" 2>/dev/null || true
-  if [ "$CREATED_INCOMING" = "1" ] && [ -e "$INCOMING_APP" ]; then
-    rm -rf "$INCOMING_APP" 2>/dev/null || true
-  fi
-  if [ "$MOVED_TO_BACKUP" = "1" ] && [ -e "$BACKUP_APP" ] && [ ! -e "$TARGET_APP" ]; then
-    mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
-  fi
-  if [ "$RELAUNCH" = "1" ] && [ -d "$TARGET_APP" ]; then
-    /usr/bin/open -n "$TARGET_APP" || /usr/bin/open "$TARGET_APP" || true
-  fi
-  rm -f "$SCRIPT_PATH" 2>/dev/null || true
-  exit 1
-}}
-
-echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] BeRead update handoff started (pid=$PID, version={version}, relaunch=$RELAUNCH)"
-
-# 1. Wait up to 60s for original process to exit
-WAIT_COUNT=0
-while kill -0 "$PID" 2>/dev/null; do
-  if [ "$WAIT_COUNT" -ge 240 ]; then
-    fail_and_recover "等待 BeRead 原进程退出超时，已取消本次更新"
-  fi
-  sleep 0.25
-  WAIT_COUNT=$((WAIT_COUNT + 1))
-done
-
-# 2. Re-verify staged app bundle & signature before replacing
-if [ ! -d "$STAGED_APP" ]; then
-  fail_and_recover "暂存更新包丢失，已保留原版本"
-fi
-if ! /usr/bin/codesign --verify --deep --strict "$STAGED_APP"; then
-  fail_and_recover "暂存更新包签名校验失败，已取消安装并恢复原版本"
-fi
-if [ -n "$EXPECTED_TEAM_ID" ]; then
-  ACTUAL_TEAM_ID="$(/usr/bin/codesign -dv --verbose=4 "$STAGED_APP" 2>&1 | /usr/bin/awk -F= '/^TeamIdentifier=/{{print $2; exit}}')"
-  if [ "$ACTUAL_TEAM_ID" != "$EXPECTED_TEAM_ID" ]; then
-    fail_and_recover "更新包开发者签名团队不匹配，已取消安装并恢复原版本"
-  fi
-  if ! /usr/sbin/spctl --assess --type execute "$STAGED_APP"; then
-    fail_and_recover "更新包未通过 macOS Gatekeeper 校验，已取消安装并恢复原版本"
-  fi
-fi
-
-# 3. Refuse to overwrite any unexpected pre-existing path; stage into unique updater-owned paths
-if [ -e "$INCOMING_APP" ] || [ -e "$BACKUP_APP" ]; then
-  fail_and_recover "更新临时路径意外冲突，已取消安装并保留原版本"
-fi
-
-CREATED_INCOMING=1
-if ! /usr/bin/ditto "$STAGED_APP" "$INCOMING_APP"; then
-  fail_and_recover "复制更新包到应用目录失败，已保留原版本"
-fi
-
-if [ -e "$TARGET_APP" ]; then
-  if ! mv "$TARGET_APP" "$BACKUP_APP"; then
-    fail_and_recover "备份当前应用失败，已取消安装并保留原版本"
-  fi
-  MOVED_TO_BACKUP=1
-fi
-
-if mv "$INCOMING_APP" "$TARGET_APP"; then
-  CREATED_INCOMING=0
-  /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-  if [ "$MOVED_TO_BACKUP" = "1" ] && [ -e "$BACKUP_APP" ]; then
-    rm -rf "$BACKUP_APP"
-    MOVED_TO_BACKUP=0
-  fi
-  rm -rf "$STAGE_DIR"
-  rm -f "$LAST_ERROR_FILE"
-  echo "Successfully installed BeRead {version} at $TARGET_APP"
-  if [ "$RELAUNCH" = "1" ]; then
-    /usr/bin/open -n "$TARGET_APP" || /usr/bin/open "$TARGET_APP" || true
-  fi
-else
-  rm -rf "$TARGET_APP" 2>/dev/null || true
-  fail_and_recover "替换应用目录失败，已回滚到原版本"
-fi
-
-rm -f "$SCRIPT_PATH"
-"#,
-        log_file = shell_single_quote(&log_path.to_string_lossy()),
-        pid = pid,
-        target_app = shell_single_quote(&target_app.to_string_lossy()),
-        backup_app = shell_single_quote(&backup_app.to_string_lossy()),
-        incoming_app = shell_single_quote(&incoming_app.to_string_lossy()),
-        staged_app = shell_single_quote(&staged_app.to_string_lossy()),
-        stage_dir = shell_single_quote(&stage_dir.to_string_lossy()),
-        relaunch = if relaunch { "1" } else { "0" },
-        expected_team_id = shell_single_quote(&expected_team_id),
-        script_path = shell_single_quote(&script_path.to_string_lossy()),
-        last_error_file = shell_single_quote(&last_error_path.to_string_lossy()),
-        version = target_version,
-    );
-
-    fs::write(&script_path, script.as_bytes()).map_err(|e| format!("写入更新安装脚本失败: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o700);
-        fs::set_permissions(&script_path, perms)
-            .map_err(|e| format!("设置更新脚本权限失败: {e}"))?;
-    }
-
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg(&script_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: `setsid()` is async-signal-safe and detaches the updater script
-        // into its own session so it survives `app.exit(0)`.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
+        match updater.check().await {
+            Ok(Some(update)) => {
+                any_succeeded = true;
+                let Ok(base_ver) = AppVersion::parse_strict(update.version.trim()) else { continue };
+                let build = extract_update_build(&update.raw_json, &update.download_url, &base_ver);
+                let candidate = base_ver.with_build(build);
+                if !is_version_eligible_for_channel(&candidate, current_ver, user_channel) {
+                    continue;
+                }
+                let min_os = raw_json_str(&update.raw_json, &["minimum_system_version", "minimumSystemVersion"]);
+                if !meets_minimum_system_version(current_os.as_deref(), min_os).unwrap_or(false) {
+                    log::info!("updater: skipping v{} (requires macOS >= {:?})", candidate.staged_id(), min_os);
+                    continue;
+                }
+                if best.as_ref().map_or(true, |(b, _, _)| candidate > *b) {
+                    best = Some((candidate, group_label, update));
+                }
+            }
+            Ok(None) => any_succeeded = true,
+            Err(err) => {
+                let msg = format!("检查更新失败 ({group_label}): {err}");
+                if is_ignorable_channel_error(&err, group_label != "stable") {
+                    any_succeeded = true;
+                    log::debug!("updater: no candidate on {group_label}: {err}");
+                } else {
+                    log::warn!("updater: {msg}");
+                    first_hard_err.get_or_insert_with(|| msg.clone());
+                }
+                last_err = Some(msg);
+            }
         }
     }
 
-    cmd.spawn()
-        .map_err(|e| format!("启动更新安装脚本失败: {e}"))?;
-    Ok(())
+    finalize_channel_query_outcome(best, any_succeeded, first_hard_err, last_err)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn spawn_install_handoff_script(
-    _updates_dir: &Path,
-    _target_app: &Path,
-    _staged_app: &Path,
-    _target_version: &str,
-    _relaunch: bool,
-) -> Result<(), String> {
-    Err("自动更新安装目前仅支持 macOS 平台".to_string())
+async fn perform_check(app: &AppHandle, state: &UpdaterState, manual: bool) -> AppUpdateSnapshot {
+    let _check_guard = state.check_lock.lock().await;
+    for _attempt in 0..4 {
+        let (edition, current_ver, user_channel, updates_dir) = {
+            let mut guard = state.lock_inner();
+            if !guard.allows_app_updates && !manual {
+                return guard.to_snapshot();
+            }
+            guard.check_status = UpdateCheckStatus::Checking;
+            guard.last_error = None;
+            emit_snapshot(app, &guard.to_snapshot());
+            (guard.edition, guard.current_app_version(), guard.effective_update_channel(), guard.updates_dir.clone())
+        };
+
+        if edition == AppEdition::Dev && custom_endpoint_url().is_none() {
+            let preview_snap = {
+                let mut g = state.lock_inner();
+                g.preview_update_override.is_some().then(|| {
+                    g.check_status = UpdateCheckStatus::UpdateAvailable;
+                    g.persisted.last_checked_at = Some(utc_now_iso8601());
+                    g.persist();
+                    g.to_snapshot()
+                })
+            };
+            if let Some(snap) = preview_snap {
+                emit_snapshot(app, &snap);
+                return snap;
+            }
+        }
+
+        let outcome = query_channel_updates(app, &current_ver, user_channel).await;
+        if state.lock_inner().effective_update_channel() != user_channel {
+            log::info!(
+                "updater: channel changed during check (was {}), re-running check for new channel",
+                user_channel.as_str()
+            );
+            continue;
+        }
+
+        return match outcome {
+            Ok(Some((ver, group_label, update))) => {
+                let staged_id = ver.staged_id();
+                let info = build_available_update_info(&update, &ver, group_label);
+                let archive_exists = updates_dir.join(&staged_id).join(STAGED_ARCHIVE_NAME).is_file();
+                let mut committed_snap: Option<AppUpdateSnapshot> = None;
+                {
+                    let mut g = state.lock_inner();
+                    if g.effective_update_channel() == user_channel
+                        && is_version_eligible_for_channel(&ver, &g.current_app_version(), user_channel)
+                    {
+                        g.persisted.cached_update = Some(info);
+                        g.persisted.last_checked_at = Some(utc_now_iso8601());
+                        g.check_status = UpdateCheckStatus::UpdateAvailable;
+                        g.last_error = None;
+                        if archive_exists {
+                            g.staged_version = Some(staged_id.clone());
+                        }
+                        g.persist();
+                        committed_snap = Some(g.to_snapshot());
+                    }
+                }
+                if let Some(snap) = committed_snap {
+                    state.set_active_update(Some((staged_id, update)));
+                    emit_snapshot(app, &snap);
+                    snap
+                } else {
+                    continue;
+                }
+            }
+            Ok(None) => {
+                let mut committed_snap: Option<AppUpdateSnapshot> = None;
+                {
+                    let mut g = state.lock_inner();
+                    if g.effective_update_channel() == user_channel {
+                        g.persisted.cached_update = None;
+                        g.persisted.last_checked_at = Some(utc_now_iso8601());
+                        g.check_status = UpdateCheckStatus::UpToDate;
+                        g.last_error = None;
+                        g.persist();
+                        committed_snap = Some(g.to_snapshot());
+                    }
+                }
+                if let Some(snap) = committed_snap {
+                    state.set_active_update(None);
+                    emit_snapshot(app, &snap);
+                    snap
+                } else {
+                    continue;
+                }
+            }
+            Err(err) => {
+                let mut committed_snap: Option<AppUpdateSnapshot> = None;
+                {
+                    let mut g = state.lock_inner();
+                    if g.effective_update_channel() == user_channel {
+                        g.check_status = UpdateCheckStatus::Failed;
+                        g.last_error = Some(err.clone());
+                        committed_snap = Some(g.to_snapshot());
+                    }
+                }
+                if let Some(snap) = committed_snap {
+                    log::warn!("updater: check failed: {err}");
+                    emit_snapshot(app, &snap);
+                    snap
+                } else {
+                    continue;
+                }
+            }
+        };
+    }
+
+    state.snapshot()
 }
 
-fn should_install_staged_on_quit(
-    edition: AppEdition,
-    auto_update_enabled: bool,
-    integrity_blocked: bool,
-) -> bool {
-    edition != AppEdition::Dev && auto_update_enabled && !integrity_blocked
+async fn stage_update_bytes(
+    app: &AppHandle,
+    state: &UpdaterState,
+    staged_id: &str,
+    update: &Update,
+    silent: bool,
+) -> Result<Vec<u8>, String> {
+    if !silent && state.foreground_progress_active.load(AtomicOrdering::SeqCst) {
+        state.update_and_emit(app, |g| {
+            g.install_progress = Some(UpdateInstallProgressInfo::with_bytes(
+                UpdateInstallPhase::Downloading,
+                staged_id.to_string(),
+                0,
+                None,
+                0.0,
+                format!("正在下载 BeRead v{staged_id}…"),
+            ));
+            g.last_error = None;
+        });
+    }
+
+    let mut download_update = update.clone();
+    download_update.timeout = Some(DOWNLOAD_TIMEOUT);
+
+    let (mut downloaded, mut last_emit, mut last_fraction) = (0u64, None::<Instant>, -1.0f64);
+    let (app_cb, state_cb, staged_cb) = (app.clone(), state.clone(), staged_id.to_string());
+    let (app_fin, state_fin, staged_fin) = (app.clone(), state.clone(), staged_id.to_string());
+
+    let bytes = download_update
+        .download(
+            move |chunk_len, content_length| {
+                downloaded = downloaded.saturating_add(chunk_len as u64);
+                if silent || !state_cb.foreground_progress_active.load(AtomicOrdering::SeqCst) {
+                    return;
+                }
+                let total = content_length.filter(|&n| n > 0);
+                let fraction = total.map(|t| (downloaded as f64 / t as f64).clamp(0.0, 0.99)).unwrap_or(0.0);
+                let now = Instant::now();
+                if last_emit.map_or(true, |p| now.duration_since(p) >= PROGRESS_EMIT_INTERVAL)
+                    || (fraction - last_fraction).abs() >= PROGRESS_EMIT_MIN_DELTA
+                {
+                    last_emit = Some(now);
+                    last_fraction = fraction;
+                    state_cb.update_and_emit(&app_cb, |g| {
+                        g.install_progress = Some(UpdateInstallProgressInfo::with_bytes(
+                            UpdateInstallPhase::Downloading,
+                            staged_cb.clone(),
+                            downloaded,
+                            total,
+                            fraction,
+                            format!("正在下载 BeRead v{staged_cb}…"),
+                        ));
+                    });
+                }
+            },
+            move || {
+                if !silent && state_fin.foreground_progress_active.load(AtomicOrdering::SeqCst) {
+                    state_fin.update_and_emit(&app_fin, |g| {
+                        let (dl, tot) = g
+                            .install_progress
+                            .as_ref()
+                            .map(|p| (p.downloaded_bytes, p.total_bytes))
+                            .unwrap_or((0, None));
+                        g.install_progress = Some(UpdateInstallProgressInfo::with_bytes(
+                            UpdateInstallPhase::Verifying,
+                            staged_fin.clone(),
+                            dl,
+                            tot,
+                            1.0,
+                            "正在校验更新包签名…".to_string(),
+                        ));
+                    });
+                }
+            },
+        )
+        .await
+        .map_err(|e| format!("下载或校验更新包失败: {e}"))?;
+
+    let updates_dir = state.lock_inner().updates_dir.clone();
+    let staged_for_io = staged_id.to_string();
+    let bytes_for_io = bytes.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        ensure_private_dir(&updates_dir)?;
+        let stage_dir = updates_dir.join(&staged_for_io);
+        ensure_private_dir(&stage_dir)?;
+        write_file_atomic_mode(&stage_dir.join(STAGED_ARCHIVE_NAME), &bytes_for_io, 0o600)?;
+        if let Ok(entries) = fs::read_dir(&updates_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.file_name().and_then(|s| s.to_str()) == Some(staged_for_io.as_str()) {
+                    continue;
+                }
+                let _ = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("暂存更新包任务失败: {e}"))??;
+
+    let archive_size = bytes.len() as u64;
+    let mut became_ineligible_dir: Option<PathBuf> = None;
+    state.update_and_emit(app, |g| {
+        if !is_staged_identifier_eligible(staged_id, &g.current_app_version(), g.effective_update_channel()) {
+            became_ineligible_dir = Some(g.updates_dir.join(staged_id));
+            return;
+        }
+        g.staged_version = Some(staged_id.to_string());
+        if let Some(cached) = &mut g.persisted.cached_update {
+            if cached.asset_size.is_none() {
+                cached.asset_size = Some(archive_size);
+                g.persist();
+            }
+        }
+    });
+    if let Some(stale_dir) = became_ineligible_dir {
+        let _ = fs::remove_dir_all(stale_dir);
+        return Err("更新渠道已变更，已放弃旧渠道暂存包".to_string());
+    }
+    Ok(bytes)
 }
 
-/// Silently replace the app bundle on quit (`RELAUNCH=0`) when a verified staged
-/// update is ready in Release or Preview editions and automatic updates remain enabled.
-pub fn install_staged_on_quit(app_handle: &AppHandle) {
-    let Some(state) = app_handle.try_state::<UpdaterState>() else {
-        return;
+// ---------------------------------------------------------------------------
+// Background Scheduler & Install-on-Quit
+// ---------------------------------------------------------------------------
+
+pub fn start_background_loop(app_handle: AppHandle) {
+    let Some(state) = app_handle.try_state::<UpdaterState>() else { return };
+    let state = state.inner().clone();
+    let (allows_app_updates, updates_dir, current_ver, user_channel) = {
+        let g = state.lock_inner();
+        (g.allows_app_updates, g.updates_dir.clone(), g.current_app_version(), g.effective_update_channel())
     };
-    if state.handoff_launched.load(AtomicOrdering::SeqCst) {
+
+    let (detect_state, detect_app) = (state.clone(), app_handle.clone());
+    tauri::async_runtime::spawn(async move {
+        let detected = tokio::task::spawn_blocking(move || {
+            detect_staged_version_for_channel(&updates_dir, &current_ver, user_channel)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(staged) = detected {
+            let snap = {
+                let mut g = detect_state.lock_inner();
+                let (ch, cur) = (g.effective_update_channel(), g.current_app_version());
+                if g.staged_version.is_none() && is_staged_identifier_eligible(&staged, &cur, ch) {
+                    g.staged_version = Some(staged);
+                    Some(g.to_snapshot())
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = snap {
+                emit_snapshot(&detect_app, &s);
+            }
+        }
+    });
+
+    if !allows_app_updates {
         return;
     }
 
-    let (
-        edition,
-        auto_update_enabled,
-        integrity_blocked,
-        current_ver,
-        user_channel,
-        staged_version,
-        updates_dir,
-    ) = {
-        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+    tauri::async_runtime::spawn(async move {
+        sleep(BACKGROUND_INITIAL_DELAY).await;
+        loop {
+            let should_check = {
+                let g = state.lock_inner();
+                g.allows_app_updates && g.persisted.auto_update_enabled
+            };
+            if should_check {
+                let snapshot = perform_check(&app_handle, &state, false).await;
+                if snapshot.auto_update_enabled && snapshot.check_status == UpdateCheckStatus::UpdateAvailable {
+                    if let Some((staged_id, update)) = state.get_active_update() {
+                        let still_eligible = {
+                            let g = state.lock_inner();
+                            g.persisted.auto_update_enabled
+                                && is_staged_identifier_eligible(
+                                    &staged_id,
+                                    &g.current_app_version(),
+                                    g.effective_update_channel(),
+                                )
+                        };
+                        if still_eligible && snapshot.staged_version.as_deref() != Some(staged_id.as_str()) {
+                            if let Ok(_guard) = state.stage_lock.try_lock() {
+                                match stage_update_bytes(&app_handle, &state, &staged_id, &update, true).await {
+                                    Ok(_) => log::info!("updater: silently staged BeRead v{staged_id}"),
+                                    Err(e) => log::warn!("updater: silent background staging failed: {e}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sleep(BACKGROUND_CHECK_INTERVAL).await;
+        }
+    });
+}
+
+pub fn install_staged_on_quit(app_handle: &AppHandle) {
+    let Some(state) = app_handle.try_state::<UpdaterState>() else { return };
+    if state.handoff_launched.load(AtomicOrdering::SeqCst)
+        || state.has_unsaved_edits.load(AtomicOrdering::SeqCst)
+        || state.has_active_agent_turn.load(AtomicOrdering::SeqCst)
+    {
+        return;
+    }
+
+    let (allows_app_updates, auto_enabled, current_ver, user_channel, staged_version, updates_dir) = {
+        let g = state.lock_inner();
         (
-            guard.edition,
-            guard.persisted.auto_update_enabled,
-            guard.integrity_blocked,
-            guard.current_app_version(),
-            guard.effective_update_channel(),
-            guard.staged_version.clone(),
-            guard.updates_dir.clone(),
+            g.allows_app_updates,
+            g.persisted.auto_update_enabled,
+            g.current_app_version(),
+            g.effective_update_channel(),
+            g.staged_version.clone(),
+            g.updates_dir.clone(),
         )
     };
-
-    if !should_install_staged_on_quit(edition, auto_update_enabled, integrity_blocked) {
+    if !allows_app_updates || !auto_enabled {
         return;
     }
-    let Some(staged_ver_str) = staged_version else {
-        return;
-    };
-    if !is_staged_identifier_eligible(&staged_ver_str, &current_ver, user_channel) {
+    let Some(staged_id) = staged_version else { return };
+    if !is_staged_identifier_eligible(&staged_id, &current_ver, user_channel) {
         return;
     }
-
-    let Some(target_app) = current_app_bundle_path() else {
-        return;
-    };
-    let staged_app = updates_dir.join(&staged_ver_str).join(APP_BUNDLE_NAME);
-    if !staged_app.is_dir() {
-        return;
+    #[cfg(target_os = "macos")]
+    {
+        let Some(target_app) = current_app_bundle_path() else { return };
+        if check_target_bundle_writable(&target_app).is_err() {
+            return;
+        }
     }
 
+    let Some(update) = state.get_active_update_matching(&staged_id) else { return };
+    let archive_path = updates_dir.join(&staged_id).join(STAGED_ARCHIVE_NAME);
+    if !archive_path.is_file() {
+        return;
+    }
     if state
         .handoff_launched
         .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
@@ -4187,78 +1893,59 @@ pub fn install_staged_on_quit(app_handle: &AppHandle) {
         return;
     }
 
-    match spawn_install_handoff_script(
-        &updates_dir,
-        &target_app,
-        &staged_app,
-        &staged_ver_str,
-        false,
-    ) {
+    match fs::read(&archive_path)
+        .map_err(|e| format!("读取暂存包失败: {e}"))
+        .and_then(|bytes| update.install(&bytes).map_err(|e| e.to_string()))
+    {
         Ok(()) => {
-            log::info!("updater: launched silent install-on-quit handoff for v{staged_ver_str}");
+            {
+                let mut g = state.lock_inner();
+                g.persisted.pending_relaunch_version = Some(staged_id.clone());
+                g.staged_version = None;
+                g.persist();
+            }
+            let _ = fs::remove_dir_all(updates_dir.join(&staged_id));
+            log::info!("updater: installed staged update v{staged_id} on quit");
         }
         Err(err) => {
             state.handoff_launched.store(false, AtomicOrdering::SeqCst);
-            log::warn!("updater: install-on-quit skipped: {err}");
+            log::warn!("updater: install-on-quit failed: {err}");
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Cache Usage Helpers
+// Cache Usage, Time Formatting & Tauri IPC Commands (10 commands)
 // ---------------------------------------------------------------------------
 
 fn compute_dir_usage(dir: &Path) -> (u64, u64) {
     if !dir.exists() {
         return (0, 0);
     }
-    let mut total_bytes: u64 = 0;
-    let mut file_count: u64 = 0;
+    let (mut bytes, mut files) = (0u64, 0u64);
     let mut stack = vec![dir.to_path_buf()];
-
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
-            continue;
-        };
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else { continue };
         for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else { continue };
             if meta.file_type().is_symlink() {
-                file_count += 1;
+                files += 1;
             } else if meta.is_dir() {
-                stack.push(path);
+                stack.push(p);
             } else {
-                total_bytes = total_bytes.saturating_add(meta.len());
-                file_count += 1;
+                bytes = bytes.saturating_add(meta.len());
+                files += 1;
             }
         }
     }
-
-    (total_bytes, file_count)
+    (bytes, files)
 }
-
-// ---------------------------------------------------------------------------
-// UTC ISO-8601 Time Formatting (no external chrono/time crate needed)
-// ---------------------------------------------------------------------------
 
 fn utc_now_iso8601() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    unix_secs_to_iso8601(secs)
-}
-
-fn unix_secs_to_iso8601(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    // Howard Hinnant's civil_from_days algorithm
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let (hour, minute, second) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -4269,13 +1956,25 @@ fn unix_secs_to_iso8601(secs: u64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
-
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-// ---------------------------------------------------------------------------
-// Tauri IPC Commands
-// ---------------------------------------------------------------------------
+async fn run_blocking_state_update(
+    app: &AppHandle,
+    state: &UpdaterState,
+    err_label: &'static str,
+    f: impl FnOnce(&mut UpdaterInner) -> AppUpdateSnapshot + Send + 'static,
+) -> Result<AppUpdateSnapshot, CommandError> {
+    let st = state.clone();
+    let snap = tokio::task::spawn_blocking(move || {
+        let mut g = st.lock_inner();
+        f(&mut g)
+    })
+        .await
+        .map_err(|e| CommandError::new("TASK_ERROR", format!("{err_label}: {e}")))?;
+    emit_snapshot(app, &snap);
+    Ok(snap)
+}
 
 #[tauri::command]
 pub fn get_app_update_state(state: State<'_, UpdaterState>) -> Result<AppUpdateSnapshot, CommandError> {
@@ -4288,24 +1987,44 @@ pub async fn set_update_channel(
     state: State<'_, UpdaterState>,
     channel: UpdateChannel,
 ) -> Result<AppUpdateSnapshot, CommandError> {
-    let _stage_guard = state.stage_lock.try_lock().map_err(|_| {
-        CommandError::new(
-            "UPDATE_BUSY",
-            "更新包正在下载或安装中，请完成后再切换更新渠道",
-        )
-    })?;
-
-    let state_clone = state.inner().clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        let mut guard = state_clone.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.apply_update_channel(channel)
+    let _stage_guard = state
+        .stage_lock
+        .try_lock()
+        .map_err(|_| CommandError::new("UPDATE_BUSY", "更新包正在下载或安装中，请完成后再切换更新渠道"))?;
+    let current_ver = state.lock_inner().current_app_version();
+    state.clear_active_update_if_ineligible(&current_ver, channel);
+    let snap = run_blocking_state_update(&app, state.inner(), "切换更新渠道任务失败", move |g| {
+        g.apply_update_channel(channel)
     })
-    .await
-    .map_err(|e| CommandError::new("TASK_ERROR", format!("切换更新渠道任务失败: {e}")))?;
-
+    .await?;
     log::info!("updater: update_channel set to {}", channel.as_str());
-    emit_snapshot(&app, &snapshot);
-    Ok(snapshot)
+    drop(_stage_guard);
+    if snap.allows_app_updates {
+        let app_bg = app.clone();
+        let st_bg = state.inner().clone();
+        tauri::async_runtime::spawn(async move {
+            let snap = perform_check(&app_bg, &st_bg, false).await;
+            if snap.auto_update_enabled && snap.check_status == UpdateCheckStatus::UpdateAvailable {
+                if let Some((staged_id, update)) = st_bg.get_active_update() {
+                    let still_eligible = {
+                        let g = st_bg.lock_inner();
+                        g.persisted.auto_update_enabled
+                            && is_staged_identifier_eligible(
+                                &staged_id,
+                                &g.current_app_version(),
+                                g.effective_update_channel(),
+                            )
+                    };
+                    if still_eligible && snap.staged_version.as_deref() != Some(staged_id.as_str()) {
+                        if let Ok(_guard) = st_bg.stage_lock.try_lock() {
+                            let _ = stage_update_bytes(&app_bg, &st_bg, &staged_id, &update, true).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -4324,18 +2043,14 @@ pub async fn set_auto_update_enabled(
     state: State<'_, UpdaterState>,
     enabled: bool,
 ) -> Result<AppUpdateSnapshot, CommandError> {
-    let state_clone = state.inner().clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        let mut guard = state_clone.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.persisted.auto_update_enabled = enabled;
-        guard.persist();
-        guard.to_snapshot()
+    let snap = run_blocking_state_update(&app, state.inner(), "保存更新设置任务失败", move |g| {
+        g.persisted.auto_update_enabled = enabled;
+        g.persist();
+        g.to_snapshot()
     })
-    .await
-    .map_err(|e| CommandError::new("TASK_ERROR", format!("保存更新设置任务失败: {e}")))?;
+    .await?;
     log::info!("updater: auto_update_enabled set to {enabled}");
-    emit_snapshot(&app, &snapshot);
-    Ok(snapshot)
+    Ok(snap)
 }
 
 #[tauri::command]
@@ -4344,51 +2059,31 @@ pub fn sync_install_blockers(
     has_unsaved_edits: bool,
     has_active_agent_turn: bool,
 ) -> Result<(), CommandError> {
-    state
-        .has_unsaved_edits
-        .store(has_unsaved_edits, AtomicOrdering::SeqCst);
-    state
-        .has_active_agent_turn
-        .store(has_active_agent_turn, AtomicOrdering::SeqCst);
+    state.has_unsaved_edits.store(has_unsaved_edits, AtomicOrdering::SeqCst);
+    state.has_active_agent_turn.store(has_active_agent_turn, AtomicOrdering::SeqCst);
     Ok(())
 }
 
-fn check_install_blockers(
-    has_unsaved_edits: bool,
-    has_active_agent_turn: bool,
-    after_stage: bool,
-) -> Result<(), CommandError> {
-    if has_unsaved_edits && has_active_agent_turn {
-        return Err(CommandError::new(
-            "UPDATE_BLOCKED",
-            if after_stage {
-                "更新包已暂存就绪，但下载期间产生了未保存的文档修改与进行中的 AI 对话，请保存并等待结束后点击「立即重启更新」"
-            } else {
-                "当前存在未保存的文档修改与进行中的 AI 对话，请先保存文档并等待对话结束后再安装更新"
-            },
-        ));
-    }
-    if has_unsaved_edits {
-        return Err(CommandError::new(
-            "UPDATE_BLOCKED",
-            if after_stage {
-                "更新包已暂存就绪，但下载期间产生了未保存的文档修改，请先保存后再点击「立即重启更新」"
-            } else {
-                "当前存在未保存的文档修改，请先保存后再安装更新"
-            },
-        ));
-    }
-    if has_active_agent_turn {
-        return Err(CommandError::new(
-            "UPDATE_BLOCKED",
-            if after_stage {
-                "更新包已暂存就绪，但当前有正在进行的 AI 对话，请等待对话结束后再点击「立即重启更新」"
-            } else {
-                "当前有正在进行的 AI 对话，请等待对话结束或中止后再安装更新"
-            },
-        ));
-    }
-    Ok(())
+fn check_install_blockers(has_unsaved: bool, has_agent: bool, after_stage: bool) -> Result<(), CommandError> {
+    let msg = match (has_unsaved, has_agent, after_stage) {
+        (true, true, true) => "更新包已暂存就绪，但下载期间产生了未保存的文档修改与进行中的 AI 对话，请保存并等待结束后点击「立即重启更新」",
+        (true, true, false) => "当前存在未保存的文档修改与进行中的 AI 对话，请先保存文档并等待对话结束后再安装更新",
+        (true, false, true) => "更新包已暂存就绪，但下载期间产生了未保存的文档修改，请先保存后再点击「立即重启更新」",
+        (true, false, false) => "当前存在未保存的文档修改，请先保存后再安装更新",
+        (false, true, true) => "更新包已暂存就绪，但当前有正在进行的 AI 对话，请等待对话结束后再点击「立即重启更新」",
+        (false, true, false) => "当前有正在进行的 AI 对话，请等待对话结束或中止后再安装更新",
+        (false, false, _) => return Ok(()),
+    };
+    Err(CommandError::new("UPDATE_BLOCKED", msg))
+}
+
+fn fail_foreground_stage(app: &AppHandle, state: &UpdaterState, code: &str, err: String) -> CommandError {
+    state.foreground_progress_active.store(false, AtomicOrdering::SeqCst);
+    state.update_and_emit(app, |g| {
+        g.install_progress = None;
+        g.last_error = Some(err.clone());
+    });
+    CommandError::new(code, err)
 }
 
 #[tauri::command]
@@ -4398,218 +2093,144 @@ pub async fn install_available_update(
     has_unsaved_edits: bool,
     has_active_agent_turn: bool,
 ) -> Result<AppUpdateSnapshot, CommandError> {
-    state
-        .has_unsaved_edits
-        .store(has_unsaved_edits, AtomicOrdering::SeqCst);
-    state
-        .has_active_agent_turn
-        .store(has_active_agent_turn, AtomicOrdering::SeqCst);
+    state.has_unsaved_edits.store(has_unsaved_edits, AtomicOrdering::SeqCst);
+    state.has_active_agent_turn.store(has_active_agent_turn, AtomicOrdering::SeqCst);
     check_install_blockers(has_unsaved_edits, has_active_agent_turn, false)?;
 
-    let (allows_app_updates, integrity_blocked, current_ver, active_channel, update, updates_dir) =
-        {
-            let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.allows_app_updates,
-                guard.integrity_blocked,
-                guard.current_app_version(),
-                guard.effective_update_channel(),
-                guard.effective_available_update(),
-                guard.updates_dir.clone(),
-            )
-        };
-
-    if integrity_blocked {
-        return Err(CommandError::new(
-            "UPDATE_INTEGRITY_BLOCKED",
-            "更新源存在校验冲突，已禁止安装此更新，请稍后重新检查更新",
-        ));
-    }
-
+    let (allows_app_updates, current_ver, active_channel, cached_update, updates_dir) = {
+        let g = state.lock_inner();
+        (
+            g.allows_app_updates,
+            g.current_app_version(),
+            g.effective_update_channel(),
+            g.effective_available_update(),
+            g.updates_dir.clone(),
+        )
+    };
     if !allows_app_updates {
-        return Err(CommandError::new(
-            "UPDATE_NOT_ALLOWED",
-            "当前为开发构建，不支持应用内自动安装更新",
-        ));
+        return Err(CommandError::new("UPDATE_NOT_ALLOWED", "当前为开发构建，不支持应用内自动安装更新"));
+    }
+    let cached = cached_update.ok_or_else(|| CommandError::new("NO_UPDATE_AVAILABLE", "当前没有可安装的新版本"))?;
+    let init_ver = parse_cached_update_version(&cached)
+        .ok_or_else(|| CommandError::new("INVALID_VERSION", format!("目标版本号无效: {}", cached.version)))?;
+    if !is_version_eligible_for_channel(&init_ver, &current_ver, active_channel) {
+        return Err(CommandError::new("CHANNEL_MISMATCH", "当前待安装版本与所选更新渠道不匹配或无需升级，请重新检查更新"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target_app = current_app_bundle_path()
+            .ok_or_else(|| CommandError::new("NOT_APP_BUNDLE", "当前未从 .app 应用包运行，无法自动覆盖安装更新"))?;
+        check_target_bundle_writable(&target_app).map_err(|m| CommandError::new("TARGET_NOT_WRITABLE", m))?;
     }
 
-    let update = update.ok_or_else(|| {
-        CommandError::new("NO_UPDATE_AVAILABLE", "当前没有可安装的新版本")
-    })?;
-
-    let target_ver = parse_cached_update_version(&update).ok_or_else(|| {
-        CommandError::new(
-            "INVALID_VERSION",
-            format!("目标版本号无效: {}", update.version),
-        )
-    })?;
-    if !is_version_eligible_for_channel(&target_ver, &current_ver, active_channel) {
-        return Err(CommandError::new(
-            "CHANNEL_MISMATCH",
-            "当前待安装版本与所选更新渠道不匹配或无需升级，请重新检查更新",
-        ));
-    }
-
-    let target_app = current_app_bundle_path().ok_or_else(|| {
-        CommandError::new(
-            "NOT_APP_BUNDLE",
-            "当前未从 .app 应用包运行，无法自动覆盖安装更新",
-        )
-    })?;
-
-    // Check parent directory writability before downloading
-    check_target_bundle_writable(&target_app)
-        .map_err(|msg| CommandError::new("TARGET_NOT_WRITABLE", msg))?;
-
-    // Signal foreground progress visibility even if a background stage is finishing
-    state
-        .foreground_progress_active
-        .store(true, AtomicOrdering::SeqCst);
+    state.foreground_progress_active.store(true, AtomicOrdering::SeqCst);
     let _stage_guard = state.stage_lock.lock().await;
 
-    let norm_version = target_ver.staged_id();
-    let existing_staged_app = updates_dir.join(&norm_version).join(APP_BUNDLE_NAME);
-
-    let staged_app = if existing_staged_app.is_dir() {
-        {
-            let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.install_progress = Some(UpdateInstallProgressInfo {
-                phase: UpdateInstallPhase::Verifying,
-                target_version: Some(norm_version.clone()),
-                downloaded_bytes: update.asset_size,
-                total_bytes: (update.asset_size > 0).then_some(update.asset_size),
-                fraction: 1.0,
-                message: Some("正在校验已暂存的更新包…".to_string()),
-            });
-            let snap = guard.to_snapshot();
-            drop(guard);
-            emit_snapshot(&app, &snap);
+    let init_id = init_ver.staged_id();
+    let (staged_id, update, target_ver) = if let Some(u) = state.get_active_update_matching(&init_id) {
+        (init_id, u, init_ver)
+    } else {
+        let refreshed = perform_check(&app, state.inner(), true).await;
+        if refreshed.check_status == UpdateCheckStatus::Failed {
+            let err = refreshed.last_error.unwrap_or_else(|| "重新获取更新信息失败".to_string());
+            return Err(fail_foreground_stage(&app, state.inner(), "UPDATE_CHECK_FAILED", err));
         }
+        let Some((fresh_id, fresh_u)) = state.get_active_update() else {
+            state.foreground_progress_active.store(false, AtomicOrdering::SeqCst);
+            return Err(CommandError::new("NO_UPDATE_AVAILABLE", "当前没有可安装的新版本"));
+        };
+        let fresh_ver = parse_staged_identifier(&fresh_id).unwrap_or(init_ver);
+        (fresh_id, fresh_u, fresh_ver)
+    };
 
-        match verify_staged_app(&existing_staged_app, &target_ver).await {
-            Ok(()) => existing_staged_app,
-            Err(err) => {
-                log::warn!("updater: existing staged app failed verification, re-downloading: {err}");
-                let _ = fs::remove_dir_all(updates_dir.join(&norm_version));
-                match download_and_stage_update(&app, state.inner(), &update, false).await {
-                    Ok(path) => path,
-                    Err(dl_err) => {
-                        state
-                            .foreground_progress_active
-                            .store(false, AtomicOrdering::SeqCst);
-                        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.install_progress = None;
-                        guard.last_error = Some(dl_err.clone());
-                        let snap = guard.to_snapshot();
-                        drop(guard);
-                        emit_snapshot(&app, &snap);
-                        return Err(CommandError::new("UPDATE_STAGE_FAILED", dl_err));
-                    }
-                }
+    let staged_archive = updates_dir.join(&staged_id).join(STAGED_ARCHIVE_NAME);
+    let cached_bytes = if staged_archive.is_file() {
+        state.update_and_emit(&app, |g| {
+            g.install_progress = Some(UpdateInstallProgressInfo::with_bytes(
+                UpdateInstallPhase::Verifying,
+                staged_id.clone(),
+                0,
+                None,
+                1.0,
+                "正在校验已暂存的更新包…".to_string(),
+            ));
+        });
+        let (path_io, verify_u) = (staged_archive.clone(), update.clone());
+        match tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let b = fs::read(&path_io).map_err(|e| format!("读取暂存更新包失败: {e}"))?;
+            verify_u.verify(&b).map_err(|e| format!("暂存更新包签名校验失败: {e}"))?;
+            Ok(b)
+        })
+        .await
+        .map_err(|e| format!("校验任务失败: {e}"))
+        .and_then(|r| r)
+        {
+            Ok(b) => Some(b),
+            Err(e) => {
+                log::warn!("updater: cached staged archive invalid, re-downloading: {e}");
+                let _ = fs::remove_dir_all(updates_dir.join(&staged_id));
+                None
             }
         }
     } else {
-        match download_and_stage_update(&app, state.inner(), &update, false).await {
-            Ok(path) => path,
-            Err(dl_err) => {
-                state
-                    .foreground_progress_active
-                    .store(false, AtomicOrdering::SeqCst);
-                let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-                guard.install_progress = None;
-                guard.last_error = Some(dl_err.clone());
-                let snap = guard.to_snapshot();
-                drop(guard);
-                emit_snapshot(&app, &snap);
-                return Err(CommandError::new("UPDATE_STAGE_FAILED", dl_err));
-            }
-        }
+        None
     };
 
-    // Recheck live unsaved-edit, active-agent, and integrity blockers right before exit
+    let bytes = match cached_bytes {
+        Some(b) => b,
+        None => stage_update_bytes(&app, state.inner(), &staged_id, &update, false)
+            .await
+            .map_err(|e| fail_foreground_stage(&app, state.inner(), "UPDATE_STAGE_FAILED", e))?,
+    };
+
     let live_unsaved = state.has_unsaved_edits.load(AtomicOrdering::SeqCst);
     let live_agent = state.has_active_agent_turn.load(AtomicOrdering::SeqCst);
-    if let Err(block_err) = check_install_blockers(live_unsaved, live_agent, true) {
-        state
-            .foreground_progress_active
-            .store(false, AtomicOrdering::SeqCst);
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.install_progress = None;
-        let snap = guard.to_snapshot();
-        drop(guard);
-        emit_snapshot(&app, &snap);
-        return Err(block_err);
+    if let Err(err) = check_install_blockers(live_unsaved, live_agent, true) {
+        state.foreground_progress_active.store(false, AtomicOrdering::SeqCst);
+        state.update_and_emit(&app, |g| g.install_progress = None);
+        return Err(err);
     }
-    {
-        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.integrity_blocked {
-            drop(guard);
-            state
-                .foreground_progress_active
-                .store(false, AtomicOrdering::SeqCst);
-            return Err(CommandError::new(
-                "UPDATE_INTEGRITY_BLOCKED",
-                "更新源存在校验冲突，已中止安装",
-            ));
-        }
-        let live_channel = guard.effective_update_channel();
-        let live_current = guard.current_app_version();
-        if !is_version_eligible_for_channel(&target_ver, &live_current, live_channel) {
-            drop(guard);
-            state
-                .foreground_progress_active
-                .store(false, AtomicOrdering::SeqCst);
-            return Err(CommandError::new(
-                "CHANNEL_MISMATCH",
-                "更新渠道已变更，已中止安装不兼容的更新版本",
-            ));
-        }
-    }
-
-    // Enter installing phase and persist pending_relaunch_version
-    let snapshot = {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.persisted.pending_relaunch_version = Some(norm_version.clone());
-        guard.persist();
-        guard.install_progress = Some(UpdateInstallProgressInfo {
-            phase: UpdateInstallPhase::Handoff,
-            target_version: Some(norm_version.clone()),
-            downloaded_bytes: update.asset_size,
-            total_bytes: (update.asset_size > 0).then_some(update.asset_size),
-            fraction: 1.0,
-            message: Some(format!("正在重启并安装 BeRead v{norm_version}…")),
-        });
-        guard.last_error = None;
-        guard.to_snapshot()
+    let still_eligible = {
+        let g = state.lock_inner();
+        is_version_eligible_for_channel(&target_ver, &g.current_app_version(), g.effective_update_channel())
     };
-    emit_snapshot(&app, &snapshot);
-
-    state.handoff_launched.store(true, AtomicOrdering::SeqCst);
-    if let Err(err) = spawn_install_handoff_script(
-        &updates_dir,
-        &target_app,
-        &staged_app,
-        &norm_version,
-        true,
-    ) {
-        state.handoff_launched.store(false, AtomicOrdering::SeqCst);
-        state
-            .foreground_progress_active
-            .store(false, AtomicOrdering::SeqCst);
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.persisted.pending_relaunch_version = None;
-        guard.persist();
-        guard.install_progress = None;
-        guard.last_error = Some(err.clone());
-        let fail_snap = guard.to_snapshot();
-        drop(guard);
-        emit_snapshot(&app, &fail_snap);
-        return Err(CommandError::new("UPDATE_HANDOFF_FAILED", err));
+    if !still_eligible {
+        state.foreground_progress_active.store(false, AtomicOrdering::SeqCst);
+        state.update_and_emit(&app, |g| g.install_progress = None);
+        return Err(CommandError::new("CHANNEL_MISMATCH", "更新渠道已变更，已中止安装不兼容的更新版本"));
     }
 
-    log::info!("updater: detached install handoff launched for v{norm_version}; exiting app");
-    app.exit(0);
-    Ok(snapshot)
+    let total_len = bytes.len() as u64;
+    state.update_and_emit(&app, |g| {
+        g.install_progress = Some(UpdateInstallProgressInfo::with_bytes(
+            UpdateInstallPhase::Handoff,
+            staged_id.clone(),
+            total_len,
+            Some(total_len),
+            1.0,
+            format!("正在安装并重启 BeRead v{staged_id}…"),
+        ));
+        g.last_error = None;
+    });
+
+    let install_u = update.clone();
+    let install_res = tokio::task::spawn_blocking(move || install_u.install(&bytes))
+        .await
+        .map_err(|e| format!("安装更新任务异常中断: {e}"))
+        .and_then(|r| r.map_err(|e| format!("安装更新包失败: {e}")));
+    if let Err(err) = install_res {
+        return Err(fail_foreground_stage(&app, state.inner(), "UPDATE_INSTALL_FAILED", err));
+    }
+
+    state.update_and_emit(&app, |g| {
+        g.persisted.pending_relaunch_version = Some(staged_id.clone());
+        g.staged_version = None;
+        g.persist();
+    });
+    let _ = fs::remove_dir_all(updates_dir.join(&staged_id));
+    state.handoff_launched.store(true, AtomicOrdering::SeqCst);
+    log::info!("updater: installed BeRead v{staged_id}; restarting app");
+    app.restart()
 }
 
 #[tauri::command]
@@ -4618,60 +2239,40 @@ pub async fn dismiss_whats_new(
     state: State<'_, UpdaterState>,
     version: String,
 ) -> Result<AppUpdateSnapshot, CommandError> {
-    let state_clone = state.inner().clone();
-    let snapshot = tokio::task::spawn_blocking(move || {
-        let mut guard = state_clone.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let target = if version.trim().is_empty() {
-            guard.current_version.clone()
-        } else {
-            version.trim().to_string()
-        };
-        guard.persisted.seen_whats_new_version = Some(target);
-        guard.refresh_whats_new();
-        guard.open_version_page_on_launch = false;
-        if guard
-            .install_progress
-            .as_ref()
-            .map(|p| p.phase == UpdateInstallPhase::Celebrating)
-            .unwrap_or(false)
-        {
-            guard.install_progress = None;
+    run_blocking_state_update(&app, state.inner(), "更新版本提示状态任务失败", move |g| {
+        let target = if version.trim().is_empty() { g.current_version.clone() } else { version.trim().to_string() };
+        g.persisted.seen_whats_new_version = Some(target);
+        g.refresh_whats_new();
+        g.open_version_page_on_launch = false;
+        if g.install_progress.as_ref().is_some_and(|p| p.phase == UpdateInstallPhase::Celebrating) {
+            g.install_progress = None;
         }
-        guard.persist();
-        guard.to_snapshot()
+        g.persist();
+        g.to_snapshot()
     })
     .await
-    .map_err(|e| CommandError::new("TASK_ERROR", format!("更新版本提示状态任务失败: {e}")))?;
-    emit_snapshot(&app, &snapshot);
-    Ok(snapshot)
 }
 
-#[tauri::command]
-pub async fn get_update_cache_usage(
-    state: State<'_, UpdaterState>,
-) -> Result<StorageUsageInfo, CommandError> {
-    let updates_dir = {
-        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.updates_dir.clone()
-    };
-    let busy = state.stage_lock.try_lock().is_err();
-    let dir_for_task = updates_dir.clone();
-    let (total_bytes, file_count) =
-        tokio::task::spawn_blocking(move || compute_dir_usage(&dir_for_task))
-            .await
-            .map_err(|e| CommandError::new("TASK_ERROR", format!("统计更新缓存任务失败: {e}")))?;
-    let (cleanable_bytes, cleanable_count) = if busy {
-        (0, 0)
-    } else {
-        (total_bytes, file_count)
-    };
-    Ok(StorageUsageInfo {
+fn cache_usage_info(updates_dir: &Path, total_bytes: u64, file_count: u64, busy: bool) -> StorageUsageInfo {
+    let (cleanable_bytes, cleanable_count) = if busy { (0, 0) } else { (total_bytes, file_count) };
+    StorageUsageInfo {
         dir_path: updates_dir.to_string_lossy().to_string(),
         total_bytes,
         cleanable_bytes,
         file_count,
         cleanable_count,
-    })
+    }
+}
+
+#[tauri::command]
+pub async fn get_update_cache_usage(state: State<'_, UpdaterState>) -> Result<StorageUsageInfo, CommandError> {
+    let updates_dir = state.lock_inner().updates_dir.clone();
+    let busy = state.stage_lock.try_lock().is_err();
+    let dir_io = updates_dir.clone();
+    let (bytes, files) = tokio::task::spawn_blocking(move || compute_dir_usage(&dir_io))
+        .await
+        .map_err(|e| CommandError::new("TASK_ERROR", format!("统计更新缓存任务失败: {e}")))?;
+    Ok(cache_usage_info(&updates_dir, bytes, files, busy))
 }
 
 #[tauri::command]
@@ -4679,100 +2280,46 @@ pub async fn clear_update_cache(
     app: AppHandle,
     state: State<'_, UpdaterState>,
 ) -> Result<StorageUsageInfo, CommandError> {
-    let _stage_guard = state.stage_lock.try_lock().map_err(|_| {
-        CommandError::new(
-            "UPDATE_BUSY",
-            "更新包正在下载或校验中，请稍后再清理更新缓存",
-        )
-    })?;
-
-    let updates_dir = {
-        let guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.updates_dir.clone()
-    };
-
-    let dir_for_task = updates_dir.clone();
-    let (total_bytes, file_count) =
-        tokio::task::spawn_blocking(move || -> Result<(u64, u64), CommandError> {
-            if dir_for_task.exists() {
-                let entries = fs::read_dir(&dir_for_task)
-                    .map_err(|e| CommandError::io("读取更新缓存目录失败", e))?;
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        fs::remove_dir_all(&path)
-                            .map_err(|e| CommandError::io("删除更新缓存目录失败", e))?;
-                    } else {
-                        fs::remove_file(&path)
-                            .map_err(|e| CommandError::io("删除更新缓存文件失败", e))?;
-                    }
+    let _stage_guard = state
+        .stage_lock
+        .try_lock()
+        .map_err(|_| CommandError::new("UPDATE_BUSY", "更新包正在下载或校验中，请稍后再清理更新缓存"))?;
+    let updates_dir = state.lock_inner().updates_dir.clone();
+    let dir_io = updates_dir.clone();
+    let (bytes, files) = tokio::task::spawn_blocking(move || -> Result<(u64, u64), CommandError> {
+        if dir_io.exists() {
+            for entry in fs::read_dir(&dir_io).map_err(|e| CommandError::io("读取更新缓存目录失败", e))?.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    fs::remove_dir_all(&p).map_err(|e| CommandError::io("删除更新缓存目录失败", e))?;
+                } else {
+                    fs::remove_file(&p).map_err(|e| CommandError::io("删除更新缓存文件失败", e))?;
                 }
             }
-            Ok(compute_dir_usage(&dir_for_task))
-        })
-        .await
-        .map_err(|e| CommandError::new("TASK_ERROR", format!("清理更新缓存任务失败: {e}")))??;
-
-    let snapshot = {
-        let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.staged_version = None;
-        guard.to_snapshot()
-    };
-    emit_snapshot(&app, &snapshot);
-
-    Ok(StorageUsageInfo {
-        dir_path: updates_dir.to_string_lossy().to_string(),
-        total_bytes,
-        cleanable_bytes: total_bytes,
-        file_count,
-        cleanable_count: file_count,
+        }
+        Ok(compute_dir_usage(&dir_io))
     })
+    .await
+    .map_err(|e| CommandError::new("TASK_ERROR", format!("清理更新缓存任务失败: {e}")))??;
+
+    state.update_and_emit(&app, |g| {
+        g.staged_version = None;
+        if g.install_progress.as_ref().is_some_and(|p| p.phase == UpdateInstallPhase::Ready) {
+            g.install_progress = None;
+        }
+    });
+    Ok(cache_usage_info(&updates_dir, bytes, files, false))
 }
 
 #[tauri::command]
-pub fn open_release_page(url: String) -> Result<(), CommandError> {
+pub fn open_release_page(app: AppHandle, url: String) -> Result<(), CommandError> {
     let trimmed = url.trim();
     if !is_allowed_release_page_url(trimmed) {
-        return Err(CommandError::new(
-            "DISALLOWED_URL",
-            format!("仅允许打开 {ALLOWED_GITHUB_REPO_PREFIX} 下的发布页面"),
-        ));
+        return Err(CommandError::new("DISALLOWED_URL", format!("仅允许打开 {ALLOWED_GITHUB_REPO_PREFIX} 下的发布页面")));
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("/usr/bin/open")
-            .arg(trimmed)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| CommandError::io("打开外部发布页面失败", e))?;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(trimmed)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| CommandError::io("打开外部发布页面失败", e))?;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| CommandError::io("打开外部发布页面失败", e))?;
-    }
-
-    Ok(())
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| CommandError::new("OPEN_FAILED", format!("打开外部发布页面失败: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -4783,1091 +2330,165 @@ pub fn open_release_page(url: String) -> Result<(), CommandError> {
 mod tests {
     use super::*;
 
-    fn sample_candidate_with_build(
-        priority: usize,
-        label: &str,
-        version: &str,
-        build: u64,
-        sha256: &str,
-        size: u64,
-        is_static_feed: bool,
-        download_url_override: Option<&str>,
-    ) -> FeedCandidate {
-        let parsed = AppVersion::parse(version)
-            .expect("valid test version")
-            .with_build(build);
-        let tag_name = if build > 0 {
-            format!("v{parsed}-b{build}")
-        } else {
-            format!("v{parsed}")
-        };
-        let download_url = download_url_override
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                format!(
-                    "https://github.com/elijah7x/beread/releases/download/{tag_name}/BeRead_{parsed}_aarch64.dmg"
-                )
-            });
-        FeedCandidate {
-            source_priority: priority,
-            source_label: label.to_string(),
-            is_static_feed,
-            channel: parsed.update_channel().unwrap_or(UpdateChannel::Stable),
-            parsed_version: parsed.clone(),
-            info: AvailableUpdateInfo {
-                version: parsed.to_string(),
-                build,
-                tag_name: tag_name.clone(),
-                name: format!("BeRead {parsed}"),
-                body: String::new(),
-                published_at: None,
-                release_url: format!("{ALLOWED_GITHUB_REPO_PREFIX}releases/tag/{tag_name}"),
-                asset_name: format!("BeRead_{parsed}_aarch64.dmg"),
-                download_url: download_url.clone(),
-                download_urls: vec![download_url],
-                asset_size: size,
-                sha256: Some(sha256.to_string()),
-                prerelease: parsed.is_prerelease(),
-                source: label.to_string(),
-            },
-        }
-    }
+    #[test]
+    fn four_tier_version_ordering_and_strict_parsing() {
+        let legacy = AppVersion::parse("0.2.0-alpha.1").unwrap();
+        let beta1 = AppVersion::parse_strict("0.2.0-beta.1").unwrap();
+        let beta2 = AppVersion::parse_strict("0.2.0-beta.2").unwrap();
+        let beta2_b5 = beta2.clone().with_build(5);
+        let preview1 = AppVersion::parse_strict("0.2.0-preview.1").unwrap();
+        let stable = AppVersion::parse_strict("0.2.0").unwrap();
+        let stable_b2 = stable.clone().with_build(2);
+        let stable_b10 = stable.clone().with_build(10);
 
-    fn sample_candidate(
-        priority: usize,
-        label: &str,
-        version: &str,
-        sha256: &str,
-        size: u64,
-    ) -> FeedCandidate {
-        sample_candidate_with_build(priority, label, version, 0, sha256, size, true, None)
+        assert!(legacy < beta1 && beta1 < beta2 && beta2 < beta2_b5);
+        assert!(beta2_b5 < preview1 && preview1 < stable && stable < stable_b2 && stable_b2 < stable_b10);
+        assert_eq!(stable.staged_id(), "0.2.0");
+        assert_eq!(stable_b10.staged_id(), "0.2.0-b10");
+        assert_eq!(beta2_b5.staged_id(), "0.2.0-beta.2-b5");
+
+        for bad in ["0.2.0-alpha.1", "0.2.0-beta.0", "0.2.0-preview.01", "0.2.0.1", "0.2.0+build.1", "v0.2.0"] {
+            assert!(AppVersion::parse_strict(bad).is_err(), "expected strict rejection for {bad}");
+        }
+        assert_eq!(AppVersion::parse("v0.2.0.1").unwrap().extra4, 1);
+        assert!(AppVersion::parse("0.2.0-rc.1").unwrap().update_channel().is_none());
     }
 
     #[test]
-    fn total_ordering_matrix_channels_builds_and_lenient_segments() {
-        // 4-tier total order: beta(0) < preview(1) < stable(2), prerelease_num, build.
-        let ordered = [
-            AppVersion::parse_strict("0.2.0-beta.1").unwrap().with_build(101),
-            AppVersion::parse_strict("0.2.0-beta.2").unwrap().with_build(102),
-            AppVersion::parse_strict("0.2.0-beta.11").unwrap().with_build(103),
-            AppVersion::parse_strict("0.2.0-preview.1").unwrap().with_build(104),
-            AppVersion::parse_strict("0.2.0-preview.2").unwrap().with_build(105),
-            AppVersion::parse_strict("0.2.0").unwrap().with_build(106),
-            AppVersion::parse_strict("0.2.0").unwrap().with_build(107),
-            AppVersion::parse_strict("0.2.1-beta.1").unwrap().with_build(108),
-        ];
-        for pair in ordered.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "expected {:?} < {:?}",
-                pair[0],
-                pair[1]
-            );
-        }
-
-        assert_eq!(ordered[0].channel_rank(), Some(0));
-        assert_eq!(ordered[3].channel_rank(), Some(1));
-        assert_eq!(ordered[5].channel_rank(), Some(2));
-        assert_eq!(ordered[1].prerelease_num(), 2);
-        assert_eq!(ordered[5].prerelease_num(), 0);
-
-        // Lenient 2-segment and 4-segment local/historical versions + metadata ignoring.
-        let v_two = AppVersion::parse("v0.6").unwrap();
-        let v_three = AppVersion::parse("0.6.0").unwrap();
-        let v_four_zero = AppVersion::parse("0.6.0.0").unwrap();
-        let v_three_meta = AppVersion::parse("0.6.0+20261207").unwrap();
-        let v_four = AppVersion::parse("0.6.0.1").unwrap();
-        let v_next_patch = AppVersion::parse("0.6.1").unwrap();
-        assert_eq!(v_two, v_three);
-        assert_eq!(v_three, v_four_zero);
-        assert_eq!(v_three, v_three_meta);
-        assert_eq!(v_four_zero.to_string(), "0.6.0");
-        assert!(v_three < v_four);
-        assert!(v_four < v_next_patch);
-        assert_eq!(v_four.to_string(), "0.6.0.1");
-
-        // Lenient parser still handles legacy local -alpha / -rc / bare -beta / numeric prereleases < stable,
-        // and never exposes an eligible remote update_channel().
-        let v_num = AppVersion::parse("1.0.0-1").unwrap();
-        let v_alpha = AppVersion::parse("v1.0.0-alpha").unwrap();
-        let v_alpha1 = AppVersion::parse("1.0.0-alpha.1").unwrap();
-        let v_bare_beta = AppVersion::parse("1.0.0-beta").unwrap();
-        let v_rc1 = AppVersion::parse("1.0.0-rc.1").unwrap();
-        let v_beta1 = AppVersion::parse("1.0.0-beta.1").unwrap();
-        let v_stable = AppVersion::parse("1.0.0").unwrap();
-        assert!(v_num < v_alpha);
-        assert!(v_alpha < v_alpha1);
-        assert!(v_alpha1 < v_bare_beta);
-        assert!(v_bare_beta < v_rc1);
-        assert!(v_rc1 < v_beta1);
-        assert!(v_beta1 < v_stable);
-        assert!(v_rc1.is_prerelease());
-        assert_eq!(v_alpha1.update_channel(), None);
-        assert_eq!(v_rc1.update_channel(), None);
-        assert_eq!(v_bare_beta.update_channel(), None);
-        assert!(!v_stable.is_prerelease());
-    }
-
-    #[test]
-    fn strict_and_lenient_version_validation() {
-        for bad_lenient in [
-            "",
-            "1",
-            "1.2.3.4.5",
-            "01.2.3",
-            "1.02.3",
-            "1.2.03",
-            "1.2.3.01",
-            "1.2.3-",
-            "1.2.3-a..b",
-            "1.2.3-beta.0",
-            "1.2.3-preview.0",
-            "1.2.3-beta.02",
-            "1.2.3-preview.01",
-            "1.2.3-alpha.01",
-            "abc",
-        ] {
-            assert!(
-                AppVersion::parse(bad_lenient).is_err(),
-                "expected lenient parse error for {bad_lenient:?}"
-            );
-        }
-
-        for bad_strict in [
-            "",
-            "1.2",
-            "1.2.3.4",
-            "v0.2.0",
-            "V0.2.0",
-            "0.2.0+20261207",
-            "01.2.0",
-            "0.02.0",
-            "0.2.00",
-            "0.2.0-alpha.1",
-            "0.2.0-rc.1",
-            "0.2.0-nightly.1",
-            "0.2.0-beta",
-            "0.2.0-beta.0",
-            "0.2.0-beta.01",
-            "0.2.0-preview",
-            "0.2.0-preview.0",
-            "0.2.0-preview.01",
-            "0.2.0-Beta.1",
-            "0.2.0-beta.1.2",
-            " 0.2.0 ",
-        ] {
-            assert!(
-                AppVersion::parse_strict(bad_strict).is_err(),
-                "expected strict parse error for {bad_strict:?}"
-            );
-        }
-
-        assert_eq!(
-            AppVersion::parse_strict("0.2.0").unwrap().update_channel(),
-            Some(UpdateChannel::Stable)
-        );
-        assert_eq!(
-            AppVersion::parse_strict("0.2.0-preview.12")
-                .unwrap()
-                .update_channel(),
-            Some(UpdateChannel::Preview)
-        );
-        assert_eq!(
-            AppVersion::parse_strict("0.2.0-beta.4")
-                .unwrap()
-                .update_channel(),
-            Some(UpdateChannel::Beta)
-        );
-    }
-
-    #[test]
-    fn update_channel_cumulative_inclusion_and_persistence() {
+    fn cumulative_update_channel_includes() {
         assert!(UpdateChannel::Stable.includes(UpdateChannel::Stable));
         assert!(!UpdateChannel::Stable.includes(UpdateChannel::Preview));
         assert!(!UpdateChannel::Stable.includes(UpdateChannel::Beta));
-
         assert!(UpdateChannel::Preview.includes(UpdateChannel::Stable));
         assert!(UpdateChannel::Preview.includes(UpdateChannel::Preview));
         assert!(!UpdateChannel::Preview.includes(UpdateChannel::Beta));
-
         assert!(UpdateChannel::Beta.includes(UpdateChannel::Stable));
         assert!(UpdateChannel::Beta.includes(UpdateChannel::Preview));
         assert!(UpdateChannel::Beta.includes(UpdateChannel::Beta));
 
-        assert!(UpdateChannel::Beta < UpdateChannel::Preview);
-        assert!(UpdateChannel::Preview < UpdateChannel::Stable);
-
-        // Legacy persisted JSON without `updateChannel` deserializes cleanly via #[serde(default)].
-        let legacy: PersistedUpdaterState =
-            serde_json::from_str(r#"{"autoUpdateEnabled":true}"#).unwrap();
-        assert_eq!(legacy.update_channel, None);
-
-        let with_channel: PersistedUpdaterState =
-            serde_json::from_str(r#"{"autoUpdateEnabled":true,"updateChannel":"preview"}"#)
-                .unwrap();
-        assert_eq!(with_channel.update_channel, Some(UpdateChannel::Preview));
+        assert_eq!(endpoint_groups_for_channel(UpdateChannel::Stable, None).len(), 1);
+        assert_eq!(endpoint_groups_for_channel(UpdateChannel::Preview, None).len(), 2);
+        assert_eq!(endpoint_groups_for_channel(UpdateChannel::Beta, None).len(), 3);
     }
 
     #[test]
-    fn release_tag_parsing_and_same_version_repackage_comparison() {
-        let legacy_stable = parse_release_tag("v0.2.0").unwrap();
-        assert_eq!(legacy_stable.to_string(), "0.2.0");
-        assert_eq!(legacy_stable.build, 0);
-        assert_eq!(legacy_stable.update_channel(), Some(UpdateChannel::Stable));
+    fn tag_and_build_extraction() {
+        let tagged = parse_release_tag("v0.3.1-preview.2-b42").unwrap();
+        assert_eq!(tagged.to_string(), "0.3.1-preview.2");
+        assert_eq!(tagged.build, 42);
+        assert_eq!(tagged.staged_id(), "0.3.1-preview.2-b42");
+        assert_eq!(parse_release_tag("v0.3.1").unwrap().build, 0);
+        assert!(parse_release_tag("0.3.1").is_err());
+        assert!(parse_release_tag("v0.3.1-b0").is_err());
 
-        let build_104 = parse_release_tag("v0.2.0-b104").unwrap();
-        let build_105 = parse_release_tag("v0.2.0-b105").unwrap();
-        assert_eq!(build_104.to_string(), "0.2.0");
-        assert_eq!(build_104.build, 104);
-        assert_eq!(build_105.build, 105);
-        assert!(legacy_stable < build_104);
-        assert!(build_104 < build_105);
-
-        let beta_tag = parse_release_tag("v0.2.0-beta.1-b101").unwrap();
-        assert_eq!(beta_tag.to_string(), "0.2.0-beta.1");
-        assert_eq!(beta_tag.build, 101);
-        assert_eq!(beta_tag.update_channel(), Some(UpdateChannel::Beta));
-
-        let legacy_beta = parse_release_tag("v0.2.0-beta.1").unwrap();
-        assert_eq!(legacy_beta.build, 0);
-        assert!(legacy_beta < beta_tag);
-
-        let preview_tag = parse_release_tag("v0.2.0-preview.2-b110").unwrap();
-        assert_eq!(preview_tag.to_string(), "0.2.0-preview.2");
-        assert_eq!(preview_tag.build, 110);
-        assert!(beta_tag < preview_tag);
-        assert!(preview_tag < build_104);
-
-        for bad_tag in [
-            "0.2.0-b100",
-            "V0.2.0-b100",
-            "v0.2.0-b0",
-            "v0.2.0-b01",
-            "v0.2.0-b",
-            "v0.2.0-rc.1-b100",
-            "v0.2.0-alpha.1",
-            "v0.2.0+meta-b100",
-            "v0.2.0-b100-b200",
-        ] {
-            assert!(
-                parse_release_tag(bad_tag).is_err(),
-                "expected invalid tag error for {bad_tag:?}"
-            );
-        }
+        let base = AppVersion::parse_strict("0.3.1").unwrap();
+        let url_build = Url::parse("https://github.com/elijah7x/beread/releases/download/v0.3.1-b17/BeRead.app.tar.gz").unwrap();
+        let url_plain = Url::parse("https://github.com/elijah7x/beread/releases/download/v0.3.1/BeRead.app.tar.gz").unwrap();
+        assert_eq!(extract_update_build(&serde_json::json!({ "build": 99, "tag_name": "v0.3.1-b5" }), &url_build, &base), 99);
+        assert_eq!(extract_update_build(&serde_json::json!({ "tag_name": "v0.3.1-b5" }), &url_build, &base), 5);
+        assert_eq!(extract_update_build(&serde_json::json!({}), &url_build, &base), 17);
+        assert_eq!(extract_update_build(&serde_json::json!({}), &url_plain, &base), 0);
     }
 
     #[test]
-    fn github_releases_symmetry_draft_and_repackage_selection() {
-        assert!(GITHUB_RELEASES_API_URL.contains("per_page=50"));
+    fn minimum_system_version_filtering_and_plist_parsing() {
+        assert_eq!(meets_minimum_system_version(Some("14.5"), Some("13.0")), Ok(true));
+        assert_eq!(meets_minimum_system_version(Some("13.0"), Some("13.0.0")), Ok(true));
+        assert_eq!(meets_minimum_system_version(Some("12.7.6"), Some("13.0")), Ok(false));
+        assert_eq!(meets_minimum_system_version(Some("14.5"), None), Ok(true));
+        assert_eq!(meets_minimum_system_version(None, Some("13.0")), Ok(true));
+        assert!(meets_minimum_system_version(Some("14.5"), Some("invalid")).is_err());
 
-        let mk_rel = |tag: &str, draft: bool, prerelease: bool, body: Option<&str>| GitHubRelease {
-            tag_name: tag.to_string(),
-            name: Some(format!("BeRead {tag}")),
-            body: body.map(str::to_string),
-            draft,
-            prerelease,
-            published_at: None,
-            html_url: format!("{ALLOWED_GITHUB_REPO_PREFIX}releases/tag/{tag}"),
-            assets: vec![GitHubAsset {
-                name: format!("BeRead_{tag}_aarch64.dmg"),
-                browser_download_url: format!(
-                    "https://github.com/elijah7x/beread/releases/download/{tag}/BeRead_{tag}_aarch64.dmg"
-                ),
-                size: 4096,
-                digest: Some(format!("sha256:{}", "a".repeat(64))),
-            }],
-        };
-
-        let releases = vec![
-            // Draft release must be ignored even if highest version
-            mk_rel("v0.9.0-b900", true, false, None),
-            // Asymmetric: stable tag marked prerelease=true -> discarded
-            mk_rel("v0.5.0-b500", false, true, None),
-            // Asymmetric: beta tag marked prerelease=false -> discarded
-            mk_rel("v0.4.0-beta.1-b400", false, false, None),
-            // Non-standard -rc tag -> discarded
-            mk_rel("v0.3.0-rc.1-b300", false, true, None),
-            // Conflicting beread-meta build vs tag build -> discarded
-            mk_rel(
-                "v0.2.5-b250",
-                false,
-                false,
-                Some(r#"<!-- beread-meta: {"build": 999} -->"#),
-            ),
-            // Valid stable builds (same marketing version repackage: b105 > b104)
-            mk_rel("v0.2.0-b104", false, false, None),
-            mk_rel(
-                "v0.2.0-b105",
-                false,
-                false,
-                Some(r#"<!-- beread-meta: {"build": 105} -->"#),
-            ),
-            // Valid preview & beta releases for 0.2.1
-            mk_rel("v0.2.1-preview.1-b110", false, true, None),
-            mk_rel("v0.2.1-beta.2-b109", false, true, None),
-            mk_rel("v0.2.2-beta.1-b120", false, true, None),
-        ];
-
-        // Stable channel sees only valid stable releases and picks b105 repackage over b104.
-        let (st_ver, st_ch, _, _) = select_github_release_candidate_for_arch(
-            &releases,
-            UpdateChannel::Stable,
-            None,
-            "aarch64",
-        )
-        .expect("stable candidate expected");
-        assert_eq!(st_ver.to_string(), "0.2.0");
-        assert_eq!(st_ver.build, 105);
-        assert_eq!(st_ch, UpdateChannel::Stable);
-
-        // Preview channel accepts stable + preview (skips 0.2.2-beta.1).
-        let (pr_ver, pr_ch, _, _) = select_github_release_candidate_for_arch(
-            &releases,
-            UpdateChannel::Preview,
-            None,
-            "aarch64",
-        )
-        .expect("preview candidate expected");
-        assert_eq!(pr_ver.to_string(), "0.2.1-preview.1");
-        assert_eq!(pr_ver.build, 110);
-        assert_eq!(pr_ch, UpdateChannel::Preview);
-
-        // Beta channel accepts stable + preview + beta and picks highest (0.2.2-beta.1).
-        let (be_ver, be_ch, _, _) = select_github_release_candidate_for_arch(
-            &releases,
-            UpdateChannel::Beta,
-            None,
-            "aarch64",
-        )
-        .expect("beta candidate expected");
-        assert_eq!(be_ver.to_string(), "0.2.2-beta.1");
-        assert_eq!(be_ver.build, 120);
-        assert_eq!(be_ch, UpdateChannel::Beta);
+        let plist = "<plist><dict><key>ProductVersion</key><string>15.3.1</string></dict></plist>";
+        assert_eq!(parse_system_version_plist(plist).as_deref(), Some("15.3.1"));
     }
 
     #[test]
-    fn static_feed_v2_and_v1_parsing_and_stable_only_enforcement() {
-        // Probe order: updates-v2.json first, fallback to updates.json on HTTP 404.
-        assert_eq!(
-            static_feed_probe_urls("https://elijah7x.github.io/beread/updates-v2.json"),
-            (
-                "https://elijah7x.github.io/beread/updates-v2.json".to_string(),
-                Some("https://elijah7x.github.io/beread/updates.json".to_string())
-            )
-        );
-        assert_eq!(
-            static_feed_probe_urls("https://elijah7x.github.io/beread/updates.json"),
-            (
-                "https://elijah7x.github.io/beread/updates-v2.json".to_string(),
-                Some("https://elijah7x.github.io/beread/updates.json".to_string())
-            )
-        );
-
-        let sha_v2 = "c".repeat(64);
-        let feed_v2 = format!(
-            r#"{{
-              "schema_version": 2,
-              "format": "beread-v2",
-              "channel": "stable",
-              "latest": {{
-                "version": "0.2.0",
-                "build": 111,
-                "channel": "stable",
-                "tag_name": "v0.2.0-b111",
-                "prerelease": false,
-                "assets": [
-                  {{
-                    "name": "BeRead_0.2.0_aarch64.dmg",
-                    "platform": "macos",
-                    "arch": "aarch64",
-                    "size": 8192,
-                    "sha256": "{sha_v2}",
-                    "download_url": "https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/BeRead_0.2.0_aarch64.dmg",
-                    "download_urls": [
-                      "https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/BeRead_0.2.0_aarch64.dmg"
-                    ]
-                  }}
-                ]
-              }},
-              "releases": [
-                {{
-                  "version": "0.3.0-beta.1",
-                  "build": 120,
-                  "channel": "beta",
-                  "tag_name": "v0.3.0-beta.1-b120",
-                  "prerelease": true,
-                  "assets": [
-                    {{
-                      "name": "BeRead_0.3.0-beta.1_aarch64.dmg",
-                      "platform": "macos",
-                      "arch": "aarch64",
-                      "size": 8192,
-                      "sha256": "{sha_v2}",
-                      "download_url": "https://github.com/elijah7x/beread/releases/download/v0.3.0-beta.1-b120/BeRead_0.3.0-beta.1_aarch64.dmg"
-                    }}
-                  ]
-                }}
-              ]
-            }}"#
-        );
-
-        let v2_pick = parse_feed_document_for_target(
-            feed_v2.as_bytes(),
-            0,
-            "static-feed",
-            None,
-            "macos",
-            "aarch64",
-        )
-        .unwrap()
-        .expect("v2 stable entry expected");
-        assert_eq!(v2_pick.parsed_version.to_string(), "0.2.0");
-        assert_eq!(v2_pick.parsed_version.build, 111);
-        assert_eq!(v2_pick.info.build, 111);
-        assert_eq!(v2_pick.channel, UpdateChannel::Stable);
-        assert_eq!(v2_pick.info.download_urls.len(), 1);
-
-        // v1 fallback feed extracts build from download URL tag `v0.2.0-b111`.
-        let feed_v1 = format!(
-            r#"{{
-              "schema_version": 1,
-              "latest": {{
-                "version": "0.2.0",
-                "assets": [
-                  {{
-                    "name": "BeRead_0.2.0_aarch64.dmg",
-                    "platform": "macos",
-                    "arch": "aarch64",
-                    "size": 8192,
-                    "sha256": "{sha_v2}",
-                    "download_url": "https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/BeRead_0.2.0_aarch64.dmg"
-                  }}
-                ]
-              }}
-            }}"#
-        );
-        let v1_pick = parse_feed_document_for_target(
-            feed_v1.as_bytes(),
-            1,
-            "static-feed",
-            None,
-            "macos",
-            "aarch64",
-        )
-        .unwrap()
-        .expect("v1 fallback entry expected");
-        assert_eq!(v1_pick.parsed_version.build, 111);
-
-        // flat-v1 static feed JSON (Stable-only) parses top-level fields cleanly.
-        let flat_v1 = format!(
-            r####"{{
-              "schema_version": 1,
-              "version": "0.2.5",
-              "build": 125,
-              "minimum_system_version": "13.0",
-              "download_url": "https://github.com/elijah7x/beread/releases/download/v0.2.5-b125/BeRead_0.2.5_aarch64.dmg",
-              "sha256": "{sha_v2}",
-              "size": 16384,
-              "notes": "### 简体中文\n#### 新功能\n- 扁平静态源支持",
-              "published_at": "2026-12-08T00:00:00Z",
-              "channel": "stable"
-            }}"####
-        );
-        let flat_pick = parse_feed_document_for_target(
-            flat_v1.as_bytes(),
-            0,
-            "static-feed",
-            None,
-            "macos",
-            "aarch64",
-        )
-        .unwrap()
-        .expect("flat-v1 stable entry expected");
-        assert_eq!(flat_pick.parsed_version.to_string(), "0.2.5");
-        assert_eq!(flat_pick.parsed_version.build, 125);
-        assert_eq!(flat_pick.info.build, 125);
-        assert_eq!(flat_pick.info.asset_size, 16384);
-        assert_eq!(flat_pick.info.sha256.as_deref(), Some(sha_v2.as_str()));
-        assert!(flat_pick.info.body.contains("扁平静态源支持"));
-        assert_eq!(
-            flat_pick.info.published_at.as_deref(),
-            Some("2026-12-08T00:00:00Z")
-        );
-        assert_eq!(flat_pick.channel, UpdateChannel::Stable);
-
-        // flat-v1 with prerelease version or non-stable channel is rejected.
-        let flat_v1_beta = format!(
-            r#"{{
-              "schema_version": 1,
-              "version": "0.2.6-beta.1",
-              "build": 126,
-              "download_url": "https://github.com/elijah7x/beread/releases/download/v0.2.6-beta.1-b126/BeRead_0.2.6-beta.1_aarch64.dmg",
-              "sha256": "{sha_v2}",
-              "size": 16384,
-              "channel": "stable"
-            }}"#
-        );
-        assert!(parse_feed_document_for_target(
-            flat_v1_beta.as_bytes(),
-            0,
-            "static-feed",
-            None,
-            "macos",
-            "aarch64",
-        )
-        .unwrap()
-        .is_none());
-
-        // Non-stable top-level channel on static feed is rejected.
-        let non_stable_doc = format!(
-            r#"{{
-              "schema_version": 2,
-              "channel": "preview",
-              "latest": {{
-                "version": "0.2.0",
-                "build": 111,
-                "assets": [
-                  {{
-                    "name": "BeRead_0.2.0_aarch64.dmg",
-                    "platform": "macos",
-                    "arch": "aarch64",
-                    "size": 8192,
-                    "sha256": "{sha_v2}",
-                    "download_url": "https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/BeRead_0.2.0_aarch64.dmg"
-                  }}
-                ]
-              }}
-            }}"#
-        );
-        assert!(parse_feed_document_for_target(
-            non_stable_doc.as_bytes(),
-            0,
-            "static-feed",
-            None,
-            "macos",
-            "aarch64"
-        )
-        .unwrap()
-        .is_none());
-
-        // Unsupported schema_version (0 or 3) returns an error.
-        assert!(parse_feed_document_for_target(
-            br#"{"schema_version": 3, "releases": []}"#,
-            0,
-            "static-feed",
-            None,
-            "macos",
-            "aarch64"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn feed_reconcile_rejects_sha256_and_size_conflicts() {
-        let hash_a = "a".repeat(64);
-        let hash_b = "b".repeat(64);
-
-        // Matching highest (version, build) -> succeeds, picks highest priority, merges URLs.
-        let ok = reconcile_feed_candidates(vec![
-            sample_candidate_with_build(
-                1,
-                "mirror",
-                "0.2.0",
-                111,
-                &hash_a,
-                1024,
-                true,
-                Some("https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/mirror.dmg"),
-            ),
-            sample_candidate_with_build(
-                0,
-                "primary",
-                "0.2.0",
-                111,
-                &hash_a,
-                1024,
-                true,
-                Some("https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/primary.dmg"),
-            ),
-        ])
-        .expect("matching hashes should succeed")
-        .expect("should have winner");
-        assert_eq!(ok.source_label, "primary");
-        assert_eq!(ok.info.download_urls.len(), 2);
-
-        // Conflicting sha256 for same (version, build) -> fail closed
-        let sha_conflict = reconcile_feed_candidates(vec![
-            sample_candidate_with_build(0, "primary", "0.2.0", 111, &hash_a, 1024, true, None),
-            sample_candidate_with_build(1, "github", "0.2.0", 111, &hash_b, 1024, false, None),
-        ]);
-        assert!(matches!(
-            sha_conflict,
-            Err(FeedReconcileError::IntegrityConflict(_))
-        ));
-
-        // Conflicting size for same (version, build) -> fail closed
-        let size_conflict = reconcile_feed_candidates(vec![
-            sample_candidate_with_build(0, "primary", "0.2.0", 111, &hash_a, 1024, true, None),
-            sample_candidate_with_build(1, "mirror", "0.2.0", 111, &hash_a, 2048, true, None),
-        ]);
-        assert!(matches!(
-            size_conflict,
-            Err(FeedReconcileError::IntegrityConflict(_))
-        ));
-
-        // Different builds of same marketing version -> newer build wins without conflict
-        let repackage_wins = reconcile_feed_candidates(vec![
-            sample_candidate_with_build(0, "primary", "0.2.0", 105, &hash_b, 4096, true, None),
-            sample_candidate_with_build(1, "mirror", "0.2.0", 104, &hash_a, 1024, true, None),
-        ])
-        .expect("different builds should not conflict")
-        .expect("should have winner");
-        assert_eq!(repackage_wins.parsed_version.build, 105);
-
-        // Fallback v1 static feed (build=0) conflicting with v2 (build=105) -> fail closed
-        let v1_v2_conflict = reconcile_feed_candidates(vec![
-            sample_candidate_with_build(0, "v2-primary", "0.2.0", 105, &hash_a, 1024, true, None),
-            sample_candidate_with_build(1, "v1-mirror", "0.2.0", 0, &hash_b, 1024, true, None),
-        ]);
-        assert!(matches!(
-            v1_v2_conflict,
-            Err(FeedReconcileError::IntegrityConflict(_))
-        ));
-
-        // Stale mirror behind newer primary -> newer version wins without conflict
-        let newer_wins = reconcile_feed_candidates(vec![
-            sample_candidate(0, "primary", "0.3.0", &hash_b, 4096),
-            sample_candidate(1, "mirror", "0.2.0", &hash_a, 1024),
-        ])
-        .expect("different versions should not conflict")
-        .expect("should have winner");
-        assert_eq!(newer_wins.info.version, "0.3.0");
-    }
-
-    #[test]
-    fn url_allowlist_checks_feed_redirects_and_release_pages() {
-        let official_dl =
-            "https://github.com/elijah7x/beread/releases/download/v0.2.0/BeRead_0.2.0.dmg";
-        assert!(is_allowed_feed_download_url(official_dl, None));
-
-        // Disallow HTTP, wrong repo, traversal, arbitrary hosts
-        assert!(!is_allowed_feed_download_url(
-            "http://github.com/elijah7x/beread/releases/download/v0.2.0/BeRead.dmg",
-            None
-        ));
-        assert!(!is_allowed_feed_download_url(
-            "https://github.com/other/beread/releases/download/v0.2.0/BeRead.dmg",
-            None
-        ));
-        assert!(!is_allowed_feed_download_url(
-            "https://github.com/elijah7x/beread/releases/download/../../evil/BeRead.dmg",
-            None
-        ));
-        assert!(!is_allowed_feed_download_url(
-            "https://evil.example/BeRead.dmg",
-            None
-        ));
-
-        // Custom feed same-origin HTTPS allowed; different host or HTTP rejected
-        let custom_feed = "https://updates.example.com:8443/beread/updates.json";
-        assert!(is_allowed_feed_download_url(
-            "https://updates.example.com:8443/artifacts/BeRead.dmg",
-            Some(custom_feed)
-        ));
-        assert!(!is_allowed_feed_download_url(
-            "https://updates.example.com/artifacts/BeRead.dmg",
-            Some(custom_feed)
-        ));
-        assert!(!is_allowed_feed_download_url(
-            "http://updates.example.com:8443/artifacts/BeRead.dmg",
-            Some(custom_feed)
-        ));
-
-        // Asset redirect allowlist
-        let custom_origin = AllowedOrigin::from_https_url(custom_feed);
-        assert!(is_allowed_asset_redirect_url(
-            &Url::parse("https://objects.githubusercontent.com/github-production-release-asset/1").unwrap(),
-            custom_origin.as_ref()
-        ));
-        assert!(is_allowed_asset_redirect_url(
-            &Url::parse("https://release-assets.githubusercontent.com/item").unwrap(),
-            custom_origin.as_ref()
-        ));
-        assert!(!is_allowed_asset_redirect_url(
-            &Url::parse("https://raw.githubusercontent.com/elijah7x/beread/main/a.dmg").unwrap(),
-            custom_origin.as_ref()
-        ));
-
-        // Release page allowlist
-        assert!(is_allowed_release_page_url(
-            "https://github.com/elijah7x/beread/releases/tag/v0.2.0"
-        ));
-        assert!(!is_allowed_release_page_url(
-            "http://github.com/elijah7x/beread/releases/tag/v0.2.0"
-        ));
-        assert!(!is_allowed_release_page_url(
-            "https://github.com/other/beread/releases/tag/v0.2.0"
-        ));
-        assert!(!is_allowed_release_page_url(
-            "https://github.com@evil.example/elijah7x/beread/releases"
-        ));
-    }
-
-    #[test]
-    fn changelog_parsing_and_whats_new_range() {
-        let embedded = parse_changelog(EMBEDDED_CHANGELOG);
-        assert!(
-            !embedded.is_empty(),
-            "embedded CHANGELOG.md should contain at least 0.1.0"
-        );
-        assert_eq!(embedded[0].version, "0.1.0");
-        assert_eq!(embedded[0].date.as_deref(), Some("2026-12-01"));
-        assert!(!embedded[0].body.is_empty());
-
-        let sample = r#"# Changelog
-
-## Unreleased
-- WIP item
-
-## 0.3.0 - 2026-12-10
-### 新功能
-- 特性 C
-
-## [0.2.0] - 2026-12-01
-### 新功能
-- 特性 B
-
-## v0.1.0 (2026-11-24)
-### 新功能
-- 初始版本
-"#;
-        let entries = parse_changelog(sample);
+    fn changelog_and_whats_new_range_parsing() {
+        let md = "# Changelog\n\n## [0.3.0] - 2026-05-01\n- Added Minisign updater\n\n## v0.2.0 (2026-04-01)\n- Added tabs\n\n## 0.1.0 - 2026-03-01\n- Initial release\n";
+        let entries = parse_changelog(md);
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].version, "0.3.0");
-        assert_eq!(entries[0].date.as_deref(), Some("2026-12-10"));
-        assert_eq!(entries[1].version, "0.2.0");
-        assert_eq!(entries[1].date.as_deref(), Some("2026-12-01"));
-        assert_eq!(entries[2].version, "0.1.0");
-        assert_eq!(entries[2].date.as_deref(), Some("2026-11-24"));
+        assert_eq!(entries[0].date.as_deref(), Some("2026-05-01"));
 
-        // First install (previous_version = None) -> no What's New
-        assert!(build_whats_new(&entries, None, "0.3.0", Some("0.3.0")).is_none());
-
-        // Upgrade 0.1.0 -> 0.3.0 includes 0.3.0 and 0.2.0, unread when seen < 0.3.0
-        let whats_new =
-            build_whats_new(&entries, Some("0.1.0"), "0.3.0", Some("0.1.0")).unwrap();
-        assert_eq!(whats_new.from_version.as_deref(), Some("0.1.0"));
-        assert_eq!(whats_new.to_version, "0.3.0");
-        assert!(!whats_new.dismissed);
-        let versions: Vec<&str> = whats_new
-            .entries
-            .iter()
-            .map(|e| e.version.as_str())
-            .collect();
-        assert_eq!(versions, vec!["0.3.0", "0.2.0"]);
-
-        // Dismissed once seen_whats_new_version == 0.3.0
-        let dismissed =
-            build_whats_new(&entries, Some("0.1.0"), "0.3.0", Some("0.3.0")).unwrap();
-        assert!(dismissed.dismissed);
+        let wn = build_whats_new(&entries, Some("0.1.0"), "0.3.0", Some("0.1.0")).unwrap();
+        assert_eq!(wn.entries.len(), 2);
+        assert!(!wn.dismissed);
+        assert!(build_whats_new(&entries, Some("0.1.0"), "0.3.0", Some("0.3.0")).unwrap().dismissed);
+        assert!(build_whats_new(&entries, Some("0.3.0"), "0.3.0", None).is_none());
     }
 
     #[test]
-    fn static_feed_selects_matching_arch_and_rejects_wrong_arch() {
-        let arm_sha = "1".repeat(64);
-        let intel_sha = "2".repeat(64);
-        let feed_json = format!(
-            r#"{{
-              "schema_version": 1,
-              "releases": [
-                {{
-                  "version": "0.2.0",
-                  "tag_name": "v0.2.0",
-                  "assets": [
-                    {{
-                      "name": "BeRead_0.2.0_aarch64.dmg",
-                      "download_url": "https://github.com/elijah7x/beread/releases/download/v0.2.0/BeRead_0.2.0_aarch64.dmg",
-                      "size": 1000,
-                      "sha256": "{arm_sha}",
-                      "platform": "macos",
-                      "arch": "aarch64"
-                    }},
-                    {{
-                      "name": "BeRead_0.2.0_x86_64.dmg",
-                      "download_url": "https://github.com/elijah7x/beread/releases/download/v0.2.0/BeRead_0.2.0_x86_64.dmg",
-                      "size": 2000,
-                      "sha256": "{intel_sha}",
-                      "platform": "macos",
-                      "arch": "x86_64"
-                    }}
-                  ]
-                }}
-              ]
-            }}"#
-        );
+    fn url_validation_release_page_and_custom_endpoint() {
+        assert!(is_allowed_release_page_url("https://github.com/elijah7x/beread/releases/tag/v0.2.0"));
+        assert!(!is_allowed_release_page_url("https://github.com/other/beread/releases"));
+        assert!(!is_allowed_release_page_url("http://github.com/elijah7x/beread/releases"));
+        assert!(!is_allowed_release_page_url("https://github.com/elijah7x/beread/../other"));
+        assert!(!is_allowed_release_page_url("https://user@github.com/elijah7x/beread/releases"));
 
-        let arm_pick = parse_feed_document_for_target(
-            feed_json.as_bytes(),
-            0,
-            "static-feed",
-            None,
-            "macos",
-            "aarch64",
-        )
-        .unwrap()
-        .expect("should select aarch64 asset");
-        assert_eq!(arm_pick.info.asset_name, "BeRead_0.2.0_aarch64.dmg");
-        assert_eq!(arm_pick.info.sha256.as_deref(), Some(arm_sha.as_str()));
-
-        let intel_pick = parse_feed_document_for_target(
-            feed_json.as_bytes(),
-            0,
-            "static-feed",
-            None,
-            "macos",
-            "x86_64",
-        )
-        .unwrap()
-        .expect("should select x86_64 asset");
-        assert_eq!(intel_pick.info.asset_name, "BeRead_0.2.0_x86_64.dmg");
-        assert_eq!(intel_pick.info.sha256.as_deref(), Some(intel_sha.as_str()));
-
-        // Wrong-platform / wrong-arch only feed yields None
-        let linux_pick = parse_feed_document_for_target(
-            feed_json.as_bytes(),
-            0,
-            "static-feed",
-            None,
-            "linux",
-            "x86_64",
-        )
-        .unwrap();
-        assert!(linux_pick.is_none());
+        assert!(is_allowed_custom_endpoint_url("https://example.com/latest.json", false).is_some());
+        assert!(is_allowed_custom_endpoint_url("http://127.0.0.1:8080/latest.json", true).is_some());
+        assert!(is_allowed_custom_endpoint_url("http://localhost:8080/latest.json", true).is_some());
+        assert!(is_allowed_custom_endpoint_url("http://127.0.0.1:8080/latest.json", false).is_none());
+        assert!(is_allowed_custom_endpoint_url("http://example.com/latest.json", true).is_none());
     }
 
     #[test]
-    fn integrity_conflict_clears_cache_and_blocks_quit_install() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let updates_dir = tmp.path().join("Updates");
-        let staged_dir = updates_dir.join("0.2.0").join(APP_BUNDLE_NAME);
-        fs::create_dir_all(&staged_dir).unwrap();
+    fn updater_state_persistence_and_backward_compatibility() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join(UPDATER_STATE_FILE);
+        let legacy_json = r#"{
+            "autoUpdateEnabled": false,
+            "updateChannel": "preview",
+            "lastKnownVersion": "0.1.0",
+            "cachedUpdate": {
+                "version": "0.2.0-preview.1",
+                "tagName": "v0.2.0-preview.1",
+                "assetSize": 1024,
+                "downloadUrls": ["https://github.com/elijah7x/beread/releases/download/v0.2.0-preview.1/BeRead.dmg"]
+            }
+        }"#;
+        fs::write(&state_path, legacy_json).unwrap();
 
-        let mut inner = UpdaterInner {
-            current_version: "0.1.0".to_string(),
-            current_build: 0,
-            edition: AppEdition::Release,
-            allows_app_updates: true,
-            integrity_blocked: false,
-            check_status: UpdateCheckStatus::UpdateAvailable,
-            last_error: None,
-            preview_update_override: None,
-            staged_version: Some("0.2.0".to_string()),
-            install_progress: None,
-            changelog_entries: Arc::new(Vec::new()),
-            cached_whats_new: None,
-            open_version_page_on_launch: false,
-            persisted: PersistedUpdaterState {
-                auto_update_enabled: true,
-                cached_update: Some(sample_candidate(0, "p", "0.2.0", &"a".repeat(64), 1024).info),
-                ..PersistedUpdaterState::default()
-            },
-            state_path: tmp.path().join("updater_state.json"),
-            updates_dir: updates_dir.clone(),
-        };
+        let mut loaded = load_persisted_state(&state_path);
+        assert!(!loaded.auto_update_enabled);
+        assert_eq!(loaded.update_channel, Some(UpdateChannel::Preview));
+        assert_eq!(loaded.last_installed_version.as_deref(), Some("0.1.0"));
+        assert_eq!(loaded.cached_update.as_ref().and_then(|u| u.asset_size), Some(1024));
 
-        apply_integrity_conflict_lockdown(&mut inner, "hash conflict".to_string());
-        assert!(inner.integrity_blocked);
-        assert!(inner.persisted.cached_update.is_none());
-        assert!(inner.staged_version.is_none());
-        assert!(!staged_dir.exists());
-        assert!(!should_install_staged_on_quit(
-            AppEdition::Release,
-            true,
-            inner.integrity_blocked
-        ));
-        assert!(!should_install_staged_on_quit(
-            AppEdition::Release,
-            false,
-            false
-        ));
-        assert!(should_install_staged_on_quit(
-            AppEdition::Release,
-            true,
-            false
-        ));
-        assert!(should_install_staged_on_quit(
-            AppEdition::Preview,
-            true,
-            false
-        ));
-        assert!(!should_install_staged_on_quit(
-            AppEdition::Dev,
-            true,
-            false
-        ));
+        loaded.pending_relaunch_version = Some("0.2.0-preview.1-b3".to_string());
+        save_persisted_state(&state_path, &loaded).unwrap();
+        assert_eq!(load_persisted_state(&state_path).pending_relaunch_version.as_deref(), Some("0.2.0-preview.1-b3"));
+
+        fs::write(&state_path, "{invalid json").unwrap();
+        let fallback = load_persisted_state(&state_path);
+        assert!(fallback.auto_update_enabled);
+        assert!(fallback.cached_update.is_none());
     }
 
     #[test]
-    fn set_update_channel_enforces_non_downgrade_and_purges_incompatible_staged() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let updates_dir = tmp.path().join("Updates");
-        let beta_staged = updates_dir.join("0.2.0-beta.2").join(APP_BUNDLE_NAME);
-        fs::create_dir_all(&beta_staged).unwrap();
-
-        let state_path = tmp.path().join("updater_state.json");
-        let beta_update =
-            sample_candidate_with_build(0, "github", "0.2.0-beta.2", 202, &"a".repeat(64), 2048, false, None)
-                .info;
-
-        let mut inner = UpdaterInner {
-            current_version: "0.2.0-beta.1".to_string(),
-            current_build: 201,
-            edition: AppEdition::Preview,
-            allows_app_updates: true,
-            integrity_blocked: false,
-            check_status: UpdateCheckStatus::UpdateAvailable,
-            last_error: None,
-            preview_update_override: None,
-            staged_version: Some("0.2.0-beta.2".to_string()),
-            install_progress: Some(UpdateInstallProgressInfo::ready("0.2.0-beta.2".to_string())),
-            changelog_entries: Arc::new(Vec::new()),
-            cached_whats_new: None,
-            open_version_page_on_launch: false,
-            persisted: PersistedUpdaterState {
-                auto_update_enabled: true,
-                update_channel: Some(UpdateChannel::Beta),
-                cached_update: Some(beta_update),
-                ..PersistedUpdaterState::default()
-            },
-            state_path: state_path.clone(),
-            updates_dir: updates_dir.clone(),
-        };
-
-        // Switching from Beta -> Stable while running 0.2.0-beta.1 clears beta candidate and staged bundle.
-        let snap = inner.apply_update_channel(UpdateChannel::Stable);
-        assert_eq!(snap.update_channel, UpdateChannel::Stable);
-        assert_eq!(snap.running_channel, UpdateChannel::Beta);
-        assert_eq!(snap.current_build, 201);
-        assert!(snap.available_update.is_none());
-        assert!(snap.staged_version.is_none());
-        assert_eq!(snap.check_status, UpdateCheckStatus::UpToDate);
-        assert_eq!(snap.install_progress.phase, UpdateInstallPhase::Idle);
-        assert!(!beta_staged.exists());
-
-        // Persisted state file records the new channel.
-        let reloaded = load_persisted_state(&state_path);
-        assert_eq!(reloaded.update_channel, Some(UpdateChannel::Stable));
-
-        // JSON snapshot serializes camelCase keys cleanly.
-        let json = serde_json::to_value(&snap).unwrap();
-        assert_eq!(json["updateChannel"], "stable");
-        assert_eq!(json["runningChannel"], "beta");
-        assert_eq!(json["currentBuild"], 201);
-
-        // Graduation: a newer Stable candidate (0.2.0 > 0.2.0-beta.1) stays eligible when switching Preview -> Stable.
-        let stable_staged = updates_dir.join("0.2.0").join(APP_BUNDLE_NAME);
-        fs::create_dir_all(&stable_staged).unwrap();
-        inner.persisted.update_channel = Some(UpdateChannel::Preview);
-        inner.persisted.cached_update = Some(
-            sample_candidate_with_build(0, "static", "0.2.0", 210, &"b".repeat(64), 4096, true, None)
-                .info,
-        );
-        inner.staged_version = Some("0.2.0".to_string());
-        inner.check_status = UpdateCheckStatus::UpdateAvailable;
-
-        let grad_snap = inner.apply_update_channel(UpdateChannel::Stable);
-        assert_eq!(grad_snap.update_channel, UpdateChannel::Stable);
-        assert_eq!(
-            grad_snap.available_update.as_ref().map(|u| u.version.as_str()),
-            Some("0.2.0")
-        );
-        assert_eq!(
-            grad_snap.available_update.as_ref().map(|u| u.build),
-            Some(210)
-        );
-        assert_eq!(grad_snap.staged_version.as_deref(), Some("0.2.0"));
-        assert!(stable_staged.exists());
-    }
-
-    #[test]
-    fn staged_id_retains_build_for_same_marketing_version_updates_and_channel_race_is_rejected() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let updates_dir = tmp.path().join("Updates");
-        let state_path = tmp.path().join("updater_state.json");
-
-        // Running 0.2.0 build 104 with staged 0.2.0-b105 (build 105) and stale 0.2.0-b104:
-        let current_104 = AppVersion::parse_strict("0.2.0").unwrap().with_build(104);
-        let target_105 = AppVersion::parse_strict("0.2.0").unwrap().with_build(105);
-        assert_eq!(target_105.staged_id(), "0.2.0-b105");
-
-        fs::create_dir_all(updates_dir.join("0.2.0-b104").join(APP_BUNDLE_NAME)).unwrap();
-        fs::create_dir_all(updates_dir.join("0.2.0-b105").join(APP_BUNDLE_NAME)).unwrap();
-
-        let detected =
-            detect_staged_version_for_channel(&updates_dir, &current_104, UpdateChannel::Stable);
-        assert_eq!(detected.as_deref(), Some("0.2.0-b105"));
-        assert!(is_staged_identifier_eligible(
-            "0.2.0-b105",
-            &current_104,
-            UpdateChannel::Stable
-        ));
-        assert!(!is_staged_identifier_eligible(
-            "0.2.0-b104",
-            &current_104,
-            UpdateChannel::Stable
-        ));
-        assert!(!is_staged_identifier_eligible(
-            "0.2.0",
-            &current_104,
-            UpdateChannel::Stable
-        ));
-
-        // Simulate in-flight Beta check finishing AFTER user switched Beta -> Stable:
-        let beta_cand = sample_candidate_with_build(
-            0,
-            "github",
-            "0.2.0-beta.2",
-            202,
-            &"c".repeat(64),
-            2048,
-            false,
-            None,
-        );
-        let mut inner = UpdaterInner {
-            current_version: "0.1.0".to_string(),
-            current_build: 100,
-            edition: AppEdition::Release,
-            allows_app_updates: true,
-            integrity_blocked: false,
-            check_status: UpdateCheckStatus::Checking,
-            last_error: None,
-            preview_update_override: None,
-            staged_version: None,
-            install_progress: None,
-            changelog_entries: Arc::new(Vec::new()),
-            cached_whats_new: None,
-            open_version_page_on_launch: false,
-            persisted: PersistedUpdaterState {
-                auto_update_enabled: true,
-                update_channel: Some(UpdateChannel::Beta),
-                ..PersistedUpdaterState::default()
-            },
-            state_path,
-            updates_dir,
-        };
-
-        // User switches to Stable while Beta check HTTP request is still in flight
-        inner.apply_update_channel(UpdateChannel::Stable);
-        let post_check_snap = commit_check_candidates(
-            &mut inner,
-            vec![beta_cand],
-            None,
+    fn channel_query_outcome_fails_when_any_subscribed_channel_has_hard_error() {
+        // Stable succeeded with no update, but subscribed Beta/Preview had a hard HTTP/network error -> must report Err
+        let res: Result<Option<&str>, String> = finalize_channel_query_outcome(
             None,
             true,
-            "2026-12-08T08:00:00Z".to_string(),
+            Some("检查更新失败 (beta): 502 Bad Gateway".to_string()),
+            Some("检查更新失败 (beta): 502 Bad Gateway".to_string()),
         );
-        assert_eq!(post_check_snap.update_channel, UpdateChannel::Stable);
-        assert!(post_check_snap.available_update.is_none());
-        assert_eq!(post_check_snap.check_status, UpdateCheckStatus::UpToDate);
+        assert_eq!(res.unwrap_err(), "检查更新失败 (beta): 502 Bad Gateway");
+
+        // Even if Stable found an older candidate, a hard failure on Beta prevents knowing the highest subscribed release
+        let res_with_lower: Result<Option<&str>, String> = finalize_channel_query_outcome(
+            Some("0.2.0"),
+            true,
+            Some("检查更新失败 (beta): timeout".to_string()),
+            Some("检查更新失败 (beta): timeout".to_string()),
+        );
+        assert_eq!(res_with_lower.unwrap_err(), "检查更新失败 (beta): timeout");
+
+        // Optional Beta 404 (ignorable -> first_hard_err is None) with Stable up-to-date -> Ok(None)
+        let ok_none: Result<Option<&str>, String> =
+            finalize_channel_query_outcome(None, true, None, Some("检查更新失败 (beta): 404".to_string()));
+        assert_eq!(ok_none, Ok(None));
     }
 }

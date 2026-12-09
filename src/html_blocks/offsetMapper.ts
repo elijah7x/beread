@@ -9,27 +9,6 @@ export function utf8ByteLength(str: string): number {
 }
 
 /**
- * Returns an array of UTF-8 byte offsets for the start of each 0-based line in `source`.
- */
-export function buildLineStartBytes(source: string): number[] {
-  const lineStarts: number[] = [0];
-  let byteOffset = 0;
-  let lineStartIdx = 0;
-
-  while (true) {
-    const nlIdx = source.indexOf('\n', lineStartIdx);
-    if (nlIdx === -1) {
-      break;
-    }
-    byteOffset += utf8ByteLength(source.slice(lineStartIdx, nlIdx + 1));
-    lineStarts.push(byteOffset);
-    lineStartIdx = nlIdx + 1;
-  }
-
-  return lineStarts;
-}
-
-/**
  * Builds an O(1)-lookup mapper from UTF-16 code unit index inside `text`
  * to exact UTF-8 byte offset in the containing file.
  * Handles ASCII (1B), BMP multi-byte including CJK (2-3B), and surrogate pairs (4B).

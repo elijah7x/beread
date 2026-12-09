@@ -28,7 +28,21 @@ vi.mock('../services/bridge', () => ({
   printCurrentWindow: vi.fn(),
   gitStatus: vi.fn(),
   gitSync: vi.fn(),
+  s3GetVaultConfig: vi.fn(),
+  s3SaveVaultConfig: vi.fn(),
+  s3DeleteVaultConfig: vi.fn(),
+  s3TestConnection: vi.fn(),
+  s3ListBuckets: vi.fn(),
+  s3SyncVault: vi.fn(),
+  s3GetVaultStatus: vi.fn(),
+  s3ExportSyncKey: vi.fn(),
+  s3ParseSmartPaste: vi.fn(),
+  s3UnlockE2eeVault: vi.fn(),
+  s3LockE2eeVault: vi.fn(),
+  s3ChangeE2eePassphrase: vi.fn(),
+  s3MigrateVaultToE2ee: vi.fn(),
   pickVaultFolder: vi.fn(),
+  pickLocalVaultOrFiles: vi.fn(),
   isTauriRuntime: vi.fn(),
   registerExternalFiles: vi.fn(),
   unregisterExternalFile: vi.fn(),
@@ -51,6 +65,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
 import * as bridge from '../services/bridge';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { resolveShortcut } from '../utils/shortcuts';
 import {
   clampPanelOpacity,
   clearLocalTreeMutationsForTest,
@@ -66,8 +81,9 @@ import {
   registerBeforeVaultLeaveGuard,
   registerBeforeVaultSwitchHook,
   registerEntryPathChangedHook,
+  S3_AUTO_SYNC_DEBOUNCE_MS,
+  S3_INITIAL_SYNC_STALE_MS,
   setTabEditorViewState,
-  syncDirtyTabMeta,
   useVaultStore,
 } from './vaultStore';
 import { useAgentStore } from './agentStore';
@@ -126,6 +142,7 @@ function resetStore(): void {
     vaultSessions: {},
     vaultSummaries: {},
     vaultSyncConfigs: {},
+    s3Statuses: {},
     fileViewModes: {},
     scratchFiles: [],
     scratchFileEntries: {},
@@ -136,7 +153,6 @@ function resetStore(): void {
     openTabs: [],
     pinnedTabs: [],
     tabDocs: {},
-    dirtyTabPaths: [],
     hasAnyDirtyTab: false,
     activePath: null,
     content: '',
@@ -151,6 +167,7 @@ function resetStore(): void {
     viewMode: 'read',
     leftSidebarOpen: true,
     treeSortOrder: 'name-asc',
+    shortcutOverrides: {},
     navHistory: [],
     navIndex: -1,
     focusMode: false,
@@ -164,6 +181,8 @@ function resetStore(): void {
     },
     statusMessage: null,
     statusMessageSeq: 0,
+    fileRevisionSeq: 0,
+    fileRevisionByPath: {},
   });
 }
 
@@ -252,6 +271,28 @@ describe('vaultStore multi-tab state', () => {
       pushed: false,
       summary: 'ok',
     });
+    vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+      configured: false,
+      provider: null,
+      bucket: '',
+      prefix: '',
+      autoSyncEnabled: false,
+      lastSyncedAtMs: null,
+      trackedFileCount: 0,
+    });
+    vi.mocked(bridge.s3SyncVault).mockResolvedValue({
+      uploadedCount: 0,
+      downloadedCount: 0,
+      deletedLocalCount: 0,
+      deletedRemoteCount: 0,
+      conflictCount: 0,
+      conflictPaths: [],
+      modifiedLocalPaths: [],
+      deletedLocalPaths: [],
+      lastSyncedAtMs: 1700000000000,
+      summary: 'S3 已是最新',
+    });
+    vi.mocked(bridge.s3DeleteVaultConfig).mockResolvedValue(undefined);
     vi.mocked(bridge.readDocument).mockImplementation(async (path: string) => {
       const entry = diskFiles.get(path);
       if (!entry) {
@@ -304,10 +345,10 @@ describe('vaultStore multi-tab state', () => {
     resetStore();
   });
 
-  it('normalizeTabOrder groups pinned tabs first, preserves relative order, and deduplicates', () => {
+  it('normalizeTabOrder preserves in-place order, drops empty entries, and deduplicates', () => {
     expect(
       normalizeTabOrder([FILE_A, FILE_B, FILE_C, FILE_B], [FILE_C, FILE_A])
-    ).toEqual([FILE_A, FILE_C, FILE_B]);
+    ).toEqual([FILE_A, FILE_B, FILE_C]);
     expect(normalizeTabOrder([FILE_A, '', FILE_B], ['missing.md'])).toEqual([
       FILE_A,
       FILE_B,
@@ -340,8 +381,6 @@ describe('vaultStore multi-tab state', () => {
       startByte: 0,
       oldUtf8: '# A',
       newUtf8: '# A edited',
-      beforeContent: '# A\nHello A',
-      afterContent: '# A edited\nHello A',
       timestamp: 1000,
       label: 'Edit A',
     };
@@ -392,8 +431,6 @@ describe('vaultStore multi-tab state', () => {
       startByte: 0,
       oldUtf8: '# A',
       newUtf8: '# A local',
-      beforeContent: '# A\nHello A',
-      afterContent: '# A local\nHello A',
       timestamp: 1000,
       label: 'Edit A',
     };
@@ -440,27 +477,28 @@ describe('vaultStore multi-tab state', () => {
     expect(useVaultStore.getState().content).toBe('# A\nHello A');
   });
 
-  it('togglePinTab moves pinned tabs to front in relative order and unpins cleanly', async () => {
+  it('togglePinTab toggles pinned membership in-place without reordering openTabs', async () => {
     await useVaultStore.getState().selectFile(FILE_A);
     await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
     await useVaultStore.getState().selectFile(FILE_C, { newTab: true });
 
     useVaultStore.getState().togglePinTab(FILE_C);
     expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_C]);
-    expect(useVaultStore.getState().openTabs).toEqual([FILE_C, FILE_A, FILE_B]);
+    expect(useVaultStore.getState().openTabs).toEqual([FILE_A, FILE_B, FILE_C]);
 
     useVaultStore.getState().togglePinTab(FILE_B);
-    expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_C, FILE_B]);
-    expect(useVaultStore.getState().openTabs).toEqual([FILE_C, FILE_B, FILE_A]);
+    expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_B, FILE_C]);
+    expect(useVaultStore.getState().openTabs).toEqual([FILE_A, FILE_B, FILE_C]);
 
     // Unpin C
     useVaultStore.getState().togglePinTab(FILE_C);
     expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_B]);
-    expect(useVaultStore.getState().openTabs).toEqual([FILE_B, FILE_C, FILE_A]);
+    expect(useVaultStore.getState().openTabs).toEqual([FILE_A, FILE_B, FILE_C]);
 
     // No-op on unopened tab
     useVaultStore.getState().togglePinTab(FILE_NESTED);
     expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_B]);
+    expect(useVaultStore.getState().openTabs).toEqual([FILE_A, FILE_B, FILE_C]);
   });
 
   it('closeTab auto-saves dirty tabs, aborts on save error, selects adjacent neighbor, and clears when last closes', async () => {
@@ -513,30 +551,6 @@ describe('vaultStore multi-tab state', () => {
     expect(useVaultStore.getState().activePath).toBeNull();
     expect(useVaultStore.getState().content).toBe('');
     expect(useVaultStore.getState().isDirty).toBe(false);
-  });
-
-  it('closeUnpinnedTabs preserves pinned tabs, auto-saves dirty unpinned tabs, and activates last remaining pinned tab', async () => {
-    await useVaultStore.getState().selectFile(FILE_A);
-    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
-    await useVaultStore.getState().selectFile(FILE_C, { newTab: true });
-
-    useVaultStore.getState().togglePinTab(FILE_A);
-    // Active is C (unpinned); make C dirty
-    useVaultStore.getState().updateContentFromEditor('# C\nDirty C');
-
-    await useVaultStore.getState().closeUnpinnedTabs();
-
-    expect(bridge.writeDocumentAtomic).toHaveBeenCalledWith(
-      FILE_C,
-      '# C\nDirty C',
-      expect.any(String)
-    );
-    const state = useVaultStore.getState();
-    expect(state.openTabs).toEqual([FILE_A]);
-    expect(state.pinnedTabs).toEqual([FILE_A]);
-    expect(state.activePath).toBe(FILE_A);
-    expect(state.tabDocs[FILE_B]).toBeUndefined();
-    expect(state.tabDocs[FILE_C]).toBeUndefined();
   });
 
   it('closeOtherTabs keeps keepPath and pinned tabs, activating keepPath when active was closed', async () => {
@@ -593,8 +607,6 @@ describe('vaultStore multi-tab state', () => {
       startByte: 0,
       oldUtf8: '# Nested',
       newUtf8: '# Nested v2',
-      beforeContent: '# Nested\nBody',
-      afterContent: '# Nested v2\nBody',
       timestamp: 2000,
       label: 'Edit nested',
     };
@@ -978,31 +990,10 @@ describe('vaultStore multi-tab state', () => {
     await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
     await useVaultStore.getState().selectFile(FILE_A);
 
-    const tx: UndoTransaction = {
-      id: 'tx-race',
-      label: 'Edit A',
-      filePath: FILE_A,
-      startByte: 0,
-      oldUtf8: '# A\nHello A',
-      newUtf8: '# A\nEdited A',
-      beforeContent: '# A\nHello A',
-      afterContent: '# A\nEdited A',
-      timestamp: Date.now(),
-    };
-    useVaultStore.setState((s) => ({
-      content: '# A\nEdited A',
-      savedContent: '# A\nEdited A',
-      undoStack: [tx],
-      tabDocs: {
-        ...s.tabDocs,
-        [FILE_A]: {
-          ...s.tabDocs[FILE_A],
-          content: '# A\nEdited A',
-          savedContent: '# A\nEdited A',
-          undoStack: [tx],
-        },
-      },
-    }));
+    useVaultStore.getState().updateContentFromEditor('# A\nEdited A');
+    const saved = await useVaultStore.getState().saveDocumentSurgical();
+    expect(saved).toBe(true);
+    expect(useVaultStore.getState().undoStack).toHaveLength(1);
 
     vi.mocked(bridge.writeDocumentAtomic).mockImplementationOnce(
       async (path: string, content: string) => {
@@ -1045,22 +1036,6 @@ describe('vaultStore multi-tab state', () => {
     expect(useVaultStore.getState().vaultPath).toBe(otherVault);
   });
 
-  it('closeUnpinnedTabs activates surviving failed tab when no pinned tabs exist', async () => {
-    await useVaultStore.getState().selectFile(FILE_A);
-    useVaultStore.getState().updateContentFromEditor('# A\nDirty A');
-    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
-
-    vi.mocked(bridge.writeDocumentAtomic).mockRejectedValueOnce(new Error('permission denied'));
-
-    await useVaultStore.getState().closeUnpinnedTabs();
-
-    const state = useVaultStore.getState();
-    expect(state.openTabs).toEqual([FILE_A]);
-    expect(state.activePath).toBe(FILE_A);
-    expect(state.content).toBe('# A\nDirty A');
-    expect(state.isDirty).toBe(true);
-  });
-
   it('caps undoStack and redoStack at MAX_UNDO_STACK_SIZE (100) by dropping oldest entries', async () => {
     diskFiles.set(FILE_A, { content: 'v000\nbody', sha256: nextSha('u0') });
     await useVaultStore.getState().selectFile(FILE_A);
@@ -1098,8 +1073,6 @@ describe('vaultStore multi-tab state', () => {
         startByte: 0,
         oldUtf8: 'v000',
         newUtf8: 'v001',
-        beforeContent: 'v000\nbody',
-        afterContent: 'v001\nbody',
         timestamp: idx + 1,
       })
     );
@@ -1134,8 +1107,6 @@ describe('vaultStore multi-tab state', () => {
       startByte: 0,
       oldUtf8: '# A',
       newUtf8: '# A edited',
-      beforeContent: '# A\nHello A',
-      afterContent: '# A edited\nHello A',
       timestamp: 1000,
       label: 'Edit A',
     };
@@ -1472,7 +1443,7 @@ describe('vaultStore multi-vault switching & persistence', () => {
     await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
     await useVaultStore.getState().selectFile(FILE_C, { newTab: true });
     useVaultStore.getState().togglePinTab(FILE_C);
-    // Active is FILE_C (pinned, first), openTabs = [FILE_C, FILE_A, FILE_B]; switch active to FILE_B
+    // Active is FILE_C (pinned in-place), openTabs = [FILE_A, FILE_B, FILE_C]; switch active to FILE_B
     await useVaultStore.getState().selectFile(FILE_B);
 
     useVaultStore.getState().setVaultSwitcherOpen(true);
@@ -1487,7 +1458,7 @@ describe('vaultStore multi-vault switching & persistence', () => {
     expect(stateB.vaultSessions[VAULT_ROOT]).toEqual(
       expect.objectContaining({
         activePath: FILE_B,
-        openTabs: [FILE_C, FILE_A, FILE_B],
+        openTabs: [FILE_A, FILE_B, FILE_C],
         pinnedTabs: [FILE_C],
       })
     );
@@ -1504,7 +1475,7 @@ describe('vaultStore multi-vault switching & persistence', () => {
 
     const stateA = useVaultStore.getState();
     expect(stateA.vaultPath).toBe(VAULT_ROOT);
-    expect(stateA.openTabs).toEqual([FILE_C, FILE_B]);
+    expect(stateA.openTabs).toEqual([FILE_B, FILE_C]);
     expect(stateA.pinnedTabs).toEqual([FILE_C]);
     expect(stateA.activePath).toBe(FILE_B);
     expect(stateA.tabDocs[FILE_B]?.loaded).toBe(true);
@@ -2608,7 +2579,7 @@ describe('vaultStore P0 and P1 actions', () => {
     expect(useVaultStore.getState().navIndex).toBe(0);
   });
 
-  it('reorderTabs reorders within unpinned or pinned groups and ignores cross-group attempts', async () => {
+  it('reorderTabs reorders tabs freely across pinned and unpinned tabs while preserving pinnedTabs membership', async () => {
     await useVaultStore.getState().selectFile(FILE_A);
     await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
     await useVaultStore.getState().selectFile(FILE_C, { newTab: true });
@@ -2658,17 +2629,33 @@ describe('vaultStore P0 and P1 actions', () => {
       FILE_NESTED,
     ]);
 
-    // Cross-group pinned/unpinned reorder attempts are ignored
-    useVaultStore.getState().reorderTabs(FILE_A, FILE_C);
-    useVaultStore.getState().reorderTabs(FILE_C, FILE_A);
-    useVaultStore.getState().reorderTabs(FILE_C, FILE_B, true);
-    expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_A, FILE_B]);
+    // Cross-pin reordering moves pinned/unpinned tabs freely and syncs pinnedTabs order
+    useVaultStore.getState().reorderTabs(FILE_A, FILE_C, true);
     expect(useVaultStore.getState().openTabs).toEqual([
-      FILE_A,
       FILE_B,
       FILE_C,
+      FILE_A,
       FILE_NESTED,
     ]);
+    expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_B, FILE_A]);
+
+    useVaultStore.getState().reorderTabs(FILE_C, FILE_B);
+    expect(useVaultStore.getState().openTabs).toEqual([
+      FILE_C,
+      FILE_B,
+      FILE_A,
+      FILE_NESTED,
+    ]);
+    expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_B, FILE_A]);
+
+    useVaultStore.getState().reorderTabs(FILE_NESTED, FILE_B, true);
+    expect(useVaultStore.getState().openTabs).toEqual([
+      FILE_C,
+      FILE_B,
+      FILE_NESTED,
+      FILE_A,
+    ]);
+    expect(useVaultStore.getState().pinnedTabs).toEqual([FILE_B, FILE_A]);
   });
 
   it('toggleFocusMode and setFocusMode collapse leftSidebarOpen on enter and restore previous state on exit', () => {
@@ -2842,8 +2829,8 @@ describe('vaultStore P0 and P1 actions', () => {
       startByte: 0,
       oldUtf8: '# Note A',
       newUtf8: '# Note A v2',
-      beforeContent: '# Note A\nBody A\n',
-      afterContent: '# Note A v2\nBody A\n',
+      beforeHash: 'stale-before',
+      afterHash: 'stale-after',
       timestamp: Date.now(),
       label: 'Stale edit',
     };
@@ -2853,8 +2840,8 @@ describe('vaultStore P0 and P1 actions', () => {
       startByte: 0,
       oldUtf8: '# Note A',
       newUtf8: '# Note A v3',
-      beforeContent: '# Note A\nBody A\n',
-      afterContent: '# Note A v3\nBody A\n',
+      beforeHash: 'stale-before',
+      afterHash: 'stale-after',
       timestamp: Date.now(),
       label: 'Stale redo',
     };
@@ -2894,8 +2881,6 @@ describe('vaultStore P0 and P1 actions', () => {
       startByte: 0,
       oldUtf8: '# A',
       newUtf8: '# A edited',
-      beforeContent: '# A\nHello A',
-      afterContent: '# A edited\nHello A',
       timestamp: Date.now(),
       label: 'Edit A',
     };
@@ -3012,8 +2997,8 @@ describe('vaultStore P0 and P1 actions', () => {
     const stack = useVaultStore.getState().undoStack;
     expect(stack).toHaveLength(2);
     for (const tx of stack) {
-      expect(tx.beforeContent).toBeUndefined();
-      expect(tx.afterContent).toBeUndefined();
+      expect('beforeContent' in tx).toBe(false);
+      expect('afterContent' in tx).toBe(false);
       expect(typeof tx.startByte).toBe('number');
       expect(typeof tx.oldUtf8).toBe('string');
       expect(typeof tx.newUtf8).toBe('string');
@@ -3159,53 +3144,38 @@ describe('vaultStore P0 and P1 actions', () => {
     expect(afterExternal?.lastDiskContent).toBe('');
   });
 
-  it('maintains stable dirtyTabPaths array reference and hasAnyDirtyTab across vaultStore updates', async () => {
+  it('tracks hasAnyDirtyTab accurately across active and background tab edits and saves', async () => {
     await useVaultStore.getState().selectFile(FILE_A);
     useVaultStore.getState().setViewMode('source');
     await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
     useVaultStore.getState().setViewMode('source');
 
-    const initialDirtyPaths = useVaultStore.getState().dirtyTabPaths;
-    expect(initialDirtyPaths).toEqual([]);
     expect(useVaultStore.getState().hasAnyDirtyTab).toBe(false);
 
-    // Unrelated update keeps exact previous array reference
+    // Unrelated update keeps hasAnyDirtyTab false
     useVaultStore.getState().notifyStatus('ping');
-    expect(useVaultStore.getState().dirtyTabPaths).toBe(initialDirtyPaths);
+    expect(useVaultStore.getState().hasAnyDirtyTab).toBe(false);
 
-    // Marking FILE_B dirty updates dirtyTabPaths & hasAnyDirtyTab
+    // Marking FILE_B dirty flips hasAnyDirtyTab true
     useVaultStore.getState().updateContentFromEditor('# B\nFirst edit');
-    const afterFirstEdit = useVaultStore.getState().dirtyTabPaths;
-    expect(afterFirstEdit).toEqual([FILE_B]);
     expect(useVaultStore.getState().hasAnyDirtyTab).toBe(true);
-    expect(afterFirstEdit).not.toBe(initialDirtyPaths);
 
-    // Subsequent edits on already-dirty FILE_B preserve the exact same dirtyTabPaths reference
+    // Subsequent edits on already-dirty FILE_B keep hasAnyDirtyTab true
     useVaultStore.getState().updateContentFromEditor('# B\nSecond edit');
-    expect(useVaultStore.getState().dirtyTabPaths).toBe(afterFirstEdit);
     expect(useVaultStore.getState().hasAnyDirtyTab).toBe(true);
 
-    // Making FILE_A dirty too produces sorted [FILE_A, FILE_B]
+    // Making FILE_A dirty too keeps hasAnyDirtyTab true
     await useVaultStore.getState().selectFile(FILE_A);
     useVaultStore.getState().updateContentFromEditor('# A\nDirty A');
-    const bothDirty = useVaultStore.getState().dirtyTabPaths;
-    expect(bothDirty).toEqual([FILE_A, FILE_B]);
     expect(useVaultStore.getState().hasAnyDirtyTab).toBe(true);
 
-    // Direct helper test: unchanged sorted dirty set returns the exact previous reference
-    const sameMeta = syncDirtyTabMeta(bothDirty, useVaultStore.getState().tabDocs);
-    expect(sameMeta.dirtyTabPaths).toBe(bothDirty);
-    expect(sameMeta.hasAnyDirtyTab).toBe(true);
-
-    // Saving FILE_A leaves only [FILE_B]
+    // Saving FILE_A leaves FILE_B dirty
     await useVaultStore.getState().saveActiveDocument();
-    expect(useVaultStore.getState().dirtyTabPaths).toEqual([FILE_B]);
     expect(useVaultStore.getState().hasAnyDirtyTab).toBe(true);
 
-    // Saving FILE_B clears dirtyTabPaths and hasAnyDirtyTab
+    // Saving FILE_B clears hasAnyDirtyTab
     await useVaultStore.getState().selectFile(FILE_B);
     await useVaultStore.getState().saveActiveDocument();
-    expect(useVaultStore.getState().dirtyTabPaths).toEqual([]);
     expect(useVaultStore.getState().hasAnyDirtyTab).toBe(false);
   });
 
@@ -3428,8 +3398,6 @@ describe('vaultStore P0 and P1 actions', () => {
       startByte: 0,
       oldUtf8: '# PinDoc 1',
       newUtf8: '# PinDoc 1 v2',
-      beforeContent: '# PinDoc 1\nBody 1',
-      afterContent: '# PinDoc 1 v2\nBody 1',
       timestamp: 2000,
       label: 'Edit PinDoc 1',
     };
@@ -3672,15 +3640,17 @@ describe('vaultStore P0 and P1 actions', () => {
       mode: 'git',
     });
 
-    // Explicit override & ignoring 's3'
+    // Explicit override including 's3' (which refreshes S3 status)
     useVaultStore.getState().setVaultSyncMode(`${VAULT_ROOT}/`, 'local');
     expect(useVaultStore.getState().getVaultSyncConfig(VAULT_ROOT)).toEqual({
       mode: 'local',
     });
+    vi.mocked(bridge.s3GetVaultStatus).mockClear();
     useVaultStore.getState().setVaultSyncMode(VAULT_ROOT, 's3');
     expect(useVaultStore.getState().getVaultSyncConfig(VAULT_ROOT)).toEqual({
-      mode: 'local',
+      mode: 's3',
     });
+    expect(bridge.s3GetVaultStatus).toHaveBeenCalledWith(VAULT_ROOT);
 
     // Setting active vault to 'git' refreshes git status & persists
     vi.mocked(bridge.gitStatus).mockClear();
@@ -3813,9 +3783,7 @@ describe('vaultStore P0 and P1 actions', () => {
     expect(useVaultStore.getState().isDirty).toBe(true);
     vi.mocked(bridge.unregisterExternalFile).mockClear();
     vi.mocked(bridge.watchExternalFiles).mockClear();
-    vi.mocked(bridge.patchDocumentBytes).mockRejectedValueOnce(
-      new Error('DISK_FULL')
-    );
+    // This external draft saves through the atomic path.
     vi.mocked(bridge.writeDocumentAtomic).mockRejectedValueOnce(
       new Error('DISK_FULL')
     );
@@ -3886,5 +3854,1997 @@ describe('vaultStore P0 and P1 actions', () => {
     await useVaultStore.getState().saveActiveDocument();
     await useVaultStore.getState().clearScratchFiles();
     expect(useVaultStore.getState().scratchFiles).toEqual([]);
+  });
+
+  // ── Step 1: Per-file revisions & conditional fileRevisionSeq ───────────────
+
+  it('tracks fileRevisionByPath per absolute path and only bumps fileRevisionSeq when content actually changes', async () => {
+    await useVaultStore.getState().selectFile(FILE_A);
+    useVaultStore.getState().setViewMode('source');
+    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+    useVaultStore.getState().setViewMode('source');
+
+    const startSeq = useVaultStore.getState().fileRevisionSeq;
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_A] ?? 0).toBe(0);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_B] ?? 0).toBe(0);
+
+    // 1. Unchanged external event (same sha256/content as known) bumps NEITHER map nor seq
+    await useVaultStore.getState().handleExternalFileChange([
+      {
+        kind: 'modified',
+        path: FILE_B,
+        relPath: 'b.md',
+        sha256: useVaultStore.getState().sha256,
+        vaultRoot: VAULT_ROOT,
+      },
+    ]);
+    expect(useVaultStore.getState().fileRevisionSeq).toBe(startSeq);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_B] ?? 0).toBe(0);
+
+    // 2. Own save on FILE_B bumps only FILE_B and fileRevisionSeq
+    useVaultStore.getState().updateContentFromEditor('# B\nEdited locally');
+    await useVaultStore.getState().saveActiveDocument();
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_B]).toBe(1);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_A] ?? 0).toBe(0);
+    expect(useVaultStore.getState().fileRevisionSeq).toBe(startSeq + 1);
+
+    // 3. Echo of own save (no sha256 in event, disk content matches saved) does NOT bump
+    await useVaultStore
+      .getState()
+      .handleExternalFileChange([{ kind: 'modified', path: FILE_B, vaultRoot: VAULT_ROOT }]);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_B]).toBe(1);
+    expect(useVaultStore.getState().fileRevisionSeq).toBe(startSeq + 1);
+
+    // 4. External reload on FILE_B bumps only FILE_B
+    diskFiles.set(FILE_B, { content: '# B\nExternal v2', sha256: nextSha('b-v2') });
+    await useVaultStore
+      .getState()
+      .handleExternalFileChange([{ kind: 'modified', path: FILE_B, vaultRoot: VAULT_ROOT }]);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_B]).toBe(2);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_A] ?? 0).toBe(0);
+    expect(useVaultStore.getState().fileRevisionSeq).toBe(startSeq + 2);
+
+    // 5. HTML block patch on FILE_B bumps only FILE_B
+    const htmlDoc = '<div>Hello</div>\n';
+    diskFiles.set(FILE_B, { content: htmlDoc, sha256: nextSha('b-html') });
+    await useVaultStore
+      .getState()
+      .handleExternalFileChange([{ kind: 'modified', path: FILE_B, vaultRoot: VAULT_ROOT }]);
+    const seqBeforeHtml = useVaultStore.getState().fileRevisionSeq;
+    const revBeforeHtml = useVaultStore.getState().fileRevisionByPath[FILE_B] ?? 0;
+
+    await useVaultStore.getState().applyHtmlBlockPatch(
+      {
+        filePath: FILE_B,
+        startByte: 5,
+        endByte: 10,
+        expectedOldUtf8: 'Hello',
+        newUtf8: 'World',
+      },
+      'Edit div text'
+    );
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_B]).toBe(revBeforeHtml + 1);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_A] ?? 0).toBe(0);
+    expect(useVaultStore.getState().fileRevisionSeq).toBe(seqBeforeHtml + 1);
+
+    // 6. AI write to a non-open file bumps only that file's revision
+    await useVaultStore.getState().handleExternalFileChange([FILE_C]);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_C]).toBe(1);
+    expect(useVaultStore.getState().fileRevisionByPath[FILE_A] ?? 0).toBe(0);
+    expect(useVaultStore.getState().fileRevisionSeq).toBe(seqBeforeHtml + 2);
+  });
+
+  // ── Step 2: flushAllDirtyTabs ──────────────────────────────────────────────
+
+  it('flushAllDirtyTabs runs beforeFlushHooks, saves active and background dirty tabs, never throws on failure, and is idempotent', async () => {
+    await useVaultStore.getState().selectFile(FILE_A);
+    useVaultStore.getState().setViewMode('source');
+    useVaultStore.getState().updateContentFromEditor('# A\nDirty BG A');
+
+    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+    useVaultStore.getState().setViewMode('source');
+    // Leave FILE_B's pending edit inside a beforeFlushHook
+    let bufferedB: string | null = '# B\nBuffered active B';
+    const unregister = useVaultStore.getState().registerBeforeFlushHook(() => {
+      if (bufferedB !== null) {
+        const next = bufferedB;
+        bufferedB = null;
+        useVaultStore.getState().updateTabContent(FILE_B, next);
+      }
+    });
+
+    try {
+      vi.mocked(bridge.writeDocumentAtomic).mockClear();
+      await useVaultStore.getState().flushAllDirtyTabs();
+
+      expect(diskFiles.get(FILE_A)?.content).toBe('# A\nDirty BG A');
+      expect(diskFiles.get(FILE_B)?.content).toBe('# B\nBuffered active B');
+      expect(useVaultStore.getState().isDirty).toBe(false);
+      expect(useVaultStore.getState().tabDocs[FILE_A]?.isDirty).toBe(false);
+      expect(useVaultStore.getState().hasAnyDirtyTab).toBe(false);
+
+      // Calling repeatedly is a safe no-op
+      vi.mocked(bridge.writeDocumentAtomic).mockClear();
+      await useVaultStore.getState().flushAllDirtyTabs();
+      expect(bridge.writeDocumentAtomic).not.toHaveBeenCalled();
+
+      // Failures on one tab are logged, never thrown, and do not block saving other dirty tabs
+      useVaultStore.getState().updateTabContent(FILE_A, '# A\nFail once');
+      useVaultStore.getState().updateTabContent(FILE_B, '# B\nStill saves');
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.mocked(bridge.writeDocumentAtomic).mockImplementation(async (p, content) => {
+        if (p === FILE_A) {
+          throw new Error('CONFLICT: external modification');
+        }
+        const sha256 = nextSha('flush-ok');
+        diskFiles.set(p, { content, sha256 });
+        return { path: p, sha256 };
+      });
+      try {
+        await expect(
+          useVaultStore.getState().flushAllDirtyTabs()
+        ).resolves.toBeUndefined();
+        expect(diskFiles.get(FILE_B)?.content).toBe('# B\nStill saves');
+        expect(useVaultStore.getState().tabDocs[FILE_A]?.externalConflict).not.toBeNull();
+        expect(errorSpy).toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    } finally {
+      unregister();
+    }
+  });
+
+  // ── Step 3: Exact normalized path matching in handleExternalFileChange ─────
+
+  it('handleExternalFileChange compares exact normalized paths so relPath does not match same-named files in other folders', async () => {
+    const NESTED_SAME_NAME = `${FOLDER_NOTES}/a.md`;
+    diskFiles.set(NESTED_SAME_NAME, {
+      content: '# Nested A\nOriginal nested',
+      sha256: nextSha('nested-a'),
+    });
+    mockTree = [
+      ...makeDefaultTree(),
+      { name: 'a.md', path: NESTED_SAME_NAME, isDir: false, isMarkdown: true },
+    ];
+    useVaultStore.setState({ tree: mockTree });
+
+    await useVaultStore.getState().selectFile(NESTED_SAME_NAME);
+    vi.mocked(bridge.readDocument).mockClear();
+
+    // Root a.md changes with relPath 'a.md' — must NOT match /test-vault/notes/a.md
+    diskFiles.set(FILE_A, {
+      content: '# Root A\nChanged at root',
+      sha256: nextSha('root-a-v2'),
+    });
+    await useVaultStore.getState().handleExternalFileChange([
+      {
+        kind: 'modified',
+        path: FILE_A,
+        relPath: 'a.md',
+        vaultRoot: VAULT_ROOT,
+      },
+    ]);
+
+    expect(bridge.readDocument).not.toHaveBeenCalledWith(NESTED_SAME_NAME);
+    expect(useVaultStore.getState().activePath).toBe(NESTED_SAME_NAME);
+    expect(useVaultStore.getState().content).toBe('# Nested A\nOriginal nested');
+
+    // Exact path event for /test-vault/notes/a.md DOES reload it
+    diskFiles.set(NESTED_SAME_NAME, {
+      content: '# Nested A\nUpdated nested',
+      sha256: nextSha('nested-a-v2'),
+    });
+    await useVaultStore.getState().handleExternalFileChange([
+      {
+        kind: 'modified',
+        path: `${FOLDER_NOTES}//a.md`,
+        relPath: 'notes/a.md',
+        vaultRoot: VAULT_ROOT,
+      },
+    ]);
+    expect(useVaultStore.getState().content).toBe('# Nested A\nUpdated nested');
+  });
+
+  // ── Step 4: No cross-tab writes across awaits ──────────────────────────────
+
+  it('resolveExternalConflict applies reload and keep_local only to the captured target tab after switching tabs mid-await', async () => {
+    await useVaultStore.getState().selectFile(FILE_A);
+    useVaultStore.getState().updateContentFromEditor('# A\nLocal draft A');
+    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+    await useVaultStore.getState().selectFile(FILE_A);
+
+    diskFiles.set(FILE_A, { content: '# A\nDisk conflict A', sha256: nextSha('a-disk') });
+    await useVaultStore.getState().handleExternalFileChange([
+      { kind: 'modified', path: FILE_A, vaultRoot: VAULT_ROOT },
+    ]);
+    expect(useVaultStore.getState().externalConflict).toEqual({
+      diskContent: '# A\nDisk conflict A',
+    });
+
+    // 1. reload: switch to FILE_B while readDocument(FILE_A) is in flight
+    let resolveReloadRead!: (doc: { path: string; content: string; sha256: string }) => void;
+    let markReloadReadStarted!: () => void;
+    const reloadReadStarted = new Promise<void>((resolve) => {
+      markReloadReadStarted = resolve;
+    });
+    vi.mocked(bridge.saveUnsavedBackup).mockResolvedValueOnce('/backup/a.md');
+    vi.mocked(bridge.readDocument).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReloadRead = resolve;
+          markReloadReadStarted();
+        })
+    );
+
+    const reloadPromise = useVaultStore.getState().resolveExternalConflict('reload');
+    await reloadReadStarted;
+    await useVaultStore.getState().selectFile(FILE_B);
+    expect(useVaultStore.getState().activePath).toBe(FILE_B);
+
+    resolveReloadRead({
+      path: FILE_A,
+      content: '# A\nDisk conflict A',
+      sha256: nextSha('a-reloaded'),
+    });
+    await reloadPromise;
+
+    // Active tab FILE_B must be untouched; FILE_A background tab received the reload
+    expect(useVaultStore.getState().activePath).toBe(FILE_B);
+    expect(useVaultStore.getState().content).toBe('# Note B\nBody B\n');
+    expect(useVaultStore.getState().tabDocs[FILE_A]?.content).toBe('# A\nDisk conflict A');
+    expect(useVaultStore.getState().tabDocs[FILE_A]?.externalConflict).toBeNull();
+    expect(useVaultStore.getState().tabDocs[FILE_A]?.isDirty).toBe(false);
+
+    // 2. keep_local: switch to FILE_B while writeDocumentAtomic(FILE_A) is in flight
+    await useVaultStore.getState().selectFile(FILE_A);
+    useVaultStore.getState().updateContentFromEditor('# A\nLocal keep A');
+    diskFiles.set(FILE_A, { content: '# A\nDisk conflict A2', sha256: nextSha('a-disk2') });
+    await useVaultStore.getState().handleExternalFileChange([
+      { kind: 'modified', path: FILE_A, vaultRoot: VAULT_ROOT },
+    ]);
+
+    let resolveKeepWrite!: (res: { path: string; sha256: string }) => void;
+    let markKeepWriteStarted!: () => void;
+    const keepWriteStarted = new Promise<void>((resolve) => {
+      markKeepWriteStarted = resolve;
+    });
+    vi.mocked(bridge.writeDocumentAtomic).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveKeepWrite = resolve;
+          markKeepWriteStarted();
+        })
+    );
+    const keepPromise = useVaultStore.getState().resolveExternalConflict('keep_local');
+    await keepWriteStarted;
+    await useVaultStore.getState().selectFile(FILE_B);
+
+    resolveKeepWrite({ path: FILE_A, sha256: nextSha('a-kept') });
+    await keepPromise;
+
+    expect(useVaultStore.getState().activePath).toBe(FILE_B);
+    expect(useVaultStore.getState().content).toBe('# Note B\nBody B\n');
+    expect(useVaultStore.getState().tabDocs[FILE_A]?.savedContent).toBe('# A\nLocal keep A');
+    expect(useVaultStore.getState().tabDocs[FILE_A]?.externalConflict).toBeNull();
+    expect(useVaultStore.getState().tabDocs[FILE_A]?.isDirty).toBe(false);
+  });
+
+  it('syncVaultGit and syncGit apply reloaded content only to the captured tab and do not clobber a newly active tab', async () => {
+    await useVaultStore.getState().selectFile(FILE_A);
+    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+    await useVaultStore.getState().selectFile(FILE_A);
+
+    let resolveSyncRead!: (doc: { path: string; content: string; sha256: string }) => void;
+    let markSyncReadStarted!: () => void;
+    const syncReadStarted = new Promise<void>((resolve) => {
+      markSyncReadStarted = resolve;
+    });
+    vi.mocked(bridge.readDocument).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSyncRead = resolve;
+          markSyncReadStarted();
+        })
+    );
+
+    const syncPromise = useVaultStore.getState().syncVaultGit(VAULT_ROOT, 'sync');
+    await syncReadStarted;
+    await useVaultStore.getState().selectFile(FILE_B);
+    expect(useVaultStore.getState().activePath).toBe(FILE_B);
+
+    resolveSyncRead({
+      path: FILE_A,
+      content: '# A\nPulled via git',
+      sha256: nextSha('a-git'),
+    });
+    await syncPromise;
+
+    expect(useVaultStore.getState().activePath).toBe(FILE_B);
+    expect(useVaultStore.getState().content).toBe('# Note B\nBody B\n');
+    expect(useVaultStore.getState().tabDocs[FILE_A]?.content).toBe('# A\nPulled via git');
+  });
+
+  it('applyHtmlBlockPatch applies result only to the originating tab if user switches tabs during await', async () => {
+    const htmlA = '<div>Alpha</div>\n';
+    diskFiles.set(FILE_A, { content: htmlA, sha256: nextSha('a-html') });
+    await useVaultStore.getState().selectFile(FILE_A);
+    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+    await useVaultStore.getState().selectFile(FILE_A);
+
+    let resolvePatch!: (res: { path: string; sha256: string }) => void;
+    let markPatchStarted!: () => void;
+    const patchStarted = new Promise<void>((resolve) => {
+      markPatchStarted = resolve;
+    });
+    vi.mocked(bridge.patchDocumentBytes).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = resolve;
+          markPatchStarted();
+        })
+    );
+
+    const patchPromise = useVaultStore.getState().applyHtmlBlockPatch(
+      {
+        filePath: FILE_A,
+        startByte: 5,
+        endByte: 10,
+        expectedOldUtf8: 'Alpha',
+        newUtf8: 'Omega',
+      },
+      'Edit div'
+    );
+    await patchStarted;
+    await useVaultStore.getState().selectFile(FILE_B);
+    expect(useVaultStore.getState().activePath).toBe(FILE_B);
+
+    resolvePatch({ path: FILE_A, sha256: nextSha('a-patched') });
+    await patchPromise;
+
+    expect(useVaultStore.getState().activePath).toBe(FILE_B);
+    expect(useVaultStore.getState().content).toBe('# Note B\nBody B\n');
+    expect(useVaultStore.getState().tabDocs[FILE_A]?.content).toBe('<div>Omega</div>\n');
+  });
+
+  // ── Step 5: applyHtmlBlockPatch must not overwrite concurrent typing ───────
+
+  it('applyHtmlBlockPatch rejects with conflict without writing when concurrent typing changed [start, end)', async () => {
+    const htmlA = '<div>Hello</div>\n';
+    diskFiles.set(FILE_A, { content: htmlA, sha256: nextSha('a-html-conc') });
+    await useVaultStore.getState().selectFile(FILE_A);
+
+    // Simulate concurrent typing modifying the targeted slice before patch executes
+    useVaultStore.getState().updateContentFromEditor('<div>Typed</div>\n');
+    vi.mocked(bridge.patchDocumentBytes).mockClear();
+
+    await expect(
+      useVaultStore.getState().applyHtmlBlockPatch(
+        {
+          filePath: FILE_A,
+          startByte: 5,
+          endByte: 10,
+          expectedOldUtf8: 'Hello',
+          newUtf8: 'World',
+        },
+        'Edit div'
+      )
+    ).rejects.toThrow(/CONFLICT/i);
+
+    expect(bridge.patchDocumentBytes).not.toHaveBeenCalled();
+    expect(useVaultStore.getState().content).toBe('<div>Typed</div>\n');
+    expect(useVaultStore.getState().isDirty).toBe(true);
+  });
+
+  // ── Step 6: Per-path serialization & stale external event dropping ─────────
+
+  it('serializes saves and external-change events per path and drops stale out-of-order external reads', async () => {
+    await useVaultStore.getState().selectFile(FILE_A);
+    useVaultStore.getState().setViewMode('source');
+    useVaultStore.getState().updateContentFromEditor('# A\nOwn save text');
+
+    // 1. Save in flight blocks subsequent external-change event on the same path
+    let resolveSave!: (res: { path: string; sha256: string }) => void;
+    const savedSha = nextSha('a-saved');
+    vi.mocked(bridge.writeDocumentAtomic).mockImplementationOnce(
+      async (p, content) =>
+        new Promise((resolve) => {
+          resolveSave = (res) => {
+            diskFiles.set(p, { content, sha256: res.sha256 });
+            resolve(res);
+          };
+        })
+    );
+
+    const savePromise = useVaultStore.getState().saveActiveDocument();
+    await Promise.resolve();
+
+    vi.mocked(bridge.readDocument).mockClear();
+    const extPromise = useVaultStore.getState().handleExternalFileChange([
+      { kind: 'modified', path: FILE_A, vaultRoot: VAULT_ROOT },
+    ]);
+    await Promise.resolve();
+    // External read has NOT started yet because save is still holding FILE_A's queue
+    expect(bridge.readDocument).not.toHaveBeenCalled();
+
+    resolveSave({ path: FILE_A, sha256: savedSha });
+    await Promise.all([savePromise, extPromise]);
+
+    // After save completes, external event sees matching sha256 and does not flag conflict
+    expect(useVaultStore.getState().content).toBe('# A\nOwn save text');
+    expect(useVaultStore.getState().isDirty).toBe(false);
+    expect(useVaultStore.getState().externalConflict).toBeNull();
+
+    // 2. Stale earlier external read is dropped when a newer external event arrives for the same path
+    let resolveRead1!: (doc: { path: string; content: string; sha256: string }) => void;
+    const sha2 = nextSha('a-seq-2');
+    vi.mocked(bridge.readDocument)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRead1 = resolve;
+          })
+      )
+      .mockResolvedValueOnce({
+        path: FILE_A,
+        content: '# A\nLatest v2',
+        sha256: sha2,
+      });
+
+    const p1 = useVaultStore.getState().handleExternalFileChange([
+      { kind: 'modified', path: FILE_A, vaultRoot: VAULT_ROOT },
+    ]);
+    await Promise.resolve();
+    const p2 = useVaultStore.getState().handleExternalFileChange([
+      { kind: 'modified', path: FILE_A, vaultRoot: VAULT_ROOT },
+    ]);
+
+    // Event 1 finishes with stale content, but must be dropped because event 2 superseded its seq
+    resolveRead1({
+      path: FILE_A,
+      content: '# A\nStale v1',
+      sha256: nextSha('a-seq-1'),
+    });
+    await Promise.all([p1, p2]);
+
+    expect(useVaultStore.getState().content).toBe('# A\nLatest v2');
+    expect(useVaultStore.getState().sha256).toBe(sha2);
+  });
+
+  // ── Step 7: Dirty background tab becoming active mid-external-read ─────────
+
+  it('preserves draft and surfaces externalConflict when a dirty background tab becomes active during handleExternalFileChange', async () => {
+    await useVaultStore.getState().selectFile(FILE_A);
+    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+    useVaultStore.getState().updateContentFromEditor('# B\nLocal unsaved draft');
+    await useVaultStore.getState().selectFile(FILE_A);
+    // FILE_B is now a dirty background tab
+
+    let resolveReadB!: (doc: { path: string; content: string; sha256: string }) => void;
+    let markReadBStarted!: () => void;
+    const readBStarted = new Promise<void>((resolve) => {
+      markReadBStarted = resolve;
+    });
+    vi.mocked(bridge.readDocument).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReadB = resolve;
+          markReadBStarted();
+        })
+    );
+
+    const extPromise = useVaultStore.getState().handleExternalFileChange([
+      { kind: 'modified', path: FILE_B, vaultRoot: VAULT_ROOT },
+    ]);
+    await readBStarted;
+
+    // User switches to FILE_B while readDocument(FILE_B) is still in flight
+    await useVaultStore.getState().selectFile(FILE_B);
+    expect(useVaultStore.getState().activePath).toBe(FILE_B);
+    expect(useVaultStore.getState().content).toBe('# B\nLocal unsaved draft');
+
+    resolveReadB({
+      path: FILE_B,
+      content: '# B\nExternal disk edit',
+      sha256: nextSha('b-ext-race'),
+    });
+    await extPromise;
+
+    const state = useVaultStore.getState();
+    expect(state.activePath).toBe(FILE_B);
+    expect(state.content).toBe('# B\nLocal unsaved draft');
+    expect(state.isDirty).toBe(true);
+    expect(state.externalConflict).toEqual({
+      diskContent: '# B\nExternal disk edit',
+    });
+    expect(state.tabDocs[FILE_B]?.externalConflict).toEqual({
+      diskContent: '# B\nExternal disk edit',
+    });
+  });
+
+  // ── Step 8: saveActiveDocument CONFLICT routing & empty sha256 guard ───────
+
+  it('saveActiveDocument routes CONFLICT into externalConflict and enforces hash check when sha256 is empty except for brand-new files', async () => {
+    await useVaultStore.getState().selectFile(FILE_A);
+    useVaultStore.getState().setViewMode('source');
+    useVaultStore.getState().updateContentFromEditor('# A\nUnsaved local draft');
+
+    // 1. writeDocumentAtomic CONFLICT routes into externalConflict without losing draft
+    diskFiles.set(FILE_A, {
+      content: '# A\nExternal disk version',
+      sha256: nextSha('a-conflict-disk'),
+    });
+    vi.mocked(bridge.writeDocumentAtomic).mockRejectedValueOnce(
+      new Error('CONFLICT: File changed on disk')
+    );
+
+    await useVaultStore.getState().saveActiveDocument();
+
+    let state = useVaultStore.getState();
+    expect(state.content).toBe('# A\nUnsaved local draft');
+    expect(state.isDirty).toBe(true);
+    expect(state.externalConflict).toEqual({
+      diskContent: '# A\nExternal disk version',
+    });
+
+    // 2. Empty sha256 on an EXISTING file whose disk content differs must NOT call writeDocumentAtomic
+    useVaultStore.setState({
+      sha256: '',
+      externalConflict: null,
+      tabDocs: {
+        ...useVaultStore.getState().tabDocs,
+        [FILE_A]: {
+          ...useVaultStore.getState().tabDocs[FILE_A],
+          sha256: '',
+          externalConflict: null,
+        },
+      },
+    });
+    vi.mocked(bridge.writeDocumentAtomic).mockClear();
+
+    await useVaultStore.getState().saveActiveDocument();
+
+    expect(bridge.writeDocumentAtomic).not.toHaveBeenCalled();
+    state = useVaultStore.getState();
+    expect(state.content).toBe('# A\nUnsaved local draft');
+    expect(state.externalConflict).toEqual({
+      diskContent: '# A\nExternal disk version',
+    });
+
+    // 3. Empty sha256 on a BRAND-NEW file (readDocument throws Not found) is allowed to write
+    const BRAND_NEW = `${VAULT_ROOT}/brand-new.md`;
+    useVaultStore.setState({
+      activePath: BRAND_NEW,
+      openTabs: [BRAND_NEW],
+      content: '# Brand New',
+      savedContent: '',
+      lastDiskContent: '',
+      sha256: '',
+      isDirty: true,
+      externalConflict: null,
+      viewMode: 'source',
+      tabDocs: {
+        [BRAND_NEW]: {
+          path: BRAND_NEW,
+          content: '# Brand New',
+          savedContent: '',
+          lastDiskContent: '',
+          sha256: '',
+          isDirty: true,
+          externalConflict: null,
+          undoStack: [],
+          redoStack: [],
+          loaded: true,
+        },
+      },
+    });
+    vi.mocked(bridge.writeDocumentAtomic).mockClear();
+
+    await useVaultStore.getState().saveActiveDocument();
+
+    expect(bridge.writeDocumentAtomic).toHaveBeenCalledWith(
+      BRAND_NEW,
+      '# Brand New',
+      undefined
+    );
+    expect(useVaultStore.getState().isDirty).toBe(false);
+  });
+
+  // ── Step 9: initVault preserves restored outside-vault tabs ────────────────
+
+  it('initVault preserves restored outside-vault tabs even when not listed in scratchFiles', async () => {
+    const OUTSIDE_TAB = '/Users/reader/Desktop/outside-restored.md';
+    diskFiles.set(OUTSIDE_TAB, {
+      content: '# Outside\nStill here',
+      sha256: nextSha('ext-restored'),
+    });
+    window.localStorage.setItem(
+      'beread.prefs.v1',
+      JSON.stringify({
+        vaultPath: VAULT_ROOT,
+        activePath: OUTSIDE_TAB,
+        openTabs: [FILE_A, OUTSIDE_TAB, `${VAULT_ROOT}/deleted.md`],
+        pinnedTabs: [OUTSIDE_TAB],
+        scratchFiles: [],
+      })
+    );
+
+    await useVaultStore.getState().initVault(VAULT_ROOT);
+
+    const state = useVaultStore.getState();
+    expect(bridge.registerExternalFiles).toHaveBeenCalledWith(
+      expect.arrayContaining([OUTSIDE_TAB])
+    );
+    expect(state.openTabs).toEqual([FILE_A, OUTSIDE_TAB]);
+    expect(state.pinnedTabs).toEqual([OUTSIDE_TAB]);
+    expect(state.activePath).toBe(OUTSIDE_TAB);
+    expect(state.content).toBe('# Outside\nStill here');
+  });
+
+  // ── Step 10: Watcher-driven tree reload coalescing (~120ms trailing) ───────
+
+  it('coalesces watcher-driven tree reloads over a trailing 120ms window and skips pure content modifications of known files', async () => {
+    vi.useFakeTimers();
+    try {
+      let watchCb: ((events: DiskChangeEvent[]) => void) | null = null;
+      vi.mocked(bridge.watchVault).mockImplementationOnce(async (_root, cb) => {
+        watchCb = cb;
+        return () => {};
+      });
+
+      await useVaultStore.getState().initVault(VAULT_ROOT);
+      expect(watchCb).not.toBeNull();
+      vi.mocked(bridge.listVaultTree).mockClear();
+
+      // Pure content modification of known file triggers ZERO tree reloads
+      watchCb!([{ kind: 'modified', path: FILE_A, vaultRoot: VAULT_ROOT }]);
+      vi.advanceTimersByTime(200);
+      expect(bridge.listVaultTree).not.toHaveBeenCalled();
+
+      // Burst of created/deleted events coalesces into ONE trailing listVaultTree call
+      watchCb!([
+        { kind: 'created', path: `${VAULT_ROOT}/burst-1.md`, vaultRoot: VAULT_ROOT },
+      ]);
+      vi.advanceTimersByTime(60);
+      watchCb!([
+        { kind: 'created', path: `${VAULT_ROOT}/burst-2.md`, vaultRoot: VAULT_ROOT },
+      ]);
+      vi.advanceTimersByTime(60);
+      watchCb!([
+        { kind: 'deleted', path: `${VAULT_ROOT}/burst-1.md`, vaultRoot: VAULT_ROOT },
+      ]);
+      // Still within 120ms of last event — not called yet
+      expect(bridge.listVaultTree).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(120);
+      expect(bridge.listVaultTree).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('persists and restores S3 sync mode, refreshes status on open, and triggers background silent sync only when stale', async () => {
+    useVaultStore.getState().setVaultSyncMode(VAULT_ROOT, 's3');
+    expect(useVaultStore.getState().getVaultSyncConfig(VAULT_ROOT)).toEqual({
+      mode: 's3',
+    });
+    flushPrefsForTest();
+    const persisted = JSON.parse(
+      window.localStorage.getItem('beread.prefs.v1') || '{}'
+    );
+    expect(persisted.vaultSyncConfigs[VAULT_ROOT]).toEqual({ mode: 's3' });
+
+    // Opening S3 vault with stale lastSyncedAtMs (> 10 seconds old) triggers background silent sync
+    const staleTs = Date.now() - (S3_INITIAL_SYNC_STALE_MS + 5_000);
+    vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+      configured: true,
+      provider: 'cloudflare-r2',
+      bucket: 'notes-bucket',
+      prefix: 'work/',
+      autoSyncEnabled: true,
+      lastSyncedAtMs: staleTs,
+      trackedFileCount: 4,
+    });
+    vi.mocked(bridge.s3SyncVault).mockClear();
+
+    resetStore();
+    await useVaultStore.getState().initVault();
+    // Wait for microtask chain after refreshS3VaultStatus
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(useVaultStore.getState().getVaultSyncConfig(VAULT_ROOT)).toEqual({
+      mode: 's3',
+    });
+    expect(bridge.s3GetVaultStatus).toHaveBeenCalledWith(VAULT_ROOT);
+    expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+    expect(bridge.s3SyncVault).toHaveBeenCalledWith(VAULT_ROOT);
+    expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]?.phase).toBe('synced');
+    // Silent sync with 0 conflicts must not spam statusMessage
+    expect(useVaultStore.getState().statusMessage).toBeNull();
+
+    // Opening S3 vault with fresh lastSyncedAtMs (< 10 seconds old) does NOT auto-sync immediately
+    vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+      configured: true,
+      provider: 'cloudflare-r2',
+      bucket: 'notes-bucket',
+      prefix: 'work/',
+      autoSyncEnabled: true,
+      lastSyncedAtMs: Date.now() - 2_000,
+      trackedFileCount: 4,
+    });
+    vi.mocked(bridge.s3SyncVault).mockClear();
+
+    resetStore();
+    await useVaultStore.getState().initVault();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(bridge.s3SyncVault).not.toHaveBeenCalled();
+  });
+
+  it('syncVaultS3 flushes dirty non-conflicted tabs, prevents overlap, reloads clean open tabs, preserves conflicted tabs, handles deletions, and surfaces conflict/error toasts', async () => {
+    useVaultStore.getState().setVaultSyncMode(VAULT_ROOT, 's3');
+    await useVaultStore.getState().selectFile(FILE_A);
+    await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+    await useVaultStore.getState().selectFile(FILE_C, { newTab: true });
+
+    // Make A dirty (non-conflicted) in background, B conflicted in background, C clean & active
+    await useVaultStore.getState().selectFile(FILE_A);
+    useVaultStore.getState().updateContentFromEditor('# A\nLocal dirty before S3');
+    await useVaultStore.getState().selectFile(FILE_B);
+    useVaultStore.getState().updateContentFromEditor('# B\nLocal conflicted draft');
+    useVaultStore.setState((state) => ({
+      externalConflict: { diskContent: '# B\nOther disk version' },
+      tabDocs: {
+        ...state.tabDocs,
+        [FILE_B]: {
+          ...state.tabDocs[FILE_B],
+          externalConflict: { diskContent: '# B\nOther disk version' },
+        },
+      },
+    }));
+    await useVaultStore.getState().selectFile(FILE_C);
+
+    let resolveSync!: (res: Awaited<ReturnType<typeof bridge.s3SyncVault>>) => void;
+    vi.mocked(bridge.s3SyncVault).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveSync = resolve;
+        })
+    );
+    vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+      configured: true,
+      provider: 'aws-s3',
+      bucket: 'sync-bucket',
+      prefix: '',
+      autoSyncEnabled: true,
+      lastSyncedAtMs: 1700000100000,
+      trackedFileCount: 3,
+    });
+
+    vi.mocked(bridge.writeDocumentAtomic).mockClear();
+
+    // Launch two concurrent syncVaultS3 calls -> only ONE backend sync must run
+    const p1 = useVaultStore.getState().syncVaultS3(VAULT_ROOT, { silent: true });
+    const p2 = useVaultStore.getState().syncVaultS3(VAULT_ROOT, { silent: true });
+
+    // Wait for pre-sync flush
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Dirty non-conflicted FILE_A was flushed; conflicted FILE_B was NOT flushed
+    expect(bridge.writeDocumentAtomic).toHaveBeenCalledTimes(1);
+    expect(bridge.writeDocumentAtomic).toHaveBeenCalledWith(
+      FILE_A,
+      '# A\nLocal dirty before S3',
+      expect.any(String)
+    );
+    expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+    expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]?.phase).toBe('syncing');
+
+    // Simulate S3 sync updating FILE_C and FILE_B on disk and deleting FILE_A
+    diskFiles.set(FILE_C, {
+      content: '# C\nDownloaded from S3',
+      sha256: nextSha('c-s3'),
+    });
+    diskFiles.set(FILE_B, {
+      content: '# B\nDownloaded from S3',
+      sha256: nextSha('b-s3'),
+    });
+    diskFiles.delete(FILE_A);
+    mockTree = [
+      { name: 'b.md', path: FILE_B, isDir: false, isMarkdown: true },
+      { name: 'c.md', path: FILE_C, isDir: false, isMarkdown: true },
+    ];
+
+    resolveSync({
+      uploadedCount: 1,
+      downloadedCount: 1,
+      deletedLocalCount: 1,
+      deletedRemoteCount: 0,
+      conflictCount: 1,
+      conflictPaths: ['b (conflict-20261208).md'],
+      modifiedLocalPaths: ['c.md', 'b.md'],
+      deletedLocalPaths: ['a.md'],
+      lastSyncedAtMs: 1700000100000,
+      summary: 'Uploaded 1, downloaded 1, 1 conflict',
+    });
+
+    const [res1, res2] = await Promise.all([p1, p2]);
+    expect(res1?.conflictCount).toBe(1);
+    expect(res2).toEqual(res1);
+
+    const stateAfter = useVaultStore.getState();
+    // Clean active tab C reloaded from disk
+    expect(stateAfter.activePath).toBe(FILE_C);
+    expect(stateAfter.content).toBe('# C\nDownloaded from S3');
+    // Conflicted background tab B was NOT overwritten
+    expect(stateAfter.tabDocs[FILE_B]?.content).toBe('# B\nLocal conflicted draft');
+    expect(stateAfter.tabDocs[FILE_B]?.externalConflict).not.toBeNull();
+    // Clean background tab A removed gracefully after deletion
+    expect(stateAfter.openTabs).not.toContain(FILE_A);
+    expect(stateAfter.tabDocs[FILE_A]).toBeUndefined();
+    // Runtime state updated & conflict toast shown even though silent: true
+    expect(stateAfter.s3Statuses[VAULT_ROOT]?.phase).toBe('synced');
+    expect(stateAfter.s3Statuses[VAULT_ROOT]?.lastSyncedAtMs).toBe(1700000100000);
+    expect(stateAfter.statusMessage).toContain('冲突副本');
+    expect(stateAfter.statusMessage).toContain('b (conflict-20261208).md');
+
+    // Error handling sets phase 'error' with lastError and shows toast unless silent
+    vi.mocked(bridge.s3SyncVault).mockRejectedValueOnce(new Error('Network timeout'));
+    const failedRes = await useVaultStore.getState().syncVaultS3(VAULT_ROOT);
+    expect(failedRes).toBeNull();
+    expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]?.phase).toBe('error');
+    expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]?.lastError).toContain(
+      'Network timeout'
+    );
+    expect(useVaultStore.getState().statusMessage).toContain('Network timeout');
+  });
+
+  it('disconnectVaultS3 deletes config, resets s3Statuses to unconfigured, and falls back vault sync mode to local', async () => {
+    useVaultStore.getState().setVaultSyncMode(VAULT_ROOT, 's3');
+    useVaultStore.setState({
+      s3Statuses: {
+        [VAULT_ROOT]: {
+          configured: true,
+          provider: 'cloudflare-r2',
+          bucket: 'notes-bucket',
+          prefix: 'vault/',
+          autoSyncEnabled: true,
+          phase: 'synced',
+          lastSyncedAtMs: 1700000000000,
+          trackedFileCount: 5,
+          lastSummary: 'Synced',
+          lastError: null,
+        },
+      },
+    });
+
+    const ok = await useVaultStore.getState().disconnectVaultS3(VAULT_ROOT);
+    expect(ok).toBe(true);
+    expect(bridge.s3DeleteVaultConfig).toHaveBeenCalledWith(VAULT_ROOT);
+    expect(useVaultStore.getState().getVaultSyncConfig(VAULT_ROOT)).toEqual({
+      mode: 'local',
+    });
+    expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]).toEqual({
+      configured: false,
+      provider: null,
+      bucket: '',
+      prefix: '',
+      autoSyncEnabled: false,
+      phase: 'unconfigured',
+      lastSyncedAtMs: null,
+      trackedFileCount: 0,
+      lastSummary: null,
+      lastError: null,
+    });
+
+    flushPrefsForTest();
+    const persisted = JSON.parse(
+      window.localStorage.getItem('beread.prefs.v1') || '{}'
+    );
+    expect(persisted.vaultSyncConfigs[VAULT_ROOT]).toEqual({ mode: 'local' });
+  });
+
+  it('does not auto-sync local edits while an E2EE vault is locked', async () => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().setViewMode('source');
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        s3Statuses: { [VAULT_ROOT]: {
+          configured: true, provider: 'cloudflare-r2', bucket: 'notes', prefix: '',
+          autoSyncEnabled: true, encryptionMode: 'e2ee', e2eeUnlocked: false,
+          phase: 'idle', lastSyncedAtMs: null, trackedFileCount: 1,
+          lastSummary: null, lastError: null,
+        } },
+      });
+      vi.mocked(bridge.s3SyncVault).mockClear();
+      useVaultStore.getState().updateContentFromEditor('# A\nLocked edit');
+      await useVaultStore.getState().saveActiveDocument();
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).not.toHaveBeenCalled();
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])('handles a locked E2EE sync and clears queued edits (silent=%s)', async (silent) => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().setViewMode('source');
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        statusMessage: null,
+        s3Statuses: { [VAULT_ROOT]: {
+          configured: true, provider: 'cloudflare-r2', bucket: 'notes', prefix: '',
+          autoSyncEnabled: true, encryptionMode: 'e2ee', e2eeUnlocked: true,
+          phase: 'idle', lastSyncedAtMs: null, trackedFileCount: 1,
+          lastSummary: null, lastError: null,
+        } },
+      });
+      let rejectSync!: (reason: unknown) => void;
+      vi.mocked(bridge.s3SyncVault).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSync = reject; }));
+      const pending = useVaultStore.getState().syncVaultS3(VAULT_ROOT, { silent });
+      await vi.advanceTimersByTimeAsync(0);
+      useVaultStore.getState().updateContentFromEditor('# A\nQueued edit');
+      await useVaultStore.getState().saveActiveDocument();
+      useVaultStore.setState({ statusMessage: null });
+      rejectSync({ code: 'E2EE_KEY_LOCKED', message: 'locked' });
+      expect(await pending).toBeNull();
+      expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]).toMatchObject({
+        encryptionMode: 'e2ee', e2eeUnlocked: false, phase: 'idle',
+      });
+      if (silent) expect(useVaultStore.getState().statusMessage).toBeNull();
+      else expect(useVaultStore.getState().statusMessage).toContain('解锁');
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('debounces local-edit S3 auto-sync by 2.5s and never loops on syncVaultS3 reloads', async () => {
+    vi.useFakeTimers();
+    try {
+      expect(S3_AUTO_SYNC_DEBOUNCE_MS).toBe(2_500);
+      expect(S3_INITIAL_SYNC_STALE_MS).toBe(10_000);
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().setViewMode('source');
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        s3Statuses: {
+          [VAULT_ROOT]: {
+            configured: true,
+            provider: 'cloudflare-r2',
+            bucket: 'notes-bucket',
+            prefix: '',
+            autoSyncEnabled: true,
+            phase: 'idle',
+            lastSyncedAtMs: null,
+            trackedFileCount: 1,
+            lastSummary: null,
+            lastError: null,
+          },
+        },
+      });
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000200000,
+        trackedFileCount: 1,
+      });
+      vi.mocked(bridge.s3SyncVault).mockImplementation(async () => {
+        diskFiles.set(FILE_A, {
+          content: '# A\nMerged from S3 reload',
+          sha256: nextSha('a-s3-reload'),
+        });
+        return {
+          uploadedCount: 1,
+          downloadedCount: 1,
+          deletedLocalCount: 0,
+          deletedRemoteCount: 0,
+          conflictCount: 0,
+          conflictPaths: [],
+          modifiedLocalPaths: ['a.md'],
+          deletedLocalPaths: [],
+          lastSyncedAtMs: 1700000200000,
+          summary: 'Synced 1 file',
+        };
+      });
+      vi.mocked(bridge.s3SyncVault).mockClear();
+
+      // First local save starts 2.5s debounce timer
+      useVaultStore.getState().updateContentFromEditor('# A\nEdit 1');
+      await useVaultStore.getState().saveActiveDocument();
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 1_000);
+      expect(bridge.s3SyncVault).not.toHaveBeenCalled();
+
+      // Second local save resets the 2.5s debounce timer
+      useVaultStore.getState().updateContentFromEditor('# A\nEdit 2');
+      await useVaultStore.getState().saveActiveDocument();
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 1_000);
+      expect(bridge.s3SyncVault).not.toHaveBeenCalled();
+
+      // Advancing past 2.5s after the last edit triggers exactly one silent S3 sync
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+      expect(bridge.s3SyncVault).toHaveBeenCalledWith(VAULT_ROOT);
+      expect(useVaultStore.getState().content).toBe('# A\nMerged from S3 reload');
+
+      // Simulate watcher event from S3's own write; must NEVER re-trigger auto-sync loop
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'modified', path: FILE_A }]);
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('queues a follow-up S3 auto-sync when a local edit happens during an in-flight sync and fires 2.5s after it resolves', async () => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().setViewMode('source');
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        s3Statuses: {
+          [VAULT_ROOT]: {
+            configured: true,
+            provider: 'cloudflare-r2',
+            bucket: 'notes-bucket',
+            prefix: '',
+            autoSyncEnabled: true,
+            phase: 'idle',
+            lastSyncedAtMs: null,
+            trackedFileCount: 1,
+            lastSummary: null,
+            lastError: null,
+          },
+        },
+      });
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000300000,
+        trackedFileCount: 1,
+      });
+
+      let resolveFirstSync!: (
+        res: Awaited<ReturnType<typeof bridge.s3SyncVault>>
+      ) => void;
+      vi.mocked(bridge.s3SyncVault)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveFirstSync = resolve;
+            })
+        )
+        .mockResolvedValue({
+          uploadedCount: 1,
+          downloadedCount: 0,
+          deletedLocalCount: 0,
+          deletedRemoteCount: 0,
+          conflictCount: 0,
+          conflictPaths: [],
+          modifiedLocalPaths: [],
+          deletedLocalPaths: [],
+          lastSyncedAtMs: 1700000305000,
+          summary: 'Follow-up synced',
+        });
+      vi.mocked(bridge.s3SyncVault).mockClear();
+
+      // Start first sync and wait until backend s3SyncVault is in flight
+      const firstSyncPromise = useVaultStore
+        .getState()
+        .syncVaultS3(VAULT_ROOT, { silent: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+      expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]?.phase).toBe(
+        'syncing'
+      );
+
+      // Perform a local edit + save while the first sync is still in flight
+      useVaultStore
+        .getState()
+        .updateContentFromEditor('# A\nEdited during in-flight sync');
+      await useVaultStore.getState().saveActiveDocument();
+
+      // While first sync is still running, no second sync starts even if time passes
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 2);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      // Resolve the first sync -> finally block schedules follow-up 2.5s later
+      resolveFirstSync({
+        uploadedCount: 0,
+        downloadedCount: 0,
+        deletedLocalCount: 0,
+        deletedRemoteCount: 0,
+        conflictCount: 0,
+        conflictPaths: [],
+        modifiedLocalPaths: [],
+        deletedLocalPaths: [],
+        lastSyncedAtMs: 1700000300000,
+        summary: 'First sync done',
+      });
+      await firstSyncPromise;
+
+      // Just before 2.5s, follow-up has not fired yet
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      // At 2.5s after first sync resolved, the queued follow-up fires once
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+      expect(bridge.s3SyncVault).toHaveBeenLastCalledWith(VAULT_ROOT);
+
+      // No further self-loop after follow-up finishes
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('schedules S3 auto-sync on external watcher changes in an S3 vault without looping on syncVaultS3 completion', async () => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        s3Statuses: {
+          [VAULT_ROOT]: {
+            configured: true,
+            provider: 'cloudflare-r2',
+            bucket: 'notes-bucket',
+            prefix: '',
+            autoSyncEnabled: true,
+            phase: 'idle',
+            lastSyncedAtMs: null,
+            trackedFileCount: 3,
+            lastSummary: null,
+            lastError: null,
+          },
+        },
+      });
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000400000,
+        trackedFileCount: 3,
+      });
+      vi.mocked(bridge.s3SyncVault).mockImplementation(async () => {
+        diskFiles.set(FILE_A, {
+          content: '# A\nDownloaded by S3',
+          sha256: nextSha('a-s3-dl'),
+        });
+        diskFiles.delete(FILE_C);
+        return {
+          uploadedCount: 1,
+          downloadedCount: 1,
+          deletedLocalCount: 1,
+          deletedRemoteCount: 0,
+          conflictCount: 0,
+          conflictPaths: [],
+          modifiedLocalPaths: ['a.md', 'b.md'],
+          deletedLocalPaths: ['c.md'],
+          lastSyncedAtMs: 1700000400000,
+          summary: 'Synced external change',
+        };
+      });
+      vi.mocked(bridge.s3SyncVault).mockClear();
+
+      // External CLI/AI edit on a non-scratch vault file triggers 2.5s debounced auto-sync
+      diskFiles.set(FILE_B, {
+        content: '# B\nModified by external CLI',
+        sha256: nextSha('b-cli'),
+      });
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'modified', path: FILE_B }]);
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 500);
+      expect(bridge.s3SyncVault).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+      expect(bridge.s3SyncVault).toHaveBeenCalledWith(VAULT_ROOT);
+      expect(useVaultStore.getState().content).toBe('# A\nDownloaded by S3');
+
+      // syncVaultS3's own reloads/tree refreshes and delayed watcher echoes for S3's own writes must NOT self-loop
+      await useVaultStore.getState().handleExternalFileChange([
+        { kind: 'modified', path: FILE_A },
+        { kind: 'modified', path: FILE_B },
+        { kind: 'deleted', path: FILE_C },
+      ]);
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      // Scratch file watcher events outside the vault must NOT trigger S3 auto-sync
+      await useVaultStore.getState().handleExternalFileChange([
+        {
+          kind: 'modified',
+          path: '/tmp/outside-scratch.md',
+          vaultRoot: '__scratch__',
+        },
+      ]);
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 2);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      // A genuine subsequent external created file in the vault triggers another auto-sync in 2.5s
+      const externalCreated = `${VAULT_ROOT}/agent-note.md`;
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'created', path: externalCreated }]);
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('queues a follow-up S3 sync for external watcher edits during in-flight sync while suppressing flushed-tab write echoes', async () => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+      useVaultStore
+        .getState()
+        .updateContentFromEditor('# B\nDirty background tab flushed by sync');
+      await useVaultStore.getState().selectFile(FILE_A);
+
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        s3Statuses: {
+          [VAULT_ROOT]: {
+            configured: true,
+            provider: 'cloudflare-r2',
+            bucket: 'notes-bucket',
+            prefix: '',
+            autoSyncEnabled: true,
+            phase: 'idle',
+            lastSyncedAtMs: null,
+            trackedFileCount: 3,
+            lastSummary: null,
+            lastError: null,
+          },
+        },
+      });
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000500000,
+        trackedFileCount: 3,
+      });
+
+      let resolveFirstSync!: (
+        res: Awaited<ReturnType<typeof bridge.s3SyncVault>>
+      ) => void;
+      let resolveSecondSync!: (
+        res: Awaited<ReturnType<typeof bridge.s3SyncVault>>
+      ) => void;
+      vi.mocked(bridge.s3SyncVault)
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveFirstSync = resolve;
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveSecondSync = resolve;
+            })
+        )
+        .mockResolvedValue({
+          uploadedCount: 1,
+          downloadedCount: 0,
+          deletedLocalCount: 0,
+          deletedRemoteCount: 0,
+          conflictCount: 0,
+          conflictPaths: [],
+          modifiedLocalPaths: [],
+          deletedLocalPaths: [],
+          lastSyncedAtMs: 1700000510000,
+          summary: 'Follow-up synced',
+        });
+      vi.mocked(bridge.s3SyncVault).mockClear();
+
+      // First sync flushes dirty background tab FILE_B before calling s3SyncVault
+      const firstSyncPromise = useVaultStore
+        .getState()
+        .syncVaultS3(VAULT_ROOT, { silent: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+      expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]?.phase).toBe(
+        'syncing'
+      );
+
+      // Watcher echo for S3's own flushed-tab write during in-flight sync must NOT queue a follow-up
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'modified', path: FILE_B }]);
+
+      resolveFirstSync({
+        uploadedCount: 1,
+        downloadedCount: 0,
+        deletedLocalCount: 0,
+        deletedRemoteCount: 0,
+        conflictCount: 0,
+        conflictPaths: [],
+        modifiedLocalPaths: [],
+        deletedLocalPaths: [],
+        lastSyncedAtMs: 1700000500000,
+        summary: 'First sync done',
+      });
+      await firstSyncPromise;
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      // Start second sync; genuine external watcher modification arriving while in flight queues follow-up
+      const secondSyncPromise = useVaultStore
+        .getState()
+        .syncVaultS3(VAULT_ROOT, { silent: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+
+      diskFiles.set(FILE_C, {
+        content: '# C\nModified externally while sync in flight',
+        sha256: nextSha('c-inflight-ext'),
+      });
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'modified', path: FILE_C }]);
+
+      // Must wait for in-flight sync to finish before firing follow-up
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 2);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+
+      resolveSecondSync({
+        uploadedCount: 0,
+        downloadedCount: 0,
+        deletedLocalCount: 0,
+        deletedRemoteCount: 0,
+        conflictCount: 0,
+        conflictPaths: [],
+        modifiedLocalPaths: [],
+        deletedLocalPaths: [],
+        lastSyncedAtMs: 1700000505000,
+        summary: 'Second sync done',
+      });
+      await secondSyncPromise;
+
+      // Follow-up fires 2.5s after second sync resolves
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(3);
+      expect(bridge.s3SyncVault).toHaveBeenLastCalledWith(VAULT_ROOT);
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(3);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('triggers S3 auto-sync when a non-active file is genuinely edited externally within 2s of syncVaultS3 writing that path', async () => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        s3Statuses: {
+          [VAULT_ROOT]: {
+            configured: true,
+            provider: 'cloudflare-r2',
+            bucket: 'notes-bucket',
+            prefix: '',
+            autoSyncEnabled: true,
+            phase: 'idle',
+            lastSyncedAtMs: null,
+            trackedFileCount: 3,
+            lastSummary: null,
+            lastError: null,
+          },
+        },
+      });
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000600000,
+        trackedFileCount: 3,
+      });
+
+      const s3ShaB1 = nextSha('b-s3-v1');
+      const s3ShaB2 = nextSha('b-s3-v2');
+      const s3ShaB3 = nextSha('b-s3-v3');
+      vi.mocked(bridge.s3SyncVault)
+        .mockImplementationOnce(async () => {
+          diskFiles.set(FILE_B, {
+            content: '# B\nDownloaded v1 by S3',
+            sha256: s3ShaB1,
+          });
+          return {
+            uploadedCount: 0,
+            downloadedCount: 1,
+            deletedLocalCount: 0,
+            deletedRemoteCount: 0,
+            conflictCount: 0,
+            conflictPaths: [],
+            modifiedLocalPaths: ['b.md'],
+            modifiedLocalShas: { 'b.md': s3ShaB1 },
+            deletedLocalPaths: [],
+            lastSyncedAtMs: 1700000600000,
+            summary: 'Downloaded v1',
+          } as Awaited<ReturnType<typeof bridge.s3SyncVault>> & {
+            modifiedLocalShas?: Record<string, string>;
+          };
+        })
+        .mockImplementationOnce(async () => {
+          diskFiles.set(FILE_B, {
+            content: '# B\nDownloaded v2 by S3',
+            sha256: s3ShaB2,
+          });
+          return {
+            uploadedCount: 1,
+            downloadedCount: 1,
+            deletedLocalCount: 0,
+            deletedRemoteCount: 0,
+            conflictCount: 0,
+            conflictPaths: [],
+            modifiedLocalPaths: ['b.md'],
+            modifiedLocalShas: { 'b.md': s3ShaB2 },
+            deletedLocalPaths: [],
+            lastSyncedAtMs: 1700000605000,
+            summary: 'Downloaded v2',
+          } as Awaited<ReturnType<typeof bridge.s3SyncVault>> & {
+            modifiedLocalShas?: Record<string, string>;
+          };
+        })
+        .mockImplementationOnce(async () => {
+          diskFiles.set(FILE_B, {
+            content: '# B\nDownloaded v3 by S3',
+            sha256: s3ShaB3,
+          });
+          return {
+            uploadedCount: 1,
+            downloadedCount: 1,
+            deletedLocalCount: 0,
+            deletedRemoteCount: 0,
+            conflictCount: 0,
+            conflictPaths: [],
+            modifiedLocalPaths: ['b.md'],
+            modifiedLocalShas: { 'b.md': s3ShaB3 },
+            deletedLocalPaths: [],
+            lastSyncedAtMs: 1700000610000,
+            summary: 'Downloaded v3',
+          } as Awaited<ReturnType<typeof bridge.s3SyncVault>> & {
+            modifiedLocalShas?: Record<string, string>;
+          };
+        });
+      vi.mocked(bridge.s3SyncVault).mockClear();
+
+      // 1) Initial sync writes FILE_B; genuine external edit within 2s (verified via readDocument) triggers auto-sync
+      await useVaultStore.getState().syncVaultS3(VAULT_ROOT, { silent: true });
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(500);
+      diskFiles.set(FILE_B, {
+        content: '# B\nExternally edited within 2s',
+        sha256: nextSha('b-ext-v1'),
+      });
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'modified', path: FILE_B }]);
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+
+      // 2) Second sync writes FILE_B; genuine external edit within 2s carrying mismatched ev.sha256 triggers auto-sync
+      await vi.advanceTimersByTimeAsync(500);
+      const extShaB2 = nextSha('b-ext-v2');
+      diskFiles.set(FILE_B, {
+        content: '# B\nExternally edited with sha256 within 2s',
+        sha256: extShaB2,
+      });
+      await useVaultStore.getState().handleExternalFileChange([
+        { kind: 'modified', path: FILE_B, sha256: extShaB2 },
+      ]);
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(3);
+
+      // 3) Matching S3 echo events within 2s (both with ev.sha256 and via disk read) are still suppressed
+      await vi.advanceTimersByTimeAsync(500);
+      await useVaultStore.getState().handleExternalFileChange([
+        { kind: 'modified', path: FILE_B, sha256: s3ShaB3 },
+        { kind: 'modified', path: FILE_B },
+      ]);
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(3);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('triggers S3 auto-sync when a non-active file is genuinely deleted externally within 2s of syncVaultS3 writing that path', async () => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        s3Statuses: {
+          [VAULT_ROOT]: {
+            configured: true,
+            provider: 'cloudflare-r2',
+            bucket: 'notes-bucket',
+            prefix: '',
+            autoSyncEnabled: true,
+            phase: 'idle',
+            lastSyncedAtMs: null,
+            trackedFileCount: 3,
+            lastSummary: null,
+            lastError: null,
+          },
+        },
+      });
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000700000,
+        trackedFileCount: 3,
+      });
+      vi.mocked(bridge.s3SyncVault)
+        .mockImplementationOnce(async () => {
+          diskFiles.set(FILE_B, {
+            content: '# B\nWritten by S3 before external delete',
+            sha256: nextSha('b-s3-write'),
+          });
+          return {
+            uploadedCount: 0,
+            downloadedCount: 1,
+            deletedLocalCount: 0,
+            deletedRemoteCount: 0,
+            conflictCount: 0,
+            conflictPaths: [],
+            modifiedLocalPaths: ['b.md'],
+            deletedLocalPaths: [],
+            lastSyncedAtMs: 1700000700000,
+            summary: 'Downloaded b.md',
+          };
+        })
+        .mockResolvedValue({
+          uploadedCount: 0,
+          downloadedCount: 0,
+          deletedLocalCount: 0,
+          deletedRemoteCount: 1,
+          conflictCount: 0,
+          conflictPaths: [],
+          modifiedLocalPaths: [],
+          deletedLocalPaths: [],
+          lastSyncedAtMs: 1700000705000,
+          summary: 'Propagated delete',
+        });
+      vi.mocked(bridge.s3SyncVault).mockClear();
+
+      await useVaultStore.getState().syncVaultS3(VAULT_ROOT, { silent: true });
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      // External deletion of FILE_B within 2s of S3 writing it must NOT be suppressed
+      await vi.advanceTimersByTimeAsync(500);
+      diskFiles.delete(FILE_B);
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'deleted', path: FILE_B }]);
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+      expect(bridge.s3SyncVault).toHaveBeenLastCalledWith(VAULT_ROOT);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('triggers S3 auto-sync when a file is genuinely created or modified externally within 2s of syncVaultS3 deleting that path', async () => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        s3Statuses: {
+          [VAULT_ROOT]: {
+            configured: true,
+            provider: 'cloudflare-r2',
+            bucket: 'notes-bucket',
+            prefix: '',
+            autoSyncEnabled: true,
+            phase: 'idle',
+            lastSyncedAtMs: null,
+            trackedFileCount: 3,
+            lastSummary: null,
+            lastError: null,
+          },
+        },
+      });
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000800000,
+        trackedFileCount: 2,
+      });
+
+      const makeDeleteResult = (ts: number) => ({
+        uploadedCount: 0,
+        downloadedCount: 0,
+        deletedLocalCount: 1,
+        deletedRemoteCount: 0,
+        conflictCount: 0,
+        conflictPaths: [],
+        modifiedLocalPaths: [],
+        deletedLocalPaths: ['c.md'],
+        lastSyncedAtMs: ts,
+        summary: 'Deleted c.md locally',
+      });
+
+      vi.mocked(bridge.s3SyncVault)
+        .mockImplementationOnce(async () => {
+          diskFiles.delete(FILE_C);
+          return makeDeleteResult(1700000800000);
+        })
+        .mockImplementationOnce(async () => {
+          diskFiles.delete(FILE_C);
+          return makeDeleteResult(1700000805000);
+        })
+        .mockImplementationOnce(async () => {
+          diskFiles.delete(FILE_C);
+          return makeDeleteResult(1700000810000);
+        });
+      vi.mocked(bridge.s3SyncVault).mockClear();
+
+      // 1) S3 deletes FILE_C; external creation within 2s must trigger auto-sync
+      await useVaultStore.getState().syncVaultS3(VAULT_ROOT, { silent: true });
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(500);
+      diskFiles.set(FILE_C, {
+        content: '# C\nRecreated externally within 2s',
+        sha256: nextSha('c-recreated'),
+      });
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'created', path: FILE_C }]);
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+
+      // 2) S3 deletes FILE_C again; external modification within 2s must also trigger auto-sync
+      await vi.advanceTimersByTimeAsync(500);
+      diskFiles.set(FILE_C, {
+        content: '# C\nModified externally within 2s of delete',
+        sha256: nextSha('c-remodified'),
+      });
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'modified', path: FILE_C }]);
+
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS - 500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(3);
+
+      // 3) Matching deleted echo within 2s of S3 deletion is still suppressed
+      await vi.advanceTimersByTimeAsync(500);
+      await useVaultStore
+        .getState()
+        .handleExternalFileChange([{ kind: 'deleted', path: FILE_C }]);
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(3);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('persists, clears, resets, and unbinds conflicting customizable shortcuts via vaultStore', async () => {
+    const store = useVaultStore.getState();
+    expect(store.shortcutOverrides).toEqual({});
+
+    // Rebind quickSwitcher to Mod+KeyK and persist
+    store.setShortcutBinding('quickSwitcher', 'Mod+KeyK');
+    expect(useVaultStore.getState().shortcutOverrides).toEqual({
+      quickSwitcher: 'Mod+KeyK',
+    });
+    expect(
+      resolveShortcut(
+        'quickSwitcher',
+        useVaultStore.getState().shortcutOverrides
+      )
+    ).toBe('Mod+KeyK');
+
+    // Explicit null unbinds the shortcut and is preserved in overrides & prefs
+    useVaultStore.getState().setShortcutBinding('toggleFocusMode', null);
+    expect(useVaultStore.getState().shortcutOverrides).toEqual({
+      quickSwitcher: 'Mod+KeyK',
+      toggleFocusMode: null,
+    });
+    expect(
+      resolveShortcut(
+        'toggleFocusMode',
+        useVaultStore.getState().shortcutOverrides
+      )
+    ).toBeNull();
+
+    // Unbind conflicts sets conflicting single shortcut IDs to null
+    useVaultStore
+      .getState()
+      .setShortcutBinding('toggleSettings', 'Mod+KeyK', {
+        unbindConflicts: true,
+      });
+    expect(useVaultStore.getState().shortcutOverrides).toEqual({
+      quickSwitcher: null,
+      toggleFocusMode: null,
+      toggleSettings: 'Mod+KeyK',
+    });
+
+    // Setting back to default removes the key from overrides
+    useVaultStore.getState().setShortcutBinding('toggleSettings', 'Mod+Comma');
+    expect(useVaultStore.getState().shortcutOverrides).toEqual({
+      quickSwitcher: null,
+      toggleFocusMode: null,
+    });
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        useVaultStore.getState().shortcutOverrides,
+        'toggleSettings'
+      )
+    ).toBe(false);
+
+    // Flush prefs and verify localStorage persistence
+    flushPrefsForTest();
+    const persisted = JSON.parse(
+      ensureLocalStorage().getItem('beread.prefs.v1') || '{}'
+    ) as { shortcutOverrides?: Record<string, unknown> };
+    expect(persisted.shortcutOverrides).toEqual({
+      quickSwitcher: null,
+      toggleFocusMode: null,
+    });
+
+    // Corrupt localStorage with invalid IDs & invalid binding strings alongside valid entries
+    ensureLocalStorage().setItem(
+      'beread.prefs.v1',
+      JSON.stringify({
+        vaultPath: VAULT_ROOT,
+        shortcutOverrides: {
+          quickSwitcher: 'Mod+Shift+KeyK',
+          toggleFocusMode: null,
+          saveDocument: 'not-a-valid-binding',
+          unknownShortcutId: 'Mod+KeyZ',
+          viewModeRead: 'Mod+Digit1', // matches default -> normalized away
+        },
+      })
+    );
+    useVaultStore.setState({ shortcutOverrides: {} });
+    await useVaultStore.getState().initVault();
+    expect(useVaultStore.getState().shortcutOverrides).toEqual({
+      quickSwitcher: 'Mod+Shift+KeyK',
+      toggleFocusMode: null,
+    });
+
+    // resetShortcutBinding resets only the target ID, and auto-unbinds any shortcut currently claiming its defaultBinding
+    useVaultStore.getState().setShortcutBinding('viewModeRead', null);
+    useVaultStore
+      .getState()
+      .setShortcutBinding('toggleAiAssistant', 'Mod+Digit1');
+    useVaultStore.getState().resetShortcutBinding('viewModeRead');
+    expect(useVaultStore.getState().shortcutOverrides).toEqual({
+      quickSwitcher: 'Mod+Shift+KeyK',
+      toggleFocusMode: null,
+      toggleAiAssistant: null,
+    });
+
+    // setShortcutBinding with unbindConflicts also unbinds conflicting family shortcuts (e.g. Ctrl+Digit1 vs Ctrl+Digit1-9)
+    useVaultStore
+      .getState()
+      .setShortcutBinding('toggleAiAssistant', 'Ctrl+Digit1', {
+        unbindConflicts: true,
+      });
+    expect(useVaultStore.getState().shortcutOverrides.switchTabByIndex).toBeNull();
+    expect(useVaultStore.getState().shortcutOverrides.toggleAiAssistant).toBe(
+      'Ctrl+Digit1'
+    );
+
+    // Family shortcut can be rebound to another modifier combo and unbinds conflicting single shortcuts
+    useVaultStore
+      .getState()
+      .setShortcutBinding('switchTabByIndex', 'Mod+Digit1-9', {
+        unbindConflicts: true,
+      });
+    expect(useVaultStore.getState().shortcutOverrides.switchTabByIndex).toBe(
+      'Mod+Digit1-9'
+    );
+    expect(useVaultStore.getState().shortcutOverrides.viewModeRead).toBeNull();
+    expect(useVaultStore.getState().shortcutOverrides.viewModeEdit).toBeNull();
+    expect(useVaultStore.getState().shortcutOverrides.viewModeSource).toBeNull();
+
+    // resetShortcutBinding resets only the target ID
+    useVaultStore.getState().resetShortcutBinding('quickSwitcher');
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        useVaultStore.getState().shortcutOverrides,
+        'quickSwitcher'
+      )
+    ).toBe(false);
+
+    // resetAllShortcuts clears all overrides
+    useVaultStore.getState().resetAllShortcuts();
+    expect(useVaultStore.getState().shortcutOverrides).toEqual({});
+    flushPrefsForTest();
+    const afterReset = JSON.parse(
+      ensureLocalStorage().getItem('beread.prefs.v1') || '{}'
+    ) as { shortcutOverrides?: Record<string, unknown> };
+    expect(afterReset.shortcutOverrides).toEqual({});
+  });
+
+  it('openFolderPicker routes unified directory/file selection and treats cancel as no-op', async () => {
+    const OTHER_VAULT = '/Users/reader/unified-vault';
+    const OTHER_VAULT_DOC = `${OTHER_VAULT}/index.md`;
+    const OTHER_VAULT_SUB = `${OTHER_VAULT}/guide.md`;
+    const THIRD_VAULT = '/Users/reader/third-vault';
+    const THIRD_VAULT_DOC = `${THIRD_VAULT}/home.md`;
+    const FOURTH_VAULT = '/Users/reader/fourth-vault';
+    const EXT_DOC_1 = '/Users/reader/Desktop/picked-one.md';
+    const EXT_DOC_2 = '/Users/reader/Desktop/picked-two.md';
+    const EXT_DOC_BG = '/Users/reader/Desktop/picked-bg.md';
+
+    diskFiles.set(OTHER_VAULT_DOC, {
+      content: '# Unified Vault\nHello',
+      sha256: nextSha('uv-1'),
+    });
+    diskFiles.set(OTHER_VAULT_SUB, {
+      content: '# Guide\nIn-vault guide',
+      sha256: nextSha('uv-2'),
+    });
+    diskFiles.set(THIRD_VAULT_DOC, {
+      content: '# Third Vault\nHello',
+      sha256: nextSha('tv-1'),
+    });
+    diskFiles.set(EXT_DOC_1, {
+      content: '# Picked One\nBody 1',
+      sha256: nextSha('po-1'),
+    });
+    diskFiles.set(EXT_DOC_2, {
+      content: '# Picked Two\nBody 2',
+      sha256: nextSha('po-2'),
+    });
+    diskFiles.set(EXT_DOC_BG, {
+      content: '# Picked BG\nBody BG',
+      sha256: nextSha('pb-1'),
+    });
+
+    // (c) Cancelling (null or empty selection) is a no-op
+    vi.mocked(bridge.openVault).mockClear();
+    vi.mocked(bridge.registerExternalFiles).mockClear();
+    vi.mocked(bridge.pickLocalVaultOrFiles).mockResolvedValueOnce(null);
+    await useVaultStore.getState().openFolderPicker();
+    expect(bridge.openVault).not.toHaveBeenCalled();
+    expect(bridge.registerExternalFiles).not.toHaveBeenCalled();
+    expect(useVaultStore.getState().vaultPath).toBe(VAULT_ROOT);
+    expect(useVaultStore.getState().scratchFiles).toEqual([]);
+    expect(useVaultStore.getState().activePath).toBeNull();
+    expect(useVaultStore.getState().sidebarWorkspaceMode).toBe('vault');
+
+    vi.mocked(bridge.pickLocalVaultOrFiles).mockResolvedValueOnce({
+      directories: [],
+      files: [],
+    });
+    await useVaultStore.getState().openFolderPicker();
+    expect(bridge.openVault).not.toHaveBeenCalled();
+    expect(bridge.registerExternalFiles).not.toHaveBeenCalled();
+    expect(useVaultStore.getState().vaultPath).toBe(VAULT_ROOT);
+    expect(useVaultStore.getState().sidebarWorkspaceMode).toBe('vault');
+
+    // (b) Picking external Markdown files adds them to scratchFiles, opens tabs, and switches to 'scratch'
+    vi.mocked(bridge.pickLocalVaultOrFiles).mockResolvedValueOnce({
+      directories: [],
+      files: [EXT_DOC_1, EXT_DOC_2],
+    });
+    await useVaultStore.getState().openFolderPicker();
+    expect(useVaultStore.getState().vaultPath).toBe(VAULT_ROOT);
+    expect(useVaultStore.getState().scratchFiles).toEqual([EXT_DOC_1, EXT_DOC_2]);
+    expect(useVaultStore.getState().activePath).toBe(EXT_DOC_1);
+    expect(useVaultStore.getState().openTabs).toContain(EXT_DOC_1);
+    expect(useVaultStore.getState().openTabs).toContain(EXT_DOC_2);
+    expect(useVaultStore.getState().content).toBe('# Picked One\nBody 1');
+    expect(useVaultStore.getState().sidebarWorkspaceMode).toBe('scratch');
+
+    // (a) Picking a directory calls switchVault and resets sidebarWorkspaceMode to 'vault'
+    vi.mocked(bridge.listVaultTree).mockResolvedValueOnce([
+      { name: 'index.md', path: OTHER_VAULT_DOC, isDir: false, isMarkdown: true },
+      { name: 'guide.md', path: OTHER_VAULT_SUB, isDir: false, isMarkdown: true },
+    ]);
+    vi.mocked(bridge.pickLocalVaultOrFiles).mockResolvedValueOnce({
+      directories: [OTHER_VAULT],
+      files: [],
+    });
+    await useVaultStore.getState().openFolderPicker();
+    expect(bridge.openVault).toHaveBeenCalledWith(OTHER_VAULT);
+    expect(useVaultStore.getState().vaultPath).toBe(OTHER_VAULT);
+    expect(useVaultStore.getState().sidebarWorkspaceMode).toBe('vault');
+
+    // Picking an in-vault Markdown file when scratchFiles already exist keeps sidebarWorkspaceMode in 'vault'
+    expect(useVaultStore.getState().scratchFiles.length).toBeGreaterThan(0);
+    useVaultStore.setState({ sidebarWorkspaceMode: 'scratch' });
+    vi.mocked(bridge.pickLocalVaultOrFiles).mockResolvedValueOnce({
+      directories: [],
+      files: [OTHER_VAULT_SUB],
+    });
+    await useVaultStore.getState().openFolderPicker();
+    expect(useVaultStore.getState().activePath).toBe(OTHER_VAULT_SUB);
+    expect(useVaultStore.getState().isScratchFile(OTHER_VAULT_SUB)).toBe(false);
+    expect(useVaultStore.getState().sidebarWorkspaceMode).toBe('vault');
+
+    // Picking multiple directories together with files switches to first directory, registers extra directories, and opens picked files in tabs
+    vi.mocked(bridge.inspectVaults).mockClear();
+    vi.mocked(bridge.listVaultTree).mockResolvedValueOnce([
+      { name: 'home.md', path: THIRD_VAULT_DOC, isDir: false, isMarkdown: true },
+    ]);
+    vi.mocked(bridge.pickLocalVaultOrFiles).mockResolvedValueOnce({
+      directories: [THIRD_VAULT, FOURTH_VAULT],
+      files: [EXT_DOC_BG],
+    });
+    await useVaultStore.getState().openFolderPicker();
+    expect(useVaultStore.getState().vaultPath).toBe(THIRD_VAULT);
+    expect(useVaultStore.getState().recentPaths).toContain(THIRD_VAULT);
+    expect(useVaultStore.getState().recentPaths).toContain(FOURTH_VAULT);
+    expect(bridge.inspectVaults).toHaveBeenCalled();
+    expect(useVaultStore.getState().sidebarWorkspaceMode).toBe('vault');
+    expect(useVaultStore.getState().scratchFiles).toContain(EXT_DOC_BG);
+    expect(useVaultStore.getState().openTabs).toContain(THIRD_VAULT_DOC);
+    expect(useVaultStore.getState().openTabs).toContain(EXT_DOC_BG);
+    expect(useVaultStore.getState().activePath).toBe(EXT_DOC_BG);
   });
 });

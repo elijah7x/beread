@@ -1,21 +1,38 @@
 import { describe, expect, it, vi } from 'vitest';
+import shadowBridgeCss from '../styles/shadowBridge.css?raw';
+import themesCss from '../styles/themes.css?raw';
+import tokensCss from '../styles/tokens.css?raw';
 import {
   findRawUtf16Matches,
   findTextMatches,
 } from '../components/InPageFindBar';
 import type { TreeNode } from '../types';
 import {
+  EXPORT_MAX_SINGLE_ASSET_BYTES,
+  EXPORT_MAX_TOTAL_ASSET_BYTES,
   applyRichClipboardProseStyles,
-  buildRichClipboardPayload,
   buildRichClipboardPayloadAsync,
   buildStandaloneHtmlDocument,
+  parseFrontmatterSummary,
 } from './documentExport';
 import {
   createHeadingSlugger,
   findWikilinksInLine,
   resolveWikilinkTarget,
 } from './markdownLink';
-import { extractDocumentOutline } from './outlineParser';
+import {
+  extractDocumentOutline,
+  stripInlineMarkdownForOutline,
+} from './outlineParser';
+
+vi.mock('mermaid', () => ({
+  default: {
+    initialize: vi.fn(),
+    render: vi.fn(async (_id: string, text: string) => ({
+      svg: `<svg viewBox="0 0 120 40"><g class="mock-mermaid"><text>${text.trim()}</text></g></svg>`,
+    })),
+  },
+}));
 
 describe('extractDocumentOutline', () => {
   it('skips YAML frontmatter, fenced code blocks, and HTML blocks', () => {
@@ -85,6 +102,149 @@ describe('extractDocumentOutline', () => {
       'summary',
       'summary-1',
       'summary-2',
+    ]);
+  });
+
+  it('ignores indented code, raw/unclosed HTML blocks, and setext underlines while supporting closing #s, CRLF, and complex inline markup', () => {
+    const markdown = [
+      '\uFEFF---',
+      'title: Frontmatter',
+      '# Ignored inside frontmatter',
+      '...',
+      '',
+      '    # Ignored 4-space indented heading',
+      '\t## Ignored tab indented heading',
+      ' \t### Ignored space+tab indented heading',
+      '',
+      '    Not a setext heading',
+      '===',
+      '',
+      'Setext Level One',
+      '================',
+      '',
+      'Multi-line',
+      'Setext **Two** ##',
+      '---',
+      '',
+      '## Closing Hashes ##   ',
+      '## Keep C# And \\## Escaped',
+      '## Double Closing ## ##',
+      '## ###',
+      '',
+      '<div class="card">',
+      '',
+      '## Ignored Across Blank Inside Balanced Div',
+      '',
+      '</div>',
+      '',
+      '<div class="unclosed">',
+      '## Ignored Inside Unclosed Div',
+      '',
+      '<textarea>',
+      '## Ignored Inside Textarea',
+      '</textarea>',
+      '',
+      '<p>',
+      '## Ignored Inside Unclosed P',
+      '',
+      '[ref]: https://example.com',
+      '---',
+      '',
+      '- list item',
+      '---',
+      '',
+      '### Nested **bold *italic*** and 2 * 3 * 4 with ``a`b`` and [Wiki](https://en.wikipedia.org/wiki/Markdown_(markup)) and <https://beread.dev> %%hidden%%',
+    ].join('\r\n');
+
+    const outline = extractDocumentOutline(markdown);
+    const lfNormalized = markdown.replace(/\r\n/g, '\n');
+
+    expect(outline.map((item) => ({ level: item.level, text: item.text }))).toEqual([
+      { level: 2, text: 'Closing Hashes' },
+      { level: 2, text: 'Keep C# And ## Escaped' },
+      { level: 2, text: 'Double Closing ##' },
+      {
+        level: 3,
+        text: 'Nested bold italic and 2 * 3 * 4 with a`b and Wiki and https://beread.dev',
+      },
+    ]);
+
+    expect(outline[0]?.line).toBe(20);
+    expect(outline[0]?.fromOffset).toBe(lfNormalized.indexOf('## Closing Hashes'));
+    expect(outline[3]?.fromOffset).toBe(
+      lfNormalized.indexOf('### Nested **bold *italic***')
+    );
+
+    // Inline code preserves literal backslashes; escaped markers stay literal outside code
+    expect(stripInlineMarkdownForOutline('`a\\*b` and \\*literal\\* and foo_bar_baz')).toBe(
+      'a\\*b and *literal* and foo_bar_baz'
+    );
+  });
+
+  it('ignores Setext underline headings while preserving ATX headings and frontmatter skipping', () => {
+    expect(extractDocumentOutline('手机端：\n-')).toEqual([]);
+    expect(extractDocumentOutline('Title\n===')).toEqual([]);
+    expect(extractDocumentOutline('段落\n---')).toEqual([]);
+
+    const markdown = [
+      '---',
+      'title: Frontmatter Demo',
+      '---',
+      '',
+      '# ATX Title',
+      '',
+      '手机端：',
+      '-',
+      '',
+      'Title',
+      '===',
+      '',
+      '段落',
+      '---',
+      '',
+      '## ATX Section',
+    ].join('\n');
+
+    const outline = extractDocumentOutline(markdown);
+    expect(
+      outline.map((item) => ({
+        level: item.level,
+        text: item.text,
+        id: item.id,
+        line: item.line,
+        fromOffset: item.fromOffset,
+      }))
+    ).toEqual([
+      {
+        level: 1,
+        text: 'ATX Title',
+        id: 'atx-title',
+        line: 5,
+        fromOffset: markdown.indexOf('# ATX Title'),
+      },
+      {
+        level: 2,
+        text: 'ATX Section',
+        id: 'atx-section',
+        line: 16,
+        fromOffset: markdown.indexOf('## ATX Section'),
+      },
+    ]);
+  });
+
+  it('handles unclosed frontmatter delimiter and unclosed code fences safely', () => {
+    const markdown = [
+      '---',
+      '# Heading After Unclosed Frontmatter',
+      '````md',
+      '```',
+      '## Still Inside 4-Tick Fence',
+      '### EOF Inside Unclosed Fence',
+    ].join('\n');
+
+    const outline = extractDocumentOutline(markdown);
+    expect(outline.map((item) => ({ level: item.level, text: item.text, line: item.line }))).toEqual([
+      { level: 1, text: 'Heading After Unclosed Frontmatter', line: 2 },
     ]);
   });
 });
@@ -372,6 +532,13 @@ describe('findWikilinksInLine and resolveWikilinkTarget', () => {
 });
 
 describe('documentExport', () => {
+  const escapeRegExp = (value: string): string =>
+    value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const proseScopedSelectorRe = (subSelector: string): RegExp =>
+    new RegExp(
+      `(?:\\.beread-prose|:is\\([^)]*\\.beread-prose[^)]*\\))\\s+${escapeRegExp(subSelector)}`
+    );
+
   it('buildStandaloneHtmlDocument inlines base64 images, renders prose and sanitized HTML blocks, and embeds theme CSS', async () => {
     const readBinaryBase64 = vi.fn(async (absPath: string) =>
       absPath === '/vault/notes/assets/diagram.png' ? 'iVBORw0KGgo=' : null
@@ -419,7 +586,7 @@ describe('documentExport', () => {
     expect(html).not.toContain('window.pwned');
   });
 
-  it('buildRichClipboardPayload emits inline-styled table, pre, and blockquote HTML plus plainText', () => {
+  it('buildRichClipboardPayloadAsync emits inline-styled table, pre, and blockquote HTML plus plainText', async () => {
     const markdown = [
       '# Rich Copy Demo',
       '',
@@ -434,7 +601,7 @@ describe('documentExport', () => {
       '> Quoted insight with `inlineCode`',
     ].join('\n');
 
-    const { html, plainText } = buildRichClipboardPayload(markdown);
+    const { html, plainText } = await buildRichClipboardPayloadAsync(markdown);
 
     expect(plainText).toBe(markdown);
     expect(html).toMatch(/<table\s+style="[^"]*border-collapse:\s*collapse/);
@@ -489,13 +656,15 @@ describe('documentExport', () => {
     // Document-wide link reference resolved after HTML block segment
     expect(html).toContain('href="https://beread.example"');
     // Custom squircle task checkbox & scoped .beread-task-label.is-checked CSS
-    expect(html).toContain('.beread-prose .beread-task-label.is-checked');
+    expect(html).toMatch(proseScopedSelectorRe('.beread-task-label.is-checked'));
     expect(html).toContain('border-radius: 4.5px');
     expect(html).not.toContain('.beread-prose li.task-list-item.is-checked {');
     // Shadow bridge card/table tokens present, without forced cell min-width
     expect(html).toContain('--beread-bg-card');
     expect(html).toContain('--beread-rim-subtle');
-    expect(html).toContain(':where(.beread-html-root:has(table)) { max-width: 100%; overflow-x: auto; }');
+    expect(html).toMatch(
+      /:where\(\.beread-html-root:has\(table\)\)\s*\{[^}]*max-width:\s*100%;[^}]*overflow-x:\s*auto;/
+    );
     expect(html).not.toMatch(/:where\(\.beread-html-root\)\s*:where\(th,\s*td\)\s*\{[^}]*min-width:/);
     expect(html).not.toContain(':where(.beread-html-root) :where(th:first-child, td:first-child)');
     // KaTeX rendered HTML + KaTeX stylesheet
@@ -564,22 +733,54 @@ describe('documentExport', () => {
       colorMode: 'dark',
     });
 
-    // R1 vertical rhythm
-    expect(lightHtml).toContain('line-height: 1.65;');
-    expect(lightHtml).toContain('.beread-prose p { margin: 0 0 18px; }');
-    expect(lightHtml).toContain(
-      '.beread-prose p:has(+ ul), .beread-prose p:has(+ ol) { margin-bottom: 8px; }'
+    // R1 vertical rhythm (two-tier inter-block 18px vs intra-block 8px contract)
+    expect(lightHtml).toContain('--beread-reading-line-height: 1.65;');
+    expect(lightHtml).toContain('--beread-doc-p-gap: 18px;');
+    expect(lightHtml).toContain('--beread-doc-lead-in-gap: 8px;');
+    expect(lightHtml).toContain('--beread-doc-subblock-gap: 8px;');
+    expect(lightHtml).toContain('--beread-doc-li-gap: var(--beread-doc-subblock-gap, 8px);');
+    expect(darkHtml).toContain('--beread-doc-subblock-gap: 8px;');
+    expect(darkHtml).toContain('--beread-doc-li-gap: var(--beread-doc-subblock-gap, 8px);');
+    expect(lightHtml).toMatch(
+      /\.beread-prose p\s*\{[^}]*margin-bottom:\s*var\(--beread-doc-p-gap,\s*18px\);/
     );
-    expect(lightHtml).toContain('.beread-prose li { position: relative; margin-bottom: 8px; }');
-    expect(lightHtml).toContain('.beread-prose li > p { margin: 0 0 8px; }');
-    expect(lightHtml).toContain('.beread-prose li > ul, .beread-prose li > ol { margin-top: 6px; margin-bottom: 0; }');
-    expect(lightHtml).toContain('margin: 42px 0 16px;');
-    expect(lightHtml).toContain('margin: 36px 0 14px;');
-    expect(lightHtml).toContain('margin: 28px 0 12px;');
-    expect(lightHtml).toContain('margin: 22px 0 10px;');
-    expect(lightHtml).toContain('margin: 18px 0 8px;');
-    expect(lightHtml).toContain('margin: 16px 0 8px;');
-    expect(lightHtml).toContain('top: 0.825em;');
+    expect(lightHtml).toMatch(
+      /\.beread-prose p:has\(\+ ul\),\s*\.beread-prose p:has\(\+ ol\)\s*\{[^}]*margin-bottom:\s*var\(--beread-doc-lead-in-gap,\s*8px\);/
+    );
+    expect(lightHtml).toMatch(
+      /\.beread-prose li\s*\{[^}]*position:\s*relative;[^}]*margin-bottom:\s*var\(--beread-doc-subblock-gap,\s*8px\);/
+    );
+    expect(lightHtml).toMatch(
+      /\.beread-prose li > p\s*\{[^}]*margin-top:\s*0;[^}]*margin-bottom:\s*var\(--beread-doc-subblock-gap,\s*8px\);/
+    );
+    expect(lightHtml).toMatch(/\.beread-prose li > p:last-child\s*\{[^}]*margin-bottom:\s*0;/);
+    expect(lightHtml).toMatch(
+      /\.beread-prose blockquote > :is\(p, ul, ol\)\s*\{[^}]*margin-top:\s*0;[^}]*margin-bottom:\s*var\(--beread-doc-subblock-gap,\s*8px\);/
+    );
+    expect(lightHtml).toMatch(
+      /\.beread-prose blockquote > :last-child,\s*\.beread-prose blockquote > p:last-child\s*\{[^}]*margin-bottom:\s*0;/
+    );
+    expect(lightHtml).not.toMatch(
+      /\.beread-prose blockquote > p\s*\{[^}]*margin-bottom:\s*var\(--beread-doc-p-gap/
+    );
+    expect(lightHtml).toMatch(
+      /\.beread-prose li > ul,\s*\.beread-prose li > ol\s*\{[^}]*margin-top:\s*6px;[^}]*margin-bottom:\s*0;/
+    );
+    expect(lightHtml).toContain('--beread-doc-h1-mt: 42px;');
+    expect(lightHtml).toContain('--beread-doc-h1-mb: 16px;');
+    expect(lightHtml).toContain('--beread-doc-h2-mt: 36px;');
+    expect(lightHtml).toContain('--beread-doc-h2-mb: 14px;');
+    expect(lightHtml).toContain('--beread-doc-h3-mt: 28px;');
+    expect(lightHtml).toContain('--beread-doc-h3-mb: 12px;');
+    expect(lightHtml).toContain('--beread-doc-h4-mt: 22px;');
+    expect(lightHtml).toContain('--beread-doc-h4-mb: 10px;');
+    expect(lightHtml).toContain('--beread-doc-h5-mt: 18px;');
+    expect(lightHtml).toContain('--beread-doc-h5-mb: 8px;');
+    expect(lightHtml).toContain('--beread-doc-h6-mt: 16px;');
+    expect(lightHtml).toContain('--beread-doc-h6-mb: 8px;');
+    expect(lightHtml).toContain(
+      'top: calc(var(--beread-reading-line-height, 1.65) * 0.5em);'
+    );
     expect(lightHtml).toContain('margin: 20px 0;');
 
     // C1 rounded-bar callouts (neutral card, 1px subtle rim, 12px radius, 4px rounded floating bar)
@@ -587,11 +788,13 @@ describe('documentExport', () => {
       [lightHtml, 'rgba(15, 23, 42, 0.03)', 'rgba(68, 82, 97, 0.08)'],
       [darkHtml, 'rgba(255, 255, 255, 0.038)', 'rgba(172, 191, 209, 0.07)'],
     ] as const) {
-      expect(doc).toContain(`background-color: ${expectedCardBg};`);
-      expect(doc).toContain(`box-shadow: inset 0 0 0 1px ${expectedRim};`);
+      expect(doc).toContain(`--beread-bg-card: ${expectedCardBg};`);
+      expect(doc).toContain(`--beread-rim-subtle: ${expectedRim};`);
+      expect(doc).toContain('background-color: var(--beread-bg-card);');
+      expect(doc).toContain('box-shadow: inset 0 0 0 1px var(--beread-rim-subtle);');
       expect(doc).toContain('padding: 13px 18px 13px 27px;');
-      expect(doc).toContain('border-radius: 12px;');
-      expect(doc).toContain('.beread-prose blockquote[data-callout]::before');
+      expect(doc).toContain('border-radius: var(--beread-radius-md, 12px);');
+      expect(doc).toMatch(proseScopedSelectorRe('blockquote[data-callout]::before'));
       expect(doc).toContain('left: 11px;');
       expect(doc).toContain('top: 11px;');
       expect(doc).toContain('bottom: 11px;');
@@ -625,8 +828,8 @@ describe('documentExport', () => {
     expect(lightHtml).not.toContain('--beread-table-breakout-w');
     expect(lightHtml).not.toContain('min-width: 5.5em;');
     expect(lightHtml).not.toContain('min-width: 6.5em;');
-    expect(lightHtml).toContain('.beread-prose .beread-table-frame');
-    expect(lightHtml).toContain(".beread-prose table[data-smart-cols='true']");
+    expect(lightHtml).toMatch(proseScopedSelectorRe('.beread-table-frame'));
+    expect(lightHtml).toMatch(proseScopedSelectorRe("table[data-smart-cols='true']"));
     expect(lightHtml).toContain('width: 100%;');
     expect(lightHtml).toContain('max-width: 100%;');
     expect(lightHtml).toContain('overflow-x: auto;');
@@ -638,7 +841,9 @@ describe('documentExport', () => {
     expect(lightHtml).toContain('word-break: keep-all;');
     expect(lightHtml).toContain('overflow-wrap: break-word;');
     expect(lightHtml).toContain('overflow-wrap: anywhere;');
-    expect(lightHtml).toContain('.beread-prose th code,\n.beread-prose td code,\n.beread-prose th a,\n.beread-prose td a');
+    expect(lightHtml).toMatch(
+      /(?:\.beread-prose|:is\([^)]*\.beread-prose[^)]*\))\s+th code,\s*(?:\.beread-prose|:is\([^)]*\.beread-prose[^)]*\))\s+td code,\s*(?:\.beread-prose|:is\([^)]*\.beread-prose[^)]*\))\s+th a,\s*(?:\.beread-prose|:is\([^)]*\.beread-prose[^)]*\))\s+td a/
+    );
 
     const printBlock = lightHtml.slice(lightHtml.indexOf('@media print'));
     expect(printBlock).toContain('width: 100% !important;');
@@ -650,7 +855,7 @@ describe('documentExport', () => {
     expect(printBlock).not.toContain('has-sticky-first');
   });
 
-  it('buildRichClipboardPayload and applyRichClipboardProseStyles strip <colgroup> when unwrapping .beread-table-wrap', () => {
+  it('buildRichClipboardPayloadAsync and applyRichClipboardProseStyles strip <colgroup> when unwrapping .beread-table-wrap', async () => {
     const markdown = [
       '| 模块 | 负责人 | 状态 | 详细说明 |',
       '| :--- | :---: | ---: | :--- |',
@@ -658,7 +863,7 @@ describe('documentExport', () => {
       '| 导出器 | Finn | 就绪 | 复制到飞书/Notion 时移除固定列宽 |',
     ].join('\n');
 
-    const { html } = buildRichClipboardPayload(markdown);
+    const { html } = await buildRichClipboardPayloadAsync(markdown);
     expect(html).not.toContain('beread-table-wrap');
     expect(html).not.toContain('<colgroup');
     expect(html).not.toContain('<col ');
@@ -712,18 +917,28 @@ describe('documentExport', () => {
       [lightHtml, '#4a4d52', 'rgba(52, 68, 96, 0.28)'],
       [darkHtml, '#b4b7be', 'rgba(196, 210, 235, 0.30)'],
     ] as const) {
-      expect(doc).toContain('.beread-prose blockquote:not(.beread-callout):not([data-callout])');
-      expect(doc).toContain('.beread-prose blockquote:not(.beread-callout):not([data-callout])::before');
+      expect(doc).toMatch(
+        proseScopedSelectorRe('blockquote:not(.beread-callout):not([data-callout])')
+      );
+      expect(doc).toMatch(
+        proseScopedSelectorRe('blockquote:not(.beread-callout):not([data-callout])::before')
+      );
       expect(doc).toContain("viewBox='0 0 24 18'");
       expect(doc).toContain('mask-image: url("data:image/svg+xml,');
       expect(doc).toContain('-webkit-mask-image: url("data:image/svg+xml,');
       expect(doc).toContain('--beread-doc-quote-indent: 34px;');
-      expect(doc).toContain('.beread-prose blockquote blockquote:not(.beread-callout):not([data-callout])::before');
+      expect(doc).toMatch(
+        proseScopedSelectorRe(
+          'blockquote blockquote:not(.beread-callout):not([data-callout])::before'
+        )
+      );
       expect(doc).toContain('width: 14px;');
       expect(doc).toContain('height: 11px;');
       expect(doc).toContain('opacity: 0.62;');
-      expect(doc).toContain(`color: ${expectedInk};`);
-      expect(doc).toContain(`background-color: ${expectedGlyph};`);
+      expect(doc).toContain(`--beread-text-quote: ${expectedInk};`);
+      expect(doc).toContain(`--beread-quote-glyph: ${expectedGlyph};`);
+      expect(doc).toContain('color: var(--beread-doc-quote-color, var(--beread-text-quote));');
+      expect(doc).toContain('background-color: var(--beread-quote-glyph');
       expect(doc).not.toContain('.beread-prose blockquote:not(.beread-callout):not([data-callout])::after');
       expect(doc).not.toContain(':where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]))::after');
       expect(doc).not.toContain('border-left: 4px solid');
@@ -734,82 +949,94 @@ describe('documentExport', () => {
       [lightHtml, 'rgba(31, 34, 37, 0.28)'],
       [darkHtml, 'rgba(228, 229, 231, 0.30)'],
     ] as const) {
-      expect(doc).toContain('.beread-prose hr::before');
+      expect(doc).toMatch(proseScopedSelectorRe('hr::before'));
       expect(doc).toContain('width: 3.5px;');
       expect(doc).toContain('height: 3.5px;');
-      expect(doc).toContain(`box-shadow: -14px 0 0 ${expectedDot}, 14px 0 0 ${expectedDot};`);
+      expect(doc).toContain(`--beread-hr-dot-color: ${expectedDot};`);
+      expect(doc).toContain('-14px 0 0 var(--beread-doc-hr-color, var(--beread-hr-dot-color))');
+      expect(doc).toContain('14px 0 0 var(--beread-doc-hr-color, var(--beread-hr-dot-color))');
       expect(doc).not.toContain('border-top: 1.5px dotted');
     }
 
     // M3 Glacier Mist Blue Highlight (no banana yellow)
-    expect(lightHtml).toContain('background-color: rgba(58, 133, 247, 0.12);');
-    expect(lightHtml).toContain('box-shadow: inset 0 -1.5px 0 rgba(58, 133, 247, 0.34);');
-    expect(darkHtml).toContain('background-color: rgba(82, 150, 255, 0.18);');
-    expect(darkHtml).toContain('box-shadow: inset 0 -1.5px 0 rgba(82, 150, 255, 0.42);');
+    expect(lightHtml).toContain('--beread-mark-bg: rgba(58, 133, 247, 0.12);');
+    expect(lightHtml).toContain('--beread-mark-rim: rgba(58, 133, 247, 0.34);');
+    expect(darkHtml).toContain('--beread-mark-bg: rgba(82, 150, 255, 0.18);');
+    expect(darkHtml).toContain('--beread-mark-rim: rgba(82, 150, 255, 0.42);');
     for (const doc of [lightHtml, darkHtml]) {
+      expect(doc).toContain('background-color: var(--beread-mark-bg');
+      expect(doc).toContain('box-shadow: inset 0 -1.5px 0 var(--beread-mark-rim');
       expect(doc).toContain('border-radius: 4px;');
       expect(doc).toContain('box-decoration-break: clone;');
       expect(doc).not.toContain('rgba(254, 240, 138');
       expect(doc).not.toContain('rgba(234, 179, 8');
     }
 
-    // Shadow DOM zero-specificity Q3/D2/M3/smart-cols baselines
+    // Shadow DOM zero-specificity Q3/D2/M3/table baselines (smart column layout
+    // only runs on Markdown tables, never inside an HTML block's shadow root)
     expect(lightHtml).toContain(':where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]))::before');
+    expect(lightHtml).toMatch(
+      /:where\(\.beread-html-root\)\s*:where\(blockquote:not\(\.beread-callout\):not\(\[data-callout\]\) > :is\(p, ul, ol\)\)\s*\{[^}]*margin-top:\s*0;[^}]*margin-bottom:\s*var\(--beread-doc-subblock-gap,\s*8px\);/
+    );
     expect(lightHtml).toContain(':where(.beread-html-root) :where(hr)::before');
     expect(lightHtml).toContain(':where(.beread-html-root) :where(mark)');
-    expect(lightHtml).toContain(":where(.beread-html-root) :where(table[data-smart-cols='true'])");
+    expect(lightHtml).toContain(':where(.beread-html-root) :where(table) {');
 
     // E2-E7 exclusive element export styles (and no E1 multi-state tasks)
-    for (const selector of [
-      '.beread-prose .beread-tag',
-      '.beread-prose .beread-tag-hash',
-      '.beread-prose .beread-tag-seg',
-      '.beread-prose .beread-tag-sep',
-      ".beread-prose .beread-tag[data-tag-priority='p0']",
-      ".beread-prose .beread-tag[data-tag-priority='p1']",
-      ".beread-prose .beread-tag[data-tag-priority='p2']",
-      ".beread-prose .beread-tag[data-tag-priority='p3']",
-      '.beread-prose .beread-wikilink.is-unresolved',
-      '.beread-prose .beread-embed-card',
-      '.beread-prose .beread-embed-header',
-      '.beread-prose .beread-embed-icon',
-      '.beread-prose .beread-embed-title',
-      '.beread-prose .beread-embed-section',
-      '.beread-prose .beread-embed-open-btn',
-      '.beread-prose .beread-embed-body',
-      '.beread-prose .beread-embed-missing',
-      '.beread-markdown-body dl:not(.beread-export-frontmatter)',
-      '.beread-prose abbr[title]',
-      '.beread-prose .beread-abbr[data-tooltip]',
-      '.beread-prose .beread-diff-block',
-      '.beread-prose .beread-code-block.is-diff',
-      '.beread-prose .beread-diff-header',
-      '.beread-prose .beread-diff-file',
-      '.beread-prose .beread-diff-stats',
-      '.beread-prose .beread-diff-stat-add',
-      '.beread-prose .beread-diff-stat-del',
-      '.beread-prose .beread-diff-line.is-add',
-      '.beread-prose .beread-diff-line.is-del',
-      '.beread-prose .beread-diff-line.is-hunk',
-      '.beread-prose .beread-diff-line.is-meta',
-      '.beread-prose .beread-diff-line.is-ctx',
-      '.beread-obs-comment',
-      'display: none !important;',
-      '.beread-prose .beread-dataview-card',
-      '.beread-prose .beread-dv-header',
-      '.beread-prose .beread-dv-badge',
-      '.beread-prose .beread-dv-meta',
-      '.beread-prose .beread-dv-query',
-      '.beread-prose .beread-dv-clause',
-      '.beread-prose .beread-dv-kw',
-      '.beread-prose .beread-dv-expr',
-      '.beread-prose .beread-inline-field',
-      '.beread-prose .beread-inline-field-key',
-      '.beread-prose .beread-inline-field-val',
+    for (const subSelector of [
+      '.beread-tag',
+      '.beread-tag-hash',
+      '.beread-tag-parent',
+      '.beread-tag-leaf',
+      '.beread-tag-sep',
+      ".beread-tag[data-tag-priority]:not([data-tag-priority=''])",
+      ".beread-tag[data-tag-priority='p0']",
+      ".beread-tag[data-tag-priority='p1']",
+      ".beread-tag[data-tag-priority='p2']",
+      ".beread-tag[data-tag-priority='p3']",
+      '.beread-wikilink.is-unresolved',
+      '.beread-embed-card',
+      '.beread-embed-header',
+      '.beread-embed-icon',
+      '.beread-embed-title',
+      '.beread-embed-heading',
+      '.beread-embed-open-btn',
+      '.beread-embed-body',
+      '.beread-embed-missing',
+      'dl:not(.beread-export-frontmatter)',
+      'abbr[title]',
+      '.beread-abbr[data-tooltip]',
+      '.beread-code-block.is-diff',
+      '.beread-diff-header',
+      '.beread-diff-file',
+      '.beread-diff-stats',
+      '.beread-diff-stat.is-add',
+      '.beread-diff-stat.is-del',
+      '.beread-diff-line.is-add',
+      '.beread-diff-line.is-del',
+      '.beread-diff-line.is-hunk',
+      '.beread-diff-line.is-meta',
+      '.beread-diff-line.is-ctx',
+      '.beread-dataview-card',
+      '.beread-dv-header',
+      '.beread-dv-badge',
+      '.beread-dv-title',
+      '.beread-dv-query',
+      '.beread-dv-clause',
+      '.beread-dv-kw',
+      '.beread-dv-expr',
+      '.beread-inline-field',
+      '.beread-inline-field-key',
+      '.beread-inline-field-val',
     ]) {
-      expect(lightHtml).toContain(selector);
-      expect(darkHtml).toContain(selector);
+      const pattern = proseScopedSelectorRe(subSelector);
+      expect(lightHtml).toMatch(pattern);
+      expect(darkHtml).toMatch(pattern);
     }
+    expect(lightHtml).toContain('.beread-obs-comment');
+    expect(darkHtml).toContain('.beread-obs-comment');
+    expect(lightHtml).toContain('display: none !important;');
+    expect(darkHtml).toContain('display: none !important;');
     expect(lightHtml).not.toContain('data-task-state');
     expect(darkHtml).not.toContain('data-task-state');
   });
@@ -867,5 +1094,398 @@ describe('documentExport', () => {
     expect(richClip.html).not.toContain('beread-embed-open-btn');
     expect(richClip.html).not.toContain('打开笔记');
     expect(richClip.html).toContain('data:image/png;base64,QUJDRA==');
+  });
+
+  it('styles real .beread-tag-parent/.beread-tag-leaf classes and scopes priority tag rules to non-empty data-tag-priority', async () => {
+    const html = await buildStandaloneHtmlDocument({
+      title: 'Tag Styles',
+      markdown: 'Tags: #project/frontend/ui and #p0',
+      filePath: '/vault/tags.md',
+      vaultPath: '/vault',
+      colorMode: 'light',
+    });
+
+    expect(html).toContain('<span class="beread-tag-parent">project</span>');
+    expect(html).toContain('<span class="beread-tag-parent">frontend</span>');
+    expect(html).toContain('<span class="beread-tag-leaf">ui</span>');
+    expect(html).toContain('data-tag-priority="p0"');
+    expect(html).toMatch(proseScopedSelectorRe('.beread-tag-parent'));
+    expect(html).toMatch(proseScopedSelectorRe('.beread-tag-leaf'));
+    expect(html).toMatch(
+      proseScopedSelectorRe(
+        ".beread-tag[data-tag-priority]:not([data-tag-priority='']) .beread-tag-parent"
+      )
+    );
+    expect(html).toMatch(
+      proseScopedSelectorRe(
+        ".beread-tag[data-tag-priority]:not([data-tag-priority='']) .beread-tag-leaf"
+      )
+    );
+    expect(html).not.toMatch(/\.beread-tag\[data-tag-priority\]\s*\{/);
+  });
+
+  it('collects footnotes and link references document-wide across HTML-block segments without duplicating footnote sections', async () => {
+    const markdown = [
+      'Before divider [late link][late] and first note[^a].',
+      '',
+      '[early]: https://early.example "Early"',
+      '',
+      '<div class="card"><p>Divider HTML block</p></div>',
+      '',
+      'After divider [early link][early], second note[^b], and repeated[^a].',
+      '',
+      '[late]: https://late.example "Late"',
+      '[^a]: First footnote referencing [late][late].',
+      '[^b]: Second footnote with **emphasis**.',
+    ].join('\n');
+
+    const exported = await buildStandaloneHtmlDocument({
+      title: 'Cross Segment Defs',
+      markdown,
+      filePath: '/vault/doc.md',
+      vaultPath: '/vault',
+      colorMode: 'light',
+    });
+
+    expect(exported).toContain('href="https://late.example"');
+    expect(exported).toContain('href="https://early.example"');
+    expect(exported.match(/<section class="beread-footnotes">/g)).toHaveLength(1);
+    expect(exported).toContain('id="fnref-a">1</a>');
+    expect(exported).toContain('id="fnref-b">2</a>');
+    expect(exported).toContain('id="fnref-a-2">1</a>');
+    expect(exported).toContain('<li id="fn-a">');
+    expect(exported).toContain('<li id="fn-b">');
+    expect(exported).toContain('href="#fnref-a"');
+    expect(exported).toContain('href="#fnref-a-2"');
+    expect(exported).toContain('href="#fnref-b"');
+
+    const clip = await buildRichClipboardPayloadAsync(markdown);
+    expect(clip.html).toContain('href="https://late.example"');
+    expect(clip.html).toContain('href="https://early.example"');
+    expect(clip.html.match(/<section class="beread-footnotes">/g)).toHaveLength(1);
+    expect(clip.html).toContain('id="fnref-a">1</a>');
+    expect(clip.html).toContain('id="fnref-b">2</a>');
+    expect(clip.html).toContain('id="fnref-a-2">1</a>');
+  });
+
+  it('enforces 20 MB per-asset and 100 MB total inlining caps without reading over-cap files into memory', async () => {
+    expect(EXPORT_MAX_SINGLE_ASSET_BYTES).toBe(20 * 1024 * 1024);
+    expect(EXPORT_MAX_TOTAL_ASSET_BYTES).toBe(100 * 1024 * 1024);
+
+    const mb = 1024 * 1024;
+    const tree: TreeNode[] = [
+      { name: 'huge.png', path: '/vault/huge.png', isDir: false, size: 21 * mb },
+      { name: 'a1.png', path: '/vault/a1.png', isDir: false, size: 18 * mb },
+      { name: 'a2.png', path: '/vault/a2.png', isDir: false, size: 18 * mb },
+      { name: 'a3.png', path: '/vault/a3.png', isDir: false, size: 18 * mb },
+      { name: 'a4.png', path: '/vault/a4.png', isDir: false, size: 18 * mb },
+      { name: 'a5.png', path: '/vault/a5.png', isDir: false, size: 18 * mb },
+      { name: 'a6.png', path: '/vault/a6.png', isDir: false, size: 18 * mb },
+    ];
+    const readBinaryBase64 = vi.fn(async (_absPath: string) => 'QUJDRA==');
+
+    const markdown = [
+      '![Huge](./huge.png)',
+      '![A1](./a1.png)',
+      '![A2](./a2.png)',
+      '![A3](./a3.png)',
+      '![A4](./a4.png)',
+      '![A5](./a5.png)',
+      '![A6](./a6.png)',
+    ].join('\n\n');
+
+    const html = await buildStandaloneHtmlDocument({
+      title: 'Capped Assets',
+      markdown,
+      filePath: '/vault/doc.md',
+      vaultPath: '/vault',
+      tree,
+      colorMode: 'light',
+      readBinaryBase64,
+    });
+
+    // huge.png (21 MB > 20 MB) and a6.png (90 + 18 = 108 MB > 100 MB) must NEVER be read
+    expect(readBinaryBase64).not.toHaveBeenCalledWith('/vault/huge.png');
+    expect(readBinaryBase64).not.toHaveBeenCalledWith('/vault/a6.png');
+    expect(readBinaryBase64).toHaveBeenCalledTimes(5);
+    expect(html).toContain('src="./huge.png"');
+    expect(html).toContain('src="./a6.png"');
+    expect(html.match(/data:image\/png;base64,QUJDRA==/g)).toHaveLength(5);
+
+    // Also verify getAssetByteSize pre-check without tree in buildRichClipboardPayloadAsync
+    const clipRead = vi.fn(async () => 'QUJDRA==');
+    const getAssetByteSize = vi.fn(async (absPath: string) =>
+      absPath.endsWith('too-big.png') ? 25 * mb : 1024
+    );
+    const clip = await buildRichClipboardPayloadAsync(
+      '![Small](./small.png) ![Big](./too-big.png)',
+      {
+        filePath: '/vault/doc.md',
+        vaultPath: '/vault',
+        readBinaryBase64: clipRead,
+        getAssetByteSize,
+      }
+    );
+    expect(clipRead).toHaveBeenCalledWith('/vault/small.png');
+    expect(clipRead).not.toHaveBeenCalledWith('/vault/too-big.png');
+    expect(clip.html).toContain('src="data:image/png;base64,QUJDRA=="');
+    expect(clip.html).toContain('src="./too-big.png"');
+  });
+
+  it('embeds woff2 KaTeX fonts as data URLs when math is present and skips KaTeX CSS when absent', async () => {
+    const styleEl = document.createElement('style');
+    styleEl.textContent = `
+      @font-face {
+        font-family: KaTeX_Main;
+        font-style: normal;
+        font-weight: 400;
+        src: url(/assets/KaTeX_Main-Regular-woff2test.woff2) format("woff2"),
+             url(/assets/KaTeX_Main-Regular-woff2test.woff) format("woff"),
+             url(/assets/KaTeX_Main-Regular-woff2test.ttf) format("truetype");
+      }
+    `;
+    document.head.appendChild(styleEl);
+
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls: string[] = [];
+    const sampleWoff2 = new Uint8Array([0x77, 0x4f, 0x46, 0x32, 0x01, 0x02]);
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      fetchedUrls.push(url);
+      return {
+        ok: true,
+        arrayBuffer: async () => sampleWoff2.buffer.slice(0),
+      } as Response;
+    }) as typeof fetch;
+
+    try {
+      const mathHtml = await buildStandaloneHtmlDocument({
+        title: 'Offline Math',
+        markdown: 'Formula: $E = mc^2$',
+        filePath: '/vault/math.md',
+        vaultPath: '/vault',
+        colorMode: 'light',
+      });
+
+      expect(fetchedUrls.length).toBeGreaterThan(0);
+      expect(fetchedUrls.every((u) => u.endsWith('.woff2'))).toBe(true);
+      expect(mathHtml).toContain('data:font/woff2;base64,d09GMgEC');
+
+      const katexStyleMatch = mathHtml.match(
+        /<style data-beread-katex>([\s\S]*?)<\/style>/
+      );
+      expect(katexStyleMatch).not.toBeNull();
+      const katexStyle = katexStyleMatch?.[1] ?? '';
+      expect(katexStyle).not.toContain('format("woff")');
+      expect(katexStyle).not.toContain('format("truetype")');
+      expect(katexStyle).not.toContain('.ttf');
+
+      fetchedUrls.length = 0;
+      const plainHtml = await buildStandaloneHtmlDocument({
+        title: 'No Math',
+        markdown: 'Just plain prose.',
+        filePath: '/vault/plain.md',
+        vaultPath: '/vault',
+        colorMode: 'light',
+      });
+      expect(fetchedUrls).toHaveLength(0);
+      expect(plainHtml).not.toContain('data-beread-katex');
+    } finally {
+      globalThis.fetch = originalFetch;
+      styleEl.remove();
+    }
+  });
+
+  it('hydrates KaTeX, Mermaid, and preloaded highlight.js languages in buildRichClipboardPayloadAsync', async () => {
+    const markdown = [
+      'Math $a^2 + b^2 = c^2$',
+      '',
+      '```mermaid',
+      'graph TD',
+      'A --> B',
+      '```',
+      '',
+      '```python',
+      'def hello(name):',
+      '    return name',
+      '```',
+    ].join('\n');
+
+    const payload = await buildRichClipboardPayloadAsync(markdown);
+
+    expect(payload.html).toContain('beread-math-rendered');
+    expect(payload.html).toContain('katex');
+    expect(payload.html).not.toContain('beread-math-pending');
+    expect(payload.html).toContain('beread-mermaid-rendered');
+    expect(payload.html).toContain('<svg');
+    expect(payload.html).toContain('mock-mermaid');
+    expect(payload.html).not.toContain('beread-mermaid-pending');
+    expect(payload.html).toContain('hljs-keyword');
+  });
+
+  it('parseFrontmatterSummary parses YAML lazily with the same summary shape', async () => {
+    const valid = await parseFrontmatterSummary(
+      '---\ntitle: Spec\ntags:\n  - a\n  - b\ndraft: false\n---\n'
+    );
+    expect(valid).toEqual({
+      entries: [
+        { key: 'title', value: 'Spec' },
+        { key: 'tags', value: 'a, b' },
+        { key: 'draft', value: 'false' },
+      ],
+      count: 3,
+      previewText: 'title · tags · 3 项属性',
+    });
+
+    expect(await parseFrontmatterSummary('---\n---\n')).toEqual({
+      entries: [],
+      count: 0,
+      previewText: '空属性',
+    });
+    expect(await parseFrontmatterSummary('not frontmatter')).toEqual({
+      entries: [],
+      count: 0,
+      previewText: 'YAML 属性',
+    });
+    expect(await parseFrontmatterSummary('---\n- item1\n- item2\n---\n')).toEqual({
+      entries: [],
+      count: 0,
+      previewText: 'YAML 属性',
+    });
+  });
+
+  it('buildStandaloneHtmlDocument embeds the app light and dark token definitions and HTML-block base styles', async () => {
+    const markdown = [
+      '# Single-Source Export CSS',
+      '',
+      '<div class="panel"><p>Isolated block</p></div>',
+    ].join('\n');
+
+    const lightHtml = await buildStandaloneHtmlDocument({
+      title: 'Single Source Light',
+      markdown,
+      filePath: '/vault/doc.md',
+      vaultPath: '/vault',
+      colorMode: 'light',
+    });
+
+    const darkHtml = await buildStandaloneHtmlDocument({
+      title: 'Single Source Dark',
+      markdown,
+      filePath: '/vault/doc.md',
+      vaultPath: '/vault',
+      colorMode: 'dark',
+    });
+
+    for (const html of [lightHtml, darkHtml]) {
+      // Single-sourced app stylesheets embedded directly
+      expect(html).toContain(tokensCss.trim());
+      expect(html).toContain(themesCss.trim());
+      expect(html).toContain(shadowBridgeCss.trim());
+
+      // Light and dark token definitions from tokens.css & themes.css
+      expect(html).toMatch(/:root\s*\{[\s\S]*--beread-text-primary:\s*#1f2225;/);
+      expect(html).toMatch(/:root\s*\{[\s\S]*--beread-accent-primary:\s*#3a85f7;/);
+      expect(html).toMatch(
+        /\[data-color-mode=['"]dark['"]\]\s*\{[\s\S]*--beread-text-primary:\s*#e4e5e7;/
+      );
+      expect(html).toMatch(
+        /\[data-color-mode=['"]dark['"]\]\s*\{[\s\S]*--beread-accent-primary:\s*#5296ff;/
+      );
+      expect(html).toContain('--beread-doc-text: var(--beread-text-primary);');
+      expect(html).toContain('--beread-doc-link: #105592;');
+      expect(html).toContain('--beread-doc-link: #6cb0f8;');
+
+      // HTML-block declarative Shadow DOM base styles from shadowBridge.css + print override
+      const shadowMatch = html.match(
+        /<template shadowrootmode="open"><style>([\s\S]*?)<\/style>/
+      );
+      expect(shadowMatch).not.toBeNull();
+      const shadowCss = shadowMatch?.[1] ?? '';
+      expect(shadowCss).toContain(':host {');
+      expect(shadowCss).toContain(':where(.beread-html-root)');
+      expect(shadowCss).toContain(
+        '@media print { :where(.beread-html-root:has(table)) { overflow: visible; } }'
+      );
+    }
+  });
+
+  it('does not turn Setext underlines into headings in standalone HTML or rich clipboard exports while preserving ATX headings, <hr>, and frontmatter', async () => {
+    const markdown = [
+      '---',
+      'title: Export Frontmatter',
+      '---',
+      '',
+      '# ATX Title',
+      '',
+      '手机端：',
+      '-',
+      '',
+      'Title',
+      '===',
+      '',
+      '段落',
+      '---',
+      '',
+      '## ATX Subtitle',
+    ].join('\n');
+
+    const standalone = await buildStandaloneHtmlDocument({
+      title: 'No Setext Export',
+      markdown,
+      filePath: '/vault/doc.md',
+      vaultPath: '/vault',
+      colorMode: 'light',
+    });
+
+    const articleMatch = standalone.match(
+      /<article class="beread-prose">([\s\S]*?)<\/article>/
+    );
+    expect(articleMatch).not.toBeNull();
+    const exportRoot = document.createElement('div');
+    exportRoot.innerHTML = articleMatch![1];
+
+    expect(exportRoot.querySelector('dl.beread-export-frontmatter')).not.toBeNull();
+    expect(
+      Array.from(exportRoot.querySelectorAll('h1, h2, h3, h4, h5, h6')).map((el) => ({
+        tag: el.tagName,
+        text: el.textContent,
+      }))
+    ).toEqual([
+      { tag: 'H1', text: 'ATX Title' },
+      { tag: 'H2', text: 'ATX Subtitle' },
+    ]);
+
+    const exportParagraphs = Array.from(exportRoot.querySelectorAll('p'));
+    expect(exportParagraphs).toHaveLength(3);
+    expect(exportParagraphs[0].textContent).toContain('手机端：');
+    expect(exportParagraphs[0].textContent).toContain('-');
+    expect(exportParagraphs[1].textContent).toContain('Title');
+    expect(exportParagraphs[1].textContent).toContain('===');
+    expect(exportParagraphs[2].textContent).toBe('段落');
+    expect(exportParagraphs[2].nextElementSibling?.tagName).toBe('HR');
+    expect(exportRoot.querySelectorAll('hr')).toHaveLength(1);
+
+    const richClip = await buildRichClipboardPayloadAsync(markdown);
+    const clipRoot = document.createElement('div');
+    clipRoot.innerHTML = richClip.html;
+    expect(
+      Array.from(clipRoot.querySelectorAll('h1, h2, h3, h4, h5, h6')).map((el) => ({
+        tag: el.tagName,
+        text: el.textContent,
+      }))
+    ).toEqual([
+      { tag: 'H1', text: 'ATX Title' },
+      { tag: 'H2', text: 'ATX Subtitle' },
+    ]);
+    const clipParagraphs = Array.from(clipRoot.querySelectorAll('p'));
+    expect(clipParagraphs).toHaveLength(3);
+    expect(clipParagraphs[2].textContent).toBe('段落');
+    expect(clipParagraphs[2].nextElementSibling?.tagName).toBe('HR');
   });
 });

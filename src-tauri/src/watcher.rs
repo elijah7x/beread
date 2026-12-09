@@ -5,8 +5,8 @@
 //! `SuppressionRegistry` and emitting `vault:file-changed`.
 
 use crate::fs::{
-    normalize_rel_path, parse_icloud_placeholder, sha256_hex, should_skip_entry_name,
-    system_time_to_ms, VaultState,
+    canonicalize_best_effort, normalize_rel_path, parse_icloud_placeholder, sha256_hex,
+    should_skip_entry_name, system_time_to_ms, VaultState,
 };
 use crate::CommandError;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -14,9 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs as std_fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, oneshot};
 
 const SUPPRESSION_TTL: Duration = Duration::from_millis(2000);
@@ -38,6 +38,28 @@ pub struct FileChangedOnDisk {
     pub byte_len: Option<usize>,
 }
 
+impl FileChangedOnDisk {
+    fn new(
+        kind: &str,
+        vault_root: String,
+        path: String,
+        rel_path: String,
+        sha256: Option<String>,
+        modified_ms: Option<u64>,
+        byte_len: Option<usize>,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            vault_root: Some(vault_root),
+            path,
+            rel_path,
+            sha256,
+            modified_ms,
+            byte_len,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SuppressionEntry {
     content_sha256: String,
@@ -50,18 +72,6 @@ pub struct SuppressionRegistry {
     entries: Arc<Mutex<HashMap<PathBuf, SuppressionEntry>>>,
 }
 
-fn canonicalize_suppression_key(path: &Path) -> PathBuf {
-    if let Ok(canon) = std_fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
-        if let Ok(canon_parent) = std_fs::canonicalize(parent) {
-            return canon_parent.join(file_name);
-        }
-    }
-    path.to_path_buf()
-}
-
 impl SuppressionRegistry {
     /// Registers a pending/completed self-write digest with a 2s lease window.
     pub fn register(&self, path: &Path, content_sha256: String) {
@@ -70,140 +80,95 @@ impl SuppressionRegistry {
 
     pub fn register_with_ttl(&self, path: &Path, content_sha256: String, ttl: Duration) {
         let expires_at = Instant::now() + ttl;
-        let key = canonicalize_suppression_key(path);
-
+        let key = canonicalize_best_effort(path);
         if let Ok(mut map) = self.entries.lock() {
-            // Keep only the single latest self-write digest for this path so an
-            // external revert back to an older self-written digest within the TTL
-            // window is never falsely suppressed.
-            map.insert(
-                key,
-                SuppressionEntry {
-                    content_sha256,
-                    expires_at,
-                },
-            );
+            // Keep only the single latest self-write digest so an external revert to an older
+            // self-written digest within the TTL window is never falsely suppressed.
+            map.insert(key, SuppressionEntry { content_sha256, expires_at });
         }
+    }
+
+    fn query_with_canonical_fallback(
+        &self,
+        path: &Path,
+        prune_expired: bool,
+        mut probe: impl FnMut(&mut HashMap<PathBuf, SuppressionEntry>, &Path, Instant) -> Option<bool>,
+    ) -> bool {
+        let now = Instant::now();
+        {
+            let Ok(mut map) = self.entries.lock() else { return false };
+            if map.is_empty() {
+                return false;
+            }
+            if prune_expired {
+                map.retain(|_, entry| entry.expires_at > now);
+                if map.is_empty() {
+                    return false;
+                }
+            }
+            if let Some(res) = probe(&mut map, path, now) {
+                return res;
+            }
+        }
+        let key = canonicalize_best_effort(path);
+        if key == path {
+            return false;
+        }
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|mut map| probe(&mut map, &key, now))
+            .unwrap_or(false)
     }
 
     /// Returns `true` if `path` currently has an unexpired self-write lease.
     /// Avoids filesystem calls when no leases are active.
     pub fn has_active_lease(&self, path: &Path) -> bool {
-        let now = Instant::now();
-        {
-            let Ok(mut map) = self.entries.lock() else {
-                return false;
-            };
-            if map.is_empty() {
-                return false;
+        self.query_with_canonical_fallback(path, true, |map, key, now| {
+            let entry = map.get(key)?;
+            if entry.expires_at > now {
+                Some(true)
+            } else {
+                map.remove(key);
+                Some(false)
             }
-            map.retain(|_, entry| entry.expires_at > now);
-            if map.is_empty() {
-                return false;
-            }
-            if map.contains_key(path) {
-                return true;
-            }
-        }
-        let key = canonicalize_suppression_key(path);
-        if key == path {
-            return false;
-        }
-        if let Ok(mut map) = self.entries.lock() {
-            if let Some(entry) = map.get(&key) {
-                if entry.expires_at > now {
-                    return true;
-                }
-                map.remove(&key);
-            }
-        }
-        false
-    }
-
-    /// Returns `true` if the registry currently has at least one unexpired lease
-    /// for any path. Prunes expired entries and avoids any filesystem calls.
-    #[allow(dead_code)]
-    pub fn has_any_active_leases(&self) -> bool {
-        let now = Instant::now();
-        let Ok(mut map) = self.entries.lock() else {
-            return false;
-        };
-        if map.is_empty() {
-            return false;
-        }
-        map.retain(|_, entry| entry.expires_at > now);
-        !map.is_empty()
-    }
-
-    fn consume_for_key(
-        map: &mut HashMap<PathBuf, SuppressionEntry>,
-        key: &Path,
-        current_sha256: &str,
-        now: Instant,
-    ) -> Option<bool> {
-        let entry = map.get(key)?;
-        if entry.expires_at <= now {
-            map.remove(key);
-            return None;
-        }
-        if entry.content_sha256 == current_sha256 {
-            // Keep the latest self-write digest active until `expires_at` so
-            // multi-burst FSEvents with identical SHA-256 stay suppressed.
-            Some(true)
-        } else {
-            // A non-matching digest means an external write landed on disk; drop
-            // the self-write lease immediately so subsequent external writes are
-            // never suppressed.
-            map.remove(key);
-            Some(false)
-        }
+        })
     }
 
     /// Returns `true` if `(path, sha256)` matches an unexpired self-write lease
     /// recently registered by BeRead itself.
     pub fn check_and_consume(&self, path: &Path, current_sha256: &str) -> bool {
-        let now = Instant::now();
-        {
-            let Ok(mut map) = self.entries.lock() else {
-                return false;
-            };
-            if map.is_empty() {
-                return false;
+        self.query_with_canonical_fallback(path, false, |map, key, now| {
+            let entry = map.get(key)?;
+            if entry.expires_at <= now {
+                map.remove(key);
+                return None;
             }
-            if let Some(matched) = Self::consume_for_key(&mut map, path, current_sha256, now) {
-                return matched;
+            if entry.content_sha256 == current_sha256 {
+                // Keep lease active until `expires_at` so multi-burst FSEvents stay suppressed.
+                Some(true)
+            } else {
+                // Non-matching digest means an external write landed; drop the lease immediately.
+                map.remove(key);
+                Some(false)
             }
-        }
-
-        let key = canonicalize_suppression_key(path);
-        if key == path {
-            return false;
-        }
-        if let Ok(mut map) = self.entries.lock() {
-            if let Some(matched) = Self::consume_for_key(&mut map, &key, current_sha256, now) {
-                return matched;
-            }
-        }
-        false
+        })
     }
 }
 
-struct ActiveWatcher {
-    root: PathBuf,
+struct ActiveWatcher<T> {
+    state: T,
     _watcher: RecommendedWatcher,
     stop_tx: Option<oneshot::Sender<()>>,
 }
 
-impl ActiveWatcher {
+impl<T> ActiveWatcher<T> {
     fn is_alive(&self) -> bool {
-        self.stop_tx
-            .as_ref()
-            .map(|tx| !tx.is_closed())
-            .unwrap_or(false)
+        self.stop_tx.as_ref().is_some_and(|tx| !tx.is_closed())
     }
 }
 
-impl Drop for ActiveWatcher {
+impl<T> Drop for ActiveWatcher<T> {
     fn drop(&mut self) {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
@@ -211,56 +176,52 @@ impl Drop for ActiveWatcher {
     }
 }
 
-struct ActiveExternalWatcher {
+struct ExternalWatchState {
     watched_dirs: HashSet<PathBuf>,
     watched_files: Arc<RwLock<HashSet<PathBuf>>>,
-    _watcher: RecommendedWatcher,
-    stop_tx: Option<oneshot::Sender<()>>,
-}
-
-impl ActiveExternalWatcher {
-    fn is_alive(&self) -> bool {
-        self.stop_tx
-            .as_ref()
-            .map(|tx| !tx.is_closed())
-            .unwrap_or(false)
-    }
-}
-
-impl Drop for ActiveExternalWatcher {
-    fn drop(&mut self) {
-        if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
-        }
-    }
 }
 
 /// Manages the active Vault directory watcher and independent external loose-file watcher.
 #[derive(Default)]
 pub struct WatcherManager {
-    active: Mutex<Option<ActiveWatcher>>,
-    external: Mutex<Option<ActiveExternalWatcher>>,
+    active: Mutex<Option<ActiveWatcher<PathBuf>>>,
+    external: Mutex<Option<ActiveWatcher<ExternalWatchState>>>,
+}
+
+fn lock_watcher<'a, T>(
+    mutex: &'a Mutex<Option<ActiveWatcher<T>>>,
+    label: &str,
+) -> Result<MutexGuard<'a, Option<ActiveWatcher<T>>>, CommandError> {
+    mutex
+        .lock()
+        .map_err(|_| CommandError::new("LOCK_POISONED", format!("{label} lock poisoned")))
+}
+
+fn stop_watcher<T>(mutex: &Mutex<Option<ActiveWatcher<T>>>, label: &str) {
+    if let Ok(mut guard) = mutex.lock() {
+        if guard.take().is_some() {
+            log::info!("{label} stopped");
+        }
+    }
 }
 
 impl WatcherManager {
+    fn is_watching_active_root(&self, target: &Path) -> Result<bool, CommandError> {
+        let guard = lock_watcher(&self.active, "Watcher")?;
+        Ok(guard
+            .as_ref()
+            .is_some_and(|existing| existing.is_alive() && existing.state == target))
+    }
+
     pub fn start(
         &self,
         app: AppHandle,
         root: PathBuf,
         suppression: SuppressionRegistry,
     ) -> Result<(), CommandError> {
-        // Fast path: if already actively watching this exact canonical path,
-        // return without canonicalizing or rebuilding the watcher.
-        {
-            let guard = self
-                .active
-                .lock()
-                .map_err(|_| CommandError::new("LOCK_POISONED", "Watcher lock poisoned"))?;
-            if let Some(existing) = guard.as_ref() {
-                if existing.is_alive() && existing.root == root {
-                    return Ok(());
-                }
-            }
+        // Fast path: if already actively watching this exact canonical path, skip canonicalize.
+        if self.is_watching_active_root(&root)? {
+            return Ok(());
         }
 
         let canon_root = std_fs::canonicalize(&root).map_err(|e| {
@@ -275,34 +236,22 @@ impl WatcherManager {
             ));
         }
 
-        {
-            let guard = self
-                .active
-                .lock()
-                .map_err(|_| CommandError::new("LOCK_POISONED", "Watcher lock poisoned"))?;
-            if let Some(existing) = guard.as_ref() {
-                if existing.is_alive() && existing.root == canon_root {
-                    return Ok(());
-                }
-            }
+        if self.is_watching_active_root(&canon_root)? {
+            return Ok(());
         }
 
         let (event_tx, event_rx) = mpsc::unbounded_channel::<PathBuf>();
         let cb_root = canon_root.clone();
-
         let mut watcher = RecommendedWatcher::new(
             move |res: Result<Event, notify::Error>| match res {
                 Ok(event) => {
                     for path in event.paths {
-                        if should_ignore_watched_path(&cb_root, &path) {
-                            continue;
+                        if !should_ignore_watched_path(&cb_root, &path) {
+                            let _ = event_tx.send(path);
                         }
-                        let _ = event_tx.send(path);
                     }
                 }
-                Err(e) => {
-                    log::warn!("Filesystem watcher error: {e}");
-                }
+                Err(e) => log::warn!("Filesystem watcher error: {e}"),
             },
             Config::default(),
         )
@@ -319,48 +268,37 @@ impl WatcherManager {
             })?;
 
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let mut guard = self
-            .active
-            .lock()
-            .map_err(|_| CommandError::new("LOCK_POISONED", "Watcher lock poisoned"))?;
-        if let Some(existing) = guard.as_ref() {
-            if existing.is_alive() && existing.root == canon_root {
-                return Ok(());
-            }
+        let mut guard = lock_watcher(&self.active, "Watcher")?;
+        if guard
+            .as_ref()
+            .is_some_and(|existing| existing.is_alive() && existing.state == canon_root)
+        {
+            return Ok(());
         }
         tauri::async_runtime::spawn(run_debouncer_loop(
             app,
-            canon_root.clone(),
+            DebouncerMode::Vault { root: canon_root.clone() },
             suppression,
             event_rx,
             stop_rx,
         ));
-        // Replacing the previous ActiveWatcher drops it (sending stop_tx) only after the new watcher succeeded.
-        let prev = guard.replace(ActiveWatcher {
-            root: canon_root,
+        // Replacing previous ActiveWatcher drops it (sending stop_tx) only after new watcher succeeded.
+        drop(guard.replace(ActiveWatcher {
+            state: canon_root,
             _watcher: watcher,
             stop_tx: Some(stop_tx),
-        });
-        drop(prev);
+        }));
 
         log::info!("Filesystem watcher started");
         Ok(())
     }
 
     pub fn stop(&self) {
-        if let Ok(mut guard) = self.active.lock() {
-            if guard.take().is_some() {
-                log::info!("Filesystem watcher stopped");
-            }
-        }
+        stop_watcher(&self.active, "Filesystem watcher");
     }
 
     pub fn stop_external(&self) {
-        if let Ok(mut guard) = self.external.lock() {
-            if guard.take().is_some() {
-                log::info!("External filesystem watcher stopped");
-            }
-        }
+        stop_watcher(&self.external, "External filesystem watcher");
     }
 
     pub fn stop_all(&self) {
@@ -377,23 +315,15 @@ impl WatcherManager {
         suppression: SuppressionRegistry,
         paths: Vec<String>,
     ) -> Result<(), CommandError> {
-        let mut target_files: HashSet<PathBuf> = HashSet::new();
-        for raw in paths {
-            if let Ok(canon) = external.resolve_authorized_file(&raw) {
-                target_files.insert(canon);
-            }
-        }
-
-        let mut parent_dirs: HashSet<PathBuf> = HashSet::new();
-        for file in &target_files {
-            if let Some(parent) = file.parent() {
-                if let Ok(canon_parent) = std_fs::canonicalize(parent) {
-                    if canon_parent.is_dir() {
-                        parent_dirs.insert(canon_parent);
-                    }
-                }
-            }
-        }
+        let target_files: HashSet<PathBuf> = paths
+            .iter()
+            .filter_map(|raw| external.resolve_authorized_file(raw).ok())
+            .collect();
+        let parent_dirs: HashSet<PathBuf> = target_files
+            .iter()
+            .filter_map(|file| file.parent().and_then(|p| std_fs::canonicalize(p).ok()))
+            .filter(|dir| dir.is_dir())
+            .collect();
 
         if target_files.is_empty() || parent_dirs.is_empty() {
             self.stop_external();
@@ -401,15 +331,14 @@ impl WatcherManager {
         }
 
         {
-            let guard = self.external.lock().map_err(|_| {
-                CommandError::new("LOCK_POISONED", "External watcher lock poisoned")
-            })?;
-            if let Some(existing) = guard.as_ref() {
-                if existing.is_alive() && existing.watched_dirs == parent_dirs {
-                    if let Ok(mut files_guard) = existing.watched_files.write() {
-                        *files_guard = target_files;
-                        return Ok(());
-                    }
+            let guard = lock_watcher(&self.external, "External watcher")?;
+            if let Some(existing) = guard
+                .as_ref()
+                .filter(|e| e.is_alive() && e.state.watched_dirs == parent_dirs)
+            {
+                if let Ok(mut files_guard) = existing.state.watched_files.write() {
+                    *files_guard = target_files;
+                    return Ok(());
                 }
             }
         }
@@ -430,9 +359,7 @@ impl WatcherManager {
                         }
                     }
                 }
-                Err(e) => {
-                    log::warn!("External filesystem watcher error: {e}");
-                }
+                Err(e) => log::warn!("External filesystem watcher error: {e}"),
             },
             Config::default(),
         )
@@ -460,27 +387,25 @@ impl WatcherManager {
         }
 
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let mut guard = self
-            .external
-            .lock()
-            .map_err(|_| CommandError::new("LOCK_POISONED", "External watcher lock poisoned"))?;
-
-        tauri::async_runtime::spawn(run_external_debouncer_loop(
+        let mut guard = lock_watcher(&self.external, "External watcher")?;
+        tauri::async_runtime::spawn(run_debouncer_loop(
             app,
-            Arc::clone(&watched_files),
-            external,
+            DebouncerMode::External {
+                watched_files: Arc::clone(&watched_files),
+                external,
+            },
             suppression,
             event_rx,
             stop_rx,
         ));
-
-        let prev = guard.replace(ActiveExternalWatcher {
-            watched_dirs: parent_dirs,
-            watched_files,
+        drop(guard.replace(ActiveWatcher {
+            state: ExternalWatchState {
+                watched_dirs: parent_dirs,
+                watched_files,
+            },
             _watcher: notify_watcher,
             stop_tx: Some(stop_tx),
-        });
-        drop(prev);
+        }));
 
         log::info!("External filesystem watcher started");
         Ok(())
@@ -492,8 +417,79 @@ struct PendingChange {
     last_seen: Instant,
 }
 
+impl PendingChange {
+    fn ready_at(&self) -> Instant {
+        (self.last_seen + DEBOUNCE_WINDOW).min(self.first_seen + MAX_DEBOUNCE_WAIT)
+    }
+}
+
+#[derive(Clone)]
+enum DebouncerMode {
+    Vault {
+        root: PathBuf,
+    },
+    External {
+        watched_files: Arc<RwLock<HashSet<PathBuf>>>,
+        external: crate::fs::ExternalFileRegistry,
+    },
+}
+
+enum EvalTarget<'a> {
+    Vault(&'a Path),
+    External,
+}
+
+impl DebouncerMode {
+    fn accepts_pending(&self, path: &Path) -> bool {
+        match self {
+            Self::Vault { root } => !should_ignore_watched_path(root, path),
+            Self::External { .. } => true,
+        }
+    }
+
+    fn evaluate(&self, suppression: &SuppressionRegistry, path: &Path) -> Option<FileChangedOnDisk> {
+        match self {
+            Self::Vault { root } => {
+                evaluate_debounced_change(EvalTarget::Vault(root), suppression, path)
+            }
+            Self::External {
+                watched_files,
+                external,
+            } => {
+                let matched = filter_external_event_path(path, watched_files, external)?;
+                evaluate_debounced_change(EvalTarget::External, suppression, &matched)
+            }
+        }
+    }
+}
+
+fn is_atomic_temp_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".tmp")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".swo")
+        || lower.ends_with(".swx")
+        || lower.ends_with(".part")
+        || lower.ends_with(".crdownload")
+        || lower.ends_with('~')
+        || lower.contains(".tmp.")
+        || lower.contains(".tmp-")
+        || (name.starts_with('#') && name.ends_with('#') && name.len() > 2)
+        || (lower.starts_with(".tmp") && !lower.ends_with(".icloud"))
+}
+
 fn should_ignore_watched_path(root: &Path, path: &Path) -> bool {
-    let rel = path.strip_prefix(root).unwrap_or(path);
+    // Strip vault root case-insensitively on macOS APFS so hidden ancestors above `root`
+    // never cause valid vault files to be ignored, while `.BeRead` inside `root` is filtered.
+    let rel_fallback;
+    let rel = match path.strip_prefix(root) {
+        Ok(r) => r,
+        Err(_) => {
+            rel_fallback = PathBuf::from(normalize_rel_path(root, path));
+            rel_fallback.as_path()
+        }
+    };
+
     let mut comps = rel.components().peekable();
     while let Some(comp) = comps.next() {
         if let Component::Normal(part) = comp {
@@ -503,27 +499,48 @@ fn should_ignore_watched_path(root: &Path, path: &Path) -> bool {
             }
             if name.starts_with('.') {
                 let is_last = comps.peek().is_none();
-                if !(is_last && parse_icloud_placeholder(&name).is_some()) {
+                let allowed_icloud = is_last
+                    && parse_icloud_placeholder(&name).is_some_and(|logical| {
+                        !should_skip_entry_name(&logical) && !is_atomic_temp_filename(&logical)
+                    });
+                if !allowed_icloud {
                     return true;
                 }
             }
         }
     }
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if name.ends_with(".tmp")
-            || name.ends_with(".swp")
-            || name.ends_with('~')
-            || (name.starts_with(".tmp") && !name.ends_with(".icloud"))
-        {
-            return true;
+
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_atomic_temp_filename)
+}
+
+fn filter_external_event_path(
+    raw_path: &Path,
+    watched_files: &RwLock<HashSet<PathBuf>>,
+    external: &crate::fs::ExternalFileRegistry,
+) -> Option<PathBuf> {
+    let canon = canonicalize_best_effort(raw_path);
+    let watched = watched_files.read().ok()?;
+    if watched.contains(&canon) && external.is_authorized(&canon) {
+        return Some(canon);
+    }
+    if let Some(logical) = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_icloud_placeholder)
+    {
+        let logical_path = canon.with_file_name(logical);
+        if watched.contains(&logical_path) && external.is_authorized(&logical_path) {
+            return Some(canon);
         }
     }
-    false
+    None
 }
 
 async fn run_debouncer_loop(
     app: AppHandle,
-    root: PathBuf,
+    mode: DebouncerMode,
     suppression: SuppressionRegistry,
     mut event_rx: mpsc::UnboundedReceiver<PathBuf>,
     mut stop_rx: oneshot::Receiver<()>,
@@ -531,46 +548,22 @@ async fn run_debouncer_loop(
     let mut pending: HashMap<PathBuf, PendingChange> = HashMap::new();
 
     loop {
-        let next_deadline = pending
-            .values()
-            .map(|entry| {
-                let debounce_at = entry.last_seen + DEBOUNCE_WINDOW;
-                let max_at = entry.first_seen + MAX_DEBOUNCE_WAIT;
-                debounce_at.min(max_at)
-            })
-            .min();
+        let next_deadline = pending.values().map(PendingChange::ready_at).min();
 
         tokio::select! {
-            _ = &mut stop_rx => {
-                break;
-            }
+            _ = &mut stop_rx => break,
             maybe_path = event_rx.recv() => {
-                match maybe_path {
-                    Some(first_path) => {
-                        let now = Instant::now();
-                        if !should_ignore_watched_path(&root, &first_path) {
-                            pending
-                                .entry(first_path)
-                                .and_modify(|e| e.last_seen = now)
-                                .or_insert(PendingChange {
-                                    first_seen: now,
-                                    last_seen: now,
-                                });
-                        }
-                        while let Ok(extra) = event_rx.try_recv() {
-                            if should_ignore_watched_path(&root, &extra) {
-                                continue;
-                            }
-                            pending
-                                .entry(extra)
-                                .and_modify(|e| e.last_seen = now)
-                                .or_insert(PendingChange {
-                                    first_seen: now,
-                                    last_seen: now,
-                                });
-                        }
+                let Some(first_path) = maybe_path else { break };
+                let now = Instant::now();
+                for path in std::iter::once(first_path)
+                    .chain(std::iter::from_fn(|| event_rx.try_recv().ok()))
+                {
+                    if mode.accepts_pending(&path) {
+                        pending
+                            .entry(path)
+                            .and_modify(|e| e.last_seen = now)
+                            .or_insert(PendingChange { first_seen: now, last_seen: now });
                     }
-                    None => break,
                 }
             }
             _ = async {
@@ -583,34 +576,18 @@ async fn run_debouncer_loop(
                 let now = Instant::now();
                 let ready: Vec<PathBuf> = pending
                     .iter()
-                    .filter_map(|(path, entry)| {
-                        let ready_at = (entry.last_seen + DEBOUNCE_WINDOW)
-                            .min(entry.first_seen + MAX_DEBOUNCE_WAIT);
-                        if now >= ready_at {
-                            Some(path.clone())
-                        } else {
-                            None
-                        }
-                    })
+                    .filter_map(|(path, entry)| (now >= entry.ready_at()).then(|| path.clone()))
                     .collect();
-
                 for path in &ready {
                     pending.remove(path);
                 }
-
                 if !ready.is_empty() {
-                    let root_clone = root.clone();
+                    let mode_clone = mode.clone();
                     let suppression_clone = suppression.clone();
                     let events = tokio::task::spawn_blocking(move || {
                         ready
                             .into_iter()
-                            .filter_map(|path| {
-                                evaluate_debounced_change(
-                                    &root_clone,
-                                    &suppression_clone,
-                                    &path,
-                                )
-                            })
+                            .filter_map(|path| mode_clone.evaluate(&suppression_clone, &path))
                             .collect::<Vec<FileChangedOnDisk>>()
                     })
                     .await
@@ -619,7 +596,6 @@ async fn run_debouncer_loop(
                     if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
                         break;
                     }
-
                     if !events.is_empty() {
                         let _ = app.emit(VAULT_FILE_CHANGED_EVENT, events);
                     }
@@ -630,259 +606,74 @@ async fn run_debouncer_loop(
 }
 
 fn evaluate_debounced_change(
-    root: &Path,
+    target: EvalTarget<'_>,
     suppression: &SuppressionRegistry,
     path: &Path,
 ) -> Option<FileChangedOnDisk> {
-    let rel_path = normalize_rel_path(root, path);
+    let (vault_root, rel_path, allow_dir, log_prefix) = match target {
+        EvalTarget::Vault(root) => (
+            root.to_string_lossy().into_owned(),
+            normalize_rel_path(root, path),
+            true,
+            "watcher",
+        ),
+        EvalTarget::External => (
+            SCRATCH_VAULT_ROOT.to_string(),
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+            false,
+            "external watcher",
+        ),
+    };
+    let path_str = path.to_string_lossy().into_owned();
+
     let meta = match std_fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some(FileChangedOnDisk {
-                kind: "deleted".to_string(),
-                vault_root: Some(root.to_string_lossy().into_owned()),
-                path: path.to_string_lossy().into_owned(),
-                rel_path,
-                sha256: None,
-                modified_ms: None,
-                byte_len: None,
-            });
+            return Some(FileChangedOnDisk::new(
+                "deleted", vault_root, path_str, rel_path, None, None, None,
+            ));
         }
         Err(e) => {
-            log::debug!(
-                "watcher: ignoring non-NotFound metadata error on '{}': {e}",
-                rel_path
-            );
+            log::debug!("{log_prefix}: ignoring non-NotFound metadata error on '{rel_path}': {e}");
             return None;
         }
     };
 
     if meta.is_dir() {
-        return None;
-    }
-
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if parse_icloud_placeholder(name).is_some() {
-            return Some(FileChangedOnDisk {
-                kind: "icloud_placeholder".to_string(),
-                vault_root: Some(root.to_string_lossy().into_owned()),
-                path: path.to_string_lossy().into_owned(),
+        return (allow_dir && !rel_path.is_empty()).then(|| {
+            FileChangedOnDisk::new(
+                "modified",
+                vault_root,
+                path_str,
                 rel_path,
-                sha256: None,
-                modified_ms: None,
-                byte_len: None,
-            });
-        }
+                None,
+                meta.modified().ok().and_then(system_time_to_ms),
+                None,
+            )
+        });
     }
 
-    let (sha256, byte_len) = if suppression.has_active_lease(path) {
-        let bytes = match std_fs::read(path) {
-            Ok(b) => b,
-            Err(_) => return None,
-        };
-        let digest = sha256_hex(&bytes);
-        if suppression.check_and_consume(path, &digest) {
-            return None;
-        }
-        (Some(digest), Some(bytes.len()))
-    } else {
-        (None, usize::try_from(meta.len()).ok())
-    };
-
-    let modified_ms = meta.modified().ok().and_then(system_time_to_ms);
-
-    Some(FileChangedOnDisk {
-        kind: "modified".to_string(),
-        vault_root: Some(root.to_string_lossy().into_owned()),
-        path: path.to_string_lossy().into_owned(),
-        rel_path,
-        sha256,
-        modified_ms,
-        byte_len,
-    })
-}
-
-fn filter_external_event_path(
-    raw_path: &Path,
-    watched_files: &RwLock<HashSet<PathBuf>>,
-    external: &crate::fs::ExternalFileRegistry,
-) -> Option<PathBuf> {
-    let canon = canonicalize_suppression_key(raw_path);
-    let watched = watched_files.read().ok()?;
-    if watched.contains(&canon) && external.is_authorized(&canon) {
-        return Some(canon);
-    }
-    if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
-        if let Some(logical) = parse_icloud_placeholder(name) {
-            let logical_path = canon.with_file_name(logical);
-            if watched.contains(&logical_path) && external.is_authorized(&logical_path) {
-                return Some(canon);
-            }
-        }
-    }
-    None
-}
-
-async fn run_external_debouncer_loop(
-    app: AppHandle,
-    watched_files: Arc<RwLock<HashSet<PathBuf>>>,
-    external: crate::fs::ExternalFileRegistry,
-    suppression: SuppressionRegistry,
-    mut event_rx: mpsc::UnboundedReceiver<PathBuf>,
-    mut stop_rx: oneshot::Receiver<()>,
-) {
-    let mut pending: HashMap<PathBuf, PendingChange> = HashMap::new();
-
-    loop {
-        let next_deadline = pending
-            .values()
-            .map(|entry| {
-                let debounce_at = entry.last_seen + DEBOUNCE_WINDOW;
-                let max_at = entry.first_seen + MAX_DEBOUNCE_WAIT;
-                debounce_at.min(max_at)
-            })
-            .min();
-
-        tokio::select! {
-            _ = &mut stop_rx => {
-                break;
-            }
-            maybe_path = event_rx.recv() => {
-                match maybe_path {
-                    Some(first_path) => {
-                        let now = Instant::now();
-                        pending
-                            .entry(first_path)
-                            .and_modify(|e| e.last_seen = now)
-                            .or_insert(PendingChange {
-                                first_seen: now,
-                                last_seen: now,
-                            });
-                        while let Ok(extra) = event_rx.try_recv() {
-                            pending
-                                .entry(extra)
-                                .and_modify(|e| e.last_seen = now)
-                                .or_insert(PendingChange {
-                                    first_seen: now,
-                                    last_seen: now,
-                                });
-                        }
-                    }
-                    None => break,
-                }
-            }
-            _ = async {
-                if let Some(deadline) = next_deadline {
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                let now = Instant::now();
-                let ready: Vec<PathBuf> = pending
-                    .iter()
-                    .filter_map(|(path, entry)| {
-                        let ready_at = (entry.last_seen + DEBOUNCE_WINDOW)
-                            .min(entry.first_seen + MAX_DEBOUNCE_WAIT);
-                        if now >= ready_at {
-                            Some(path.clone())
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-
-                for path in &ready {
-                    pending.remove(path);
-                }
-
-                if !ready.is_empty() {
-                    let watched_clone = Arc::clone(&watched_files);
-                    let external_clone = external.clone();
-                    let suppression_clone = suppression.clone();
-                    let events = tokio::task::spawn_blocking(move || {
-                        ready
-                            .into_iter()
-                            .filter_map(|path| {
-                                let matched = filter_external_event_path(
-                                    &path,
-                                    &watched_clone,
-                                    &external_clone,
-                                )?;
-                                evaluate_external_debounced_change(&suppression_clone, &matched)
-                            })
-                            .collect::<Vec<FileChangedOnDisk>>()
-                    })
-                    .await
-                    .unwrap_or_default();
-
-                    if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-                        break;
-                    }
-
-                    if !events.is_empty() {
-                        let _ = app.emit(VAULT_FILE_CHANGED_EVENT, events);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn evaluate_external_debounced_change(
-    suppression: &SuppressionRegistry,
-    path: &Path,
-) -> Option<FileChangedOnDisk> {
-    let rel_path = path
+    if path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned());
-
-    let meta = match std_fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Some(FileChangedOnDisk {
-                kind: "deleted".to_string(),
-                vault_root: Some(SCRATCH_VAULT_ROOT.to_string()),
-                path: path.to_string_lossy().into_owned(),
-                rel_path,
-                sha256: None,
-                modified_ms: None,
-                byte_len: None,
-            });
-        }
-        Err(e) => {
-            log::debug!(
-                "external watcher: ignoring non-NotFound metadata error on '{}': {e}",
-                rel_path
-            );
-            return None;
-        }
-    };
-
-    if meta.is_dir() {
-        return None;
-    }
-
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if parse_icloud_placeholder(name).is_some() {
-            return Some(FileChangedOnDisk {
-                kind: "icloud_placeholder".to_string(),
-                vault_root: Some(SCRATCH_VAULT_ROOT.to_string()),
-                path: path.to_string_lossy().into_owned(),
-                rel_path,
-                sha256: None,
-                modified_ms: None,
-                byte_len: None,
-            });
-        }
+        .and_then(|n| n.to_str())
+        .and_then(parse_icloud_placeholder)
+        .is_some()
+    {
+        return Some(FileChangedOnDisk::new(
+            "icloud_placeholder",
+            vault_root,
+            path_str,
+            rel_path,
+            None,
+            None,
+            None,
+        ));
     }
 
     let (sha256, byte_len) = if suppression.has_active_lease(path) {
-        let bytes = match std_fs::read(path) {
-            Ok(b) => b,
-            Err(_) => return None,
-        };
+        let bytes = std_fs::read(path).ok()?;
         let digest = sha256_hex(&bytes);
         if suppression.check_and_consume(path, &digest) {
             return None;
@@ -892,57 +683,68 @@ fn evaluate_external_debounced_change(
         (None, usize::try_from(meta.len()).ok())
     };
 
-    let modified_ms = meta.modified().ok().and_then(system_time_to_ms);
-
-    Some(FileChangedOnDisk {
-        kind: "modified".to_string(),
-        vault_root: Some(SCRATCH_VAULT_ROOT.to_string()),
-        path: path.to_string_lossy().into_owned(),
+    Some(FileChangedOnDisk::new(
+        "modified",
+        vault_root,
+        path_str,
         rel_path,
         sha256,
-        modified_ms,
+        meta.modified().ok().and_then(system_time_to_ms),
         byte_len,
+    ))
+}
+
+fn resolve_watch_target(vault: &VaultState, path: Option<&str>) -> Result<PathBuf, CommandError> {
+    let requested = path.map(str::trim).filter(|s| !s.is_empty());
+    crate::fs::require_active_vault_root(vault, requested)
+}
+
+async fn run_blocking_watcher<F>(f: F) -> Result<(), CommandError>
+where
+    F: FnOnce() -> Result<(), CommandError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| CommandError::new("TASK_ERROR", format!("Blocking watcher task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn start_watching(path: Option<String>, app: AppHandle) -> Result<(), CommandError> {
+    run_blocking_watcher(move || {
+        let target = resolve_watch_target(app.state::<VaultState>().inner(), path.as_deref())
+            .map_err(|e| {
+                log::warn!("start_watching failed: {e}");
+                e
+            })?;
+        app.state::<WatcherManager>().start(
+            app.clone(),
+            target,
+            app.state::<SuppressionRegistry>().inner().clone(),
+        )
     })
+    .await
 }
 
 #[tauri::command]
-pub fn start_watching(
-    path: Option<String>,
-    vault: State<'_, VaultState>,
-    watcher: State<'_, WatcherManager>,
-    suppression: State<'_, SuppressionRegistry>,
-    app: AppHandle,
-) -> Result<(), CommandError> {
-    let target = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => vault.get_root().map_err(|e| {
-            log::warn!("start_watching failed: {e}");
-            e
-        })?,
-    };
-    watcher.start(app, target, suppression.inner().clone())
+pub async fn stop_watching(app: AppHandle) -> Result<(), CommandError> {
+    run_blocking_watcher(move || {
+        app.state::<WatcherManager>().stop();
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn stop_watching(watcher: State<'_, WatcherManager>) -> Result<(), CommandError> {
-    watcher.stop();
-    Ok(())
-}
-
-#[tauri::command]
-pub fn watch_external_files(
-    app: AppHandle,
-    watcher: State<'_, WatcherManager>,
-    external: State<'_, crate::fs::ExternalFileRegistry>,
-    suppression: State<'_, SuppressionRegistry>,
-    paths: Vec<String>,
-) -> Result<(), CommandError> {
-    watcher.watch_external(
-        app,
-        external.inner().clone(),
-        suppression.inner().clone(),
-        paths,
-    )
+pub async fn watch_external_files(app: AppHandle, paths: Vec<String>) -> Result<(), CommandError> {
+    run_blocking_watcher(move || {
+        app.state::<WatcherManager>().watch_external(
+            app.clone(),
+            app.state::<crate::fs::ExternalFileRegistry>().inner().clone(),
+            app.state::<SuppressionRegistry>().inner().clone(),
+            paths,
+        )
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1046,21 +848,23 @@ mod tests {
         std_fs::write(&file, "hello").unwrap();
 
         let reg = SuppressionRegistry::default();
-        let ev = evaluate_debounced_change(dir.path(), &reg, &file).expect("external modify");
+        let ev = evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &file)
+            .expect("external modify");
         assert_eq!(ev.kind, "modified");
         assert!(ev.sha256.is_none());
         assert_eq!(ev.byte_len, Some(5));
 
         let digest = sha256_hex(b"hello");
         reg.register(&file, digest.clone());
-        assert!(evaluate_debounced_change(dir.path(), &reg, &file).is_none());
+        assert!(evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &file).is_none());
         // Multi-burst identical-SHA event remains suppressed while lease is active.
-        assert!(evaluate_debounced_change(dir.path(), &reg, &file).is_none());
+        assert!(evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &file).is_none());
 
         // External write with different content/digest passes through with computed hash.
         std_fs::write(&file, "external").unwrap();
         let external_digest = sha256_hex(b"external");
-        let ev2 = evaluate_debounced_change(dir.path(), &reg, &file).expect("mismatched lease");
+        let ev2 = evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &file)
+            .expect("mismatched lease");
         assert_eq!(ev2.kind, "modified");
         assert_eq!(ev2.sha256.as_deref(), Some(external_digest.as_str()));
         assert_eq!(ev2.byte_len, Some(8));
@@ -1073,8 +877,8 @@ mod tests {
 
         // Missing file -> ErrorKind::NotFound -> classified as "deleted".
         let missing = dir.path().join("gone.md");
-        let deleted_ev =
-            evaluate_debounced_change(dir.path(), &reg, &missing).expect("missing file");
+        let deleted_ev = evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &missing)
+            .expect("missing file");
         assert_eq!(deleted_ev.kind, "deleted");
         assert_eq!(deleted_ev.rel_path, "gone.md");
 
@@ -1082,7 +886,10 @@ mod tests {
         let regular_file = dir.path().join("plain.md");
         std_fs::write(&regular_file, "hello").unwrap();
         let invalid_child = regular_file.join("nested.md");
-        assert!(evaluate_debounced_change(dir.path(), &reg, &invalid_child).is_none());
+        assert!(
+            evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &invalid_child)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1106,18 +913,88 @@ mod tests {
         assert!(filter_external_event_path(&sibling_file, &watched, &external).is_none());
 
         let suppression = SuppressionRegistry::default();
-        let ev = evaluate_external_debounced_change(&suppression, &canon_auth)
+        let ev = evaluate_debounced_change(EvalTarget::External, &suppression, &canon_auth)
             .expect("external change event");
         assert_eq!(ev.kind, "modified");
         assert_eq!(ev.vault_root.as_deref(), Some("__scratch__"));
         assert_eq!(ev.rel_path, "loose.md");
 
         suppression.register(&canon_auth, sha256_hex(b"hello"));
-        assert!(evaluate_external_debounced_change(&suppression, &canon_auth).is_none());
+        assert!(
+            evaluate_debounced_change(EvalTarget::External, &suppression, &canon_auth).is_none()
+        );
 
         external
             .unauthorize(authorized_file.to_str().unwrap())
             .unwrap();
         assert!(filter_external_event_path(&authorized_file, &watched, &external).is_none());
+    }
+
+    #[test]
+    fn evaluate_debounced_change_emits_events_for_empty_directories_and_ignores_vault_root() {
+        let dir = TempDir::new().unwrap();
+        let reg = SuppressionRegistry::default();
+
+        // Events on the vault root itself should not trigger spurious tree refreshes.
+        assert!(
+            evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, dir.path()).is_none()
+        );
+
+        // Creating an empty directory emits a "modified" event so the tree refreshes.
+        let empty_dir = dir.path().join("empty-folder");
+        std_fs::create_dir(&empty_dir).unwrap();
+        let created_ev = evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &empty_dir)
+            .expect("created empty dir");
+        assert_eq!(created_ev.kind, "modified");
+        assert_eq!(created_ev.rel_path, "empty-folder");
+        assert_eq!(
+            created_ev.vault_root.as_deref(),
+            Some(dir.path().to_string_lossy().as_ref())
+        );
+        assert!(created_ev.sha256.is_none());
+        assert!(created_ev.byte_len.is_none());
+        assert!(created_ev.modified_ms.is_some());
+
+        // Nested empty directories emit normalized relative paths.
+        let nested_dir = empty_dir.join("nested");
+        std_fs::create_dir(&nested_dir).unwrap();
+        let nested_ev = evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &nested_dir)
+            .expect("nested empty dir");
+        assert_eq!(nested_ev.kind, "modified");
+        assert_eq!(nested_ev.rel_path, "empty-folder/nested");
+
+        // Removing an empty directory emits a "deleted" event so the tree updates.
+        std_fs::remove_dir(&nested_dir).unwrap();
+        let removed_nested_ev =
+            evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &nested_dir)
+                .expect("removed nested dir");
+        assert_eq!(removed_nested_ev.kind, "deleted");
+        assert_eq!(removed_nested_ev.rel_path, "empty-folder/nested");
+
+        std_fs::remove_dir(&empty_dir).unwrap();
+        let removed_ev = evaluate_debounced_change(EvalTarget::Vault(dir.path()), &reg, &empty_dir)
+            .expect("removed empty dir");
+        assert_eq!(removed_ev.kind, "deleted");
+        assert_eq!(removed_ev.rel_path, "empty-folder");
+    }
+
+    #[test]
+    fn resolve_watch_target_validates_against_active_vault_root() {
+        let dir = TempDir::new().unwrap();
+        let other_dir = TempDir::new().unwrap();
+        let canon = std_fs::canonicalize(dir.path()).unwrap();
+        let other_canon = std_fs::canonicalize(other_dir.path()).unwrap();
+        let canon_str = canon.to_str().unwrap();
+        let other_str = other_canon.to_str().unwrap();
+
+        let vault = VaultState::default();
+        assert!(resolve_watch_target(&vault, None).is_err());
+        assert!(resolve_watch_target(&vault, Some(canon_str)).is_err());
+
+        vault.set_root(canon.clone()).unwrap();
+        assert_eq!(resolve_watch_target(&vault, None).unwrap(), canon);
+        assert_eq!(resolve_watch_target(&vault, Some("   ")).unwrap(), canon);
+        assert_eq!(resolve_watch_target(&vault, Some(canon_str)).unwrap(), canon);
+        assert!(resolve_watch_target(&vault, Some(other_str)).is_err());
     }
 }

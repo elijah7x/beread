@@ -99,28 +99,21 @@ export function escapeCellPipes(cell: string): string {
   return out;
 }
 
-interface SplitRowResult {
-  cells: string[];
-  pipeCount: number;
-}
-
 /**
- * Splits a single GFM table row into trimmed cells, respecting escaped pipes
- * (`\|`) and inline code spans (`` `a | b` ``).
+ * Locates indices of unescaped `|` separators outside balanced inline backtick
+ * code spans.
  */
-function splitTableRow(line: string, unescapePipes: boolean): SplitRowResult {
-  const trimmed = line.trim();
+function findUnescapedPipeIndices(text: string): number[] {
   const pipeIndices: number[] = [];
-
   let i = 0;
-  while (i < trimmed.length) {
-    const ch = trimmed.charCodeAt(i);
-    if (ch === 96 /* ` */ && countPrecedingBackslashes(trimmed, i) % 2 === 0) {
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 96 /* ` */ && countPrecedingBackslashes(text, i) % 2 === 0) {
       let run = 0;
-      while (i + run < trimmed.length && trimmed.charCodeAt(i + run) === 96) {
+      while (i + run < text.length && text.charCodeAt(i + run) === 96) {
         run += 1;
       }
-      const closeEnd = findClosingBackticks(trimmed, i + run, run);
+      const closeEnd = findClosingBackticks(text, i + run, run);
       if (closeEnd !== -1) {
         i = closeEnd;
         continue;
@@ -128,40 +121,85 @@ function splitTableRow(line: string, unescapePipes: boolean): SplitRowResult {
       i += run;
       continue;
     }
-    if (ch === 124 /* | */ && countPrecedingBackslashes(trimmed, i) % 2 === 0) {
+    if (ch === 124 /* | */ && countPrecedingBackslashes(text, i) % 2 === 0) {
       pipeIndices.push(i);
     }
     i += 1;
   }
+  return pipeIndices;
+}
 
-  if (pipeIndices.length === 0) {
-    const cell = unescapePipes ? unescapeCellPipes(trimmed) : trimmed;
-    return { cells: [cell], pipeCount: 0 };
+interface TokenizedGfmRow {
+  cells: Array<{ start: number; end: number }>;
+  pipeCount: number;
+  hasLeadingPipe: boolean;
+  hasTrailingPipe: boolean;
+  trimmedStart: number;
+  trimmedEnd: number;
+}
+
+/**
+ * Tokenizes a single GFM table row into raw cell `[start, end)` spans in `line`,
+ * respecting escaped pipes (`\|`), balanced inline code spans, and outer pipes.
+ */
+function tokenizeGfmRowCells(line: string): TokenizedGfmRow {
+  const trimmedStart = line.search(/\S/);
+  if (trimmedStart === -1) {
+    return { cells: [], pipeCount: 0, hasLeadingPipe: false, hasTrailingPipe: false, trimmedStart: -1, trimmedEnd: 0 };
   }
 
-  const rawParts: string[] = [];
-  let start = 0;
-  for (const pipeIdx of pipeIndices) {
-    rawParts.push(trimmed.slice(start, pipeIdx));
-    start = pipeIdx + 1;
-  }
-  rawParts.push(trimmed.slice(start));
+  const trimmedEnd = line.trimEnd().length;
+  const pipeIndices = findUnescapedPipeIndices(line);
+  const pipeCount = pipeIndices.length;
+  const hasLeadingPipe = pipeCount > 0 && pipeIndices[0] === trimmedStart;
+  const lastPipe = pipeCount > 0 ? pipeIndices[pipeCount - 1] : -1;
 
-  // Drop empty leading/trailing elements produced by outer pipes
-  if (pipeIndices[0] === 0) {
-    rawParts.shift();
-  }
-  if (pipeIndices[pipeIndices.length - 1] === trimmed.length - 1) {
-    rawParts.pop();
+  // A lone outer pipe (`|`) encloses zero cells.
+  if (hasLeadingPipe && pipeCount === 1 && lastPipe === trimmedEnd - 1) {
+    return { cells: [], pipeCount: 1, hasLeadingPipe: true, hasTrailingPipe: true, trimmedStart, trimmedEnd };
   }
 
-  const cells = rawParts.map((part) => {
-    const t = part.trim();
+  const hasTrailingPipe = pipeCount > (hasLeadingPipe ? 1 : 0) && lastPipe === trimmedEnd - 1;
+  const cells: Array<{ start: number; end: number }> = [];
+  let segStart = hasLeadingPipe ? pipeIndices[0] + 1 : trimmedStart;
+  for (let i = hasLeadingPipe ? 1 : 0, end = hasTrailingPipe ? pipeCount - 1 : pipeCount; i < end; i++) {
+    cells.push({ start: segStart, end: pipeIndices[i] });
+    segStart = pipeIndices[i] + 1;
+  }
+  cells.push({ start: segStart, end: hasTrailingPipe ? lastPipe : trimmedEnd });
+  return { cells, pipeCount, hasLeadingPipe, hasTrailingPipe, trimmedStart, trimmedEnd };
+}
+
+function splitTableRow(line: string, unescapePipes: boolean): { cells: string[]; pipeCount: number } {
+  const { cells: spans, pipeCount, trimmedStart } = tokenizeGfmRowCells(line);
+  if (trimmedStart === -1) return { cells: [''], pipeCount: 0 };
+  const cells = spans.map(({ start, end }) => {
+    const t = line.slice(start, end).trim();
     return unescapePipes ? unescapeCellPipes(t) : t;
   });
-
-  return { cells, pipeCount: pipeIndices.length };
+  return { cells, pipeCount };
 }
+
+function normalizeAlignments(alignments: readonly TableAlignment[], colCount: number): TableAlignment[] {
+  return Array.from({ length: colCount }, (_, c) => (c < alignments.length ? alignments[c] : null));
+}
+
+function padRow(row: readonly string[], colCount: number): string[] {
+  const copy = row.slice();
+  while (copy.length < colCount) copy.push('');
+  return copy;
+}
+
+const insertAt = <T>(arr: readonly T[], index: number, value: T): T[] => [
+  ...arr.slice(0, index),
+  value,
+  ...arr.slice(index),
+];
+
+const removeAt = <T>(arr: readonly T[], index: number): T[] => [
+  ...arr.slice(0, index),
+  ...arr.slice(index + 1),
+];
 
 function parseAlignment(cell: string): TableAlignment | undefined {
   const trimmed = cell.trim();
@@ -235,12 +273,7 @@ export function parseGfmTable(rawText: string): ParsedGfmTable | null {
   const colCount = headerSplit.cells.length;
   const rows: string[][] = [];
   for (let i = 2; i < lines.length; i++) {
-    const bodySplit = splitTableRow(lines[i], true);
-    const rowCells = bodySplit.cells.slice(0, colCount);
-    while (rowCells.length < colCount) {
-      rowCells.push('');
-    }
-    rows.push(rowCells);
+    rows.push(padRow(splitTableRow(lines[i], true).cells, colCount));
   }
 
   const leadingIndent = computeCommonLeadingIndent(lines);
@@ -254,25 +287,14 @@ export function parseGfmTable(rawText: string): ParsedGfmTable | null {
 }
 
 function buildDelimiterToken(alignment: TableAlignment, width: number): string {
-  if (alignment === 'center') {
-    const dashes = Math.max(3, width - 2);
-    return `:${'-'.repeat(dashes)}:`;
-  }
-  if (alignment === 'left') {
-    const dashes = Math.max(3, width - 1);
-    return `:${'-'.repeat(dashes)}`;
-  }
-  if (alignment === 'right') {
-    const dashes = Math.max(3, width - 1);
-    return `${'-'.repeat(dashes)}:`;
-  }
+  if (alignment === 'center') return `:${'-'.repeat(Math.max(3, width - 2))}:`;
+  if (alignment === 'left') return `:${'-'.repeat(Math.max(3, width - 1))}`;
+  if (alignment === 'right') return `${'-'.repeat(Math.max(3, width - 1))}:`;
   return '-'.repeat(Math.max(3, width));
 }
 
 function minDelimiterWidth(alignment: TableAlignment): number {
-  if (alignment === 'center') return 5;
-  if (alignment === 'left' || alignment === 'right') return 4;
-  return 3;
+  return alignment === 'center' ? 5 : alignment ? 4 : 3;
 }
 
 /**
@@ -285,21 +307,27 @@ export function serializeGfmTable(
   const colCount = table.headers.length;
   if (colCount === 0) return '';
 
-  const alignments: TableAlignment[] = Array.from({ length: colCount }, (_, c) =>
-    c < table.alignments.length ? table.alignments[c] : null
-  );
+  const alignments = normalizeAlignments(table.alignments, colCount);
 
   const escapedHeaders = table.headers.map((h) => escapeCellPipes(h.trim()));
-  const escapedRows = table.rows.map((row) =>
-    Array.from({ length: colCount }, (_, c) =>
+  const escapedRows = table.rows.map((row) => {
+    const rowLen = Math.max(colCount, row.length);
+    return Array.from({ length: rowLen }, (_, c) =>
       escapeCellPipes((row[c] ?? '').trim())
-    )
-  );
+    );
+  });
 
-  const widths: number[] = Array.from({ length: colCount }, (_, c) => {
-    let w = Math.max(minDelimiterWidth(alignments[c]), escapedHeaders[c].length);
+  const maxCols = escapedRows.reduce(
+    (max, row) => Math.max(max, row.length),
+    colCount
+  );
+  const widths: number[] = Array.from({ length: maxCols }, (_, c) => {
+    let w =
+      c < colCount
+        ? Math.max(minDelimiterWidth(alignments[c]), escapedHeaders[c].length)
+        : 0;
     for (const row of escapedRows) {
-      if (row[c].length > w) {
+      if (c < row.length && row[c].length > w) {
         w = row[c].length;
       }
     }
@@ -312,6 +340,7 @@ export function serializeGfmTable(
 
   const headerLine = formatRow(escapedHeaders);
   const delimiterLine = `${indent}| ${widths
+    .slice(0, colCount)
     .map((w, c) => buildDelimiterToken(alignments[c], w))
     .join(' | ')} |`;
   const bodyLines = escapedRows.map((row) => formatRow(row));
@@ -329,11 +358,14 @@ export function updateTableCell(
   colIndex: number,
   value: string
 ): ParsedGfmTable {
-  if (colIndex < 0 || colIndex >= table.headers.length) {
+  if (colIndex < 0) {
     return table;
   }
 
   if (rowIndex === -1) {
+    if (colIndex >= table.headers.length) {
+      return table;
+    }
     const nextHeaders = table.headers.slice();
     nextHeaders[colIndex] = value;
     return {
@@ -346,12 +378,13 @@ export function updateTableCell(
     return table;
   }
 
+  if (colIndex >= Math.max(table.headers.length, table.rows[rowIndex].length)) {
+    return table;
+  }
+
   const nextRows = table.rows.map((row, idx) => {
     if (idx !== rowIndex) return row;
-    const copy = row.slice();
-    while (copy.length < table.headers.length) {
-      copy.push('');
-    }
+    const copy = padRow(row, table.headers.length);
     copy[colIndex] = value;
     return copy;
   });
@@ -370,19 +403,9 @@ export function insertTableRow(
   atIndex: number = table.rows.length,
   cells?: string[]
 ): ParsedGfmTable {
-  const colCount = table.headers.length;
   const clampedIndex = Math.max(0, Math.min(table.rows.length, atIndex));
-  const newRow = Array.from({ length: colCount }, (_, c) => cells?.[c] ?? '');
-  const nextRows = [
-    ...table.rows.slice(0, clampedIndex),
-    newRow,
-    ...table.rows.slice(clampedIndex),
-  ];
-
-  return {
-    ...table,
-    rows: nextRows,
-  };
+  const newRow = Array.from({ length: table.headers.length }, (_, c) => cells?.[c] ?? '');
+  return { ...table, rows: insertAt(table.rows, clampedIndex, newRow) };
 }
 
 /**
@@ -392,17 +415,8 @@ export function deleteTableRow(
   table: ParsedGfmTable,
   rowIndex: number
 ): ParsedGfmTable {
-  if (rowIndex < 0 || rowIndex >= table.rows.length) {
-    return table;
-  }
-
-  return {
-    ...table,
-    rows: [
-      ...table.rows.slice(0, rowIndex),
-      ...table.rows.slice(rowIndex + 1),
-    ],
-  };
+  if (rowIndex < 0 || rowIndex >= table.rows.length) return table;
+  return { ...table, rows: removeAt(table.rows, rowIndex) };
 }
 
 /**
@@ -416,37 +430,11 @@ export function insertTableColumn(
 ): ParsedGfmTable {
   const colCount = table.headers.length;
   const clampedIndex = Math.max(0, Math.min(colCount, atIndex));
-
-  const nextHeaders = [
-    ...table.headers.slice(0, clampedIndex),
-    header,
-    ...table.headers.slice(clampedIndex),
-  ];
-
-  const normalizedAlignments: TableAlignment[] = Array.from(
-    { length: colCount },
-    (_, c) => (c < table.alignments.length ? table.alignments[c] : null)
-  );
-  const nextAlignments = [
-    ...normalizedAlignments.slice(0, clampedIndex),
-    alignment,
-    ...normalizedAlignments.slice(clampedIndex),
-  ];
-
-  const nextRows = table.rows.map((row) => {
-    const padded = Array.from({ length: colCount }, (_, c) => row[c] ?? '');
-    return [
-      ...padded.slice(0, clampedIndex),
-      '',
-      ...padded.slice(clampedIndex),
-    ];
-  });
-
   return {
     ...table,
-    headers: nextHeaders,
-    alignments: nextAlignments,
-    rows: nextRows,
+    headers: insertAt(table.headers, clampedIndex, header),
+    alignments: insertAt(normalizeAlignments(table.alignments, colCount), clampedIndex, alignment),
+    rows: table.rows.map((row) => insertAt(padRow(row, colCount), clampedIndex, '')),
   };
 }
 
@@ -459,34 +447,12 @@ export function deleteTableColumn(
   colIndex: number
 ): ParsedGfmTable {
   const colCount = table.headers.length;
-  if (colCount <= 1 || colIndex < 0 || colIndex >= colCount) {
-    return table;
-  }
-
-  const nextHeaders = [
-    ...table.headers.slice(0, colIndex),
-    ...table.headers.slice(colIndex + 1),
-  ];
-
-  const normalizedAlignments: TableAlignment[] = Array.from(
-    { length: colCount },
-    (_, c) => (c < table.alignments.length ? table.alignments[c] : null)
-  );
-  const nextAlignments = [
-    ...normalizedAlignments.slice(0, colIndex),
-    ...normalizedAlignments.slice(colIndex + 1),
-  ];
-
-  const nextRows = table.rows.map((row) => {
-    const padded = Array.from({ length: colCount }, (_, c) => row[c] ?? '');
-    return [...padded.slice(0, colIndex), ...padded.slice(colIndex + 1)];
-  });
-
+  if (colCount <= 1 || colIndex < 0 || colIndex >= colCount) return table;
   return {
     ...table,
-    headers: nextHeaders,
-    alignments: nextAlignments,
-    rows: nextRows,
+    headers: removeAt(table.headers, colIndex),
+    alignments: removeAt(normalizeAlignments(table.alignments, colCount), colIndex),
+    rows: table.rows.map((row) => removeAt(padRow(row, colCount), colIndex)),
   };
 }
 
@@ -509,10 +475,7 @@ export function cycleColumnAlignment(
     return table;
   }
 
-  const nextAlignments: TableAlignment[] = Array.from(
-    { length: colCount },
-    (_, c) => (c < table.alignments.length ? table.alignments[c] : null)
-  );
+  const nextAlignments = normalizeAlignments(table.alignments, colCount);
   const current = nextAlignments[colIndex];
   const currentIdx = ALIGNMENT_CYCLE.indexOf(current);
   nextAlignments[colIndex] =
@@ -535,7 +498,7 @@ export function patchGfmTableCell(
   colIndex: number,
   nextValue: string
 ): { from: number; to: number; insert: string } | null {
-  if (colIndex < 0) return null;
+  if (colIndex < 0 || rowIndex < -1) return null;
 
   // Map each line to its [start, end] offsets inside rawText (excluding line break).
   const lineSpans: Array<{ start: number; end: number }> = [];
@@ -564,87 +527,63 @@ export function patchGfmTableCell(
 
   const { start: lineStart, end: lineEnd } = lineSpans[targetLineIndex];
   const line = rawText.slice(lineStart, lineEnd);
+  const row = tokenizeGfmRowCells(line);
+  if (row.trimmedStart === -1) return null;
 
-  // Locate unescaped `|` separators outside inline code spans.
-  const pipeIndices: number[] = [];
-  let i = 0;
-  while (i < line.length) {
-    const ch = line.charCodeAt(i);
-    if (ch === 96 /* ` */ && countPrecedingBackslashes(line, i) % 2 === 0) {
-      let run = 0;
-      while (i + run < line.length && line.charCodeAt(i + run) === 96) {
-        run += 1;
-      }
-      const closeEnd = findClosingBackticks(line, i + run, run);
-      if (closeEnd !== -1) {
-        i = closeEnd;
-        continue;
-      }
-    }
-    if (ch === 124 /* | */ && countPrecedingBackslashes(line, i) % 2 === 0) {
-      pipeIndices.push(i);
-    }
-    i += 1;
-  }
-
-  // Determine cell segment bounds (handling optional leading/trailing pipes).
-  const trimmedStartIdx = line.search(/\S/);
-  if (trimmedStartIdx === -1) return null;
-  const trimmedEndIdx = line.trimEnd().length;
-
-  const hasLeadingPipe =
-    pipeIndices.length > 0 && pipeIndices[0] === trimmedStartIdx;
-  const hasTrailingPipe =
-    pipeIndices.length > (hasLeadingPipe ? 1 : 0) &&
-    pipeIndices[pipeIndices.length - 1] === trimmedEndIdx - 1;
-
-  const internalPipes = pipeIndices.slice(
-    hasLeadingPipe ? 1 : 0,
-    hasTrailingPipe ? pipeIndices.length - 1 : pipeIndices.length
-  );
-
-  const cellStartBounds: number[] = [];
-  const cellEndBounds: number[] = [];
-  let segStart = hasLeadingPipe ? pipeIndices[0] + 1 : trimmedStartIdx;
-  for (const pIdx of internalPipes) {
-    cellStartBounds.push(segStart);
-    cellEndBounds.push(pIdx);
-    segStart = pIdx + 1;
-  }
-  const finalEnd = hasTrailingPipe
-    ? pipeIndices[pipeIndices.length - 1]
-    : trimmedEndIdx;
-  cellStartBounds.push(segStart);
-  cellEndBounds.push(finalEnd);
-
-  if (colIndex >= cellStartBounds.length) {
-    return null;
-  }
-
-  const rawCellStart = cellStartBounds[colIndex];
-  const rawCellEnd = cellEndBounds[colIndex];
-  const rawCell = line.slice(rawCellStart, rawCellEnd);
   const escapedNext = escapeCellPipes(nextValue.replace(/\r?\n/g, ' ').trim());
 
-  // Preserve leading/trailing padding convention around non-empty cells;
-  // for whitespace-only cells, use single-space padding so the same whitespace
-  // is not captured by both leadMatch and trailMatch.
-  const isWhitespaceOnly = rawCell.trim().length === 0;
-  const leadMatch = isWhitespaceOnly ? null : rawCell.match(/^[ \t]*/);
-  const trailMatch = isWhitespaceOnly ? null : rawCell.match(/[ \t]*$/);
-  const leadPad = leadMatch && leadMatch[0].length > 0 ? leadMatch[0] : ' ';
-  const trailPad = trailMatch && trailMatch[0].length > 0 ? trailMatch[0] : ' ';
-  const isFirstUnpiped = !hasLeadingPipe && colIndex === 0;
-  const isLastUnpiped = !hasTrailingPipe && colIndex === cellStartBounds.length - 1;
+  if (colIndex >= row.cells.length) {
+    // Only body rows can be shorter than the header (padded in the model).
+    if (rowIndex < 0 || lineSpans.length < 2) {
+      return null;
+    }
+    const headerLine = rawText.slice(lineSpans[0].start, lineSpans[0].end);
+    const headerColCount = tokenizeGfmRowCells(headerLine).cells.length;
+    if (colIndex >= headerColCount) {
+      return null;
+    }
+    const insertPos = lineStart + row.trimmedEnd;
+    // Editing a model-padded missing cell to empty requires rewriting zero bytes.
+    if (escapedNext.length === 0) {
+      return { from: insertPos, to: insertPos, insert: '' };
+    }
+    const missingBefore = colIndex - row.cells.length;
+    const insert = row.hasTrailingPipe
+      ? `${'  |'.repeat(missingBefore)} ${escapedNext} |`
+      : ` |${'  |'.repeat(missingBefore)} ${escapedNext}`;
+    return { from: insertPos, to: insertPos, insert };
+  }
 
-  const formattedCell =
-    (isFirstUnpiped ? '' : leadPad) +
-    escapedNext +
-    (isLastUnpiped ? '' : trailPad);
+  const { start: rawCellStart, end: rawCellEnd } = row.cells[colIndex];
+  const rawCell = line.slice(rawCellStart, rawCellEnd);
+  const isFirstUnpiped = !row.hasLeadingPipe && colIndex === 0;
+  const isLastUnpiped = !row.hasTrailingPipe && colIndex === row.cells.length - 1;
+
+  // For whitespace-only cells, normalize to single-space padding so repeated
+  // edits stay idempotent and never capture the same whitespace twice.
+  if (rawCell.trim().length === 0) {
+    const leadPad = isFirstUnpiped ? '' : ' ';
+    const trailPad = isLastUnpiped ? '' : ' ';
+    return {
+      from: lineStart + rawCellStart,
+      to: lineStart + rawCellEnd,
+      insert: `${leadPad}${escapedNext}${trailPad}`,
+    };
+  }
+
+  // For non-empty cells, keep existing leading/trailing whitespace outside the
+  // replacement span so only the cell's own content bytes change.
+  const leadLen = rawCell.match(/^[ \t]*/)?.[0].length ?? 0;
+  const trailLen = rawCell.match(/[ \t]*$/)?.[0].length ?? 0;
+  const needsEscapeGuard =
+    !isLastUnpiped &&
+    trailLen === 0 &&
+    escapedNext.length > 0 &&
+    countPrecedingBackslashes(escapedNext, escapedNext.length) % 2 === 1;
 
   return {
-    from: lineStart + rawCellStart,
-    to: lineStart + rawCellEnd,
-    insert: formattedCell,
+    from: lineStart + rawCellStart + leadLen,
+    to: lineStart + rawCellEnd - trailLen,
+    insert: needsEscapeGuard ? `${escapedNext} ` : escapedNext,
   };
 }

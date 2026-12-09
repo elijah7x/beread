@@ -1,6 +1,4 @@
 import React, {
-  Suspense,
-  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -16,11 +14,20 @@ import {
   type AgentMessage,
 } from '../stores/agentStore';
 import { useVaultStore } from '../stores/vaultStore';
-import { SparklesAiIcon } from './ChromeIcons';
-import type { BlockDiffItem, FileBlockDiffs } from '../types';
+import { lazyComponent } from '../utils/lazyComponent';
+import {
+  formatShortcutForDisplay,
+  formatShortcutTooltip,
+  resolveShortcut,
+} from '../utils/shortcuts';
 import type { AiAssistantPanelHandle } from './AiAssistantPanel';
+import { SparklesAiIcon } from './ChromeIcons';
 
-const LazyAiAssistantPanel = lazy(() => import('./AiAssistantPanel'));
+const LazyAiAssistantPanel = lazyComponent(() =>
+  import('./AiAssistantPanel').then((m) => m.default)
+);
+
+export const preloadAiAssistantPanel = LazyAiAssistantPanel.preload;
 
 const OUTSIDE_CLICK_IGNORE_SELECTOR = [
   '.beread-orb-wrap',
@@ -31,7 +38,6 @@ const OUTSIDE_CLICK_IGNORE_SELECTOR = [
   '[role="dialog"]',
   '.beread-settings-overlay',
   '[data-fm-action="ask-ai"]',
-  '.beread-block-toolbar-btn',
   '.beread-ai-mod-gutter',
   '.beread-html-toolbar-btn',
   '.beread-lp-bubble',
@@ -49,11 +55,6 @@ const BLOCKING_OVERLAY_SELECTOR = [
   '[data-blocking-overlay="true"]',
 ].join(', ');
 
-type LegacyFileBlockDiffs = FileBlockDiffs & {
-  filePath?: string;
-  blocks?: BlockDiffItem[];
-};
-
 export const AiAssistant: React.FC = () => {
   const assistantOpen = useAgentStore((s) => s.assistantOpen);
   const assistantLayout = useAgentStore((s) => s.assistantLayout);
@@ -68,6 +69,11 @@ export const AiAssistant: React.FC = () => {
   const pendingPermissionsCount = useAgentStore((s) => s.pendingPermissions.length);
 
   const activeFilePath = useVaultStore((s) => s.activePath);
+  const shortcutOverrides = useVaultStore((s) => s.shortcutOverrides);
+  const toggleAiBinding = resolveShortcut('toggleAiAssistant', shortcutOverrides);
+  const toggleAiDisplay = toggleAiBinding
+    ? formatShortcutForDisplay(toggleAiBinding)
+    : null;
 
   const isDocked = assistantOpen && assistantLayout === 'sidebar';
 
@@ -107,6 +113,9 @@ export const AiAssistant: React.FC = () => {
     if (!isDocked) {
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
+      if (dockRef.current) {
+        dockRef.current.style.width = '';
+      }
     }
   }, [isDocked]);
 
@@ -363,22 +372,35 @@ export const AiAssistant: React.FC = () => {
       setIsResizing(true);
       document.body.classList.add('is-resizing-ai');
 
-      const handlePointerMove = (moveEvent: PointerEvent | MouseEvent) => {
-        if (!Number.isFinite(moveEvent.clientX)) return;
-        const nextWidth = clampAssistantSidebarWidth(
-          window.innerWidth - moveEvent.clientX
-        );
-        lastResizeWidthRef.current = nextWidth;
+      let rafId: number | null = null;
+      let finished = false;
+
+      const applyPendingWidth = () => {
+        rafId = null;
         if (dockRef.current) {
-          dockRef.current.style.width = `${nextWidth}px`;
+          dockRef.current.style.width = `${lastResizeWidthRef.current}px`;
         }
       };
 
-      const finishDrag = () => {
+      const handlePointerMove = (moveEvent: PointerEvent) => {
+        if (!Number.isFinite(moveEvent.clientX)) return;
+        lastResizeWidthRef.current = clampAssistantSidebarWidth(
+          window.innerWidth - moveEvent.clientX
+        );
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(applyPendingWidth);
+        }
+      };
+
+      const teardownDrag = (commit: boolean): void => {
+        if (finished) return;
+        finished = true;
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         window.removeEventListener('pointermove', handlePointerMove);
-        window.removeEventListener('mousemove', handlePointerMove);
         window.removeEventListener('pointerup', finishDrag);
-        window.removeEventListener('mouseup', finishDrag);
         window.removeEventListener('pointercancel', finishDrag);
         window.removeEventListener('blur', finishDrag);
         resizeCleanupRef.current = null;
@@ -393,24 +415,25 @@ export const AiAssistant: React.FC = () => {
             // Ignore release errors.
           }
         }
-        setAssistantSidebarWidth(lastResizeWidthRef.current);
+        if (commit) {
+          const finalWidth = lastResizeWidthRef.current;
+          if (dockRef.current && dockRef.current.style.width !== `${finalWidth}px`) {
+            dockRef.current.style.width = `${finalWidth}px`;
+          }
+          setAssistantSidebarWidth(finalWidth);
+        }
+      };
+
+      const finishDrag = (): void => {
+        teardownDrag(true);
       };
 
       resizeCleanupRef.current = () => {
-        window.removeEventListener('pointermove', handlePointerMove);
-        window.removeEventListener('mousemove', handlePointerMove);
-        window.removeEventListener('pointerup', finishDrag);
-        window.removeEventListener('mouseup', finishDrag);
-        window.removeEventListener('pointercancel', finishDrag);
-        window.removeEventListener('blur', finishDrag);
-        document.body.classList.remove('is-resizing-ai');
-        setIsResizing(false);
+        teardownDrag(false);
       };
 
       window.addEventListener('pointermove', handlePointerMove);
-      window.addEventListener('mousemove', handlePointerMove);
       window.addEventListener('pointerup', finishDrag);
-      window.addEventListener('mouseup', finishDrag);
       window.addEventListener('pointercancel', finishDrag);
       window.addEventListener('blur', finishDrag);
     },
@@ -426,11 +449,7 @@ export const AiAssistant: React.FC = () => {
 
   const toastDiffCount = useMemo(() => {
     if (!toastTurnDiffs) return 0;
-    return toastTurnDiffs.reduce((sum, fd) => {
-      const legacy = fd as LegacyFileBlockDiffs;
-      const blocks = fd.diffs ?? legacy.blocks ?? [];
-      return sum + blocks.length;
-    }, 0);
+    return toastTurnDiffs.reduce((sum, fd) => sum + fd.diffs.length, 0);
   }, [toastTurnDiffs]);
 
   const showToast = toastVisible && !assistantOpen;
@@ -455,14 +474,19 @@ export const AiAssistant: React.FC = () => {
     }
   };
 
-  if (isDocked) {
-    return (
-      <aside
-        ref={dockRef}
-        className={`beread-assistant-dock${isResizing ? ' is-resizing' : ''}`}
-        style={{ width: `${assistantSidebarWidth}px` }}
-        aria-label="AI 助手侧边栏"
-      >
+  return (
+    <aside
+      ref={dockRef}
+      className={
+        isDocked
+          ? `beread-assistant-dock${isResizing ? ' is-resizing' : ''}`
+          : 'beread-assistant-layer beread-assistant-root'
+      }
+      style={isDocked ? { width: `${assistantSidebarWidth}px` } : undefined}
+      role={isDocked ? undefined : 'presentation'}
+      aria-label={isDocked ? 'AI 助手侧边栏' : undefined}
+    >
+      {isDocked && (
         <div
           className="beread-ai-resizer"
           role="separator"
@@ -475,97 +499,82 @@ export const AiAssistant: React.FC = () => {
           onPointerDown={handleResizerPointerDown}
           onDoubleClick={handleResizerDoubleClick}
         />
-        {shouldMountPanel && (
-          <Suspense fallback={null}>
-            <LazyAiAssistantPanel
-              ref={panelHandleRef}
-              assistantOpen={assistantOpen}
-              layout="sidebar"
-              initialDraft={composerDraftRef.current}
-              onDraftChange={handleDraftChange}
-            />
-          </Suspense>
-        )}
-      </aside>
-    );
-  }
+      )}
 
-  return (
-    <div className="beread-assistant-layer beread-assistant-root">
       {/* Collapsed Orb + Left Slide-Out Completion Toast */}
-      <div className="beread-orb-wrap">
-        <div
-          className={`beread-orb-toast${toastVisible && !assistantOpen ? ' is-visible' : ''}`}
-          role="status"
-          aria-live="polite"
-        >
-          <span className="beread-orb-toast-dot" aria-hidden="true" />
-          <span>{toastDiffCount > 0 ? `改了 ${toastDiffCount} 处` : '已完成'}</span>
-          <span className="beread-orb-toast-sep">·</span>
-          <button
-            type="button"
-            className="beread-orb-toast-link"
-            onClick={() => {
-              dismissToast();
-              openAssistant();
-            }}
+      {!isDocked && (
+        <div className="beread-orb-wrap">
+          <div
+            className={`beread-orb-toast${toastVisible && !assistantOpen ? ' is-visible' : ''}`}
+            role="status"
+            aria-live="polite"
           >
-            查看
-          </button>
-          {(toastDiffCount > 0 || toastCanRevert) && toastTurnId && (
-            <>
-              <span className="beread-orb-toast-sep">·</span>
-              <button
-                type="button"
-                className="beread-orb-toast-link is-muted"
-                onClick={() => {
-                  const tid = toastTurnId;
-                  dismissToast();
-                  void revertTurn(tid);
-                }}
-              >
-                撤销
-              </button>
-            </>
-          )}
-        </div>
-
-        <button
-          type="button"
-          className={`beread-orb-btn${assistantOpen ? ' is-concealed' : ''}`}
-          aria-label="问 AI (⌘J)"
-          aria-expanded={assistantOpen}
-          onClick={() => openAssistant()}
-        >
-          <SparklesAiIcon size={20} className="beread-orb-icon" />
-          {orbStreaming && (
-            <span className="beread-orb-stream-dot" aria-hidden="true" />
-          )}
-          <span className="beread-orb-tooltip">
-            {orbStreaming ? (
-              'AI 思考中…'
-            ) : (
+            <span className="beread-orb-toast-dot" aria-hidden="true" />
+            <span>{toastDiffCount > 0 ? `改了 ${toastDiffCount} 处` : '已完成'}</span>
+            <span className="beread-orb-toast-sep">·</span>
+            <button
+              type="button"
+              className="beread-orb-toast-link"
+              onClick={() => {
+                dismissToast();
+                openAssistant();
+              }}
+            >
+              查看
+            </button>
+            {(toastDiffCount > 0 || toastCanRevert) && toastTurnId && (
               <>
-                问 AI<kbd>⌘J</kbd>
+                <span className="beread-orb-toast-sep">·</span>
+                <button
+                  type="button"
+                  className="beread-orb-toast-link is-muted"
+                  onClick={() => {
+                    const tid = toastTurnId;
+                    dismissToast();
+                    void revertTurn(tid);
+                  }}
+                >
+                  撤销
+                </button>
               </>
             )}
-          </span>
-        </button>
-      </div>
+          </div>
 
-      {/* Anchored Floating Panel (lazy-loaded on first open) */}
-      {shouldMountPanel && assistantLayout === 'floating' && (
-        <Suspense fallback={null}>
-          <LazyAiAssistantPanel
-            ref={panelHandleRef}
-            assistantOpen={assistantOpen}
-            layout="floating"
-            initialDraft={composerDraftRef.current}
-            onDraftChange={handleDraftChange}
-          />
-        </Suspense>
+          <button
+            type="button"
+            className={`beread-orb-btn${assistantOpen ? ' is-concealed' : ''}`}
+            aria-label={formatShortcutTooltip('问 AI', toggleAiBinding)}
+            aria-expanded={assistantOpen}
+            onClick={() => openAssistant()}
+          >
+            <SparklesAiIcon size={20} className="beread-orb-icon" />
+            {orbStreaming && (
+              <span className="beread-orb-stream-dot" aria-hidden="true" />
+            )}
+            <span className="beread-orb-tooltip">
+              {orbStreaming ? (
+                'AI 思考中…'
+              ) : (
+                <>
+                  问 AI{toggleAiDisplay && <kbd>{toggleAiDisplay}</kbd>}
+                </>
+              )}
+            </span>
+          </button>
+        </div>
       )}
-    </div>
+
+      {/* Persistent Panel (lazy-loaded on first open, never unmounted on close or layout switch) */}
+      {shouldMountPanel && (
+        <LazyAiAssistantPanel
+          ref={panelHandleRef}
+          assistantOpen={assistantOpen}
+          layout={assistantLayout}
+          initialDraft={composerDraftRef.current}
+          onDraftChange={handleDraftChange}
+        />
+      )}
+    </aside>
   );
 };
 

@@ -1,8 +1,45 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useVaultStore, type VaultState } from '../stores/vaultStore';
+import {
+  SIDEBAR_WIDTH_DEFAULT,
+  SIDEBAR_WIDTH_MIN,
+  useVaultStore,
+  type VaultState,
+} from '../stores/vaultStore';
 import type { TreeNode } from '../types';
-import { VaultSidebar, countDescendantFiles, filterVisibleSidebarTree } from './VaultSidebar';
+import {
+  VaultSidebar,
+  countDescendantFiles,
+  filterVisibleSidebarTree,
+  flattenVisibleTree,
+  setTreeRowRenderObserverForTest,
+} from './VaultSidebar';
+
+const assetManagerLoadState = vi.hoisted(() => ({ moduleLoads: 0 }));
+
+vi.mock('./AssetManagerModal', () => {
+  assetManagerLoadState.moduleLoads += 1;
+  return {
+    AssetManagerModal: ({
+      open,
+      onClose,
+    }: {
+      open: boolean;
+      onClose: () => void;
+    }) =>
+      open ? (
+        <div role="dialog" aria-label="管理附件资源">
+          <button
+            type="button"
+            aria-label="关闭附件资源管理"
+            onClick={onClose}
+          >
+            关闭
+          </button>
+        </div>
+      ) : null,
+  };
+});
 
 const VAULT_ROOT = '/test-vault';
 const FILE_README = `${VAULT_ROOT}/readme.md`;
@@ -55,11 +92,13 @@ describe('VaultSidebar context menus', () => {
   const originalDuplicateEntry = useVaultStore.getState().duplicateEntry;
   const originalSetTreeSortOrder = useVaultStore.getState().setTreeSortOrder;
   const originalSelectFile = useVaultStore.getState().selectFile;
+  const originalOpenFolderPicker = useVaultStore.getState().openFolderPicker;
   const originalOpenScratchFilesFromPicker = useVaultStore.getState().openScratchFilesFromPicker;
   const originalRemoveScratchFile = useVaultStore.getState().removeScratchFile;
   const originalClearScratchFiles = useVaultStore.getState().clearScratchFiles;
   const originalRefreshVaultSummaries = useVaultStore.getState().refreshVaultSummaries;
   const originalGetVaultSyncConfig = useVaultStore.getState().getVaultSyncConfig;
+  const originalSyncVaultS3 = useVaultStore.getState().syncVaultS3;
 
   const copyPathMock = vi.fn(async (): Promise<any> => undefined);
   const revealInFinderMock = vi.fn().mockResolvedValue(undefined);
@@ -75,10 +114,12 @@ describe('VaultSidebar context menus', () => {
   );
   const setTreeSortOrderMock = vi.fn();
   const selectFileMock = vi.fn().mockResolvedValue(undefined);
+  const openFolderPickerMock = vi.fn().mockResolvedValue(undefined);
   const openScratchFilesFromPickerMock = vi.fn().mockResolvedValue(undefined);
   const removeScratchFileMock = vi.fn().mockResolvedValue(undefined);
   const clearScratchFilesMock = vi.fn().mockResolvedValue(undefined);
   const refreshVaultSummariesMock = vi.fn().mockResolvedValue(undefined);
+  const syncVaultS3Mock = vi.fn().mockResolvedValue(null);
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -99,13 +140,16 @@ describe('VaultSidebar context menus', () => {
       pinnedTabs: [],
       tabDocs: {},
       isDirty: false,
+      leftSidebarOpen: true,
       sidebarWidth: 268,
+      shortcutOverrides: {},
       isVaultSwitcherOpen: false,
       recentPaths: [VAULT_ROOT],
       pinnedVaults: [],
       vaultSummaries: {},
       vaultSessions: {},
       vaultSyncConfigs: {},
+      s3Statuses: {},
       scratchFiles: [],
       scratchFileEntries: {},
       sidebarWorkspaceMode: 'vault',
@@ -113,6 +157,7 @@ describe('VaultSidebar context menus', () => {
         const key = targetPath ?? useVaultStore.getState().vaultPath;
         return useVaultStore.getState().vaultSyncConfigs?.[key] ?? { mode: 'local' };
       },
+      syncVaultS3: syncVaultS3Mock,
       copyPath: copyPathMock,
       revealInFinder: revealInFinderMock,
       createNote: createNoteMock,
@@ -122,6 +167,7 @@ describe('VaultSidebar context menus', () => {
       duplicateEntry: duplicateEntryMock,
       setTreeSortOrder: setTreeSortOrderMock,
       selectFile: selectFileMock,
+      openFolderPicker: openFolderPickerMock,
       openScratchFilesFromPicker: openScratchFilesFromPickerMock,
       removeScratchFile: removeScratchFileMock,
       clearScratchFiles: clearScratchFilesMock,
@@ -130,6 +176,7 @@ describe('VaultSidebar context menus', () => {
   });
 
   afterEach(() => {
+    setTreeRowRenderObserverForTest(null);
     cleanup();
     try {
       localStorage.clear();
@@ -149,11 +196,13 @@ describe('VaultSidebar context menus', () => {
       duplicateEntry: originalDuplicateEntry,
       setTreeSortOrder: originalSetTreeSortOrder,
       selectFile: originalSelectFile,
+      openFolderPicker: originalOpenFolderPicker,
       openScratchFilesFromPicker: originalOpenScratchFilesFromPicker,
       removeScratchFile: originalRemoveScratchFile,
       clearScratchFiles: originalClearScratchFiles,
       refreshVaultSummaries: originalRefreshVaultSummaries,
       getVaultSyncConfig: originalGetVaultSyncConfig,
+      syncVaultS3: originalSyncVaultS3,
       sidebarWorkspaceMode: 'vault',
     } as Partial<VaultState>);
   });
@@ -996,6 +1045,7 @@ describe('VaultSidebar context menus', () => {
   it('never renders dirty blue dots and gates Git controls on per-vault git sync mode', () => {
     useVaultStore.setState({
       isDirty: true,
+      isIcloudDrive: true,
       dirtyTabPaths: [FILE_README, FILE_GUIDE],
       gitStatus: { isRepo: true, branch: 'main', dirtyCount: 2, ahead: 0, behind: 0 },
       vaultSyncConfigs: { [VAULT_ROOT]: { mode: 'local' } },
@@ -1004,12 +1054,19 @@ describe('VaultSidebar context menus', () => {
     const { container, rerender } = render(<VaultSidebar open />);
     expect(container.querySelector('.beread-tree-dirty-dot')).toBeNull();
     expect(container.querySelector('.beread-git-dot-wrap')).toBeNull();
+    expect(container.querySelector('.beread-tray-vault-title-wrap .beread-vault-icloud-badge')).toBeTruthy();
 
     useVaultStore.setState({
       vaultSyncConfigs: { [VAULT_ROOT]: { mode: 'git' } },
     } as Partial<VaultState>);
     rerender(<VaultSidebar open />);
-    expect(container.querySelector('.beread-git-dot-wrap')).toBeTruthy();
+    expect(container.querySelector('.beread-tray-vault-title-wrap .beread-git-dot-wrap')).toBeNull();
+    expect(container.querySelector('.beread-vault-icloud-badge')).toBeNull();
+    const gitBtn = container.querySelector('.beread-tray-vault-actions .beread-git-dot-wrap');
+    expect(gitBtn).toBeTruthy();
+    expect(gitBtn?.querySelector('.beread-sync-b-dot-layer .beread-git-dot')).toBeTruthy();
+    expect(gitBtn?.querySelector('.beread-sync-b-glyph-layer svg')).toBeTruthy();
+    expect(gitBtn?.querySelector('.beread-git-tooltip.beread-sync-tooltip')).toBeTruthy();
   });
 
   it('keeps normal vault tree free of 临时工作区 and switches to/from scratch workspace via VaultSwitcherPopover', () => {
@@ -1038,24 +1095,37 @@ describe('VaultSidebar context menus', () => {
     expect(screen.getByRole('tree')).toBeTruthy();
     expect(screen.getByRole('treeitem', { name: 'readme' })).toBeTruthy();
 
-    // Open VaultSwitcherPopover and inspect 临时工作区 entry + secondary + 外部文档… footer action
+    // Open VaultSwitcherPopover and inspect decluttered rows + single merged footer action
     const vaultTrigger = screen.getByRole('button', { name: 'test-vault' });
     fireEvent.click(vaultTrigger);
 
     const switcherDialog = screen.getByRole('dialog', { name: '切换仓库' });
+    expect(switcherDialog.textContent).not.toContain('页签');
+    expect(switcherDialog.textContent).not.toContain('篇文档');
+    expect(switcherDialog.querySelector('.beread-vault-switcher-tabs')).toBeNull();
+    expect(switcherDialog.querySelector('.beread-vault-switcher-scratch-badge')).toBeNull();
+    expect(switcherDialog.querySelector('.beread-vault-switcher-section-header')).toBeNull();
+
     const scratchOption = switcherDialog.querySelector(
       '[data-workspace-mode="scratch"]'
     ) as HTMLElement;
     expect(scratchOption).toBeTruthy();
     expect(scratchOption.textContent).toContain('临时工作区');
-    expect(scratchOption.textContent).toContain('1 篇文档');
+    expect(scratchOption.textContent).toContain('独立外部 Markdown 文档');
+    expect(scratchOption.textContent).not.toContain('篇文档');
 
-    // Footer secondary action "+ 外部文档…" closes popover and opens external file picker
-    const openExternalBtn = within(switcherDialog).getByRole('button', {
-      name: '打开外部文档',
+    // Single merged footer button "打开目录或文档…" closes popover and invokes openFolderPicker
+    const footerButtons = switcherDialog.querySelectorAll('.beread-vault-switcher-footer button');
+    expect(footerButtons).toHaveLength(1);
+    const openPickerBtn = within(switcherDialog).getByRole('button', {
+      name: /打开目录或文档…/,
     });
-    fireEvent.click(openExternalBtn);
-    expect(openScratchFilesFromPickerMock).toHaveBeenCalledTimes(1);
+    expect(
+      within(switcherDialog).queryByRole('button', { name: '打开外部文档' })
+    ).toBeNull();
+    fireEvent.click(openPickerBtn);
+    expect(openFolderPickerMock).toHaveBeenCalledTimes(1);
+    expect(openScratchFilesFromPickerMock).not.toHaveBeenCalled();
     expect(screen.queryByRole('dialog', { name: '切换仓库' })).toBeNull();
 
     // Reopen popover, filter by scratch filename, and select 临时工作区 to switch sidebar mode
@@ -1081,7 +1151,7 @@ describe('VaultSidebar context menus', () => {
 
     // Quick "+" button and scratch header menu
     fireEvent.click(screen.getByRole('button', { name: '打开外部文档…' }));
-    expect(openScratchFilesFromPickerMock).toHaveBeenCalledTimes(2);
+    expect(openScratchFilesFromPickerMock).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: '临时工作区操作' }));
     const scratchHeaderMenu = screen.getByRole('menu', { name: '临时工作区操作菜单' });
@@ -1134,7 +1204,7 @@ describe('VaultSidebar context menus', () => {
         name: '打开外部文档…',
       })
     );
-    expect(openScratchFilesFromPickerMock).toHaveBeenCalledTimes(3);
+    expect(openScratchFilesFromPickerMock).toHaveBeenCalledTimes(2);
   });
 
   it('toggles row context menu closed when clicking the same row more button twice and exposes 打开外部文档… / 管理附件资源… in header menu', () => {
@@ -1150,5 +1220,529 @@ describe('VaultSidebar context menus', () => {
     const headerMenu = screen.getByRole('menu', { name: '文档树操作菜单' });
     expect(within(headerMenu).getByRole('menuitem', { name: '打开外部文档…' })).toBeTruthy();
     expect(within(headerMenu).getByRole('menuitem', { name: '管理附件资源…' })).toBeTruthy();
+  });
+
+  it('renders right-aligned Scheme B S3 sync micro-dot morph button, header menu action, states, and VaultSwitcherPopover S3 badge when syncMode is s3', async () => {
+    const secondVault = '/s3-other-vault';
+    useVaultStore.setState({
+      isIcloudDrive: true,
+      recentPaths: [VAULT_ROOT, secondVault],
+      vaultSyncConfigs: {
+        [VAULT_ROOT]: { mode: 's3' },
+        [secondVault]: { mode: 's3' },
+      },
+      s3Statuses: {
+        [VAULT_ROOT]: {
+          configured: true,
+          provider: 'cloudflare-r2',
+          bucket: 'notes-bucket',
+          prefix: 'beread/test-vault/',
+          autoSyncEnabled: true,
+          phase: 'synced',
+          lastSyncedAtMs: Date.now() - 2 * 60_000,
+          trackedFileCount: 14,
+          lastSummary: '已同步',
+          lastError: null,
+        },
+      },
+    } as Partial<VaultState>);
+
+    const { container, rerender } = render(<VaultSidebar open />);
+
+    // Rendered inside right action cluster (.beread-tray-vault-actions), never in title-wrap; iCloud badge suppressed
+    expect(container.querySelector('.beread-tray-vault-title-wrap .beread-s3-sync-btn')).toBeNull();
+    expect(container.querySelector('.beread-vault-icloud-badge')).toBeNull();
+
+    const s3Btn = container.querySelector(
+      '.beread-tray-vault-actions .beread-s3-sync-btn'
+    ) as HTMLButtonElement;
+    expect(s3Btn).toBeTruthy();
+    expect(s3Btn.getAttribute('aria-label')).toContain('S3 对象存储');
+    expect(s3Btn.getAttribute('aria-label')).toContain('点击立即同步');
+    expect(s3Btn.getAttribute('title')).toBeNull();
+    expect(s3Btn.querySelector('.beread-sync-b-dot-layer .beread-s3-status-dot.is-ok')).toBeTruthy();
+    expect(s3Btn.querySelector('.beread-sync-b-glyph-layer svg')).toBeTruthy();
+    expect(s3Btn.querySelectorAll('svg')).toHaveLength(1);
+    expect(s3Btn.querySelector('.beread-git-tooltip.beread-sync-tooltip')?.textContent).toContain(
+      'S3 对象存储'
+    );
+
+    // Clicking S3 sync button triggers syncVaultS3()
+    fireEvent.click(s3Btn);
+    await waitFor(() => {
+      expect(syncVaultS3Mock).toHaveBeenCalledTimes(1);
+    });
+
+    // Header '···' menu includes 立即同步 S3 with an icon and triggers syncVaultS3()
+    fireEvent.click(screen.getByRole('button', { name: '文档树操作' }));
+    const headerMenu = screen.getByRole('menu', { name: '文档树操作菜单' });
+    const s3MenuItem = within(headerMenu).getByRole('menuitem', { name: '立即同步 S3' });
+    expect(s3MenuItem.querySelectorAll('.beread-popover-icon > svg')).toHaveLength(1);
+    fireEvent.click(s3MenuItem);
+    await waitFor(() => {
+      expect(syncVaultS3Mock).toHaveBeenCalledTimes(2);
+    });
+
+    // VaultSwitcherPopover displays .is-s3 badge on S3-configured vaults
+    fireEvent.click(screen.getByRole('button', { name: 'test-vault' }));
+    const switcher = screen.getByRole('dialog', { name: '切换仓库' });
+    const s3Pills = switcher.querySelectorAll('.beread-vault-switcher-pill.is-s3');
+    expect(s3Pills.length).toBeGreaterThanOrEqual(2);
+    expect(s3Pills[0].textContent).toBe('S3');
+    expect(s3Pills[0].querySelector('svg')).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Error state tints the button & status dot with .is-error and surfaces error in tooltip
+    useVaultStore.setState({
+      s3Statuses: {
+        [VAULT_ROOT]: {
+          configured: true,
+          provider: 'cloudflare-r2',
+          bucket: 'notes-bucket',
+          prefix: 'beread/test-vault/',
+          autoSyncEnabled: true,
+          phase: 'error',
+          lastSyncedAtMs: null,
+          trackedFileCount: 14,
+          lastSummary: null,
+          lastError: 'AccessDenied',
+        },
+      },
+    } as Partial<VaultState>);
+    rerender(<VaultSidebar open />);
+    const errorBtn = container.querySelector(
+      '.beread-tray-vault-actions .beread-s3-sync-btn'
+    ) as HTMLButtonElement;
+    expect(errorBtn.classList.contains('is-error')).toBe(true);
+    expect(errorBtn.querySelector('.beread-s3-status-dot.is-error')).toBeTruthy();
+    expect(errorBtn.getAttribute('aria-label')).toContain('AccessDenied');
+
+    // Syncing state sets .is-syncing on button & dot and disables duplicate clicks
+    useVaultStore.setState({
+      s3Statuses: {
+        [VAULT_ROOT]: {
+          configured: true,
+          provider: 'cloudflare-r2',
+          bucket: 'notes-bucket',
+          prefix: 'beread/test-vault/',
+          autoSyncEnabled: true,
+          phase: 'syncing',
+          lastSyncedAtMs: null,
+          trackedFileCount: 14,
+          lastSummary: null,
+          lastError: null,
+        },
+      },
+    } as Partial<VaultState>);
+    rerender(<VaultSidebar open />);
+    const syncingBtn = container.querySelector(
+      '.beread-tray-vault-actions .beread-s3-sync-btn'
+    ) as HTMLButtonElement;
+    expect(syncingBtn.classList.contains('is-syncing')).toBe(true);
+    expect(syncingBtn.querySelector('.beread-s3-status-dot.is-syncing')).toBeTruthy();
+    expect(syncingBtn.disabled).toBe(true);
+
+    // Unconfigured state renders neutral micro-dot without .is-ok / .is-error / .is-syncing
+    useVaultStore.setState({
+      s3Statuses: {
+        [VAULT_ROOT]: {
+          configured: false,
+          provider: 'cloudflare-r2',
+          bucket: '',
+          prefix: '',
+          autoSyncEnabled: false,
+          phase: 'idle',
+          lastSyncedAtMs: null,
+          trackedFileCount: 0,
+          lastSummary: null,
+          lastError: null,
+        },
+      },
+    } as Partial<VaultState>);
+    rerender(<VaultSidebar open />);
+    const unconfiguredDot = container.querySelector(
+      '.beread-tray-vault-actions .beread-s3-sync-btn .beread-s3-status-dot'
+    ) as HTMLElement;
+    expect(unconfiguredDot).toBeTruthy();
+    expect(unconfiguredDot.classList.contains('is-ok')).toBe(false);
+    expect(unconfiguredDot.classList.contains('is-error')).toBe(false);
+    expect(unconfiguredDot.classList.contains('is-syncing')).toBe(false);
+
+    // Locked-E2EE state marks button & dot as warning/locked (never .is-ok) and surfaces unlock hint
+    useVaultStore.setState({
+      s3Statuses: {
+        [VAULT_ROOT]: {
+          configured: true,
+          provider: 'cloudflare-r2',
+          bucket: 'notes-bucket',
+          prefix: 'beread/test-vault/',
+          autoSyncEnabled: true,
+          encryptionMode: 'e2ee',
+          e2eeUnlocked: false,
+          phase: 'idle',
+          lastSyncedAtMs: null,
+          trackedFileCount: 14,
+          lastSummary: null,
+          lastError: null,
+        },
+      },
+    } as Partial<VaultState>);
+    rerender(<VaultSidebar open />);
+    const lockedBtn = container.querySelector(
+      '.beread-tray-vault-actions .beread-s3-sync-btn'
+    ) as HTMLButtonElement;
+    expect(lockedBtn.classList.contains('is-locked')).toBe(true);
+    expect(lockedBtn.classList.contains('is-error')).toBe(true);
+    expect(lockedBtn.querySelector('.beread-s3-status-dot.is-ok')).toBeNull();
+    expect(lockedBtn.getAttribute('aria-label')).toContain('待解锁');
+  });
+
+  it('caches descendant file counts per tree identity across expand/collapse without re-walking subtrees', () => {
+    let deepChildrenReads = 0;
+    const deepChildren: TreeNode[] = [
+      {
+        name: 'leaf.md',
+        path: `${FOLDER_SUB}/deep/leaf.md`,
+        isDir: false,
+        isMarkdown: true,
+      },
+    ];
+    const deepDir: TreeNode = {
+      name: 'deep',
+      path: `${FOLDER_SUB}/deep`,
+      isDir: true,
+    };
+    Object.defineProperty(deepDir, 'children', {
+      enumerable: true,
+      get() {
+        deepChildrenReads += 1;
+        return deepChildren;
+      },
+    });
+    const treeNodes: TreeNode[] = [
+      {
+        name: 'notes',
+        path: FOLDER_NOTES,
+        isDir: true,
+        children: [
+          {
+            name: 'sub',
+            path: FOLDER_SUB,
+            isDir: true,
+            children: [deepDir],
+          },
+          {
+            name: 'guide.md',
+            path: FILE_GUIDE,
+            isDir: false,
+            isMarkdown: true,
+          },
+        ],
+      },
+    ];
+
+    const collapsed = flattenVisibleTree(treeNodes, {});
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0].collapsedCount).toBe(2);
+    const readsAfterInitial = deepChildrenReads;
+    expect(readsAfterInitial).toBeGreaterThan(0);
+
+    // Expanding/collapsing on the same tree identity reuses cached counts without re-walking deepDir
+    const expandedNotes = flattenVisibleTree(treeNodes, { [FOLDER_NOTES]: true });
+    expect(expandedNotes).toHaveLength(3);
+    expect(expandedNotes[0].collapsedCount).toBe(2);
+    expect(expandedNotes[1].collapsedCount).toBe(1);
+    expect(deepChildrenReads).toBe(readsAfterInitial);
+
+    const collapsedAgain = flattenVisibleTree(treeNodes, {});
+    expect(collapsedAgain[0].collapsedCount).toBe(2);
+    expect(deepChildrenReads).toBe(readsAfterInitial);
+
+    // A new tree array identity gets a fresh count cache
+    const refreshedTree = [...treeNodes];
+    const refreshed = flattenVisibleTree(refreshedTree, {});
+    expect(refreshed[0].collapsedCount).toBe(2);
+    expect(deepChildrenReads).toBeGreaterThan(readsAfterInitial);
+  });
+
+  it('re-renders only affected TreeRow items when expanding/collapsing folders or saving a file', () => {
+    const renderedPaths: string[] = [];
+    setTreeRowRenderObserverForTest((path) => {
+      renderedPaths.push(path);
+    });
+
+    render(<VaultSidebar open />);
+    expect(renderedPaths).toEqual([FOLDER_ARCHIVE, FOLDER_NOTES, FILE_README]);
+
+    // 1) Expanding `notes` re-renders `notes` and mounts its children, leaving unaffected rows untouched
+    renderedPaths.length = 0;
+    fireEvent.click(screen.getByRole('treeitem', { name: 'notes' }));
+    expect(renderedPaths).toEqual([FOLDER_NOTES, FOLDER_SUB, FILE_GUIDE]);
+    expect(renderedPaths).not.toContain(FOLDER_ARCHIVE);
+    expect(renderedPaths).not.toContain(FILE_README);
+
+    // 2) Collapsing `notes` re-renders only `notes`
+    renderedPaths.length = 0;
+    fireEvent.click(screen.getByRole('treeitem', { name: 'notes' }));
+    expect(renderedPaths).toEqual([FOLDER_NOTES]);
+
+    // 3) Saving a file that updates gitStatus re-renders zero TreeRow items
+    renderedPaths.length = 0;
+    act(() => {
+      useVaultStore.setState({
+        gitStatus: { isRepo: true, branch: 'main', dirtyCount: 1, ahead: 0, behind: 0 },
+      });
+    });
+    expect(renderedPaths).toEqual([]);
+
+    // 4) Saving a file that refreshes the tree with new TreeNode objects and updated modifiedMs re-renders zero rows
+    renderedPaths.length = 0;
+    act(() => {
+      useVaultStore.setState({
+        tree: [
+          {
+            name: 'notes',
+            path: FOLDER_NOTES,
+            isDir: true,
+            children: [
+              { name: 'sub', path: FOLDER_SUB, isDir: true, children: [] },
+              { name: 'guide.md', path: FILE_GUIDE, isDir: false, isMarkdown: true },
+            ],
+          },
+          {
+            name: 'archive',
+            path: FOLDER_ARCHIVE,
+            isDir: true,
+            children: [],
+          },
+          {
+            name: 'readme.md',
+            path: FILE_README,
+            isDir: false,
+            isMarkdown: true,
+            modifiedMs: Date.now(),
+          },
+        ],
+      });
+    });
+    expect(renderedPaths).toEqual([]);
+
+    // 5) Adding a file inside collapsed `notes` re-renders only `notes` (count 1 -> 2)
+    renderedPaths.length = 0;
+    act(() => {
+      useVaultStore.setState({
+        tree: [
+          {
+            name: 'notes',
+            path: FOLDER_NOTES,
+            isDir: true,
+            children: [
+              { name: 'sub', path: FOLDER_SUB, isDir: true, children: [] },
+              { name: 'guide.md', path: FILE_GUIDE, isDir: false, isMarkdown: true },
+              {
+                name: 'extra.md',
+                path: `${FOLDER_NOTES}/extra.md`,
+                isDir: false,
+                isMarkdown: true,
+              },
+            ],
+          },
+          {
+            name: 'archive',
+            path: FOLDER_ARCHIVE,
+            isDir: true,
+            children: [],
+          },
+          {
+            name: 'readme.md',
+            path: FILE_README,
+            isDir: false,
+            isMarkdown: true,
+          },
+        ],
+      });
+    });
+    expect(renderedPaths).toEqual([FOLDER_NOTES]);
+    expect(
+      screen.getByRole('treeitem', { name: 'notes' }).querySelector('.beread-tree-count')
+        ?.textContent
+    ).toBe('2');
+  });
+
+  it('loads AssetManagerModal only when opened', async () => {
+    render(<VaultSidebar open />);
+
+    expect(assetManagerLoadState.moduleLoads).toBe(0);
+    expect(screen.queryByRole('dialog', { name: '管理附件资源' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '文档树操作' }));
+    fireEvent.click(
+      within(screen.getByRole('menu', { name: '文档树操作菜单' })).getByRole('menuitem', {
+        name: '管理附件资源…',
+      })
+    );
+
+    const dialog = await screen.findByRole('dialog', { name: '管理附件资源' });
+    expect(dialog).toBeTruthy();
+    expect(assetManagerLoadState.moduleLoads).toBe(1);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭附件资源管理' }));
+    expect(screen.queryByRole('dialog', { name: '管理附件资源' })).toBeNull();
+  });
+
+  const ensurePointerEvent = () => {
+    const g = globalThis as unknown as {
+      window?: Window & { PointerEvent?: typeof MouseEvent };
+    };
+    if (
+      typeof g.window !== 'undefined' &&
+      typeof g.window.PointerEvent === 'undefined' &&
+      typeof MouseEvent !== 'undefined'
+    ) {
+      g.window.PointerEvent = MouseEvent;
+    }
+  };
+
+  const stubPointerCapture = (el: HTMLElement) => {
+    const captured = new Set<number>();
+    el.setPointerCapture = vi.fn((id: number) => {
+      captured.add(id);
+    });
+    el.hasPointerCapture = vi.fn((id: number) => captured.has(id));
+    el.releasePointerCapture = vi.fn((id: number) => {
+      captured.delete(id);
+    });
+  };
+
+  const createRafController = () => {
+    const callbacks = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextId++;
+      callbacks.set(id, cb);
+      return id;
+    });
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+      callbacks.delete(id);
+    });
+    return {
+      flush: () => {
+        const pending = Array.from(callbacks.values());
+        callbacks.clear();
+        for (const cb of pending) {
+          cb(0);
+        }
+      },
+      restore: () => {
+        rafSpy.mockRestore();
+        cancelRafSpy.mockRestore();
+      },
+    };
+  };
+
+  it('dragging the resizer updates --sidebar-w on the slot and never on document.documentElement', () => {
+    ensurePointerEvent();
+    document.documentElement.style.removeProperty('--sidebar-w');
+    const { container } = render(<VaultSidebar open />);
+    const slot = container.querySelector('.beread-sidebar-slot') as HTMLElement;
+    const resizer = container.querySelector('.beread-sidebar-resizer') as HTMLElement;
+    stubPointerCapture(resizer);
+
+    expect(slot.style.getPropertyValue('--sidebar-w')).toBe(`${SIDEBAR_WIDTH_DEFAULT}px`);
+    expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('');
+
+    const raf = createRafController();
+    try {
+      fireEvent.pointerDown(resizer, { pointerId: 1, clientX: 268 });
+      fireEvent.pointerMove(resizer, { pointerId: 1, clientX: 340 });
+      act(() => {
+        raf.flush();
+      });
+
+      expect(slot.style.getPropertyValue('--sidebar-w')).toBe('340px');
+      expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('');
+
+      fireEvent.pointerUp(resizer, { pointerId: 1, clientX: 340 });
+      expect(useVaultStore.getState().sidebarWidth).toBe(340);
+      expect(slot.style.getPropertyValue('--sidebar-w')).toBe('340px');
+      expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('');
+    } finally {
+      raf.restore();
+    }
+  });
+
+  it('dragging away and back to the start width leaves the start width on the slot', () => {
+    ensurePointerEvent();
+    document.documentElement.style.removeProperty('--sidebar-w');
+    const { container } = render(<VaultSidebar open />);
+    const slot = container.querySelector('.beread-sidebar-slot') as HTMLElement;
+    const resizer = container.querySelector('.beread-sidebar-resizer') as HTMLElement;
+    stubPointerCapture(resizer);
+
+    const raf = createRafController();
+    try {
+      fireEvent.pointerDown(resizer, { pointerId: 1, clientX: 268 });
+      fireEvent.pointerMove(resizer, { pointerId: 1, clientX: 340 });
+      act(() => {
+        raf.flush();
+      });
+      expect(slot.style.getPropertyValue('--sidebar-w')).toBe('340px');
+
+      fireEvent.pointerMove(resizer, { pointerId: 1, clientX: 268 });
+      fireEvent.pointerUp(resizer, { pointerId: 1, clientX: 268 });
+
+      expect(useVaultStore.getState().sidebarWidth).toBe(268);
+      expect(slot.style.getPropertyValue('--sidebar-w')).toBe('268px');
+      expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('');
+    } finally {
+      raf.restore();
+    }
+  });
+
+  it('double-clicking the resizer resets --sidebar-w on the slot to the default width', () => {
+    document.documentElement.style.removeProperty('--sidebar-w');
+    useVaultStore.setState({ sidebarWidth: 340 });
+    const { container } = render(<VaultSidebar open />);
+    const slot = container.querySelector('.beread-sidebar-slot') as HTMLElement;
+    const resizer = container.querySelector('.beread-sidebar-resizer') as HTMLElement;
+
+    expect(slot.style.getPropertyValue('--sidebar-w')).toBe('340px');
+
+    fireEvent.doubleClick(resizer);
+
+    expect(useVaultStore.getState().sidebarWidth).toBe(SIDEBAR_WIDTH_DEFAULT);
+    expect(slot.style.getPropertyValue('--sidebar-w')).toBe(`${SIDEBAR_WIDTH_DEFAULT}px`);
+    expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('');
+  });
+
+  it('dragging below the collapse threshold closes the sidebar and leaves the old width on the slot', () => {
+    ensurePointerEvent();
+    document.documentElement.style.removeProperty('--sidebar-w');
+    useVaultStore.setState({ sidebarWidth: 320, leftSidebarOpen: true });
+    const { container } = render(<VaultSidebar open />);
+    const slot = container.querySelector('.beread-sidebar-slot') as HTMLElement;
+    const resizer = container.querySelector('.beread-sidebar-resizer') as HTMLElement;
+    stubPointerCapture(resizer);
+
+    const raf = createRafController();
+    try {
+      fireEvent.pointerDown(resizer, { pointerId: 1, clientX: 320 });
+      fireEvent.pointerMove(resizer, { pointerId: 1, clientX: 80 });
+      act(() => {
+        raf.flush();
+      });
+
+      expect(slot.style.getPropertyValue('--sidebar-w')).toBe(`${SIDEBAR_WIDTH_MIN}px`);
+      expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('');
+
+      fireEvent.pointerUp(resizer, { pointerId: 1, clientX: 80 });
+
+      expect(useVaultStore.getState().leftSidebarOpen).toBe(false);
+      expect(useVaultStore.getState().sidebarWidth).toBe(320);
+      expect(slot.style.getPropertyValue('--sidebar-w')).toBe('320px');
+      expect(document.documentElement.style.getPropertyValue('--sidebar-w')).toBe('');
+    } finally {
+      raf.restore();
+    }
   });
 });

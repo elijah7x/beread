@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { redo, undo } from '@codemirror/commands';
 import {
@@ -19,17 +19,20 @@ import {
   ViewPlugin,
   WidgetType,
   type DecorationSet,
+  type ViewUpdate,
 } from '@codemirror/view';
 import { extractFrontmatterKeys } from '../frontmatter';
 import { SUPPORTED_HLJS_LANGUAGES } from '../hljs';
 import {
   formatDataviewCardHtml,
   formatDiffCodeBlockHtml,
+  isSafeMarkdownUrl,
   type DataviewBlockKind,
 } from '../markdownRenderer';
 import {
-  appendPdfPageHash,
+  LruCache,
   classifyMediaKind,
+  createMediaCardDom,
   parseMediaEmbedMeta,
   renderKatexToHtml,
   renderMermaidToSvg,
@@ -40,11 +43,12 @@ import {
   findWikilinksInLine,
   resolveWikilinkTarget,
 } from '../../utils/markdownLink';
+import { copyTextToClipboard } from '../../utils/clipboard';
 import { useVaultStore } from '../../stores/vaultStore';
 import { attachSmartTableFrame } from '../../utils/smartTableLayout';
 import { segmentMarkdownDocument } from '../../html_blocks/detector';
 import { HtmlBlockElement } from '../../html_blocks/HtmlBlockElement';
-import type { HtmlBlockSlice, SurgicalPatchRequest } from '../../types';
+import type { HtmlBlockSlice, SurgicalPatchRequest, TreeNode } from '../../types';
 import {
   cycleColumnAlignment,
   deleteTableColumn,
@@ -56,7 +60,6 @@ import {
   serializeGfmTable,
   updateTableCell,
   type ParsedGfmTable,
-  type TableAlignment,
 } from './tableParser';
 import { charOffsetToByteOffset } from './utf8Range';
 
@@ -81,8 +84,6 @@ export interface BlockWidgetsConfig {
   onOpenLink: (href: string) => void;
 }
 
-export type BlockWidgetConfig = BlockWidgetsConfig;
-
 /**
  * Toggles a block key in `rawOverrideKeys` so the user can inspect or edit
  * raw source for any frontmatter, table, or diagram block and switch back.
@@ -102,9 +103,7 @@ export const forceRescanBlocksEffect = StateEffect.define<null>();
 export const setPointerSelectingEffect = StateEffect.define<boolean>();
 
 export const pointerSelectingField = StateField.define<boolean>({
-  create() {
-    return false;
-  },
+  create: () => false,
   update(value, tr) {
     let next = value;
     let hasExplicitEffect = false;
@@ -114,18 +113,11 @@ export const pointerSelectingField = StateField.define<boolean>({
         hasExplicitEffect = true;
       }
     }
-    if (hasExplicitEffect) {
-      return next;
-    }
-    if (tr.docChanged) {
-      return false;
-    }
+    if (hasExplicitEffect) return next;
+    if (tr.docChanged) return false;
     if (tr.selection) {
       const userEvent = tr.annotation(Transaction.userEvent) ?? '';
-      if (
-        userEvent === 'select' ||
-        userEvent.startsWith('select.keyboard')
-      ) {
+      if (userEvent === 'select' || userEvent.startsWith('select.keyboard')) {
         return false;
       }
     }
@@ -133,12 +125,322 @@ export const pointerSelectingField = StateField.define<boolean>({
   },
 });
 
+export const INTERACTIVE_POINTER_SELECTOR =
+  'button, input, textarea, select, option, [data-lp-link="true"], .beread-lp-link, .beread-lp-wikilink, .beread-lp-embed-card, .beread-embed-card, .beread-lp-rich-fence, [data-wikilink-raw], .beread-lp-hr-widget, .beread-lp-callout-header, .beread-lp-table-wrap, .beread-lp-fm-pill, .beread-lp-html-block, .beread-lp-code-header, .beread-lp-raw-bar, .beread-lp-diagram, .cm-lp-media-card, .beread-lp-media-card, video, audio, iframe';
+
+// ---------------------------------------------------------------------------
+// Shared DOM, selection, and O(L) inline scanning helpers (reused by inlineDecorations)
+// ---------------------------------------------------------------------------
+
+export function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string,
+  attrs?: Record<string, string>
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      node.setAttribute(k, v);
+    }
+  }
+  return node;
+}
+
+export function stopMouseDown(e: MouseEvent): void {
+  e.preventDefault();
+  e.stopPropagation();
+}
+
+export function createActionButton(
+  className: string,
+  text: string,
+  onClick: (e: MouseEvent) => void,
+  opts?: {
+    title?: string;
+    ariaLabel?: string;
+    ariaPressed?: string;
+    disabled?: boolean;
+    preventMouseDown?: boolean;
+    stopMouseDown?: boolean;
+    attrs?: Record<string, string>;
+  }
+): HTMLButtonElement {
+  const btn = el('button', className, text, opts?.attrs);
+  btn.type = 'button';
+  if (opts?.title) btn.title = opts.title;
+  if (opts?.ariaLabel) btn.setAttribute('aria-label', opts.ariaLabel);
+  if (opts?.ariaPressed) btn.setAttribute('aria-pressed', opts.ariaPressed);
+  if (opts?.disabled) btn.disabled = true;
+  if (opts?.stopMouseDown) {
+    btn.addEventListener('mousedown', stopMouseDown);
+  } else if (opts?.preventMouseDown) {
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+  }
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onClick(e);
+  });
+  return btn;
+}
+
+export function clampPos(pos: number, max: number): number {
+  return Math.max(0, Math.min(max, pos));
+}
+
+export function resolveDomPos(
+  view: EditorView,
+  dom: HTMLElement,
+  fallback: number
+): number {
+  const docLen = view.state.doc.length;
+  try {
+    const pos = view.posAtDOM(dom);
+    if (pos >= 0 && pos <= docLen) return pos;
+  } catch {
+    // Fallback when widget is detached
+  }
+  return clampPos(fallback, docLen);
+}
+
+export function selectionOverlaps(
+  selection: EditorSelection,
+  from: number,
+  to: number
+): boolean {
+  for (const range of selection.ranges) {
+    if (range.from <= to && range.to >= from) return true;
+  }
+  return false;
+}
+
+export function hasOddLeadingBackslashes(src: string, idx: number): boolean {
+  let count = 0;
+  for (let p = idx - 1; p >= 0 && src.charCodeAt(p) === 92 /* \ */; p--) {
+    count += 1;
+  }
+  return (count & 1) === 1;
+}
+
+export function trimTrailingBareUrlPunctuation(raw: string): string {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if ('.,;:!?\'"'.includes(ch)) {
+      end -= 1;
+      continue;
+    }
+    if (ch === ')') {
+      let opens = 0;
+      let closes = 0;
+      for (let k = 0; k < end; k++) {
+        if (raw[k] === '(') opens += 1;
+        else if (raw[k] === ')') closes += 1;
+      }
+      if (closes > opens) {
+        end -= 1;
+        continue;
+      }
+    }
+    break;
+  }
+  return raw.slice(0, end);
+}
+
+/**
+ * O(L) exact backtick run closer: lazily indexes all backtick runs in `text`
+ * by exact run length so unclosed backticks never cause O(L^2) rescans.
+ */
+export function createBacktickCloseFinder(
+  text: string
+): (startIndex: number, tickLen: number) => number {
+  let runsByLen: Map<number, number[]> | null = null;
+  let cursors: Map<number, number> | null = null;
+
+  const ensureIndex = () => {
+    if (runsByLen !== null) return;
+    runsByLen = new Map();
+    cursors = new Map();
+    const len = text.length;
+    let i = 0;
+    while (i < len) {
+      if (text.charCodeAt(i) === 96 /* ` */) {
+        let end = i + 1;
+        while (end < len && text.charCodeAt(end) === 96) end += 1;
+        const runLen = end - i;
+        let bucket = runsByLen.get(runLen);
+        if (!bucket) {
+          bucket = [];
+          runsByLen.set(runLen, bucket);
+        }
+        bucket.push(i);
+        i = end;
+      } else {
+        i += 1;
+      }
+    }
+  };
+
+  return (startIndex: number, tickLen: number): number => {
+    ensureIndex();
+    const bucket = runsByLen!.get(tickLen);
+    if (!bucket || bucket.length === 0) return -1;
+    let idx = cursors!.get(tickLen) ?? 0;
+    // Binary search if caller jumps backward (e.g., nested recursive scans),
+    // otherwise advance monotonically in amortized O(1).
+    if (idx > 0 && bucket[idx - 1] >= startIndex) {
+      let lo = 0;
+      let hi = idx;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (bucket[mid] < startIndex) lo = mid + 1;
+        else hi = mid;
+      }
+      idx = lo;
+    } else {
+      while (idx < bucket.length && bucket[idx] < startIndex) idx += 1;
+    }
+    cursors!.set(tickLen, idx);
+    return idx < bucket.length ? bucket[idx] : -1;
+  };
+}
+
+export function findBalancedParenEnd(
+  text: string,
+  openIdx: number,
+  allowAngleDest = false,
+  parenCache?: Map<number, number>
+): number {
+  if (parenCache) {
+    const cached = parenCache.get(openIdx);
+    if (cached !== undefined) return cached;
+  }
+  const stack: number[] = [openIdx];
+  let quote: number | null = null;
+  let inAngle = false;
+  let sawAngleSpecial = false;
+  for (let j = openIdx + 1; j < text.length; j++) {
+    const c = text.charCodeAt(j);
+    if (c === 92 /* \ */ && j + 1 < text.length) {
+      j += 1;
+      continue;
+    }
+    if (inAngle) {
+      if (c === 62 /* > */) inAngle = false;
+      continue;
+    }
+    if (quote !== null) {
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (allowAngleDest && (c === 60 || c === 34 || c === 39)) {
+      sawAngleSpecial = true;
+    }
+    if (
+      allowAngleDest &&
+      c === 60 /* < */ &&
+      stack.length === 1 &&
+      text.slice(openIdx + 1, j).trim().length === 0
+    ) {
+      inAngle = true;
+      continue;
+    }
+    if (
+      (c === 34 /* " */ || c === 39 /* ' */) &&
+      (!allowAngleDest ||
+        j === openIdx + 1 ||
+        text.charCodeAt(j - 1) === 32 ||
+        text.charCodeAt(j - 1) === 9)
+    ) {
+      quote = c;
+      continue;
+    }
+    if (c === 40 /* ( */) {
+      stack.push(j);
+    } else if (c === 41 /* ) */) {
+      const matchedOpen = stack.pop()!;
+      if (parenCache && !sawAngleSpecial) {
+        parenCache.set(matchedOpen, j);
+      }
+      if (stack.length === 0) return j;
+    }
+  }
+  if (parenCache && !sawAngleSpecial && quote === null && !inAngle) {
+    for (let k = 0; k < stack.length; k++) {
+      parenCache.set(stack[k], -1);
+    }
+  } else if (parenCache) {
+    parenCache.set(openIdx, -1);
+  }
+  return -1;
+}
+
+export function dispatchEffectsWithScrollAnchor(
+  view: EditorView,
+  effects: readonly StateEffect<unknown>[],
+  isDestroyed: () => boolean
+): void {
+  const head = view.state.selection.main.head;
+  const beforeTop = view.coordsAtPos(head)?.top ?? null;
+  const beforeScrollTop = view.scrollDOM.scrollTop;
+
+  view.dispatch({ effects });
+
+  if (beforeTop !== null) {
+    let targetTop = beforeTop;
+    let expectedScrollTop = beforeScrollTop;
+    const anchorScroll = () => {
+      if (isDestroyed() || view.state.selection.main.head !== head) return;
+      if (Math.abs(view.scrollDOM.scrollTop - expectedScrollTop) > 1) return;
+      const afterTop = view.coordsAtPos(head)?.top ?? null;
+      if (afterTop !== null) {
+        const delta = afterTop - targetTop;
+        if (Math.abs(delta) > 0.5) {
+          view.scrollDOM.scrollTop += delta;
+          expectedScrollTop = view.scrollDOM.scrollTop;
+          const rechecked = view.coordsAtPos(head)?.top ?? null;
+          if (rechecked !== null) targetTop = rechecked;
+        }
+      }
+    };
+    anchorScroll();
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(anchorScroll);
+    }
+  }
+}
+
+export function attachPointerFreezeListeners(
+  view: EditorView,
+  handlers: {
+    onStart: () => void;
+    onEnd: () => void;
+    isDestroyed: () => boolean;
+  }
+): () => void {
+  const handleMouseDown = (event: MouseEvent) => {
+    if (event.button !== 0 || handlers.isDestroyed()) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest(INTERACTIVE_POINTER_SELECTOR)) return;
+    handlers.onStart();
+  };
+
+  view.dom.addEventListener('mousedown', handleMouseDown, true);
+  const endEvents = ['mouseup', 'pointercancel', 'dragend', 'blur'] as const;
+  for (const ev of endEvents) window.addEventListener(ev, handlers.onEnd);
+
+  return () => {
+    view.dom.removeEventListener('mousedown', handleMouseDown, true);
+    for (const ev of endEvents) window.removeEventListener(ev, handlers.onEnd);
+  };
+}
+
 const IME_POST_COMPOSITION_GUARD_MS = 100;
 
-function isImeConfirmEvent(
-  e: KeyboardEvent,
-  lastCompositionEndTs: number
-): boolean {
+function isImeConfirmEvent(e: KeyboardEvent, lastCompositionEndTs: number): boolean {
   return (
     e.isComposing ||
     e.keyCode === 229 ||
@@ -147,38 +449,42 @@ function isImeConfirmEvent(
   );
 }
 
-/**
- * Internal effect to toggle `.is-no-wrap` on a fenced code block.
- */
 const toggleCodeWrapEffect = StateEffect.define<string>();
 
 // ---------------------------------------------------------------------------
 // Measured widget height cache & per-EditorView ResizeObserver
 // ---------------------------------------------------------------------------
 
-const MEASURED_WIDGET_HEIGHT_CACHE_MAX = 512;
-const measuredWidgetHeights = new Map<string, number>();
+const measuredWidgetHeights = new LruCache<string, number>(512);
 
 function cacheMeasuredWidgetHeight(cacheKey: string, height: number): void {
-  if (!Number.isFinite(height) || height <= 0) {
-    return;
-  }
-  const rounded = Math.round(height);
-  if (measuredWidgetHeights.has(cacheKey)) {
-    measuredWidgetHeights.delete(cacheKey);
-  }
-  measuredWidgetHeights.set(cacheKey, rounded);
-  if (measuredWidgetHeights.size > MEASURED_WIDGET_HEIGHT_CACHE_MAX) {
-    const oldest = measuredWidgetHeights.keys().next().value;
-    if (oldest !== undefined) {
-      measuredWidgetHeights.delete(oldest);
-    }
+  if (Number.isFinite(height) && height > 0) {
+    measuredWidgetHeights.set(cacheKey, height);
   }
 }
 
 function getCachedWidgetHeight(cacheKey: string, fallback: number): number {
   return measuredWidgetHeights.get(cacheKey) ?? fallback;
 }
+
+/**
+ * Gives a widget its last height until its content is there. Otherwise the editor measures it
+ * empty each time it is created again, and the lines around it jump.
+ */
+function holdMeasuredHeight(dom: HTMLElement, cacheKey: string): void {
+  const height = measuredWidgetHeights.get(cacheKey);
+  if (height !== undefined) dom.style.minHeight = `${height}px`;
+}
+
+const HeldHeight: React.FC<{ el: HTMLElement; children: React.ReactNode }> = ({
+  el: targetEl,
+  children,
+}) => {
+  useEffect(() => {
+    targetEl.style.minHeight = '';
+  }, [targetEl]);
+  return children;
+};
 
 interface WidgetResizeTracker {
   observer: ResizeObserver;
@@ -192,35 +498,24 @@ const observedElementViews = new WeakMap<Element, EditorView>();
 const observedElementCacheKeys = new WeakMap<Element, string>();
 
 function getResizeEntryHeight(entry: ResizeObserverEntry): number {
-  if (entry.borderBoxSize && entry.borderBoxSize.length > 0) {
-    return entry.borderBoxSize[0].blockSize;
-  }
-  return entry.contentRect.height;
+  return entry.borderBoxSize?.length
+    ? entry.borderBoxSize[0].blockSize
+    : entry.contentRect.height;
 }
 
-function ensureWidgetResizeTracker(
-  view: EditorView
-): WidgetResizeTracker | null {
-  if (typeof ResizeObserver === 'undefined') {
-    return null;
-  }
+function ensureWidgetResizeTracker(view: EditorView): WidgetResizeTracker | null {
+  if (typeof ResizeObserver === 'undefined') return null;
   const existing = widgetResizeTrackers.get(view);
-  if (existing && !existing.destroyed) {
-    return existing;
-  }
+  if (existing && !existing.destroyed) return existing;
   const tracker: WidgetResizeTracker = {
     observer: new ResizeObserver((entries) => {
-      if (tracker.destroyed) {
-        return;
-      }
+      if (tracker.destroyed) return;
       let heightChanged = false;
       for (const entry of entries) {
         const nextHeight = getResizeEntryHeight(entry);
         if (nextHeight > 0) {
           const cacheKey = observedElementCacheKeys.get(entry.target);
-          if (cacheKey) {
-            cacheMeasuredWidgetHeight(cacheKey, nextHeight);
-          }
+          if (cacheKey) cacheMeasuredWidgetHeight(cacheKey, nextHeight);
         }
         const prevHeight = tracker.lastHeights.get(entry.target);
         if (prevHeight === undefined || Math.abs(nextHeight - prevHeight) > 0.5) {
@@ -232,9 +527,7 @@ function ensureWidgetResizeTracker(
         if (typeof requestAnimationFrame !== 'undefined') {
           tracker.rafId = requestAnimationFrame(() => {
             tracker.rafId = null;
-            if (!tracker.destroyed) {
-              view.requestMeasure();
-            }
+            if (!tracker.destroyed) view.requestMeasure();
           });
         } else {
           view.requestMeasure();
@@ -251,9 +544,7 @@ function ensureWidgetResizeTracker(
 
 function destroyWidgetResizeTracker(view: EditorView): void {
   const tracker = widgetResizeTrackers.get(view);
-  if (!tracker) {
-    return;
-  }
+  if (!tracker) return;
   tracker.destroyed = true;
   if (tracker.rafId !== null && typeof cancelAnimationFrame !== 'undefined') {
     cancelAnimationFrame(tracker.rafId);
@@ -264,32 +555,30 @@ function destroyWidgetResizeTracker(view: EditorView): void {
 }
 
 function observeWidgetResize(
-  el: HTMLElement,
+  dom: HTMLElement,
   view: EditorView,
-  cacheKey?: string
+  cacheKey?: string,
+  holdHeight = false
 ): void {
   if (cacheKey) {
-    observedElementCacheKeys.set(el, cacheKey);
+    if (holdHeight) holdMeasuredHeight(dom, cacheKey);
+    observedElementCacheKeys.set(dom, cacheKey);
   }
   const tracker = ensureWidgetResizeTracker(view);
-  if (!tracker) {
-    return;
-  }
-  observedElementViews.set(el, view);
-  tracker.observer.observe(el);
+  if (!tracker) return;
+  observedElementViews.set(dom, view);
+  tracker.observer.observe(dom);
 }
 
-function unobserveWidgetResize(el: HTMLElement): void {
-  observedElementCacheKeys.delete(el);
-  const view = observedElementViews.get(el);
-  if (!view) {
-    return;
-  }
-  observedElementViews.delete(el);
+function unobserveWidgetResize(dom: HTMLElement): void {
+  observedElementCacheKeys.delete(dom);
+  const view = observedElementViews.get(dom);
+  if (!view) return;
+  observedElementViews.delete(dom);
   const tracker = widgetResizeTrackers.get(view);
   if (tracker && !tracker.destroyed) {
-    tracker.observer.unobserve(el);
-    tracker.lastHeights.delete(el);
+    tracker.observer.unobserve(dom);
+    tracker.lastHeights.delete(dom);
   }
 }
 
@@ -385,6 +674,7 @@ interface BlockWidgetsFieldState {
   rawOverrideKeys: ReadonlySet<string>;
   noWrapCodeKeys: ReadonlySet<string>;
   activeSelectionMask: string;
+  colorMode: RichMediaColorMode;
   decorations: DecorationSet;
   needsRescan: boolean;
 }
@@ -427,17 +717,36 @@ function findLiveBlockAtDom<K extends BlockDescriptor['kind']>(
   let containing: BlockDescriptor | null = null;
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    if (kind !== undefined && b.kind !== kind) {
-      continue;
-    }
-    if (b.from === pos) {
-      return b as Extract<BlockDescriptor, { kind: K }>;
-    }
-    if (pos >= b.from && pos <= b.to && containing === null) {
-      containing = b;
-    }
+    if (kind !== undefined && b.kind !== kind) continue;
+    if (b.from === pos) return b as Extract<BlockDescriptor, { kind: K }>;
+    if (pos >= b.from && pos <= b.to && containing === null) containing = b;
   }
   return containing as Extract<BlockDescriptor, { kind: K }> | null;
+}
+
+function exitBlockToEditor(
+  view: EditorView,
+  from: number,
+  to: number,
+  direction: 'before' | 'after' | 'escape'
+): void {
+  const doc = view.state.doc;
+  const docLen = doc.length;
+  const clampedFrom = clampPos(from, docLen);
+  const clampedTo = Math.max(clampedFrom, clampPos(to, docLen));
+  const targetPos =
+    direction === 'before'
+      ? clampedFrom > 0
+        ? doc.lineAt(clampedFrom - 1).to
+        : 0
+      : clampedTo < docLen
+        ? doc.lineAt(Math.min(docLen, clampedTo + 1)).from
+        : docLen;
+  view.dispatch({
+    selection: EditorSelection.cursor(targetPos),
+    scrollIntoView: true,
+  });
+  view.focus();
 }
 
 // ---------------------------------------------------------------------------
@@ -445,68 +754,41 @@ function findLiveBlockAtDom<K extends BlockDescriptor['kind']>(
 // ---------------------------------------------------------------------------
 
 const HTML_BLOCK_OPEN_TAGS = new Set([
-  'div',
-  'section',
-  'article',
-  'table',
-  'figure',
-  'details',
-  'svg',
-  'aside',
-  'header',
-  'footer',
-  'nav',
-  'style',
+  'div', 'section', 'article', 'table', 'figure', 'details',
+  'svg', 'aside', 'header', 'footer', 'nav', 'style',
 ]);
 
 function countLeadingSpaces(text: string): number {
   let i = 0;
-  while (i < text.length && text.charCodeAt(i) === 32 /* ' ' */) {
-    i += 1;
-  }
+  while (i < text.length && text.charCodeAt(i) === 32 /* ' ' */) i += 1;
   return i;
 }
 
 function isSpacesOrTabsFrom(text: string, start: number): boolean {
   for (let i = start; i < text.length; i++) {
     const ch = text.charCodeAt(i);
-    if (ch !== 32 && ch !== 9) {
-      return false;
-    }
+    if (ch !== 32 && ch !== 9 && ch !== 13) return false;
   }
   return true;
 }
 
 function isFrontmatterOpenLine(text: string): boolean {
-  let start = 0;
-  if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
-    start = 1;
-  }
-  if (text.length - start < 3) {
-    return false;
-  }
-  if (
-    text.charCodeAt(start) !== 45 ||
-    text.charCodeAt(start + 1) !== 45 ||
-    text.charCodeAt(start + 2) !== 45
-  ) {
-    return false;
-  }
-  return isSpacesOrTabsFrom(text, start + 3);
+  const start = text.length > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  return (
+    text.length - start >= 3 &&
+    text.charCodeAt(start) === 45 &&
+    text.charCodeAt(start + 1) === 45 &&
+    text.charCodeAt(start + 2) === 45 &&
+    isSpacesOrTabsFrom(text, start + 3)
+  );
 }
 
 function matchFrontmatterCloseLine(text: string): string | null {
-  if (text.length < 3) {
-    return null;
-  }
+  if (text.length < 3 || !isSpacesOrTabsFrom(text, 3)) return null;
   const c0 = text.charCodeAt(0);
-  const c1 = text.charCodeAt(1);
-  const c2 = text.charCodeAt(2);
-  if (c0 === 45 && c1 === 45 && c2 === 45 && isSpacesOrTabsFrom(text, 3)) {
-    return '---';
-  }
-  if (c0 === 46 && c1 === 46 && c2 === 46 && isSpacesOrTabsFrom(text, 3)) {
-    return '...';
+  if (c0 === text.charCodeAt(1) && c0 === text.charCodeAt(2)) {
+    if (c0 === 45) return '---';
+    if (c0 === 46) return '...';
   }
   return null;
 }
@@ -522,46 +804,26 @@ interface ParsedFenceOpen {
 
 function parseFenceOpenFast(text: string): ParsedFenceOpen | null {
   const indentLen = countLeadingSpaces(text);
-  if (indentLen > 3 || indentLen + 3 > text.length) {
-    return null;
-  }
+  if (indentLen > 3 || indentLen + 3 > text.length) return null;
   const firstCode = text.charCodeAt(indentLen);
-  if (firstCode !== 96 /* ` */ && firstCode !== 126 /* ~ */) {
-    return null;
-  }
+  if (firstCode !== 96 /* ` */ && firstCode !== 126 /* ~ */) return null;
   let end = indentLen;
-  while (end < text.length && text.charCodeAt(end) === firstCode) {
-    end += 1;
-  }
-  const fenceLen = end - indentLen;
-  if (fenceLen < 3) {
-    return null;
-  }
+  while (end < text.length && text.charCodeAt(end) === firstCode) end += 1;
+  if (end - indentLen < 3) return null;
   const char = firstCode === 96 ? '`' : '~';
   const info = text.slice(end).trim();
-  if (char === '`' && info.indexOf('`') !== -1) {
-    return null;
-  }
+  if (char === '`' && info.indexOf('`') !== -1) return null;
 
-  let lang = '';
+  let lang = info;
   let infoRest = '';
-  if (info.length > 0) {
-    let wsIdx = -1;
-    for (let i = 0; i < info.length; i++) {
-      const ch = info.charCodeAt(i);
-      if (ch === 32 || ch === 9) {
-        wsIdx = i;
-        break;
-      }
-    }
-    if (wsIdx === -1) {
-      lang = info;
-    } else {
-      lang = info.slice(0, wsIdx);
-      infoRest = info.slice(wsIdx + 1).trim();
+  for (let i = 0; i < info.length; i++) {
+    const ch = info.charCodeAt(i);
+    if (ch === 32 || ch === 9) {
+      lang = info.slice(0, i);
+      infoRest = info.slice(i + 1).trim();
+      break;
     }
   }
-
   return {
     indent: text.slice(0, indentLen),
     char,
@@ -578,84 +840,51 @@ function isFenceCloseFast(
   minLen: number
 ): boolean {
   const indentLen = countLeadingSpaces(text);
-  if (indentLen > 3 || indentLen + minLen > text.length) {
-    return false;
-  }
+  if (indentLen > 3 || indentLen + minLen > text.length) return false;
   const targetCode = fenceChar === '`' ? 96 : 126;
   let end = indentLen;
-  while (end < text.length && text.charCodeAt(end) === targetCode) {
-    end += 1;
-  }
-  if (end - indentLen < minLen) {
-    return false;
-  }
-  return isSpacesOrTabsFrom(text, end);
+  while (end < text.length && text.charCodeAt(end) === targetCode) end += 1;
+  return end - indentLen >= minLen && isSpacesOrTabsFrom(text, end);
 }
 
 function isHtmlRenderInfo(info: string): boolean {
-  if (info.length < 11) {
-    return false;
-  }
-  const lower = info.toLowerCase();
-  if (!lower.startsWith('html')) {
-    return false;
-  }
-  let idx = 4;
-  if (idx >= lower.length || (lower.charCodeAt(idx) !== 32 && lower.charCodeAt(idx) !== 9)) {
-    return false;
-  }
-  while (idx < lower.length && (lower.charCodeAt(idx) === 32 || lower.charCodeAt(idx) === 9)) {
-    idx += 1;
-  }
-  if (!lower.startsWith('render', idx)) {
-    return false;
-  }
-  const after = idx + 6;
-  return (
-    after === lower.length ||
-    lower.charCodeAt(after) === 32 ||
-    lower.charCodeAt(after) === 9
-  );
+  return /^html[ \t]+render(?:[ \t]|$)/i.test(info);
 }
 
-function looksLikeTopLevelHtmlOpen(text: string): boolean {
+function looksLikeTopLevelHtmlTag(text: string, allowClosing = true): boolean {
   const indentLen = countLeadingSpaces(text);
-  if (indentLen > 3 || indentLen + 2 >= text.length) {
+  if (indentLen > 3 || indentLen + 2 >= text.length || text.charCodeAt(indentLen) !== 60) {
     return false;
   }
-  if (text.charCodeAt(indentLen) !== 60 /* < */) {
-    return false;
+  let nameStart = indentLen + 1;
+  if (allowClosing && text.charCodeAt(nameStart) === 47 /* / */) {
+    nameStart += 1;
+    if (nameStart >= text.length) return false;
   }
-  let end = indentLen + 1;
+  let end = nameStart;
   while (end < text.length) {
     const ch = text.charCodeAt(end);
-    const isAlphaNum =
-      (ch >= 65 && ch <= 90) ||
-      (ch >= 97 && ch <= 122) ||
-      (ch >= 48 && ch <= 57) ||
-      ch === 45 ||
-      ch === 58;
-    if (!isAlphaNum) {
+    if (
+      !(
+        (ch >= 65 && ch <= 90) ||
+        (ch >= 97 && ch <= 122) ||
+        (ch >= 48 && ch <= 57) ||
+        ch === 45 ||
+        ch === 58
+      )
+    ) {
       break;
     }
     end += 1;
   }
-  if (end === indentLen + 1) {
-    return false;
-  }
+  if (end === nameStart) return false;
   if (end < text.length) {
     const nextCh = text.charCodeAt(end);
-    if (
-      nextCh !== 32 &&
-      nextCh !== 9 &&
-      nextCh !== 47 /* / */ &&
-      nextCh !== 62 /* > */
-    ) {
+    if (nextCh !== 32 && nextCh !== 9 && nextCh !== 47 && nextCh !== 62) {
       return false;
     }
   }
-  const tagName = text.slice(indentLen + 1, end).toLowerCase();
-  return HTML_BLOCK_OPEN_TAGS.has(tagName);
+  return HTML_BLOCK_OPEN_TAGS.has(text.slice(nameStart, end).toLowerCase());
 }
 
 /**
@@ -667,20 +896,90 @@ function isTableDelimiterLineFast(text: string): boolean {
   let hasDash = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text.charCodeAt(i);
-    if (ch === 124 /* | */) {
-      hasPipe = true;
-    } else if (ch === 45 /* - */) {
-      hasDash = true;
-    } else if (ch !== 32 && ch !== 9 && ch !== 58 /* : */) {
-      return false;
-    }
+    if (ch === 124 /* | */) hasPipe = true;
+    else if (ch === 45 /* - */) hasDash = true;
+    else if (ch !== 32 && ch !== 9 && ch !== 58 && ch !== 13) return false;
   }
   return hasPipe && hasDash;
 }
 
+function hasUnescapedPipe(text: string): boolean {
+  if (text.indexOf('|') === -1) return false;
+  const findCloseTick = text.indexOf('`') !== -1 ? createBacktickCloseFinder(text) : null;
+  let i = 0;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 96 /* ` */ && findCloseTick && !hasOddLeadingBackslashes(text, i)) {
+      let run = 0;
+      while (i + run < text.length && text.charCodeAt(i + run) === 96) run += 1;
+      const closeIdx = findCloseTick(i + run, run);
+      i = closeIdx !== -1 ? closeIdx + run : i + run;
+      continue;
+    }
+    if (ch === 124 /* | */ && !hasOddLeadingBackslashes(text, i)) return true;
+    i += 1;
+  }
+  return false;
+}
+
+function isAtxHeadingLine(text: string, indentLen: number): boolean {
+  if (indentLen > 3 || indentLen >= text.length) return false;
+  let i = indentLen;
+  while (i < text.length && i < indentLen + 6 && text.charCodeAt(i) === 35 /* # */) {
+    i += 1;
+  }
+  if (i === indentLen) return false;
+  if (i === text.length) return true;
+  const after = text.charCodeAt(i);
+  return after === 32 || after === 9 || after === 13;
+}
+
+function isListItemLine(text: string, indentLen: number): boolean {
+  if (indentLen > 3 || indentLen >= text.length) return false;
+  const ch = text.charCodeAt(indentLen);
+  if (ch === 45 /* - */ || ch === 42 /* * */ || ch === 43 /* + */) {
+    if (indentLen + 1 === text.length) return true;
+    const next = text.charCodeAt(indentLen + 1);
+    return next === 32 || next === 9 || next === 13;
+  }
+  if (ch >= 48 && ch <= 57) {
+    let i = indentLen;
+    while (
+      i < text.length &&
+      i < indentLen + 9 &&
+      text.charCodeAt(i) >= 48 &&
+      text.charCodeAt(i) <= 57
+    ) {
+      i += 1;
+    }
+    if (i < text.length && (text.charCodeAt(i) === 46 || text.charCodeAt(i) === 41)) {
+      if (i + 1 === text.length) return true;
+      const next = text.charCodeAt(i + 1);
+      return next === 32 || next === 9 || next === 13;
+    }
+  }
+  return false;
+}
+
+function isBlockquoteLine(text: string, indentLen: number): boolean {
+  return indentLen <= 3 && indentLen < text.length && text.charCodeAt(indentLen) === 62 /* > */;
+}
+
 function isDisplayMathDelimiterLine(text: string): boolean {
-  const trimmed = text.trim();
-  return trimmed === '$$';
+  return text.trim() === '$$';
+}
+
+function isGfmTableRowLine(text: string): boolean {
+  if (text.trim().length === 0 || !hasUnescapedPipe(text)) return false;
+  const indentLen = countLeadingSpaces(text);
+  return !(
+    isAtxHeadingLine(text, indentLen) ||
+    isListItemLine(text, indentLen) ||
+    isBlockquoteLine(text, indentLen) ||
+    parseFenceOpenFast(text) !== null ||
+    isDisplayMathDelimiterLine(text) ||
+    looksLikeTopLevelHtmlTag(text, false)
+  );
 }
 
 function extractSingleLineDisplayMath(text: string): string | null {
@@ -689,10 +988,7 @@ function extractSingleLineDisplayMath(text: string): string | null {
     return null;
   }
   const inner = trimmed.slice(2, -2).trim();
-  if (inner.length === 0 || inner.includes('$$')) {
-    return null;
-  }
-  return inner;
+  return inner.length > 0 && !inner.includes('$$') ? inner : null;
 }
 
 interface ParsedStandaloneMediaLine {
@@ -703,126 +999,17 @@ interface ParsedStandaloneMediaLine {
   isWikilink: boolean;
 }
 
-function parseStandaloneMarkdownMediaEmbed(
-  trimmed: string
-): { alt: string; src: string } | null {
-  if (!trimmed.startsWith('![') || !trimmed.endsWith(')')) {
-    return null;
-  }
-  // Find closing `]` respecting backslash escapes and balanced nested brackets.
-  let idx = 2;
-  let bracketDepth = 0;
-  let closeBracket = -1;
-  while (idx < trimmed.length) {
-    const ch = trimmed.charCodeAt(idx);
-    if (ch === 0x5c /* \ */) {
-      idx += 2;
-      continue;
-    }
-    if (ch === 0x5b /* [ */) {
-      bracketDepth += 1;
-    } else if (ch === 0x5d /* ] */) {
-      if (bracketDepth === 0) {
-        closeBracket = idx;
-        break;
-      }
-      bracketDepth -= 1;
-    }
-    idx += 1;
-  }
-  if (
-    closeBracket === -1 ||
-    closeBracket + 1 >= trimmed.length ||
-    trimmed.charCodeAt(closeBracket + 1) !== 0x28 /* ( */
-  ) {
-    return null;
-  }
-
-  const alt = trimmed.slice(2, closeBracket);
-  const inner = trimmed.slice(closeBracket + 2, trimmed.length - 1).trim();
-  if (!inner) {
-    return null;
-  }
-
-  // Destination in angle brackets: `![alt](<path with spaces.mp4> "title")`
-  if (inner.startsWith('<')) {
-    const endAngle = inner.indexOf('>');
-    if (endAngle === -1) {
-      return null;
-    }
-    const src = inner.slice(1, endAngle).trim();
-    const rest = inner.slice(endAngle + 1).trim();
-    if (!src) return null;
-    if (
-      rest &&
-      !(
-        (rest.startsWith('"') && rest.endsWith('"') && rest.length >= 2) ||
-        (rest.startsWith("'") && rest.endsWith("'") && rest.length >= 2)
-      )
-    ) {
-      return null;
-    }
-    return { alt, src };
-  }
-
-  // Standard destination with optional balanced parens and optional quoted title
-  let pos = 0;
-  let parenDepth = 0;
-  while (pos < inner.length) {
-    const ch = inner.charCodeAt(pos);
-    if (ch === 0x5c /* \ */) {
-      pos += 2;
-      continue;
-    }
-    if (ch === 0x28 /* ( */) {
-      parenDepth += 1;
-    } else if (ch === 0x29 /* ) */) {
-      if (parenDepth === 0) return null;
-      parenDepth -= 1;
-    } else if ((ch === 0x20 || ch === 0x09) && parenDepth === 0) {
-      break;
-    }
-    pos += 1;
-  }
-  if (parenDepth !== 0) {
-    return null;
-  }
-  const src = inner.slice(0, pos).trim();
-  const rest = inner.slice(pos).trim();
-  if (!src) {
-    return null;
-  }
-  if (
-    rest &&
-    !(
-      (rest.startsWith('"') && rest.endsWith('"') && rest.length >= 2) ||
-      (rest.startsWith("'") && rest.endsWith("'") && rest.length >= 2)
-    )
-  ) {
-    return null;
-  }
-  return { alt, src };
-}
-
 function parseStandaloneMediaLine(text: string): ParsedStandaloneMediaLine | null {
   const trimmed = text.trim();
-  if (!trimmed.startsWith('![')) {
-    return null;
-  }
+  if (!trimmed.startsWith('![')) return null;
 
   if (trimmed.startsWith('![[') && trimmed.endsWith(']]')) {
     const links = findWikilinksInLine(trimmed);
-    if (links.length !== 1) {
-      return null;
-    }
+    if (links.length !== 1) return null;
     const wl = links[0];
-    if (!wl.isEmbed || wl.from !== 0 || wl.to !== trimmed.length || !wl.target) {
-      return null;
-    }
+    if (!wl.isEmbed || wl.from !== 0 || wl.to !== trimmed.length || !wl.target) return null;
     const kind = classifyMediaKind(wl.target);
-    if (kind !== 'video' && kind !== 'audio' && kind !== 'pdf') {
-      return null;
-    }
+    if (kind !== 'video' && kind !== 'audio' && kind !== 'pdf') return null;
     return {
       mediaKind: kind,
       src: wl.target,
@@ -832,18 +1019,17 @@ function parseStandaloneMediaLine(text: string): ParsedStandaloneMediaLine | nul
     };
   }
 
-  const parsedMd = parseStandaloneMarkdownMediaEmbed(trimmed);
-  if (!parsedMd) {
-    return null;
-  }
-  const kind = classifyMediaKind(parsedMd.src);
-  if (kind !== 'video' && kind !== 'audio' && kind !== 'pdf') {
-    return null;
-  }
+  if (!trimmed.endsWith(')')) return null;
+  const parsed = parseBracketedMarkdownLink(trimmed, 1, true);
+  if (!parsed || parsed.closeParen !== trimmed.length - 1) return null;
+  const target = parseMarkdownLinkTarget(parsed.rawTarget, true);
+  if (!target?.href) return null;
+  const kind = classifyMediaKind(target.href);
+  if (kind !== 'video' && kind !== 'audio' && kind !== 'pdf') return null;
   return {
     mediaKind: kind,
-    src: parsedMd.src,
-    altOrAlias: parsedMd.alt,
+    src: target.href,
+    altOrAlias: parsed.label,
     heading: '',
     isWikilink: false,
   };
@@ -857,70 +1043,59 @@ function resolveFencedHtmlBlockRange(
   let openLineNum = Math.max(1, Math.min(totalLines, slice.startLine));
   let closeLineNum = Math.max(openLineNum, Math.min(totalLines, slice.endLine));
 
+  const tryExpandClose = (fence: ParsedFenceOpen, candidateLine: number) => {
+    if (
+      candidateLine <= totalLines &&
+      isFenceCloseFast(doc.line(candidateLine).text, fence.char, fence.fenceStr.length)
+    ) {
+      closeLineNum = candidateLine;
+    }
+  };
+
   if (slice.startLine > 1) {
-    const prevLine = doc.line(slice.startLine - 1);
-    const prevFence = parseFenceOpenFast(prevLine.text);
+    const prevFence = parseFenceOpenFast(doc.line(slice.startLine - 1).text);
     if (prevFence && isHtmlRenderInfo(prevFence.info)) {
       openLineNum = slice.startLine - 1;
-      if (slice.endLine + 1 <= totalLines) {
-        const nextLine = doc.line(slice.endLine + 1);
-        if (isFenceCloseFast(nextLine.text, prevFence.char, prevFence.fenceStr.length)) {
-          closeLineNum = slice.endLine + 1;
-        }
-      }
-      return {
-        from: doc.line(openLineNum).from,
-        to: doc.line(closeLineNum).to,
-      };
+      tryExpandClose(prevFence, slice.endLine + 1);
+      return { from: doc.line(openLineNum).from, to: doc.line(closeLineNum).to };
     }
   }
 
-  // Empty `html render` fence: startLine points at the opening fence line itself
-  const openLine = doc.line(openLineNum);
-  const openFence = parseFenceOpenFast(openLine.text);
+  const openFence = parseFenceOpenFast(doc.line(openLineNum).text);
   if (openFence && isHtmlRenderInfo(openFence.info)) {
-    if (openLineNum + 1 <= totalLines) {
-      const nextLine = doc.line(openLineNum + 1);
-      if (isFenceCloseFast(nextLine.text, openFence.char, openFence.fenceStr.length)) {
-        closeLineNum = openLineNum + 1;
-      }
-    }
+    tryExpandClose(openFence, openLineNum + 1);
   }
-
-  return {
-    from: doc.line(openLineNum).from,
-    to: doc.line(closeLineNum).to,
-  };
+  return { from: doc.line(openLineNum).from, to: doc.line(closeLineNum).to };
 }
 
 function rangesOverlap(aFrom: number, aTo: number, bFrom: number, bTo: number): boolean {
   return aFrom <= bTo && aTo >= bFrom;
 }
 
-export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
+const scanDocumentBlocksCache = new WeakMap<Text, BlockDescriptor[]>();
+
+function scanNonHtmlBlocks(doc: Text): {
+  nonHtmlBlocks: BlockDescriptor[];
+  hasPotentialHtmlBlock: boolean;
+} {
   const totalLines = doc.lines;
   if (totalLines === 0 || doc.length === 0) {
-    return [];
+    return { nonHtmlBlocks: [], hasPotentialHtmlBlock: false };
   }
 
   const nonHtmlBlocks: BlockDescriptor[] = [];
   let hasPotentialHtmlBlock = false;
   let lineNum = 1;
 
-  // 1. Check leading YAML frontmatter at line 1
+  // 1. Leading YAML frontmatter at line 1
   if (totalLines >= 2 && isFrontmatterOpenLine(doc.line(1).text)) {
     for (let j = 2; j <= totalLines; j++) {
       const closeDelim = matchFrontmatterCloseLine(doc.line(j).text);
       if (closeDelim !== null) {
         const startLineObj = doc.line(1);
         const endLineObj = doc.line(j);
-        const rawText = doc.sliceString(startLineObj.from, endLineObj.to);
-        const bodyFrom =
-          j > 2 ? doc.line(2).from : startLineObj.to;
-        const bodyTo =
-          j > 2 ? doc.line(j - 1).to : startLineObj.to;
-        const yamlBody = j > 2 ? doc.sliceString(bodyFrom, bodyTo) : '';
-
+        const yamlBody =
+          j > 2 ? doc.sliceString(doc.line(2).from, doc.line(j - 1).to) : '';
         nonHtmlBlocks.push({
           kind: 'frontmatter',
           key: 'frontmatter:1',
@@ -928,7 +1103,7 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
           to: endLineObj.to,
           startLine: 1,
           endLine: j,
-          rawText,
+          rawText: doc.sliceString(startLineObj.from, endLineObj.to),
           yamlBody,
           closingDelimiter: closeDelim,
         });
@@ -938,12 +1113,11 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
     }
   }
 
-  // 2. Single-pass scan for fences (code/mermaid/math/html render), $$ math, tables, and HTML hints
+  // 2. Single-pass scan for fences, $$ math, tables, media embeds, and HTML hints
   while (lineNum <= totalLines) {
     const line = doc.line(lineNum);
     const text = line.text;
 
-    // 2a. Fenced code block
     const fence = parseFenceOpenFast(text);
     if (fence) {
       let closeLineNum = totalLines;
@@ -969,8 +1143,8 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
         bodyStartLine <= bodyEndLine
           ? doc.sliceString(doc.line(bodyStartLine).from, doc.line(bodyEndLine).to)
           : '';
-
       const langLower = fence.lang.toLowerCase();
+
       if (langLower === 'mermaid') {
         nonHtmlBlocks.push({
           kind: 'diagram',
@@ -1026,17 +1200,15 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
           ...(richKind ? { richKind } : {}),
         });
       }
-
       lineNum = closeLineNum + 1;
       continue;
     }
 
-    // 2b. Potential top-level HTML block hint (avoids full HTML segmentation when absent)
-    if (!hasPotentialHtmlBlock && looksLikeTopLevelHtmlOpen(text)) {
+    if (!hasPotentialHtmlBlock && looksLikeTopLevelHtmlTag(text, false)) {
       hasPotentialHtmlBlock = true;
     }
 
-    // 2c. Display math $$...$$ (multi-line or single-line)
+    // Display math $$...$$ (multi-line or single-line)
     if (isDisplayMathDelimiterLine(text)) {
       let closeLineNum = -1;
       for (let j = lineNum + 1; j <= totalLines; j++) {
@@ -1049,10 +1221,7 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
         const endLineObj = doc.line(closeLineNum);
         const mathBody =
           closeLineNum > lineNum + 1
-            ? doc.sliceString(
-                doc.line(lineNum + 1).from,
-                doc.line(closeLineNum - 1).to
-              )
+            ? doc.sliceString(doc.line(lineNum + 1).from, doc.line(closeLineNum - 1).to)
             : '';
         nonHtmlBlocks.push({
           kind: 'diagram',
@@ -1087,26 +1256,16 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
       }
     }
 
-    // 2d. GFM pipe table (fast check: current line has '|' and next line is delimiter row)
+    // GFM pipe table
     if (
       lineNum + 1 <= totalLines &&
-      text.indexOf('|') !== -1 &&
+      isGfmTableRowLine(text) &&
       isTableDelimiterLineFast(doc.line(lineNum + 1).text)
     ) {
       let tableEndLine = lineNum + 1;
-      while (tableEndLine + 1 <= totalLines) {
-        const nextText = doc.line(tableEndLine + 1).text;
-        if (
-          nextText.trim().length === 0 ||
-          nextText.indexOf('|') === -1 ||
-          parseFenceOpenFast(nextText) !== null ||
-          isDisplayMathDelimiterLine(nextText)
-        ) {
-          break;
-        }
+      while (tableEndLine + 1 <= totalLines && isGfmTableRowLine(doc.line(tableEndLine + 1).text)) {
         tableEndLine += 1;
       }
-
       const endLineObj = doc.line(tableEndLine);
       const rawText = doc.sliceString(line.from, endLineObj.to);
       const parsed = parseGfmTable(rawText);
@@ -1126,7 +1285,7 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
       }
     }
 
-    // 2e. Standalone multimedia embed line (video / audio / pdf)
+    // Standalone multimedia embed line (video / audio / pdf)
     if (text.indexOf('![') !== -1) {
       const mediaLine = parseStandaloneMediaLine(text);
       if (mediaLine) {
@@ -1152,40 +1311,52 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
     lineNum += 1;
   }
 
-  // 3. If HTML block hints were seen, run authoritative detector and merge
-  if (!hasPotentialHtmlBlock) {
-    return nonHtmlBlocks;
+  return { nonHtmlBlocks, hasPotentialHtmlBlock };
+}
+
+function mergeNonHtmlAndHtmlBlocks(
+  nonHtmlBlocks: readonly BlockDescriptor[],
+  htmlBlocks: readonly HtmlBlockDescriptor[]
+): BlockDescriptor[] {
+  if (htmlBlocks.length === 0) return nonHtmlBlocks as BlockDescriptor[];
+  const merged: BlockDescriptor[] = [];
+  for (const block of nonHtmlBlocks) {
+    if (!htmlBlocks.some((h) => rangesOverlap(block.from, block.to, h.from, h.to))) {
+      merged.push(block);
+    }
   }
+  merged.push(...htmlBlocks);
+  merged.sort((a, b) => a.from - b.from || a.to - b.to);
+  return merged;
+}
+
+function scanDocumentBlocksUncached(doc: Text): BlockDescriptor[] {
+  if (doc.lines === 0 || doc.length === 0) return [];
+  const { nonHtmlBlocks, hasPotentialHtmlBlock } = scanNonHtmlBlocks(doc);
+  if (!hasPotentialHtmlBlock) return nonHtmlBlocks;
 
   const source = doc.toString();
   const segments = segmentMarkdownDocument(source);
   const htmlBlocks: HtmlBlockDescriptor[] = [];
-
-  // Single linear byte-to-char pass over `source` (O(N) total across all HTML blocks)
   const sourceLen = source.length;
   let cursorChar = 0;
   let cursorByte = 0;
+
   const mapByteOffsetToChar = (targetByte: number): number => {
-    if (targetByte <= 0 || sourceLen === 0) {
-      return 0;
-    }
+    if (targetByte <= 0 || sourceLen === 0) return 0;
     if (targetByte < cursorByte) {
       cursorChar = 0;
       cursorByte = 0;
     }
     while (cursorChar < sourceLen) {
-      if (cursorByte >= targetByte) {
-        return cursorChar;
-      }
+      if (cursorByte >= targetByte) return cursorChar;
       const code = source.charCodeAt(cursorChar);
-      let charBytes: number;
-      let codeUnits: number;
+      let charBytes = 3;
+      let codeUnits = 1;
       if (code < 0x80) {
         charBytes = 1;
-        codeUnits = 1;
       } else if (code < 0x800) {
         charBytes = 2;
-        codeUnits = 1;
       } else if (
         code >= 0xd800 &&
         code <= 0xdbff &&
@@ -1195,13 +1366,8 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
       ) {
         charBytes = 4;
         codeUnits = 2;
-      } else {
-        charBytes = 3;
-        codeUnits = 1;
       }
-      if (cursorByte + charBytes > targetByte) {
-        return cursorChar;
-      }
+      if (cursorByte + charBytes > targetByte) return cursorChar;
       cursorByte += charBytes;
       cursorChar += codeUnits;
     }
@@ -1209,78 +1375,34 @@ export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
   };
 
   for (const seg of segments) {
-    if (seg.kind !== 'html') {
-      continue;
-    }
+    if (seg.kind !== 'html') continue;
     const { slice } = seg;
-    let from: number;
-    let to: number;
-    if (slice.isFencedRender) {
-      const range = resolveFencedHtmlBlockRange(doc, slice);
-      from = range.from;
-      to = range.to;
-    } else {
-      from = Math.max(
-        0,
-        Math.min(doc.length, mapByteOffsetToChar(slice.fileStartByte))
-      );
-      to = Math.max(
-        from,
-        Math.min(doc.length, mapByteOffsetToChar(slice.fileEndByte))
-      );
-    }
-    if (to <= from) {
-      continue;
-    }
-    htmlBlocks.push({
-      kind: 'html',
-      key: `html:${slice.blockId}:${slice.startLine}`,
-      from,
-      to,
-      slice,
-    });
-  }
-
-  if (htmlBlocks.length === 0) {
-    return nonHtmlBlocks;
-  }
-
-  // Filter out any non-HTML block that overlaps an authoritative HTML block
-  const merged: BlockDescriptor[] = [];
-  for (const block of nonHtmlBlocks) {
-    let overlapsHtml = false;
-    for (const html of htmlBlocks) {
-      if (rangesOverlap(block.from, block.to, html.from, html.to)) {
-        overlapsHtml = true;
-        break;
-      }
-    }
-    if (!overlapsHtml) {
-      merged.push(block);
+    const range = slice.isFencedRender
+      ? resolveFencedHtmlBlockRange(doc, slice)
+      : (() => {
+          const from = clampPos(mapByteOffsetToChar(slice.fileStartByte), doc.length);
+          const to = Math.max(from, clampPos(mapByteOffsetToChar(slice.fileEndByte), doc.length));
+          return { from, to };
+        })();
+    if (range.to > range.from) {
+      htmlBlocks.push({
+        kind: 'html',
+        key: `html:${slice.blockId}:${slice.startLine}`,
+        from: range.from,
+        to: range.to,
+        slice,
+      });
     }
   }
-  for (const html of htmlBlocks) {
-    merged.push(html);
-  }
-  merged.sort((a, b) => a.from - b.from || a.to - b.to);
-  return merged;
+  return mergeNonHtmlAndHtmlBlocks(nonHtmlBlocks, htmlBlocks);
 }
 
-// ---------------------------------------------------------------------------
-// Selection & Clipboard helpers
-// ---------------------------------------------------------------------------
-
-function selectionOverlaps(
-  selection: EditorSelection,
-  from: number,
-  to: number
-): boolean {
-  for (const range of selection.ranges) {
-    if (range.from <= to && range.to >= from) {
-      return true;
-    }
-  }
-  return false;
+export function scanDocumentBlocks(doc: Text): BlockDescriptor[] {
+  const cached = scanDocumentBlocksCache.get(doc);
+  if (cached) return cached;
+  const result = scanDocumentBlocksUncached(doc);
+  scanDocumentBlocksCache.set(doc, result);
+  return result;
 }
 
 function computeSelectionOverlapMask(
@@ -1289,17 +1411,15 @@ function computeSelectionOverlapMask(
 ): string {
   let mask = '';
   for (let i = 0; i < blocks.length; i++) {
-    const block = blocks[i];
+    const b = blocks[i];
     if (
-      block.kind !== 'frontmatter' &&
-      block.kind !== 'diagram' &&
-      block.kind !== 'media' &&
-      !(block.kind === 'code' && block.richKind !== undefined)
+      (b.kind === 'frontmatter' ||
+        b.kind === 'diagram' ||
+        b.kind === 'media' ||
+        (b.kind === 'code' && b.richKind !== undefined)) &&
+      selectionOverlaps(selection, b.from, b.to)
     ) {
-      continue;
-    }
-    if (selectionOverlaps(selection, block.from, block.to)) {
-      mask += `${block.key}|`;
+      mask += `${b.key}|`;
     }
   }
   return mask;
@@ -1309,53 +1429,18 @@ function getDocLineEnding(state: EditorState): '\n' | '\r\n' {
   return state.lineBreak === '\r\n' ? '\r\n' : '\n';
 }
 
-function copyTextToClipboard(text: string): Promise<void> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    return navigator.clipboard.writeText(text).catch(() => {
-      fallbackCopyText(text);
-    });
-  }
-  fallbackCopyText(text);
-  return Promise.resolve();
-}
-
-function fallbackCopyText(text: string): void {
-  if (typeof document === 'undefined') {
-    return;
-  }
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', 'true');
-  textarea.style.position = 'fixed';
-  textarea.style.opacity = '0';
-  textarea.style.pointerEvents = 'none';
-  document.body.appendChild(textarea);
-  textarea.select();
-  try {
-    document.execCommand('copy');
-  } catch {
-    // Ignore clipboard fallback errors in restricted environments
-  } finally {
-    textarea.remove();
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Widget 0: RawPreviewBarWidget (shown above raw lines when in rawOverrideKeys)
 // ---------------------------------------------------------------------------
 
 class RawPreviewBarWidget extends WidgetType {
-  private readonly blockKey: string;
-  private readonly label: string;
-  private readonly from: number;
-  private readonly to: number;
-
-  constructor(blockKey: string, label: string, from: number, to: number) {
+  constructor(
+    private readonly blockKey: string,
+    private readonly label: string,
+    private readonly from: number,
+    private readonly to: number
+  ) {
     super();
-    this.blockKey = blockKey;
-    this.label = label;
-    this.from = from;
-    this.to = to;
   }
 
   eq(other: RawPreviewBarWidget): boolean {
@@ -1363,91 +1448,58 @@ class RawPreviewBarWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const bar = document.createElement('div');
-    bar.className = 'beread-lp-raw-bar';
+    const bar = el('div', 'beread-lp-raw-bar');
+    const inner = el('div', 'beread-lp-raw-bar-inner');
+    const title = el('span', 'beread-lp-raw-bar-label', this.label);
 
-    const inner = document.createElement('div');
-    inner.className = 'beread-lp-raw-bar-inner';
-
-    const title = document.createElement('span');
-    title.className = 'beread-lp-raw-bar-label';
-    title.textContent = this.label;
-
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'beread-lp-raw-preview-btn';
-    btn.textContent = '预览';
-    btn.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-    });
-    btn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const docLen = view.state.doc.length;
-      let domPos: number | null = null;
-      try {
-        const pos = view.posAtDOM(bar);
-        if (pos >= 0 && pos <= docLen) {
-          domPos = pos;
+    const btn = createActionButton(
+      'beread-lp-raw-preview-btn',
+      '预览',
+      () => {
+        const docLen = view.state.doc.length;
+        let domPos: number | null = null;
+        try {
+          const pos = view.posAtDOM(bar);
+          if (pos >= 0 && pos <= docLen) domPos = pos;
+        } catch {
+          // Fallback when bar is detached
         }
-      } catch {
-        // Fallback when bar is detached
-      }
-      let liveFrom = Math.max(0, Math.min(docLen, this.from));
-      let liveTo = Math.max(liveFrom, Math.min(docLen, this.to));
-      let liveKey = this.blockKey;
-      if (domPos !== null) {
-        const blocks = view.state.facet(blockWidgetsBlocksFacet);
-        let matched: BlockDescriptor | null = null;
-        for (let i = 0; i < blocks.length; i++) {
-          const b = blocks[i];
-          if (
-            b.kind !== 'frontmatter' &&
-            b.kind !== 'table' &&
-            b.kind !== 'diagram'
-          ) {
-            continue;
+        let liveFrom = clampPos(this.from, docLen);
+        let liveTo = Math.max(liveFrom, clampPos(this.to, docLen));
+        let liveKey = this.blockKey;
+        if (domPos !== null) {
+          const blocks = view.state.facet(blockWidgetsBlocksFacet);
+          let matched: BlockDescriptor | null = null;
+          for (const b of blocks) {
+            if (b.kind !== 'frontmatter' && b.kind !== 'table' && b.kind !== 'diagram') continue;
+            if (b.from === domPos) {
+              matched = b;
+              break;
+            }
+            if (domPos >= b.from && domPos <= b.to && matched === null) matched = b;
           }
-          if (b.from === domPos) {
-            matched = b;
-            break;
-          }
-          if (domPos >= b.from && domPos <= b.to && matched === null) {
-            matched = b;
+          if (matched) {
+            liveFrom = clampPos(matched.from, docLen);
+            liveTo = Math.max(liveFrom, clampPos(matched.to, docLen));
+            liveKey = matched.key;
+          } else {
+            liveFrom = domPos;
+            liveTo = Math.max(liveFrom, clampPos(domPos + Math.max(0, this.to - this.from), docLen));
           }
         }
-        if (matched) {
-          liveFrom = Math.max(0, Math.min(docLen, matched.from));
-          liveTo = Math.max(liveFrom, Math.min(docLen, matched.to));
-          liveKey = matched.key;
+        const needsCursorExit = selectionOverlaps(view.state.selection, liveFrom, liveTo);
+        if (needsCursorExit) {
+          const exitPos = liveTo < docLen ? liveTo + 1 : liveFrom > 0 ? liveFrom - 1 : liveTo;
+          view.dispatch({
+            selection: EditorSelection.cursor(exitPos),
+            effects: toggleRawBlockEffect.of(liveKey),
+          });
         } else {
-          const span = Math.max(0, this.to - this.from);
-          liveFrom = domPos;
-          liveTo = Math.max(liveFrom, Math.min(docLen, domPos + span));
+          view.dispatch({ effects: toggleRawBlockEffect.of(liveKey) });
         }
-      }
-      const needsCursorExit = selectionOverlaps(
-        view.state.selection,
-        liveFrom,
-        liveTo
-      );
-      if (needsCursorExit) {
-        const exitPos =
-          liveTo < docLen
-            ? liveTo + 1
-            : liveFrom > 0
-              ? liveFrom - 1
-              : liveTo;
-        view.dispatch({
-          selection: EditorSelection.cursor(exitPos),
-          effects: toggleRawBlockEffect.of(liveKey),
-        });
-      } else {
-        view.dispatch({
-          effects: toggleRawBlockEffect.of(liveKey),
-        });
-      }
-    });
+      },
+      { preventMouseDown: true }
+    );
 
     inner.append(title, btn);
     bar.appendChild(inner);
@@ -1463,75 +1515,17 @@ class RawPreviewBarWidget extends WidgetType {
 // Widget 1: CollapsedFrontmatterPillWidget (Scheme A 1-line YAML pill)
 // ---------------------------------------------------------------------------
 
-/**
- * Computes the exact character range to delete when removing a leading YAML
- * frontmatter block cleanly without disturbing any remaining document bytes:
- * - Preserves a leading UTF-8 BOM (`\uFEFF`) at `blockFrom`.
- * - Removes from that start through `blockTo`, plus the closing delimiter's
- *   line break (`\r\n` or `\n`, if present), plus at most ONE immediately
- *   following separator blank line (`\r\n` or `\n`, if present).
- */
-export function computeFrontmatterRemovalRange(
-  docText: string,
-  blockFrom: number,
-  blockTo: number
-): { from: number; to: number } {
-  const len = docText.length;
-  let from = Math.max(0, Math.min(len, blockFrom));
-  let to = Math.max(from, Math.min(len, blockTo));
-
-  if (from < to && docText.charCodeAt(from) === 0xfeff) {
-    from += 1;
-  }
-
-  let consumedClosingBreak = false;
-  if (to < len) {
-    if (
-      docText.charCodeAt(to) === 13 /* \r */ &&
-      to + 1 < len &&
-      docText.charCodeAt(to + 1) === 10 /* \n */
-    ) {
-      to += 2;
-      consumedClosingBreak = true;
-    } else if (docText.charCodeAt(to) === 10 /* \n */) {
-      to += 1;
-      consumedClosingBreak = true;
-    }
-  }
-
-  if (consumedClosingBreak && to < len) {
-    if (
-      docText.charCodeAt(to) === 13 /* \r */ &&
-      to + 1 < len &&
-      docText.charCodeAt(to + 1) === 10 /* \n */
-    ) {
-      to += 2;
-    } else if (docText.charCodeAt(to) === 10 /* \n */) {
-      to += 1;
-    }
-  }
-
-  return { from, to };
-}
-
 function formatFrontmatterPillSummary(keys: readonly string[]): string {
-  if (keys.length === 0) {
-    return '空';
-  }
-  if (keys.length <= 3) {
-    return keys.join(', ');
-  }
-  return `${keys.slice(0, 3).join(', ')} 等 ${keys.length} 项`;
+  if (keys.length === 0) return '空';
+  return keys.length <= 3 ? keys.join(', ') : `${keys.slice(0, 3).join(', ')} 等 ${keys.length} 项`;
 }
 
 class CollapsedFrontmatterPillWidget extends WidgetType {
-  private readonly summaryText: string;
-  private readonly targetCursorPos: number;
-
-  constructor(summaryText: string, targetCursorPos: number) {
+  constructor(
+    private readonly summaryText: string,
+    private readonly targetCursorPos: number
+  ) {
     super();
-    this.summaryText = summaryText;
-    this.targetCursorPos = targetCursorPos;
   }
 
   get estimatedHeight(): number {
@@ -1546,52 +1540,39 @@ class CollapsedFrontmatterPillWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const pill = document.createElement('div');
-    pill.className = 'beread-lp-fm-pill';
-    pill.setAttribute('role', 'button');
+    const wrap = el('div', 'beread-lp-fm-pill-wrap');
+    const pill = el('div', 'beread-lp-fm-pill', undefined, {
+      role: 'button',
+      'aria-label': '展开 YAML 元数据',
+    });
     pill.tabIndex = 0;
-    pill.setAttribute('aria-label', '展开 YAML 元数据');
-
-    const badge = document.createElement('span');
-    badge.className = 'beread-lp-fm-pill-badge';
-    badge.textContent = 'YAML';
-
-    const summary = document.createElement('span');
-    summary.className = 'beread-lp-fm-pill-summary';
-    summary.textContent = this.summaryText;
-
-    pill.append(badge, summary);
+    pill.append(
+      el('span', 'beread-lp-fm-pill-badge', 'YAML'),
+      el('span', 'beread-lp-fm-pill-summary', this.summaryText)
+    );
 
     const expandToRaw = (event: Event) => {
       event.preventDefault();
       event.stopPropagation();
-      const clampedPos = Math.max(
-        0,
-        Math.min(view.state.doc.length, this.targetCursorPos)
-      );
       view.dispatch({
-        selection: EditorSelection.cursor(clampedPos),
+        selection: EditorSelection.cursor(clampPos(this.targetCursorPos, view.state.doc.length)),
         scrollIntoView: true,
       });
       view.focus();
     };
-
     pill.addEventListener('mousedown', expandToRaw);
     pill.addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (pill.isConnected) {
-        expandToRaw(event);
-      }
+      if (pill.isConnected) expandToRaw(event);
     });
     pill.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' || event.key === ' ') {
-        expandToRaw(event);
-      }
+      if (event.key === 'Enter' || event.key === ' ') expandToRaw(event);
     });
 
-    observeWidgetResize(pill, view);
-    return pill;
+    wrap.appendChild(pill);
+    observeWidgetResize(wrap, view);
+    return wrap;
   }
 
   destroy(dom: HTMLElement): void {
@@ -1607,31 +1588,63 @@ class CollapsedFrontmatterPillWidget extends WidgetType {
 // Widget 2: HtmlBlockWidget (React <HtmlBlockElement> with Shadow DOM reuse)
 // ---------------------------------------------------------------------------
 
-const htmlBlockRoots = new WeakMap<HTMLElement, Root>();
+function hashStringFnv1a(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193);
+    h2 = Math.imul(h2 ^ (ch ^ (i & 0xff)), 0x01000193);
+  }
+  return `${text.length}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+}
+
+interface HtmlBlockDomState {
+  root: Root;
+  view: EditorView;
+  config: BlockWidgetsConfig;
+  slice: HtmlBlockSlice;
+  renderedFileStartByte: number;
+  blockFrom: number;
+  blockTo: number;
+}
+
+const htmlBlockDomStates = new WeakMap<HTMLElement, HtmlBlockDomState>();
+
+function mergeLiveHtmlSlice(
+  base: HtmlBlockSlice,
+  live: HtmlBlockDescriptor | null
+): HtmlBlockSlice {
+  return live
+    ? {
+        ...base,
+        fileStartByte: live.slice.fileStartByte,
+        fileEndByte: live.slice.fileEndByte,
+        startLine: live.slice.startLine,
+        endLine: live.slice.endLine,
+      }
+    : base;
+}
 
 class HtmlBlockWidget extends WidgetType {
-  private readonly slice: HtmlBlockSlice;
-  private readonly blockFrom: number;
-  private readonly blockTo: number;
   private readonly filePath: string;
-  private readonly config: BlockWidgetsConfig;
+  private readonly colorMode: RichMediaColorMode;
+  private readonly contentHash: string;
 
   constructor(
-    slice: HtmlBlockSlice,
-    config: BlockWidgetsConfig,
-    blockFrom = 0,
-    blockTo = 0
+    private slice: HtmlBlockSlice,
+    private readonly config: BlockWidgetsConfig,
+    private blockFrom = 0,
+    private blockTo = 0
   ) {
     super();
-    this.slice = slice;
-    this.blockFrom = blockFrom;
-    this.blockTo = blockTo;
     this.filePath = config.getFilePath();
-    this.config = config;
+    this.colorMode = config.getColorMode();
+    this.contentHash = hashStringFnv1a(slice.rawHtml);
   }
 
   private get heightCacheKey(): string {
-    return `html:${this.filePath}:${this.slice.blockId}`;
+    return `html:${this.filePath}:${this.contentHash}`;
   }
 
   get estimatedHeight(): number {
@@ -1641,95 +1654,108 @@ class HtmlBlockWidget extends WidgetType {
   eq(other: HtmlBlockWidget): boolean {
     return (
       this.filePath === other.filePath &&
+      this.colorMode === other.colorMode &&
       this.config.bridgeCss === other.config.bridgeCss &&
       this.config.resolveAssetUrl === other.config.resolveAssetUrl &&
-      this.slice.blockId === other.slice.blockId &&
-      this.slice.rawHtml === other.slice.rawHtml &&
-      this.slice.fileStartByte === other.slice.fileStartByte &&
-      this.slice.fileEndByte === other.slice.fileEndByte &&
-      this.slice.startLine === other.slice.startLine &&
-      this.slice.endLine === other.slice.endLine &&
-      this.slice.isFencedRender === other.slice.isFencedRender
+      Boolean(this.slice.isFencedRender) === Boolean(other.slice.isFencedRender) &&
+      this.contentHash === other.contentHash &&
+      this.slice.rawHtml === other.slice.rawHtml
     );
   }
 
-  private renderIntoRoot(
-    root: Root,
-    view: EditorView,
-    wrapper: HTMLElement
-  ): void {
-    const handleExitBlock = (direction: 'before' | 'after' | 'escape') => {
-      const liveBlock = findLiveBlockAtDom(view, wrapper, 'html');
-      const doc = view.state.doc;
-      const docLen = doc.length;
-      const from = Math.max(
-        0,
-        Math.min(docLen, liveBlock ? liveBlock.from : this.blockFrom)
-      );
-      const to = Math.max(
-        from,
-        Math.min(docLen, liveBlock ? liveBlock.to : this.blockTo)
-      );
-      let targetPos: number;
-      if (direction === 'before') {
-        targetPos = from > 0 ? doc.lineAt(from - 1).to : 0;
-      } else {
-        targetPos =
-          to < docLen ? doc.lineAt(Math.min(docLen, to + 1)).from : docLen;
-      }
-      view.dispatch({
-        selection: EditorSelection.cursor(targetPos),
-        scrollIntoView: true,
-      });
-      view.focus();
-    };
+  private renderIntoRoot(state: HtmlBlockDomState, wrapper: HTMLElement): void {
+    const liveAtRender = findLiveBlockAtDom(state.view, wrapper, 'html');
+    const effectiveSlice = mergeLiveHtmlSlice(state.slice, liveAtRender);
+    state.slice = effectiveSlice;
+    state.renderedFileStartByte = effectiveSlice.fileStartByte;
+    if (liveAtRender) {
+      state.blockFrom = liveAtRender.from;
+      state.blockTo = liveAtRender.to;
+    }
 
-    root.render(
-      React.createElement(HtmlBlockElement, {
-        slice: this.slice,
-        filePath: this.filePath,
-        bridgeCss: this.config.bridgeCss,
-        editable: true,
-        resolveAssetUrl: this.config.resolveAssetUrl,
-        onCommitTextEdit: this.config.onCommitHtmlBlockPatch,
-        onAskAiForBlock: this.config.onAskAiForHtmlBlock,
-        onOpenLink: this.config.onOpenLink,
-        onExitBlock: handleExitBlock,
-      })
-    );
+    const block = React.createElement(HtmlBlockElement, {
+      slice: effectiveSlice,
+      filePath: this.filePath,
+      bridgeCss: state.config.bridgeCss,
+      editable: true,
+      resolveAssetUrl: state.config.resolveAssetUrl,
+      onCommitTextEdit: (patch: SurgicalPatchRequest, label: string) => {
+        const liveBlock = findLiveBlockAtDom(state.view, wrapper, 'html');
+        const delta =
+          (liveBlock ? liveBlock.slice.fileStartByte : state.slice.fileStartByte) -
+          state.renderedFileStartByte;
+        const adjustedPatch: SurgicalPatchRequest =
+          delta === 0
+            ? patch
+            : {
+                ...patch,
+                startByte: Math.max(0, patch.startByte + delta),
+                endByte: Math.max(0, patch.endByte + delta),
+              };
+        return state.config.onCommitHtmlBlockPatch(adjustedPatch, label);
+      },
+      onAskAiForBlock: (sliceFromChild: HtmlBlockSlice, focusedNodeText?: string | null) => {
+        const liveBlock = findLiveBlockAtDom(state.view, wrapper, 'html');
+        state.config.onAskAiForHtmlBlock(
+          mergeLiveHtmlSlice(sliceFromChild, liveBlock),
+          focusedNodeText
+        );
+      },
+      onExitBlock: (direction: 'before' | 'after' | 'escape') => {
+        const liveBlock = findLiveBlockAtDom(state.view, wrapper, 'html');
+        exitBlockToEditor(
+          state.view,
+          liveBlock ? liveBlock.from : state.blockFrom,
+          liveBlock ? liveBlock.to : state.blockTo,
+          direction
+        );
+      },
+      onOpenLink: state.config.onOpenLink,
+    });
+    state.root.render(React.createElement(HeldHeight, { el: wrapper, children: block }));
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const wrapper = document.createElement('div');
-    wrapper.className = 'beread-lp-html-block';
+    const wrapper = el('div', 'beread-lp-html-block');
     wrapper.dataset.blockId = this.slice.blockId;
+    holdMeasuredHeight(wrapper, this.heightCacheKey);
 
-    const root = createRoot(wrapper);
-    htmlBlockRoots.set(wrapper, root);
-    this.renderIntoRoot(root, view, wrapper);
+    const state: HtmlBlockDomState = {
+      root: createRoot(wrapper),
+      view,
+      config: this.config,
+      slice: this.slice,
+      renderedFileStartByte: this.slice.fileStartByte,
+      blockFrom: this.blockFrom,
+      blockTo: this.blockTo,
+    };
+    htmlBlockDomStates.set(wrapper, state);
+    this.renderIntoRoot(state, wrapper);
     observeWidgetResize(wrapper, view, this.heightCacheKey);
     return wrapper;
   }
 
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
-    const root = htmlBlockRoots.get(dom);
-    if (!root) {
-      return false;
-    }
+    const state = htmlBlockDomStates.get(dom);
+    if (!state) return false;
+    state.view = view;
+    state.config = this.config;
+    state.slice = this.slice;
+    state.blockFrom = this.blockFrom;
+    state.blockTo = this.blockTo;
     dom.dataset.blockId = this.slice.blockId;
     observedElementCacheKeys.set(dom, this.heightCacheKey);
-    this.renderIntoRoot(root, view, dom);
+    this.renderIntoRoot(state, dom);
     return true;
   }
 
   destroy(dom: HTMLElement): void {
     unobserveWidgetResize(dom);
-    const root = htmlBlockRoots.get(dom);
-    if (root) {
-      htmlBlockRoots.delete(dom);
-      queueMicrotask(() => {
-        root.unmount();
-      });
+    const state = htmlBlockDomStates.get(dom);
+    if (state) {
+      htmlBlockDomStates.delete(dom);
+      const { root } = state;
+      queueMicrotask(() => root.unmount());
     }
   }
 
@@ -1745,14 +1771,58 @@ class HtmlBlockWidget extends WidgetType {
 interface TableWidgetController {
   block: TableBlockDescriptor;
   frameEl: HTMLDivElement;
+  scrollEl: HTMLDivElement;
   tableEl: HTMLTableElement;
   view: EditorView;
   onOpenLink: (href: string) => void;
   resolveAssetUrl: (src: string) => string;
   pendingFocus: { row: number; col: number } | null;
   disposeSmartTable: (() => void) | null;
-  reattachSmartTable: () => void;
+  lastSmartTableWidth: number;
+  destroyed: boolean;
+  reattachSmartTable: (availableWidth?: number) => void;
+  scheduleMeasureSmartTable: (currentView: EditorView) => void;
   renderTable: (view: EditorView) => void;
+}
+
+const viewTableContentWidths = new WeakMap<EditorView, number>();
+
+function measureViewContentInnerWidth(view: EditorView): number {
+  const contentEl = view.contentDOM;
+  const rawWidth =
+    contentEl.clientWidth || Math.round(contentEl.getBoundingClientRect().width);
+  if (rawWidth <= 0) return 0;
+  if (typeof getComputedStyle === 'function') {
+    const cs = getComputedStyle(contentEl);
+    const inner = Math.round(
+      rawWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0)
+    );
+    if (inner > 0) return inner;
+  }
+  return Math.round(rawWidth);
+}
+
+function measureTableFrameWidth(
+  view: EditorView,
+  frameEl: HTMLElement,
+  scrollEl: HTMLElement
+): number {
+  const localWidth =
+    scrollEl.clientWidth ||
+    frameEl.clientWidth ||
+    Math.round(scrollEl.getBoundingClientRect().width) ||
+    Math.round(frameEl.getBoundingClientRect().width);
+  return localWidth > 0 ? Math.round(localWidth) : measureViewContentInnerWidth(view);
+}
+
+function collapseSelectionToEnd(target: HTMLElement): void {
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = document.createRange();
+  range.selectNodeContents(target);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
 }
 
 function isCaretAtCellVerticalBoundary(
@@ -1760,21 +1830,14 @@ function isCaretAtCellVerticalBoundary(
   edge: 'top' | 'bottom'
 ): boolean {
   const sel = typeof window !== 'undefined' ? window.getSelection() : null;
-  if (!sel || sel.rangeCount === 0) {
-    return true;
-  }
-  if (!sel.isCollapsed) {
-    return false;
-  }
+  if (!sel || sel.rangeCount === 0) return true;
+  if (!sel.isCollapsed) return false;
   const range = sel.getRangeAt(0);
-  if (!cellEl.contains(range.startContainer)) {
-    return true;
-  }
+  if (!cellEl.contains(range.startContainer)) return true;
+
   const cellRect = cellEl.getBoundingClientRect();
   if (cellRect.height <= 0) {
-    if (!cellEl.querySelector('br, div, p')) {
-      return true;
-    }
+    if (!cellEl.querySelector('br, div, p')) return true;
     try {
       const probe = document.createRange();
       if (edge === 'top') {
@@ -1790,11 +1853,9 @@ function isCaretAtCellVerticalBoundary(
     }
   }
   const rects = range.getClientRects();
-  const caretRect =
-    rects.length > 0 ? rects[0] : range.getBoundingClientRect();
-  if (!caretRect || (caretRect.height <= 0 && caretRect.top === 0)) {
-    return true;
-  }
+  const caretRect = rects.length > 0 ? rects[0] : range.getBoundingClientRect();
+  if (!caretRect || (caretRect.height <= 0 && caretRect.top === 0)) return true;
+
   let padTop = 0;
   let padBottom = 0;
   if (typeof getComputedStyle === 'function') {
@@ -1803,10 +1864,9 @@ function isCaretAtCellVerticalBoundary(
     padBottom = parseFloat(cs.paddingBottom) || 0;
   }
   const tolerance = Math.max(8, caretRect.height * 0.65);
-  if (edge === 'top') {
-    return caretRect.top <= cellRect.top + padTop + tolerance;
-  }
-  return caretRect.bottom >= cellRect.bottom - padBottom - tolerance;
+  return edge === 'top'
+    ? caretRect.top <= cellRect.top + padTop + tolerance
+    : caretRect.bottom >= cellRect.bottom - padBottom - tolerance;
 }
 
 interface TableCellMeta {
@@ -1819,47 +1879,22 @@ interface TableCellMeta {
 const tableControllers = new WeakMap<HTMLElement, TableWidgetController>();
 const tableCellMeta = new WeakMap<HTMLElement, TableCellMeta>();
 
-function alignmentIcon(alignment: TableAlignment): string {
-  switch (alignment) {
-    case 'left':
-      return '⇤';
-    case 'center':
-      return '↔';
-    case 'right':
-      return '⇥';
-    default:
-      return '≡';
-  }
-}
-
-function alignmentTitle(alignment: TableAlignment): string {
-  switch (alignment) {
-    case 'left':
-      return '左对齐（点击切换）';
-    case 'center':
-      return '居中对齐（点击切换）';
-    case 'right':
-      return '右对齐（点击切换）';
-    default:
-      return '默认对齐（点击切换）';
-  }
-}
+const ALIGNMENT_META: Record<string, { icon: string; title: string }> = {
+  left: { icon: '⇤', title: '左对齐（点击切换）' },
+  center: { icon: '↔', title: '居中对齐（点击切换）' },
+  right: { icon: '⇥', title: '右对齐（点击切换）' },
+  default: { icon: '≡', title: '默认对齐（点击切换）' },
+};
 
 function insertPlainTextAtSelection(text: string): void {
-  if (typeof document === 'undefined') {
-    return;
-  }
+  if (typeof document === 'undefined') return;
   try {
-    if (document.execCommand('insertText', false, text)) {
-      return;
-    }
+    if (document.execCommand('insertText', false, text)) return;
   } catch {
     // Fall through to Range insertion
   }
   const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0) {
-    return;
-  }
+  if (!sel || sel.rangeCount === 0) return;
   const range = sel.getRangeAt(0);
   range.deleteContents();
   const node = document.createTextNode(text);
@@ -1872,37 +1907,10 @@ function insertPlainTextAtSelection(text: string): void {
 
 function isWordCharCode(code: number): boolean {
   return (
-    (code >= 48 && code <= 57) || // 0-9
-    (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) // a-z
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
   );
-}
-
-function isUnsafeTableLinkHref(href: string): boolean {
-  return /^\s*(?:javascript|vbscript|data):/i.test(href);
-}
-
-function findInlineCodeClose(
-  text: string,
-  startIndex: number,
-  tickLen: number
-): number {
-  let i = startIndex;
-  while (i < text.length) {
-    if (text.charCodeAt(i) === 96 /* ` */) {
-      let run = 0;
-      while (i + run < text.length && text.charCodeAt(i + run) === 96) {
-        run += 1;
-      }
-      if (run === tickLen) {
-        return i;
-      }
-      i += run;
-      continue;
-    }
-    i += 1;
-  }
-  return -1;
 }
 
 function isAsciiPunctuation(code: number): boolean {
@@ -1915,9 +1923,7 @@ function isAsciiPunctuation(code: number): boolean {
 }
 
 function unescapeMarkdownPunctuation(text: string): string {
-  if (!text.includes('\\')) {
-    return text;
-  }
+  if (!text.includes('\\')) return text;
   let out = '';
   for (let i = 0; i < text.length; i++) {
     if (
@@ -1934,87 +1940,99 @@ function unescapeMarkdownPunctuation(text: string): string {
   return out;
 }
 
-function findBalancedBracketEnd(text: string, openIdx: number): number {
-  let depth = 1;
-  for (let j = openIdx + 1; j < text.length; j++) {
+function precomputeBracketCloseMap(text: string): Map<number, number> {
+  const map = new Map<number, number>();
+  const stack: number[] = [];
+  for (let j = 0; j < text.length; j++) {
     const c = text.charCodeAt(j);
     if (c === 92 /* \ */ && j + 1 < text.length) {
       j += 1;
       continue;
     }
     if (c === 91 /* [ */) {
-      depth += 1;
-    } else if (c === 93 /* ] */) {
-      depth -= 1;
-      if (depth === 0) {
-        return j;
-      }
+      stack.push(j);
+    } else if (c === 93 /* ] */ && stack.length > 0) {
+      map.set(stack.pop()!, j);
     }
   }
-  return -1;
+  return map;
 }
 
-function findBalancedParenEnd(text: string, openIdx: number): number {
+function findBalancedBracketEnd(
+  text: string,
+  openIdx: number,
+  bracketMap?: Map<number, number>
+): number {
+  if (bracketMap) return bracketMap.get(openIdx) ?? -1;
   let depth = 1;
-  let quote: number | null = null;
   for (let j = openIdx + 1; j < text.length; j++) {
     const c = text.charCodeAt(j);
     if (c === 92 /* \ */ && j + 1 < text.length) {
       j += 1;
       continue;
     }
-    if (quote !== null) {
-      if (c === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (c === 34 /* " */ || c === 39 /* ' */) {
-      quote = c;
-      continue;
-    }
-    if (c === 40 /* ( */) {
-      depth += 1;
-    } else if (c === 41 /* ) */) {
-      depth -= 1;
-      if (depth === 0) {
-        return j;
-      }
-    }
+    if (c === 91) depth += 1;
+    else if (c === 93 && --depth === 0) return j;
   }
   return -1;
 }
 
-function parseMarkdownTitleToken(raw: string): string | null {
-  if (raw.length < 2) {
+export function parseBracketedMarkdownLink(
+  text: string,
+  openBracketIdx: number,
+  allowAngleDest = false,
+  bracketMap?: Map<number, number>,
+  parenCache?: Map<number, number>
+): { label: string; rawTarget: string; closeParen: number } | null {
+  const closeBracket = findBalancedBracketEnd(text, openBracketIdx, bracketMap);
+  if (closeBracket === -1 || text.charCodeAt(closeBracket + 1) !== 40 /* ( */) {
     return null;
   }
+  const closeParen = findBalancedParenEnd(text, closeBracket + 1, allowAngleDest, parenCache);
+  if (closeParen === -1) return null;
+  return {
+    label: text.slice(openBracketIdx + 1, closeBracket),
+    rawTarget: text.slice(closeBracket + 2, closeParen),
+    closeParen,
+  };
+}
+
+function parseMarkdownTitleToken(raw: string, allowParenTitle = true): string | null {
+  if (raw.length < 2) return null;
   const first = raw.charCodeAt(0);
   const last = raw.charCodeAt(raw.length - 1);
   if (
-    (first === 34 /* " */ && last === 34) ||
-    (first === 39 /* ' */ && last === 39) ||
-    (first === 40 /* ( */ && last === 41 /* ) */)
+    (first === 34 && last === 34) ||
+    (first === 39 && last === 39) ||
+    (allowParenTitle && first === 40 && last === 41)
   ) {
     return unescapeMarkdownPunctuation(raw.slice(1, -1));
   }
   return null;
 }
 
-function parseMarkdownLinkTarget(
+export function parseMarkdownLinkTarget(
   rawTarget: string
-): { href: string; title?: string } {
+): { href: string; title?: string };
+export function parseMarkdownLinkTarget(
+  rawTarget: string,
+  strict: true
+): { href: string; title?: string } | null;
+export function parseMarkdownLinkTarget(
+  rawTarget: string,
+  strict = false
+): { href: string; title?: string } | null {
   const trimmed = rawTarget.trim();
-  if (!trimmed) {
-    return { href: '' };
-  }
+  if (!trimmed) return strict ? null : { href: '' };
+
+  const cleanHref = (raw: string) => (strict ? raw : unescapeMarkdownPunctuation(raw));
 
   // Angle-bracketed destination: <dest> optional-title
   if (trimmed.startsWith('<')) {
     let endAngle = -1;
     for (let j = 1; j < trimmed.length; j++) {
       const c = trimmed.charCodeAt(j);
-      if (c === 92 /* \ */ && j + 1 < trimmed.length) {
+      if (!strict && c === 92 && j + 1 < trimmed.length) {
         j += 1;
         continue;
       }
@@ -2023,99 +2041,89 @@ function parseMarkdownLinkTarget(
         break;
       }
     }
-    if (endAngle !== -1) {
-      const href = unescapeMarkdownPunctuation(trimmed.slice(1, endAngle).trim());
+    if (endAngle === -1) {
+      if (strict) return null;
+    } else {
+      const href = cleanHref(trimmed.slice(1, endAngle).trim());
       const rest = trimmed.slice(endAngle + 1).trim();
-      if (!rest) {
-        return { href };
-      }
-      const title = parseMarkdownTitleToken(rest);
-      if (title !== null) {
-        return { href, title };
-      }
-      return { href };
+      if (strict && !href) return null;
+      if (!rest) return { href };
+      const title = parseMarkdownTitleToken(rest, !strict);
+      return title !== null ? { href, title } : strict ? null : { href };
     }
   }
 
   // Unbracketed destination followed by optional whitespace + title
   let splitIdx = -1;
+  let parenDepth = 0;
   for (let j = 0; j < trimmed.length; j++) {
     const c = trimmed.charCodeAt(j);
-    if (c === 92 /* \ */ && j + 1 < trimmed.length) {
+    if (c === 92 && j + 1 < trimmed.length) {
       j += 1;
       continue;
     }
-    if (c === 32 || c === 9 || c === 10 || c === 13) {
+    if (strict) {
+      if (c === 40) {
+        parenDepth += 1;
+        continue;
+      }
+      if (c === 41) {
+        if (parenDepth === 0) return null;
+        parenDepth -= 1;
+        continue;
+      }
+    }
+    if (
+      parenDepth === 0 &&
+      (strict ? c === 32 || c === 9 : c === 32 || c === 9 || c === 10 || c === 13)
+    ) {
       splitIdx = j;
       break;
     }
   }
+  if (strict && parenDepth !== 0) return null;
 
   if (splitIdx !== -1) {
-    const head = trimmed.slice(0, splitIdx);
+    const head = trimmed.slice(0, splitIdx).trim();
     const rest = trimmed.slice(splitIdx).trim();
-    const title = parseMarkdownTitleToken(rest);
-    if (title !== null) {
-      return {
-        href: unescapeMarkdownPunctuation(head),
-        title,
-      };
-    }
+    if (strict && !head) return null;
+    const title = parseMarkdownTitleToken(rest, !strict);
+    if (title !== null) return { href: cleanHref(head), title };
+    if (strict) return null;
   }
 
-  return { href: unescapeMarkdownPunctuation(trimmed) };
+  return { href: cleanHref(trimmed) };
 }
 
 function findInlineDelimClose(
   text: string,
   startIndex: number,
   delim: string,
-  requireWordBoundary: boolean
+  requireWordBoundary: boolean,
+  findCodeClose: (start: number, tickLen: number) => number
 ): number {
   const delimLen = delim.length;
   const delimChar = delim.charCodeAt(0);
   let i = startIndex;
   while (i + delimLen <= text.length) {
     const ch = text.charCodeAt(i);
-    if (
-      ch === 92 /* \ */ &&
-      i + 1 < text.length &&
-      isAsciiPunctuation(text.charCodeAt(i + 1))
-    ) {
+    if (ch === 92 && i + 1 < text.length && isAsciiPunctuation(text.charCodeAt(i + 1))) {
       i += 2;
       continue;
     }
-    // Skip inline code spans so delimiters inside code don't prematurely close
     if (ch === 96 /* ` */) {
       let run = 0;
-      while (i + run < text.length && text.charCodeAt(i + run) === 96) {
-        run += 1;
-      }
-      const closeIdx = findInlineCodeClose(text, i + run, run);
-      if (closeIdx !== -1) {
-        i = closeIdx + run;
-        continue;
-      }
-      i += run;
+      while (i + run < text.length && text.charCodeAt(i + run) === 96) run += 1;
+      const closeIdx = findCodeClose(i + run, run);
+      i = closeIdx !== -1 ? closeIdx + run : i + run;
       continue;
     }
-
     if (text.startsWith(delim, i)) {
-      // For `**` inside `***bold italic***`, close on the trailing `**`
-      if (
-        delimLen === 2 &&
-        i + 2 < text.length &&
-        text.charCodeAt(i + 2) === delimChar
-      ) {
+      if (delimLen === 2 && i + 2 < text.length && text.charCodeAt(i + 2) === delimChar) {
         i += 1;
         continue;
       }
-      // For single `*` / `_`, don't match a doubled delimiter `**` / `__`
-      if (
-        delimLen === 1 &&
-        i + 1 < text.length &&
-        text.charCodeAt(i + 1) === delimChar
-      ) {
+      if (delimLen === 1 && i + 1 < text.length && text.charCodeAt(i + 1) === delimChar) {
         i += 2;
         continue;
       }
@@ -2127,9 +2135,7 @@ function findInlineDelimClose(
         i += delimLen;
         continue;
       }
-      if (i > startIndex) {
-        return i;
-      }
+      if (i > startIndex) return i;
     }
     i += 1;
   }
@@ -2141,30 +2147,20 @@ function createTableLinkElement(
   title: string | undefined,
   onOpenLink: ((href: string) => void) | undefined
 ): HTMLAnchorElement {
-  const a = document.createElement('a');
-  a.className = 'beread-lp-table-link';
-  if (href && !isUnsafeTableLinkHref(href)) {
-    a.setAttribute('href', href);
-    a.setAttribute('data-lp-link', 'true');
-    a.setAttribute('data-lp-href', href);
-  }
-  if (title) {
-    a.title = title;
-  }
+  const safe = Boolean(href && isSafeMarkdownUrl(href, false));
+  const a = el(
+    'a',
+    'beread-lp-table-link',
+    undefined,
+    safe ? { href, 'data-lp-link': 'true', 'data-lp-href': href } : undefined
+  );
+  if (title) a.title = title;
   a.addEventListener('mousedown', (e) => {
-    if (e.metaKey || e.ctrlKey) {
-      e.preventDefault();
-      e.stopPropagation();
-    }
+    if (e.metaKey || e.ctrlKey) stopMouseDown(e);
   });
   a.addEventListener('click', (e) => {
     e.preventDefault();
-    if (
-      (e.metaKey || e.ctrlKey) &&
-      onOpenLink &&
-      href &&
-      !isUnsafeTableLinkHref(href)
-    ) {
+    if ((e.metaKey || e.ctrlKey) && onOpenLink && safe) {
       e.stopPropagation();
       onOpenLink(href);
     }
@@ -2172,44 +2168,24 @@ function createTableLinkElement(
   return a;
 }
 
+const TABLE_BR_RE = /<br\s*\/?>/iy;
 const TABLE_AUTOLINK_RE =
-  /^<((?:https?:\/\/|mailto:|file:\/\/\/|file:\/\/localhost\/)[^\s<>]+)>/i;
+  /<((?:https?:\/\/|mailto:|file:\/\/\/|file:\/\/localhost\/)[^\s<>]+)>/iy;
 const TABLE_BARE_URL_RE =
-  /^https?:\/\/[^\s<>[\]"`\u3000\uff08\uff09\u3010\u3011\u300a\u300b\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+/i;
+  /https?:\/\/[^\s<>[\]"`\u3000\uff08\uff09\u3010\u3011\u300a\u300b\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+/iy;
 
-function trimTableBareUrlPunctuation(raw: string): string {
-  let end = raw.length;
-  while (end > 0) {
-    const ch = raw[end - 1];
-    if (
-      ch === '.' ||
-      ch === ',' ||
-      ch === ';' ||
-      ch === ':' ||
-      ch === '!' ||
-      ch === '?' ||
-      ch === "'" ||
-      ch === '"'
-    ) {
-      end -= 1;
-      continue;
-    }
-    if (ch === ')') {
-      let opens = 0;
-      let closes = 0;
-      for (let k = 0; k < end; k++) {
-        if (raw[k] === '(') opens += 1;
-        else if (raw[k] === ')') closes += 1;
-      }
-      if (closes > opens) {
-        end -= 1;
-        continue;
-      }
-    }
-    break;
-  }
-  return raw.slice(0, end);
-}
+const TABLE_INLINE_DELIMS: ReadonlyArray<{
+  delim: string;
+  tag: 'strong' | 'del' | 'mark' | 'em';
+  wordBoundary: boolean;
+}> = [
+  { delim: '**', tag: 'strong', wordBoundary: false },
+  { delim: '__', tag: 'strong', wordBoundary: true },
+  { delim: '~~', tag: 'del', wordBoundary: false },
+  { delim: '==', tag: 'mark', wordBoundary: false },
+  { delim: '*', tag: 'em', wordBoundary: false },
+  { delim: '_', tag: 'em', wordBoundary: true },
+];
 
 function appendTableInlineMarkdownNodes(
   parent: Node,
@@ -2232,38 +2208,46 @@ function appendTableInlineMarkdownNodes(
     }
   };
 
+  // Lazy O(L) indices prevent O(L^2) rescanning on unclosed backticks/brackets/parens/emphasis
+  const findCodeClose = createBacktickCloseFinder(text);
+  let bracketMap: Map<number, number> | null = null;
+  let parenCache: Map<number, number> | null = null;
+  const unclosedDelims = new Set<string>();
+  const getLinkCaches = () => {
+    if (!bracketMap) bracketMap = precomputeBracketCloseMap(text);
+    if (!parenCache) parenCache = new Map();
+    return { bracketMap, parenCache };
+  };
+
   let i = 0;
   const len = text.length;
 
   while (i < len) {
     const ch = text.charCodeAt(i);
 
-    // 0. Backslash-escaped ASCII punctuation (e.g. \*literal\*, \[text\])
-    if (
-      ch === 92 /* \ */ &&
-      i + 1 < len &&
-      isAsciiPunctuation(text.charCodeAt(i + 1))
-    ) {
+    // 0. Backslash-escaped ASCII punctuation
+    if (ch === 92 && i + 1 < len && isAsciiPunctuation(text.charCodeAt(i + 1))) {
       buf += text[i + 1];
       i += 2;
       continue;
     }
 
-    // 1. <br>, <br/>, <br /> and angle-bracket autolinks <https://...> / <mailto:...> / <file:///...>
+    // 1. <br> and angle-bracket autolinks (sticky regexes avoid O(L^2) slicing)
     if (ch === 60 /* < */) {
-      const brMatch = /^<br\s*\/?>/i.exec(text.slice(i, i + 12));
+      TABLE_BR_RE.lastIndex = i;
+      const brMatch = TABLE_BR_RE.exec(text);
       if (brMatch) {
         flush();
         parent.appendChild(document.createElement('br'));
         i += brMatch[0].length;
         continue;
       }
-      const autoMatch = TABLE_AUTOLINK_RE.exec(text.slice(i));
+      TABLE_AUTOLINK_RE.lastIndex = i;
+      const autoMatch = TABLE_AUTOLINK_RE.exec(text);
       if (autoMatch) {
-        const href = autoMatch[1];
         flush();
-        const a = createTableLinkElement(href, undefined, onOpenLink);
-        a.textContent = href;
+        const a = createTableLinkElement(autoMatch[1], undefined, onOpenLink);
+        a.textContent = autoMatch[1];
         parent.appendChild(a);
         i += autoMatch[0].length;
         continue;
@@ -2273,10 +2257,8 @@ function appendTableInlineMarkdownNodes(
     // 2. Inline code `...`
     if (ch === 96 /* ` */) {
       let tickLen = 0;
-      while (i + tickLen < len && text.charCodeAt(i + tickLen) === 96) {
-        tickLen += 1;
-      }
-      const closeIdx = findInlineCodeClose(text, i + tickLen, tickLen);
+      while (i + tickLen < len && text.charCodeAt(i + tickLen) === 96) tickLen += 1;
+      const closeIdx = findCodeClose(i + tickLen, tickLen);
       if (closeIdx !== -1) {
         flush();
         let codeText = text.slice(i + tickLen, closeIdx);
@@ -2288,9 +2270,7 @@ function appendTableInlineMarkdownNodes(
         ) {
           codeText = codeText.slice(1, -1);
         }
-        const codeEl = document.createElement('code');
-        codeEl.textContent = codeText;
-        parent.appendChild(codeEl);
+        parent.appendChild(el('code', undefined, codeText));
         i = closeIdx + tickLen;
         continue;
       }
@@ -2299,78 +2279,77 @@ function appendTableInlineMarkdownNodes(
       continue;
     }
 
-    // 3a. Image ![alt](src "optional title")
+    // 3a. Image ![alt](src "title")
     if (ch === 33 /* ! */ && i + 1 < len && text.charCodeAt(i + 1) === 91 /* [ */) {
-      const closeBracket = findBalancedBracketEnd(text, i + 1);
-      if (closeBracket !== -1 && text.charCodeAt(closeBracket + 1) === 40 /* ( */) {
-        const closeParen = findBalancedParenEnd(text, closeBracket + 1);
-        if (closeParen !== -1) {
-          const alt = unescapeMarkdownPunctuation(text.slice(i + 2, closeBracket));
-          const { href: rawSrc, title } = parseMarkdownLinkTarget(
-            text.slice(closeBracket + 2, closeParen)
-          );
-          if (rawSrc && !isUnsafeTableLinkHref(rawSrc)) {
-            flush();
-            const img = document.createElement('img');
-            img.className = 'beread-lp-table-img';
-            img.src = resolveAssetUrl ? resolveAssetUrl(rawSrc) : rawSrc;
-            img.alt = alt;
-            if (title) {
-              img.title = title;
-            }
-            img.loading = 'lazy';
-            if (onImageLoad) {
-              img.addEventListener('load', onImageLoad, { once: true });
-            }
-            parent.appendChild(img);
-          } else {
-            buf += alt;
-          }
-          i = closeParen + 1;
-          continue;
-        }
-      }
-    }
-
-    // 3b. Link [label](href "optional title")
-    if (ch === 91 /* [ */) {
-      const closeBracket = findBalancedBracketEnd(text, i);
-      if (closeBracket !== -1 && text.charCodeAt(closeBracket + 1) === 40 /* ( */) {
-        const closeParen = findBalancedParenEnd(text, closeBracket + 1);
-        if (closeParen !== -1) {
-          const label = text.slice(i + 1, closeBracket);
-          const { href, title } = parseMarkdownLinkTarget(
-            text.slice(closeBracket + 2, closeParen)
-          );
+      const caches = getLinkCaches();
+      const parsed = parseBracketedMarkdownLink(
+        text,
+        i + 1,
+        false,
+        caches.bracketMap,
+        caches.parenCache
+      );
+      if (parsed) {
+        const alt = unescapeMarkdownPunctuation(parsed.label);
+        const { href: rawSrc, title } = parseMarkdownLinkTarget(parsed.rawTarget);
+        if (rawSrc && isSafeMarkdownUrl(rawSrc, true)) {
           flush();
-          const a = createTableLinkElement(href, title, onOpenLink);
-          if (label.length > 0) {
-            appendTableInlineMarkdownNodes(
-              a,
-              label,
-              onOpenLink,
-              resolveAssetUrl,
-              depth + 1,
-              onImageLoad
-            );
-          } else {
-            a.textContent = href;
-          }
-          parent.appendChild(a);
-          i = closeParen + 1;
-          continue;
+          const img = el('img', 'beread-lp-table-img');
+          img.src = resolveAssetUrl ? resolveAssetUrl(rawSrc) : rawSrc;
+          img.alt = alt;
+          if (title) img.title = title;
+          img.loading = 'lazy';
+          if (onImageLoad) img.addEventListener('load', onImageLoad, { once: true });
+          parent.appendChild(img);
+        } else {
+          buf += alt;
         }
+        i = parsed.closeParen + 1;
+        continue;
       }
     }
 
-    // 3c. Bare http(s):// URL in table cell
+    // 3b. Link [label](href "title")
+    if (ch === 91 /* [ */) {
+      const caches = getLinkCaches();
+      const parsed = parseBracketedMarkdownLink(
+        text,
+        i,
+        false,
+        caches.bracketMap,
+        caches.parenCache
+      );
+      if (parsed) {
+        const { href, title } = parseMarkdownLinkTarget(parsed.rawTarget);
+        flush();
+        const a = createTableLinkElement(href, title, onOpenLink);
+        if (parsed.label.length > 0) {
+          appendTableInlineMarkdownNodes(
+            a,
+            parsed.label,
+            onOpenLink,
+            resolveAssetUrl,
+            depth + 1,
+            onImageLoad
+          );
+        } else {
+          a.textContent = href;
+        }
+        parent.appendChild(a);
+        i = parsed.closeParen + 1;
+        continue;
+      }
+    }
+
+    // 3c. Bare http(s):// URL
     if (
-      (ch === 104 /* h */ || ch === 72 /* H */) &&
+      (ch === 104 || ch === 72) &&
       (i === 0 || !isWordCharCode(text.charCodeAt(i - 1)))
     ) {
-      const urlMatch = TABLE_BARE_URL_RE.exec(text.slice(i));
+      TABLE_BARE_URL_RE.lastIndex = i;
+      const urlMatch = TABLE_BARE_URL_RE.exec(text);
       if (urlMatch) {
-        const cleanedUrl = trimTableBareUrlPunctuation(urlMatch[0]);
+        const cleanedUrl = trimTrailingBareUrlPunctuation(urlMatch[0]);
         if (/^https?:\/\/\S+/i.test(cleanedUrl)) {
           flush();
           const a = createTableLinkElement(cleanedUrl, undefined, onOpenLink);
@@ -2382,66 +2361,39 @@ function appendTableInlineMarkdownNodes(
       }
     }
 
-    // 4. **bold**, __bold__, ~~strike~~, ==highlight==, *italic*, _italic_
-    if (
-      ch === 42 /* * */ ||
-      ch === 95 /* _ */ ||
-      ch === 126 /* ~ */ ||
-      ch === 61 /* = */
-    ) {
-      let delim = '';
-      let tagName = '';
-      let wordBoundary = false;
-
-      if (text.startsWith('**', i)) {
-        delim = '**';
-        tagName = 'strong';
-      } else if (text.startsWith('__', i)) {
-        delim = '__';
-        tagName = 'strong';
-        wordBoundary = true;
-      } else if (text.startsWith('~~', i)) {
-        delim = '~~';
-        tagName = 'del';
-      } else if (text.startsWith('==', i)) {
-        delim = '==';
-        tagName = 'mark';
-      } else if (ch === 42 /* * */) {
-        delim = '*';
-        tagName = 'em';
-      } else if (ch === 95 /* _ */) {
-        delim = '_';
-        tagName = 'em';
-        wordBoundary = true;
-      }
-
-      if (delim) {
-        const prevWord =
-          wordBoundary && i > 0 && isWordCharCode(text.charCodeAt(i - 1));
-        if (!prevWord) {
-          const closeIdx = findInlineDelimClose(
-            text,
-            i + delim.length,
-            delim,
-            wordBoundary
-          );
-          if (closeIdx !== -1) {
-            const inner = text.slice(i + delim.length, closeIdx);
-            if (inner.trim().length > 0) {
-              flush();
-              const el = document.createElement(tagName);
-              appendTableInlineMarkdownNodes(
-                el,
-                inner,
-                onOpenLink,
-                resolveAssetUrl,
-                depth + 1,
-                onImageLoad
-              );
-              parent.appendChild(el);
-              i = closeIdx + delim.length;
-              continue;
-            }
+    // 4. Table-driven emphasis / strike / highlight delimiters
+    if (ch === 42 || ch === 95 || ch === 126 || ch === 61) {
+      const rule = TABLE_INLINE_DELIMS.find((r) => text.startsWith(r.delim, i));
+      if (
+        rule &&
+        !unclosedDelims.has(rule.delim) &&
+        !(rule.wordBoundary && i > 0 && isWordCharCode(text.charCodeAt(i - 1)))
+      ) {
+        const closeIdx = findInlineDelimClose(
+          text,
+          i + rule.delim.length,
+          rule.delim,
+          rule.wordBoundary,
+          findCodeClose
+        );
+        if (closeIdx === -1) {
+          unclosedDelims.add(rule.delim);
+        } else {
+          const inner = text.slice(i + rule.delim.length, closeIdx);
+          if (inner.trim().length > 0) {
+            flush();
+            const node = document.createElement(rule.tag);
+            appendTableInlineMarkdownNodes(
+              node,
+              inner,
+              onOpenLink,
+              resolveAssetUrl,
+              depth + 1,
+              onImageLoad
+            );
+            parent.appendChild(node);
+            i = closeIdx + rule.delim.length;
+            continue;
           }
         }
       }
@@ -2454,43 +2406,32 @@ function appendTableInlineMarkdownNodes(
   flush();
 }
 
-function renderTableCellInlineMarkdown(
+function renderTableCellDom(
   cellEl: HTMLElement,
+  meta: TableCellMeta | undefined,
   raw: string,
-  onOpenLink?: (href: string) => void,
-  resolveAssetUrl?: (src: string) => string,
-  onImageLoad?: () => void
+  onOpenLink: ((href: string) => void) | undefined,
+  resolveAssetUrl: ((src: string) => string) | undefined,
+  onImageLoad: () => void
 ): void {
   const frag = document.createDocumentFragment();
   if (raw.length > 0) {
-    appendTableInlineMarkdownNodes(
-      frag,
-      raw,
-      onOpenLink,
-      resolveAssetUrl,
-      0,
-      onImageLoad
-    );
+    appendTableInlineMarkdownNodes(frag, raw, onOpenLink, resolveAssetUrl, 0, onImageLoad);
   }
   cellEl.replaceChildren(frag);
+  cellEl.dataset.rendered = 'true';
+  cellEl.dataset.rawValue = raw;
+  if (meta) meta.renderedText = undefined;
+  delete cellEl.dataset.renderedText;
+  cellEl.dataset.renderedHasElements = cellEl.children.length > 0 ? 'true' : 'false';
 }
 
 export function extractTableCellMarkdown(cellEl: HTMLElement): string {
   const parts: string[] = [];
-
   const isBlockEl = (node: Node | undefined): boolean => {
-    if (!node || node.nodeType !== Node.ELEMENT_NODE) {
-      return false;
-    }
+    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
     const tag = (node as HTMLElement).tagName.toUpperCase();
     return tag === 'DIV' || tag === 'P';
-  };
-
-  const appendText = (text: string) => {
-    const normalized = text.replace(/\u00a0/g, ' ').replace(/\r?\n/g, '<br>');
-    if (normalized.length > 0) {
-      parts.push(normalized);
-    }
   };
 
   const walkChildren = (parent: Node, stripTrailingBr: boolean) => {
@@ -2510,28 +2451,18 @@ export function extractTableCellMarkdown(cellEl: HTMLElement): string {
       if (i > 0 && (isBlockEl(child) || isBlockEl(children[i - 1]))) {
         parts.push('<br>');
       }
-
       if (child.nodeType === Node.TEXT_NODE) {
-        appendText(child.nodeValue ?? '');
+        const normalized = (child.nodeValue ?? '')
+          .replace(/\u00a0/g, ' ')
+          .replace(/\r?\n/g, '<br>');
+        if (normalized.length > 0) parts.push(normalized);
         continue;
       }
-      if (child.nodeType !== Node.ELEMENT_NODE) {
-        continue;
-      }
-      const el = child as HTMLElement;
-      const tag = el.tagName.toUpperCase();
-
-      if (tag === 'BR') {
-        parts.push('<br>');
-        continue;
-      }
-
-      if (tag === 'DIV' || tag === 'P') {
-        walkChildren(el, true);
-        continue;
-      }
-
-      walkChildren(el, false);
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      const elNode = child as HTMLElement;
+      const tag = elNode.tagName.toUpperCase();
+      if (tag === 'BR') parts.push('<br>');
+      else walkChildren(elNode, tag === 'DIV' || tag === 'P');
     }
   };
 
@@ -2545,9 +2476,7 @@ function placeCaretAtPoint(
   clientY: number
 ): boolean {
   const sel = window.getSelection();
-  if (!sel) {
-    return false;
-  }
+  if (!sel) return false;
 
   let targetRange: globalThis.Range | null = null;
   const docAny = document as Document & {
@@ -2560,9 +2489,7 @@ function placeCaretAtPoint(
 
   if (typeof docAny.caretRangeFromPoint === 'function') {
     const r = docAny.caretRangeFromPoint(clientX, clientY);
-    if (r && cellEl.contains(r.startContainer)) {
-      targetRange = r;
-    }
+    if (r && cellEl.contains(r.startContainer)) targetRange = r;
   }
   if (!targetRange && typeof docAny.caretPositionFromPoint === 'function') {
     const pos = docAny.caretPositionFromPoint(clientX, clientY);
@@ -2573,53 +2500,35 @@ function placeCaretAtPoint(
       targetRange = r;
     }
   }
-
-  if (!targetRange) {
-    const textNode = cellEl.firstChild;
-    if (textNode && textNode.nodeType === Node.TEXT_NODE) {
-      const textLen = textNode.nodeValue?.length ?? 0;
-      const rect = cellEl.getBoundingClientRect();
-      if (rect.width > 0 && textLen > 0) {
-        const ratio = Math.max(
-          0,
-          Math.min(1, (clientX - rect.left) / rect.width)
-        );
-        const offset = Math.round(ratio * textLen);
-        const r = document.createRange();
-        r.setStart(textNode, offset);
-        r.collapse(true);
-        targetRange = r;
-      }
+  if (!targetRange && cellEl.firstChild?.nodeType === Node.TEXT_NODE) {
+    const textLen = cellEl.firstChild.nodeValue?.length ?? 0;
+    const rect = cellEl.getBoundingClientRect();
+    if (rect.width > 0 && textLen > 0) {
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const r = document.createRange();
+      r.setStart(cellEl.firstChild, Math.round(ratio * textLen));
+      r.collapse(true);
+      targetRange = r;
     }
   }
-
-  if (!targetRange) {
-    return false;
-  }
-
+  if (!targetRange) return false;
   sel.removeAllRanges();
   sel.addRange(targetRange);
   return true;
 }
 
 class TableBlockWidget extends WidgetType {
-  private readonly block: TableBlockDescriptor;
-  private readonly onOpenLink: (href: string) => void;
-  private readonly resolveAssetUrl: (src: string) => string;
-
   constructor(
-    block: TableBlockDescriptor,
-    onOpenLink: (href: string) => void,
-    resolveAssetUrl: (src: string) => string
+    private readonly block: TableBlockDescriptor,
+    private readonly filePath: string,
+    private readonly onOpenLink: (href: string) => void,
+    private readonly resolveAssetUrl: (src: string) => string
   ) {
     super();
-    this.block = block;
-    this.onOpenLink = onOpenLink;
-    this.resolveAssetUrl = resolveAssetUrl;
   }
 
   private get heightCacheKey(): string {
-    return `table:${this.block.key}`;
+    return `table:${this.filePath}:${this.block.key}`;
   }
 
   get estimatedHeight(): number {
@@ -2628,6 +2537,7 @@ class TableBlockWidget extends WidgetType {
 
   eq(other: TableBlockWidget): boolean {
     return (
+      this.filePath === other.filePath &&
       this.block.rawText === other.block.rawText &&
       this.onOpenLink === other.onOpenLink &&
       this.resolveAssetUrl === other.resolveAssetUrl
@@ -2643,8 +2553,8 @@ class TableBlockWidget extends WidgetType {
     if (wrap) {
       const liveBlock = findLiveBlockAtDom(view, wrap, 'table');
       if (liveBlock) {
-        const liveFrom = Math.max(0, Math.min(docLen, liveBlock.from));
-        const liveTo = Math.max(liveFrom, Math.min(docLen, liveBlock.to));
+        const liveFrom = clampPos(liveBlock.from, docLen);
+        const liveTo = Math.max(liveFrom, clampPos(liveBlock.to, docLen));
         if (view.state.doc.sliceString(liveFrom, liveTo) === block.rawText) {
           return { from: liveFrom, to: liveTo };
         }
@@ -2660,12 +2570,11 @@ class TableBlockWidget extends WidgetType {
           return { from: pos, to: mappedTo };
         }
       } catch {
-        // Fallback to clamped descriptor range if DOM is not mounted in view
+        // Fallback to clamped descriptor range
       }
     }
-    const clampedFrom = Math.max(0, Math.min(docLen, block.from));
-    const clampedTo = Math.max(clampedFrom, Math.min(docLen, block.to));
-    return { from: clampedFrom, to: clampedTo };
+    const clampedFrom = clampPos(block.from, docLen);
+    return { from: clampedFrom, to: Math.max(clampedFrom, clampPos(block.to, docLen)) };
   }
 
   private static commitTable(
@@ -2674,16 +2583,15 @@ class TableBlockWidget extends WidgetType {
     nextTable: ParsedGfmTable,
     wrap: HTMLElement | null = null
   ): void {
-    const lineEnding = getDocLineEnding(view.state);
+    const hasLiteralCr = block.rawText.includes('\r');
+    const lineEnding: '\n' | '\r\n' =
+      hasLiteralCr ? '\r\n' : getDocLineEnding(view.state);
     const nextRaw = serializeGfmTable(nextTable, lineEnding);
     const { from, to } = TableBlockWidget.resolveTableRange(view, wrap, block);
-    const current = view.state.doc.sliceString(from, to);
-    if (current === nextRaw) {
+    if (view.state.doc.sliceString(from, to, hasLiteralCr ? '\n' : lineEnding) === nextRaw) {
       return;
     }
-    view.dispatch({
-      changes: { from, to, insert: nextRaw },
-    });
+    view.dispatch({ changes: { from, to, insert: nextRaw } });
   }
 
   private static focusCell(
@@ -2694,185 +2602,155 @@ class TableBlockWidget extends WidgetType {
     const cell = tableEl.querySelector<HTMLElement>(
       `[data-row="${row}"][data-col="${col}"][contenteditable="true"]`
     );
-    if (!cell) {
-      return false;
-    }
+    if (!cell) return false;
     cell.focus();
-    const sel = window.getSelection();
-    if (sel) {
-      const range = document.createRange();
-      range.selectNodeContents(cell);
-      range.collapse(false);
-      sel.removeAllRanges();
-      sel.addRange(range);
-    }
+    collapseSelectionToEnd(cell);
     return true;
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const wrap = document.createElement('div');
-    wrap.className = 'beread-lp-table-wrap';
+    const wrap = el('div', 'beread-lp-table-wrap');
     wrap.dataset.blockKey = this.block.key;
 
-    // Top-right hover toolbar
-    const toolbar = document.createElement('div');
-    toolbar.className = 'beread-lp-table-toolbar';
+    const toolbar = el('div', 'beread-lp-table-toolbar');
+    toolbar.append(
+      createActionButton('beread-lp-table-btn', '+ 行', () => {
+        const ctrl = tableControllers.get(wrap);
+        if (!ctrl) return;
+        ctrl.pendingFocus = { row: ctrl.block.table.rows.length, col: 0 };
+        TableBlockWidget.commitTable(ctrl.view, ctrl.block, insertTableRow(ctrl.block.table), wrap);
+      }),
+      createActionButton('beread-lp-table-btn', '+ 列', () => {
+        const ctrl = tableControllers.get(wrap);
+        if (!ctrl) return;
+        ctrl.pendingFocus = { row: -1, col: ctrl.block.table.headers.length };
+        TableBlockWidget.commitTable(ctrl.view, ctrl.block, insertTableColumn(ctrl.block.table), wrap);
+      }),
+      createActionButton('beread-lp-table-btn beread-lp-table-source-btn', '源码', () => {
+        const liveBlock = findLiveBlockAtDom(view, wrap, 'table');
+        const ctrl = tableControllers.get(wrap);
+        view.dispatch({
+          effects: toggleRawBlockEffect.of(
+            liveBlock ? liveBlock.key : ctrl ? ctrl.block.key : this.block.key
+          ),
+        });
+      })
+    );
 
-    const addRowBtn = document.createElement('button');
-    addRowBtn.type = 'button';
-    addRowBtn.className = 'beread-lp-table-btn';
-    addRowBtn.textContent = '+ 行';
-    addRowBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const ctrl = tableControllers.get(wrap);
-      if (!ctrl) return;
-      const nextRowIdx = ctrl.block.table.rows.length;
-      ctrl.pendingFocus = { row: nextRowIdx, col: 0 };
-      TableBlockWidget.commitTable(
-        view,
-        ctrl.block,
-        insertTableRow(ctrl.block.table),
-        wrap
-      );
-    });
-
-    const addColBtn = document.createElement('button');
-    addColBtn.type = 'button';
-    addColBtn.className = 'beread-lp-table-btn';
-    addColBtn.textContent = '+ 列';
-    addColBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const ctrl = tableControllers.get(wrap);
-      if (!ctrl) return;
-      const nextColIdx = ctrl.block.table.headers.length;
-      ctrl.pendingFocus = { row: -1, col: nextColIdx };
-      TableBlockWidget.commitTable(
-        view,
-        ctrl.block,
-        insertTableColumn(ctrl.block.table),
-        wrap
-      );
-    });
-
-    const sourceBtn = document.createElement('button');
-    sourceBtn.type = 'button';
-    sourceBtn.className = 'beread-lp-table-btn beread-lp-table-source-btn';
-    sourceBtn.textContent = '源码';
-    sourceBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const liveBlock = findLiveBlockAtDom(view, wrap, 'table');
-      const ctrl = tableControllers.get(wrap);
-      view.dispatch({
-        effects: toggleRawBlockEffect.of(
-          liveBlock ? liveBlock.key : ctrl ? ctrl.block.key : this.block.key
-        ),
-      });
-    });
-
-    toolbar.append(addRowBtn, addColBtn, sourceBtn);
-
-    const tableEl = document.createElement('table');
-    tableEl.className = 'beread-lp-table';
-
-    const frameEl = document.createElement('div');
-    frameEl.className = 'beread-lp-table-frame';
+    const tableEl = el('table', 'beread-lp-table');
+    const frameEl = el('div', 'beread-lp-table-frame');
     frameEl.dataset.overflow = 'false';
     frameEl.dataset.canScrollLeft = 'false';
     frameEl.dataset.canScrollRight = 'false';
 
-    const scrollEl = document.createElement('div');
-    scrollEl.className = 'beread-lp-table-scroll';
+    const scrollEl = el('div', 'beread-lp-table-scroll');
     scrollEl.appendChild(tableEl);
 
-    const xbarEl = document.createElement('div');
-    xbarEl.className = 'beread-table-xbar';
-    xbarEl.setAttribute('aria-hidden', 'true');
-
-    const xbarTrackEl = document.createElement('div');
-    xbarTrackEl.className = 'beread-table-xbar-track';
-
-    const xbarThumbEl = document.createElement('div');
-    xbarThumbEl.className = 'beread-table-xbar-thumb';
-
-    xbarTrackEl.appendChild(xbarThumbEl);
+    const xbarEl = el('div', 'beread-table-xbar', undefined, { 'aria-hidden': 'true' });
+    const xbarTrackEl = el('div', 'beread-table-xbar-track');
+    xbarTrackEl.appendChild(el('div', 'beread-table-xbar-thumb'));
     xbarEl.appendChild(xbarTrackEl);
     frameEl.append(scrollEl, xbarEl);
 
     const controller: TableWidgetController = {
       block: this.block,
       frameEl,
+      scrollEl,
       tableEl,
       view,
       onOpenLink: this.onOpenLink,
       resolveAssetUrl: this.resolveAssetUrl,
       pendingFocus: null,
       disposeSmartTable: null,
-      reattachSmartTable: () => {
-        if (controller.disposeSmartTable) {
-          controller.disposeSmartTable();
-          controller.disposeSmartTable = null;
-        }
-        controller.disposeSmartTable = attachSmartTableFrame(frameEl);
+      lastSmartTableWidth: 0,
+      destroyed: false,
+      reattachSmartTable: (availableWidth?: number) => {
+        if (controller.destroyed) return;
+        controller.disposeSmartTable?.();
+        controller.disposeSmartTable = null;
+        const providedWidth =
+          availableWidth && availableWidth > 0
+            ? Math.round(availableWidth)
+            : (viewTableContentWidths.get(controller.view) ?? 0);
+        controller.lastSmartTableWidth = providedWidth;
+        controller.disposeSmartTable = attachSmartTableFrame(
+          frameEl,
+          providedWidth > 0
+            ? {
+                getAvailableWidth: () => {
+                  const liveW = scrollEl.clientWidth || frameEl.clientWidth;
+                  return liveW > 0
+                    ? Math.round(liveW)
+                    : (viewTableContentWidths.get(controller.view) ?? providedWidth);
+                },
+              }
+            : undefined
+        );
+      },
+      scheduleMeasureSmartTable: (currentView: EditorView) => {
+        currentView.requestMeasure({
+          key: frameEl,
+          read(v) {
+            if (controller.destroyed) return 0;
+            const width = measureTableFrameWidth(v, frameEl, scrollEl);
+            if (width > 0) viewTableContentWidths.set(v, width);
+            return width;
+          },
+          write(measuredWidth) {
+            if (controller.destroyed || !frameEl.isConnected) return;
+            if (
+              measuredWidth > 0 &&
+              Math.abs(measuredWidth - controller.lastSmartTableWidth) >= 1
+            ) {
+              controller.reattachSmartTable(measuredWidth);
+            }
+          },
+        });
       },
       renderTable: (currentView: EditorView) => {
         controller.view = currentView;
         const { table } = controller.block;
         const colCount = table.headers.length;
         const rowCount = table.rows.length;
-
         const thead = document.createElement('thead');
 
-        // Column controls row (alignment cycle + delete column)
-        const ctrlTr = document.createElement('tr');
-        ctrlTr.className = 'beread-lp-table-col-controls-row';
+        // Column controls row
+        const ctrlTr = el('tr', 'beread-lp-table-col-controls-row');
         for (let c = 0; c < colCount; c++) {
-          const ctrlTh = document.createElement('th');
-          ctrlTh.className = 'beread-lp-table-col-ctrl';
-
+          const ctrlTh = el('th', 'beread-lp-table-col-ctrl');
           const align = c < table.alignments.length ? table.alignments[c] : null;
-          const alignBtn = document.createElement('button');
-          alignBtn.type = 'button';
-          alignBtn.className = 'beread-lp-table-align-btn';
-          alignBtn.textContent = alignmentIcon(align);
-          alignBtn.title = alignmentTitle(align);
-          alignBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            TableBlockWidget.commitTable(
-              controller.view,
-              controller.block,
-              cycleColumnAlignment(controller.block.table, c),
-              wrap
-            );
-          });
-
-          const delColBtn = document.createElement('button');
-          delColBtn.type = 'button';
-          delColBtn.className = 'beread-lp-table-del-col-btn';
-          delColBtn.textContent = '×';
-          delColBtn.title = '删除列';
-          delColBtn.disabled = colCount <= 1;
-          delColBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            if (controller.block.table.headers.length <= 1) return;
-            TableBlockWidget.commitTable(
-              controller.view,
-              controller.block,
-              deleteTableColumn(controller.block.table, c),
-              wrap
-            );
-          });
-
-          ctrlTh.append(alignBtn, delColBtn);
+          const alignMeta = ALIGNMENT_META[align ?? 'default'];
+          ctrlTh.append(
+            createActionButton(
+              'beread-lp-table-align-btn',
+              alignMeta.icon,
+              () =>
+                TableBlockWidget.commitTable(
+                  controller.view,
+                  controller.block,
+                  cycleColumnAlignment(controller.block.table, c),
+                  wrap
+                ),
+              { title: alignMeta.title }
+            ),
+            createActionButton(
+              'beread-lp-table-del-col-btn',
+              '×',
+              () => {
+                if (controller.block.table.headers.length <= 1) return;
+                TableBlockWidget.commitTable(
+                  controller.view,
+                  controller.block,
+                  deleteTableColumn(controller.block.table, c),
+                  wrap
+                );
+              },
+              { title: '删除列', disabled: colCount <= 1 }
+            )
+          );
           ctrlTr.appendChild(ctrlTh);
         }
-        const cornerCtrlTh = document.createElement('th');
-        cornerCtrlTh.className = 'beread-lp-table-row-action-head';
-        ctrlTr.appendChild(cornerCtrlTh);
+        ctrlTr.appendChild(el('th', 'beread-lp-table-row-action-head'));
         thead.appendChild(ctrlTr);
 
         const initCell = (
@@ -2885,7 +2763,6 @@ class TableBlockWidget extends WidgetType {
           cellEl.dataset.lpTableCell = 'true';
           cellEl.dataset.row = String(rowIdx);
           cellEl.dataset.col = String(colIdx);
-
           const meta: TableCellMeta = {
             rowIdx,
             colIdx,
@@ -2893,28 +2770,19 @@ class TableBlockWidget extends WidgetType {
             renderedText: undefined,
           };
           tableCellMeta.set(cellEl, meta);
-
           renderCell(cellEl, meta, initialValue);
-
-          const align =
-            colIdx < table.alignments.length ? table.alignments[colIdx] : null;
-          if (align) {
-            cellEl.style.textAlign = align;
-          }
+          const align = colIdx < table.alignments.length ? table.alignments[colIdx] : null;
+          if (align) cellEl.style.textAlign = align;
         };
 
         // Header row
-        const headerTr = document.createElement('tr');
-        headerTr.className = 'beread-lp-table-header-row';
+        const headerTr = el('tr', 'beread-lp-table-header-row');
         for (let c = 0; c < colCount; c++) {
-          const th = document.createElement('th');
-          th.className = 'beread-lp-table-th';
+          const th = el('th', 'beread-lp-table-th');
           initCell(th, -1, c, table.headers[c] ?? '');
           headerTr.appendChild(th);
         }
-        const cornerHeadTh = document.createElement('th');
-        cornerHeadTh.className = 'beread-lp-table-row-action-head';
-        headerTr.appendChild(cornerHeadTh);
+        headerTr.appendChild(el('th', 'beread-lp-table-row-action-head'));
         thead.appendChild(headerTr);
 
         // Body rows
@@ -2924,43 +2792,42 @@ class TableBlockWidget extends WidgetType {
           tr.dataset.row = String(r);
           const row = table.rows[r];
           for (let c = 0; c < colCount; c++) {
-            const td = document.createElement('td');
-            td.className = 'beread-lp-table-td';
+            const td = el('td', 'beread-lp-table-td');
             initCell(td, r, c, row[c] ?? '');
             tr.appendChild(td);
           }
-
-          const actionTd = document.createElement('td');
-          actionTd.className = 'beread-lp-table-row-actions';
-          const delRowBtn = document.createElement('button');
-          delRowBtn.type = 'button';
-          delRowBtn.className = 'beread-lp-table-del-row-btn';
-          delRowBtn.textContent = '×';
-          delRowBtn.title = '删除行';
-          delRowBtn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            TableBlockWidget.commitTable(
-              controller.view,
-              controller.block,
-              deleteTableRow(controller.block.table, r),
-              wrap
-            );
-          });
-          actionTd.appendChild(delRowBtn);
+          const actionTd = el('td', 'beread-lp-table-row-actions');
+          actionTd.appendChild(
+            createActionButton(
+              'beread-lp-table-del-row-btn',
+              '×',
+              () =>
+                TableBlockWidget.commitTable(
+                  controller.view,
+                  controller.block,
+                  deleteTableRow(controller.block.table, r),
+                  wrap
+                ),
+              { title: '删除行' }
+            )
+          );
           tr.appendChild(actionTd);
           tbody.appendChild(tr);
         }
 
         tableEl.replaceChildren(thead, tbody);
-        controller.reattachSmartTable();
+        const knownWidth =
+          scrollEl.clientWidth ||
+          frameEl.clientWidth ||
+          viewTableContentWidths.get(currentView) ||
+          0;
+        controller.reattachSmartTable(knownWidth > 0 ? knownWidth : undefined);
+        controller.scheduleMeasureSmartTable(currentView);
 
         if (controller.pendingFocus) {
           const { row, col } = controller.pendingFocus;
           controller.pendingFocus = null;
-          queueMicrotask(() => {
-            TableBlockWidget.focusCell(tableEl, row, col);
-          });
+          queueMicrotask(() => TableBlockWidget.focusCell(tableEl, row, col));
         }
       },
     };
@@ -2970,40 +2837,30 @@ class TableBlockWidget extends WidgetType {
       meta: TableCellMeta,
       rawValue: string
     ) => {
-      renderTableCellInlineMarkdown(
+      renderTableCellDom(
         cellEl,
+        meta,
         rawValue,
         controller.onOpenLink,
         controller.resolveAssetUrl,
         () => controller.view.requestMeasure()
       );
-      cellEl.dataset.rendered = 'true';
-      cellEl.dataset.rawValue = rawValue;
-      meta.renderedText = undefined;
-      delete cellEl.dataset.renderedText;
-      cellEl.dataset.renderedHasElements =
-        cellEl.children.length > 0 ? 'true' : 'false';
     };
 
     const getCurrentValue = (meta: TableCellMeta): string => {
       const t = controller.block.table;
-      if (meta.rowIdx === -1) {
-        return t.headers[meta.colIdx] ?? '';
-      }
-      return t.rows[meta.rowIdx]?.[meta.colIdx] ?? '';
+      return meta.rowIdx === -1
+        ? (t.headers[meta.colIdx] ?? '')
+        : (t.rows[meta.rowIdx]?.[meta.colIdx] ?? '');
     };
 
-    const readCellValue = (
-      cellEl: HTMLTableCellElement,
-      meta: TableCellMeta
-    ): string => {
+    const readCellValue = (cellEl: HTMLTableCellElement, meta: TableCellMeta): string => {
       const extracted = extractTableCellMarkdown(cellEl);
       if (cellEl.dataset.rendered === 'true') {
         if (
           meta.renderedText !== undefined &&
           meta.renderedText === extracted &&
-          (cellEl.dataset.renderedHasElements !== 'true' ||
-            cellEl.children.length > 0)
+          (cellEl.dataset.renderedHasElements !== 'true' || cellEl.children.length > 0)
         ) {
           return getCurrentValue(meta);
         }
@@ -3039,64 +2896,68 @@ class TableBlockWidget extends WidgetType {
           controller.block
         );
         const currentRaw = currentView.state.doc.sliceString(from, to);
-        const cellPatch = patchGfmTableCell(
-          currentRaw,
-          meta.rowIdx,
-          meta.colIdx,
-          nextVal
-        );
+        const cellPatch = patchGfmTableCell(currentRaw, meta.rowIdx, meta.colIdx, nextVal);
         if (cellPatch) {
           const patchFrom = from + cellPatch.from;
           const patchTo = from + cellPatch.to;
-          if (
-            currentView.state.doc.sliceString(patchFrom, patchTo) !==
-            cellPatch.insert
-          ) {
+          if (currentView.state.doc.sliceString(patchFrom, patchTo) !== cellPatch.insert) {
             currentView.dispatch({
-              changes: {
-                from: patchFrom,
-                to: patchTo,
-                insert: cellPatch.insert,
-              },
+              changes: { from: patchFrom, to: patchTo, insert: cellPatch.insert },
             });
           }
         } else {
-          TableBlockWidget.commitTable(
-            currentView,
-            controller.block,
-            updated,
-            wrap
-          );
+          TableBlockWidget.commitTable(currentView, controller.block, updated, wrap);
         }
         resultTable = updated;
       }
-      if (document.activeElement !== cellEl) {
-        renderCell(cellEl, meta, nextVal);
-      }
+      if (document.activeElement !== cellEl) renderCell(cellEl, meta, nextVal);
       return resultTable;
+    };
+
+    const moveToCellOrAppendRow = (
+      cellEl: HTMLTableCellElement,
+      meta: TableCellMeta,
+      targetRow: number,
+      targetCol: number
+    ) => {
+      const curRows = controller.block.table.rows.length;
+      if (targetRow >= curRows) {
+        const updated = insertTableRow(
+          updateTableCell(
+            controller.block.table,
+            meta.rowIdx,
+            meta.colIdx,
+            readCellValue(cellEl, meta)
+          )
+        );
+        controller.pendingFocus = { row: curRows, col: targetCol };
+        TableBlockWidget.commitTable(controller.view, controller.block, updated, wrap);
+        return;
+      }
+      if (targetRow >= -1) {
+        controller.pendingFocus = { row: targetRow, col: targetCol };
+        commitCell(cellEl, meta);
+        if (controller.pendingFocus) {
+          const { row, col } = controller.pendingFocus;
+          controller.pendingFocus = null;
+          TableBlockWidget.focusCell(controller.tableEl, row, col);
+        }
+      }
     };
 
     const locateCell = (
       target: EventTarget | null
     ): { cellEl: HTMLTableCellElement; meta: TableCellMeta } | null => {
-      const el =
+      const node =
         target instanceof HTMLElement
           ? target
           : target instanceof Node
             ? target.parentElement
             : null;
-      if (!el) {
-        return null;
-      }
-      const cellEl = el.closest<HTMLTableCellElement>('[data-lp-table-cell]');
-      if (!cellEl || !tableEl.contains(cellEl)) {
-        return null;
-      }
+      const cellEl = node?.closest<HTMLTableCellElement>('[data-lp-table-cell]') ?? null;
+      if (!cellEl || !tableEl.contains(cellEl)) return null;
       const meta = tableCellMeta.get(cellEl);
-      if (!meta) {
-        return null;
-      }
-      return { cellEl, meta };
+      return meta ? { cellEl, meta } : null;
     };
 
     let lastMouseDown: {
@@ -3109,28 +2970,18 @@ class TableBlockWidget extends WidgetType {
     tableEl.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
       const hit = locateCell(e.target);
-      if (!hit) {
-        lastMouseDown = null;
-        return;
-      }
-      lastMouseDown = {
-        cellEl: hit.cellEl,
-        clientX: e.clientX,
-        clientY: e.clientY,
-        time: Date.now(),
-      };
+      lastMouseDown = hit
+        ? { cellEl: hit.cellEl, clientX: e.clientX, clientY: e.clientY, time: Date.now() }
+        : null;
     });
 
-    // Delegated listeners attached once on tableEl instead of per cell
     tableEl.addEventListener('focusin', (e) => {
       const hit = locateCell(e.target);
       if (!hit) return;
       const { cellEl, meta } = hit;
       meta.cancelled = false;
       const clickInfo =
-        lastMouseDown &&
-        lastMouseDown.cellEl === cellEl &&
-        Date.now() - lastMouseDown.time < 500
+        lastMouseDown?.cellEl === cellEl && Date.now() - lastMouseDown.time < 500
           ? lastMouseDown
           : null;
       lastMouseDown = null;
@@ -3170,9 +3021,7 @@ class TableBlockWidget extends WidgetType {
       const hit = locateCell(e.target);
       if (!hit) return;
       const { cellEl, meta } = hit;
-      if (e.relatedTarget instanceof Node && cellEl.contains(e.relatedTarget)) {
-        return;
-      }
+      if (e.relatedTarget instanceof Node && cellEl.contains(e.relatedTarget)) return;
       if (meta.cancelled) {
         meta.cancelled = false;
         return;
@@ -3181,11 +3030,11 @@ class TableBlockWidget extends WidgetType {
     });
 
     tableEl.addEventListener('paste', (e) => {
-      const hit = locateCell(e.target);
-      if (!hit) return;
+      if (!locateCell(e.target)) return;
       e.preventDefault();
-      const plain = e.clipboardData?.getData('text/plain') ?? '';
-      insertPlainTextAtSelection(plain.replace(/\r?\n/g, ' '));
+      insertPlainTextAtSelection(
+        (e.clipboardData?.getData('text/plain') ?? '').replace(/\r?\n/g, ' ')
+      );
     });
 
     let isTableComposing = false;
@@ -3198,65 +3047,37 @@ class TableBlockWidget extends WidgetType {
       lastTableCompositionEndTs = Date.now();
     });
 
-    const exitTableToEditor = (direction: 'before' | 'after') => {
-      const currentView = controller.view;
+    const exitTable = (direction: 'before' | 'after') => {
       const { from, to } = TableBlockWidget.resolveTableRange(
-        currentView,
+        controller.view,
         wrap,
         controller.block
       );
-      const doc = currentView.state.doc;
-      let targetPos: number;
-      if (direction === 'before') {
-        targetPos = from > 0 ? doc.lineAt(from - 1).to : 0;
-      } else {
-        targetPos =
-          to < doc.length
-            ? doc.lineAt(Math.min(doc.length, to + 1)).from
-            : doc.length;
-      }
-      currentView.dispatch({
-        selection: EditorSelection.cursor(targetPos),
-        scrollIntoView: true,
-      });
-      currentView.focus();
+      exitBlockToEditor(controller.view, from, to, direction);
     };
 
     tableEl.addEventListener('keydown', (e) => {
-      if (isTableComposing || e.isComposing || e.keyCode === 229) {
-        return;
-      }
+      if (isTableComposing || e.isComposing || e.keyCode === 229) return;
       const hit = locateCell(e.target);
       if (!hit) return;
       const { cellEl, meta } = hit;
       const { rowIdx, colIdx } = meta;
-
       const isMod = e.metaKey || e.ctrlKey;
       const lowerKey = e.key.toLowerCase();
+
       if (isMod && !e.altKey && (lowerKey === 'z' || lowerKey === 'y')) {
-        const isRedo = lowerKey === 'y' || (lowerKey === 'z' && e.shiftKey);
         e.preventDefault();
         e.stopPropagation();
         commitCell(cellEl, meta);
-        if (isRedo) {
-          redo(controller.view);
-        } else {
-          undo(controller.view);
-        }
+        if (lowerKey === 'y' || (lowerKey === 'z' && e.shiftKey)) redo(controller.view);
+        else undo(controller.view);
         if (cellEl.isConnected && document.activeElement === cellEl) {
           const syncedVal = getCurrentValue(meta);
           cellEl.dataset.rendered = 'false';
           cellEl.dataset.rawValue = syncedVal;
           if ((cellEl.textContent ?? '') !== syncedVal) {
             cellEl.textContent = syncedVal;
-            const sel = window.getSelection();
-            if (sel) {
-              const range = document.createRange();
-              range.selectNodeContents(cellEl);
-              range.collapse(false);
-              sel.removeAllRanges();
-              sel.addRange(range);
-            }
+            collapseSelectionToEnd(cellEl);
           }
         }
         return;
@@ -3266,27 +3087,17 @@ class TableBlockWidget extends WidgetType {
         e.preventDefault();
         e.stopPropagation();
         meta.cancelled = true;
-        const curVal = getCurrentValue(meta);
-        renderCell(cellEl, meta, curVal);
-        exitTableToEditor('after');
+        renderCell(cellEl, meta, getCurrentValue(meta));
+        exitTable('after');
         return;
       }
 
-      if (
-        (e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
-        !e.shiftKey &&
-        !e.altKey &&
-        !isMod
-      ) {
-        if (
-          e.key === 'ArrowUp' &&
-          rowIdx === -1 &&
-          isCaretAtCellVerticalBoundary(cellEl, 'top')
-        ) {
+      if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !isMod) {
+        if (e.key === 'ArrowUp' && rowIdx === -1 && isCaretAtCellVerticalBoundary(cellEl, 'top')) {
           e.preventDefault();
           e.stopPropagation();
           commitCell(cellEl, meta);
-          exitTableToEditor('before');
+          exitTable('before');
           return;
         }
         if (
@@ -3297,7 +3108,7 @@ class TableBlockWidget extends WidgetType {
           e.preventDefault();
           e.stopPropagation();
           commitCell(cellEl, meta);
-          exitTableToEditor('after');
+          exitTable('after');
           return;
         }
       }
@@ -3306,10 +3117,8 @@ class TableBlockWidget extends WidgetType {
         e.preventDefault();
         e.stopPropagation();
         const curCols = controller.block.table.headers.length;
-        const curRows = controller.block.table.rows.length;
         let targetRow = rowIdx;
         let targetCol = e.shiftKey ? colIdx - 1 : colIdx + 1;
-
         if (targetCol >= curCols) {
           targetCol = 0;
           targetRow += 1;
@@ -3317,74 +3126,15 @@ class TableBlockWidget extends WidgetType {
           targetCol = curCols - 1;
           targetRow -= 1;
         }
-
-        if (targetRow >= curRows) {
-          // Append a new row when tabbing past the last cell
-          const updated = insertTableRow(
-            updateTableCell(
-              controller.block.table,
-              rowIdx,
-              colIdx,
-              readCellValue(cellEl, meta)
-            )
-          );
-          controller.pendingFocus = { row: curRows, col: 0 };
-          TableBlockWidget.commitTable(
-            controller.view,
-            controller.block,
-            updated,
-            wrap
-          );
-          return;
-        }
-
-        if (targetRow >= -1) {
-          controller.pendingFocus = { row: targetRow, col: targetCol };
-          commitCell(cellEl, meta);
-          if (controller.pendingFocus) {
-            const { row, col } = controller.pendingFocus;
-            controller.pendingFocus = null;
-            TableBlockWidget.focusCell(controller.tableEl, row, col);
-          }
-        }
+        moveToCellOrAppendRow(cellEl, meta, targetRow, targetCol);
         return;
       }
 
       if (e.key === 'Enter' && !e.shiftKey) {
-        if (isImeConfirmEvent(e, lastTableCompositionEndTs)) {
-          e.preventDefault();
-          e.stopPropagation();
-          return;
-        }
         e.preventDefault();
         e.stopPropagation();
-        const curRows = controller.block.table.rows.length;
-        const targetRow = rowIdx + 1;
-        if (targetRow >= curRows) {
-          const updated = insertTableRow(
-            updateTableCell(
-              controller.block.table,
-              rowIdx,
-              colIdx,
-              readCellValue(cellEl, meta)
-            )
-          );
-          controller.pendingFocus = { row: curRows, col: colIdx };
-          TableBlockWidget.commitTable(
-            controller.view,
-            controller.block,
-            updated,
-            wrap
-          );
-          return;
-        }
-        controller.pendingFocus = { row: targetRow, col: colIdx };
-        commitCell(cellEl, meta);
-        if (controller.pendingFocus) {
-          const { row, col } = controller.pendingFocus;
-          controller.pendingFocus = null;
-          TableBlockWidget.focusCell(controller.tableEl, row, col);
-        }
+        if (isImeConfirmEvent(e, lastTableCompositionEndTs)) return;
+        moveToCellOrAppendRow(cellEl, meta, rowIdx + 1, colIdx);
       }
     });
 
@@ -3397,9 +3147,7 @@ class TableBlockWidget extends WidgetType {
 
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
     const ctrl = tableControllers.get(dom);
-    if (!ctrl) {
-      return false;
-    }
+    if (!ctrl) return false;
     const prev = ctrl.block.table;
     const next = this.block.table;
     const sameShape =
@@ -3417,44 +3165,18 @@ class TableBlockWidget extends WidgetType {
 
     if (sameShape) {
       const active = document.activeElement;
-      const cells = ctrl.tableEl.querySelectorAll<HTMLElement>(
-        '[data-lp-table-cell]'
-      );
-      let anyCellUpdated = false;
-      cells.forEach((cell) => {
-        if (cell === active) {
-          return;
-        }
+      ctrl.tableEl.querySelectorAll<HTMLElement>('[data-lp-table-cell]').forEach((cell) => {
+        if (cell === active) return;
         const meta = tableCellMeta.get(cell);
         const r = meta ? meta.rowIdx : Number(cell.dataset.row);
         const c = meta ? meta.colIdx : Number(cell.dataset.col);
-        const expected =
-          r === -1 ? (next.headers[c] ?? '') : (next.rows[r]?.[c] ?? '');
-        if (
-          cell.dataset.rawValue !== expected ||
-          cell.dataset.rendered !== 'true'
-        ) {
-          renderTableCellInlineMarkdown(
-            cell,
-            expected,
-            this.onOpenLink,
-            this.resolveAssetUrl,
-            () => view.requestMeasure()
+        const expected = r === -1 ? (next.headers[c] ?? '') : (next.rows[r]?.[c] ?? '');
+        if (cell.dataset.rawValue !== expected || cell.dataset.rendered !== 'true') {
+          renderTableCellDom(cell, meta, expected, this.onOpenLink, this.resolveAssetUrl, () =>
+            view.requestMeasure()
           );
-          cell.dataset.rendered = 'true';
-          cell.dataset.rawValue = expected;
-          if (meta) {
-            meta.renderedText = undefined;
-          }
-          delete cell.dataset.renderedText;
-          cell.dataset.renderedHasElements =
-            cell.children.length > 0 ? 'true' : 'false';
-          anyCellUpdated = true;
         }
       });
-      if (anyCellUpdated) {
-        ctrl.reattachSmartTable();
-      }
       if (ctrl.pendingFocus) {
         const { row, col } = ctrl.pendingFocus;
         ctrl.pendingFocus = null;
@@ -3470,10 +3192,9 @@ class TableBlockWidget extends WidgetType {
   destroy(dom: HTMLElement): void {
     const ctrl = tableControllers.get(dom);
     if (ctrl) {
-      if (ctrl.disposeSmartTable) {
-        ctrl.disposeSmartTable();
-        ctrl.disposeSmartTable = null;
-      }
+      ctrl.destroyed = true;
+      ctrl.disposeSmartTable?.();
+      ctrl.disposeSmartTable = null;
       tableControllers.delete(dom);
     }
     unobserveWidgetResize(dom);
@@ -3489,17 +3210,62 @@ class TableBlockWidget extends WidgetType {
 // ---------------------------------------------------------------------------
 
 let cachedHljsLanguages: string[] | null = null;
-
 function getCommonCodeLanguages(): string[] {
   if (!cachedHljsLanguages) {
-    const langs = SUPPORTED_HLJS_LANGUAGES.slice();
-    langs.sort((a, b) => a.localeCompare(b));
-    cachedHljsLanguages = langs;
+    cachedHljsLanguages = SUPPORTED_HLJS_LANGUAGES.slice().sort((a, b) => a.localeCompare(b));
   }
   return cachedHljsLanguages;
 }
 
-const codeHeaderCleanupTimers = new WeakMap<HTMLElement, number>();
+const widgetCopyTimers = new WeakMap<HTMLElement, number>();
+
+function clearWidgetCopyTimer(ownerDom: HTMLElement): void {
+  const timerId = widgetCopyTimers.get(ownerDom);
+  if (timerId !== undefined) {
+    window.clearTimeout(timerId);
+    widgetCopyTimers.delete(ownerDom);
+  }
+}
+
+function copyWithButtonFeedback(
+  ownerDom: HTMLElement,
+  copyBtn: HTMLElement,
+  text: string
+): void {
+  void copyTextToClipboard(text).then((copied) => {
+    if (!copied || !copyBtn.isConnected) return;
+    copyBtn.textContent = '已复制';
+    copyBtn.classList.add('is-copied');
+    clearWidgetCopyTimer(ownerDom);
+    widgetCopyTimers.set(
+      ownerDom,
+      window.setTimeout(() => {
+        copyBtn.textContent = '复制';
+        copyBtn.classList.remove('is-copied');
+        widgetCopyTimers.delete(ownerDom);
+      }, 1500)
+    );
+  });
+}
+
+function focusBlockSourceOnClick(
+  e: MouseEvent,
+  container: HTMLElement,
+  view: EditorView,
+  block: { from: number; to: number; startLine: number; endLine: number }
+): void {
+  const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+  if (sel && !sel.isCollapsed && container.contains(sel.anchorNode)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const doc = view.state.doc;
+  const startLineNum = Math.max(1, Math.min(doc.lines, block.startLine));
+  const endLineNum = Math.max(startLineNum, Math.min(doc.lines, block.endLine));
+  const targetLine = doc.line(endLineNum > startLineNum ? startLineNum + 1 : startLineNum);
+  const cursorPos = clampPos(Math.max(block.from, Math.min(block.to, targetLine.from)), doc.length);
+  view.dispatch({ selection: EditorSelection.cursor(cursorPos), scrollIntoView: false });
+  view.focus();
+}
 
 function extractLiveCodeBody(
   view: EditorView,
@@ -3507,25 +3273,11 @@ function extractLiveCodeBody(
   fallbackBlock: CodeBlockDescriptor
 ): string {
   const liveBlock = findLiveBlockAtDom(view, header, 'code');
-  if (liveBlock) {
-    return liveBlock.codeBody;
-  }
+  if (liveBlock) return liveBlock.codeBody;
   const doc = view.state.doc;
-  const docLen = doc.length;
-  let openPos = Math.max(0, Math.min(docLen, fallbackBlock.openLineFrom));
-  try {
-    const domPos = view.posAtDOM(header);
-    if (domPos >= 0 && domPos <= docLen) {
-      openPos = domPos;
-    }
-  } catch {
-    // Fallback to clamped openLineFrom if header is detached
-  }
-  const openLine = doc.lineAt(openPos);
+  const openLine = doc.lineAt(resolveDomPos(view, header, fallbackBlock.openLineFrom));
   const parsed = parseFenceOpenFast(openLine.text);
-  if (!parsed) {
-    return fallbackBlock.codeBody;
-  }
+  if (!parsed) return fallbackBlock.codeBody;
   let closeLineNum = doc.lines;
   let hasClose = false;
   for (let ln = openLine.number + 1; ln <= doc.lines; ln++) {
@@ -3543,13 +3295,11 @@ function extractLiveCodeBody(
 }
 
 class CodeHeaderWidget extends WidgetType {
-  private readonly block: CodeBlockDescriptor;
-  private readonly noWrap: boolean;
-
-  constructor(block: CodeBlockDescriptor, noWrap: boolean) {
+  constructor(
+    private readonly block: CodeBlockDescriptor,
+    private readonly noWrap: boolean
+  ) {
     super();
-    this.block = block;
-    this.noWrap = noWrap;
   }
 
   get estimatedHeight(): number {
@@ -3567,175 +3317,101 @@ class CodeHeaderWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const header = document.createElement('div');
-    header.className =
-      'beread-lp-code-header' + (this.noWrap ? ' is-no-wrap' : '');
+    const header = el('div', 'beread-lp-code-header' + (this.noWrap ? ' is-no-wrap' : ''));
     header.dataset.blockKey = this.block.key;
 
-    // Language selector (populate only the current option initially; expand the
-    // full language list lazily on focus/mousedown to reduce DOM nodes).
-    const langSelect = document.createElement('select');
-    langSelect.className = 'beread-lp-code-lang-select';
-    langSelect.setAttribute('aria-label', '代码语言');
-
+    const langSelect = el('select', 'beread-lp-code-lang-select', undefined, {
+      'aria-label': '代码语言',
+    });
     const currentLang = this.block.lang;
     const currentLower = currentLang.toLowerCase();
     const commonLangs = getCommonCodeLanguages();
     const matchedCommonLang =
       currentLang === ''
         ? ''
-        : commonLangs.find((lang) => lang.toLowerCase() === currentLower) ?? null;
+        : commonLangs.find((l) => l.toLowerCase() === currentLower) ?? null;
 
-    const initialOpt = document.createElement('option');
-    if (currentLang === '') {
-      initialOpt.value = '';
-      initialOpt.textContent = '纯文本';
-    } else {
-      const displayValue = matchedCommonLang ?? currentLang;
-      initialOpt.value = displayValue;
-      initialOpt.textContent = displayValue;
-    }
-    initialOpt.selected = true;
-    langSelect.appendChild(initialOpt);
+    const makeOpt = (val: string, label: string, selected = false) => {
+      const opt = el('option', undefined, label);
+      opt.value = val;
+      if (selected) opt.selected = true;
+      return opt;
+    };
+    const displayValue = currentLang === '' ? '' : (matchedCommonLang ?? currentLang);
+    langSelect.appendChild(makeOpt(displayValue, displayValue || '纯文本', true));
 
     let optionsPopulated = false;
     const ensureAllOptionsPopulated = () => {
-      if (optionsPopulated) {
-        return;
-      }
+      if (optionsPopulated) return;
       optionsPopulated = true;
       const selectedValue = langSelect.value;
       const selectedLower = selectedValue.toLowerCase();
       const fragment = document.createDocumentFragment();
-
-      const emptyOpt = document.createElement('option');
-      emptyOpt.value = '';
-      emptyOpt.textContent = '纯文本';
-      if (selectedValue === '') {
-        emptyOpt.selected = true;
-      }
-      fragment.appendChild(emptyOpt);
+      fragment.appendChild(makeOpt('', '纯文本', selectedValue === ''));
 
       let hasCurrentInList = selectedValue === '';
       let resolvedValue = selectedValue;
-
       for (const lang of commonLangs) {
-        const opt = document.createElement('option');
-        opt.value = lang;
-        opt.textContent = lang;
-        if (lang.toLowerCase() === selectedLower) {
+        const isMatch = lang.toLowerCase() === selectedLower;
+        if (isMatch) {
           hasCurrentInList = true;
           resolvedValue = lang;
-          opt.selected = true;
         }
-        fragment.appendChild(opt);
+        fragment.appendChild(makeOpt(lang, lang, isMatch));
       }
-
       if (!hasCurrentInList && selectedValue.length > 0) {
-        const customOpt = document.createElement('option');
-        customOpt.value = selectedValue;
-        customOpt.textContent = selectedValue;
-        customOpt.selected = true;
-        fragment.insertBefore(customOpt, fragment.children[1] ?? null);
+        fragment.insertBefore(
+          makeOpt(selectedValue, selectedValue, true),
+          fragment.children[1] ?? null
+        );
       }
-
       langSelect.replaceChildren(fragment);
       langSelect.value = resolvedValue;
     };
-
     langSelect.addEventListener('mousedown', ensureAllOptionsPopulated);
     langSelect.addEventListener('focus', ensureAllOptionsPopulated);
 
     langSelect.addEventListener('change', () => {
-      const nextLang = langSelect.value;
-      const docLen = view.state.doc.length;
-      let openPos = Math.max(0, Math.min(docLen, this.block.openLineFrom));
-      try {
-        const domPos = view.posAtDOM(header);
-        if (domPos >= 0 && domPos <= docLen) {
-          openPos = domPos;
-        }
-      } catch {
-        // Fallback to clamped openLineFrom if header is detached
-      }
-      const openLine = view.state.doc.lineAt(openPos);
+      const openLine = view.state.doc.lineAt(
+        resolveDomPos(view, header, this.block.openLineFrom)
+      );
       const parsed = parseFenceOpenFast(openLine.text);
-      if (!parsed) {
-        return;
-      }
+      if (!parsed) return;
       const suffix = parsed.infoRest ? ` ${parsed.infoRest}` : '';
-      const nextLineText = `${parsed.indent}${parsed.fenceStr}${nextLang}${suffix}`;
-      if (nextLineText === openLine.text) {
-        return;
+      const nextLineText = `${parsed.indent}${parsed.fenceStr}${langSelect.value}${suffix}`;
+      if (nextLineText !== openLine.text) {
+        view.dispatch({ changes: { from: openLine.from, to: openLine.to, insert: nextLineText } });
       }
-      view.dispatch({
-        changes: {
-          from: openLine.from,
-          to: openLine.to,
-          insert: nextLineText,
-        },
-      });
     });
 
-    // Right-side actions
-    const actions = document.createElement('div');
-    actions.className = 'beread-lp-code-actions';
-
-    const wrapBtn = document.createElement('button');
-    wrapBtn.type = 'button';
-    wrapBtn.className =
-      'beread-lp-code-btn beread-lp-code-wrap-btn' +
-      (this.noWrap ? ' is-active' : '');
-    wrapBtn.textContent = this.noWrap ? '不换行' : '换行';
-    wrapBtn.title = this.noWrap ? '切换为自动换行' : '切换为水平滚动';
-    wrapBtn.setAttribute('aria-pressed', this.noWrap ? 'true' : 'false');
-    wrapBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const liveBlock = findLiveBlockAtDom(view, header, 'code');
-      view.dispatch({
-        effects: toggleCodeWrapEffect.of(liveBlock ? liveBlock.key : this.block.key),
-      });
+    const actions = el('div', 'beread-lp-code-actions');
+    const wrapBtn = createActionButton(
+      'beread-lp-code-btn beread-lp-code-wrap-btn' + (this.noWrap ? ' is-active' : ''),
+      this.noWrap ? '不换行' : '换行',
+      () => {
+        const liveBlock = findLiveBlockAtDom(view, header, 'code');
+        view.dispatch({
+          effects: toggleCodeWrapEffect.of(liveBlock ? liveBlock.key : this.block.key),
+        });
+      },
+      {
+        title: this.noWrap ? '切换为自动换行' : '切换为水平滚动',
+        ariaPressed: this.noWrap ? 'true' : 'false',
+      }
+    );
+    const copyBtn = createActionButton('beread-lp-code-btn beread-lp-code-copy-btn', '复制', () => {
+      copyWithButtonFeedback(header, copyBtn, extractLiveCodeBody(view, header, this.block));
     });
-
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'beread-lp-code-btn beread-lp-code-copy-btn';
-    copyBtn.textContent = '复制';
-    copyBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const liveBody = extractLiveCodeBody(view, header, this.block);
-      void copyTextToClipboard(liveBody).then(() => {
-        copyBtn.textContent = '已复制';
-        copyBtn.classList.add('is-copied');
-        const prevTimer = codeHeaderCleanupTimers.get(header);
-        if (prevTimer !== undefined) {
-          window.clearTimeout(prevTimer);
-        }
-        const timerId = window.setTimeout(() => {
-          copyBtn.textContent = '复制';
-          copyBtn.classList.remove('is-copied');
-          codeHeaderCleanupTimers.delete(header);
-        }, 1500);
-        codeHeaderCleanupTimers.set(header, timerId);
-      });
-    });
-
     actions.append(wrapBtn, copyBtn);
-    const bar = document.createElement('div');
-    bar.className = 'beread-lp-code-header-bar';
+
+    const bar = el('div', 'beread-lp-code-header-bar');
     bar.append(langSelect, actions);
     header.appendChild(bar);
     return header;
   }
 
   destroy(dom: HTMLElement): void {
-    const timerId = codeHeaderCleanupTimers.get(dom);
-    if (timerId !== undefined) {
-      window.clearTimeout(timerId);
-      codeHeaderCleanupTimers.delete(dom);
-    }
+    clearWidgetCopyTimer(dom);
   }
 
   ignoreEvent(): boolean {
@@ -3748,6 +3424,7 @@ class CodeHeaderWidget extends WidgetType {
 // ---------------------------------------------------------------------------
 
 interface DiagramDomState {
+  wrap: HTMLElement;
   block: DiagramBlockDescriptor;
   view: EditorView;
   diagramKind: 'mermaid' | 'math';
@@ -3755,7 +3432,6 @@ interface DiagramDomState {
   colorMode: RichMediaColorMode;
   blockKey: string;
   bodyEl: HTMLDivElement;
-  copyTimer: number | null;
   renderSeq: number;
   destroyed: boolean;
 }
@@ -3763,13 +3439,11 @@ interface DiagramDomState {
 const diagramDomStates = new WeakMap<HTMLElement, DiagramDomState>();
 
 class DiagramBlockWidget extends WidgetType {
-  private readonly block: DiagramBlockDescriptor;
-  private readonly colorMode: RichMediaColorMode;
-
-  constructor(block: DiagramBlockDescriptor, colorMode: RichMediaColorMode) {
+  constructor(
+    private readonly block: DiagramBlockDescriptor,
+    private readonly colorMode: RichMediaColorMode
+  ) {
     super();
-    this.block = block;
-    this.colorMode = colorMode;
   }
 
   private get heightCacheKey(): string {
@@ -3795,75 +3469,48 @@ class DiagramBlockWidget extends WidgetType {
 
     if (code.trim().length === 0) {
       bodyEl.classList.remove('is-error', 'is-loading');
-      const empty = document.createElement('div');
-      empty.className = 'beread-lp-diagram-empty';
-      empty.textContent =
-        diagramKind === 'mermaid' ? '空 Mermaid 图表' : '空数学公式';
-      bodyEl.replaceChildren(empty);
+      bodyEl.replaceChildren(
+        el(
+          'div',
+          'beread-lp-diagram-empty',
+          diagramKind === 'mermaid' ? '空 Mermaid 图表' : '空数学公式'
+        )
+      );
       return;
     }
 
     bodyEl.classList.add('is-loading');
     bodyEl.classList.remove('is-error');
 
+    const show = (html: string | null | undefined, error?: string | null) => {
+      if (state.destroyed || state.renderSeq !== seq) return;
+      state.wrap.style.minHeight = '';
+      bodyEl.classList.remove('is-loading');
+      if (html && !error) {
+        bodyEl.innerHTML = html;
+        return;
+      }
+      bodyEl.classList.add('is-error');
+      const label = diagramKind === 'mermaid' ? 'Mermaid ' : '公式';
+      bodyEl.replaceChildren(
+        el('div', 'beread-lp-diagram-error-msg', `${label}渲染失败：${error ?? '未知错误'}`),
+        el('pre', 'beread-lp-diagram-error-src', code)
+      );
+    };
+
     if (diagramKind === 'mermaid') {
-      void renderMermaidToSvg(code, colorMode).then((result) => {
-        if (state.destroyed || state.renderSeq !== seq) {
-          return;
-        }
-        bodyEl.classList.remove('is-loading');
-        if (result.error || !result.svg) {
-          bodyEl.classList.add('is-error');
-          const msg = document.createElement('div');
-          msg.className = 'beread-lp-diagram-error-msg';
-          msg.textContent = `Mermaid 渲染失败：${result.error ?? '未知错误'}`;
-          const pre = document.createElement('pre');
-          pre.className = 'beread-lp-diagram-error-src';
-          pre.textContent = code;
-          bodyEl.replaceChildren(msg, pre);
-        } else {
-          bodyEl.classList.remove('is-error');
-          bodyEl.innerHTML = result.svg;
-        }
-      });
+      void renderMermaidToSvg(code, colorMode).then((r) => show(r.svg, r.error));
     } else {
-      void renderKatexToHtml(code, true).then((result) => {
-        if (state.destroyed || state.renderSeq !== seq) {
-          return;
-        }
-        bodyEl.classList.remove('is-loading');
-        if (result.error || !result.html) {
-          bodyEl.classList.add('is-error');
-          const msg = document.createElement('div');
-          msg.className = 'beread-lp-diagram-error-msg';
-          msg.textContent = `公式渲染失败：${result.error ?? '未知错误'}`;
-          const pre = document.createElement('pre');
-          pre.className = 'beread-lp-diagram-error-src';
-          pre.textContent = code;
-          bodyEl.replaceChildren(msg, pre);
-        } else {
-          bodyEl.classList.remove('is-error');
-          bodyEl.innerHTML = result.html;
-        }
-      });
+      void renderKatexToHtml(code, true).then((r) => show(r.html, r.error));
     }
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const wrap = document.createElement('div');
-    wrap.className = `beread-lp-diagram beread-lp-diagram-${this.block.diagramKind}`;
+    const wrap = el('div', `beread-lp-diagram beread-lp-diagram-${this.block.diagramKind}`);
     wrap.dataset.blockKey = this.block.key;
 
-    const toolbar = document.createElement('div');
-    toolbar.className = 'beread-lp-diagram-toolbar';
-
-    const editBtn = document.createElement('button');
-    editBtn.type = 'button';
-    editBtn.className = 'beread-lp-diagram-btn';
-    editBtn.textContent = '编辑源码';
-    editBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+    const toolbar = el('div', 'beread-lp-diagram-toolbar');
+    const editBtn = createActionButton('beread-lp-diagram-btn', '编辑源码', () => {
       const liveBlock = findLiveBlockAtDom(view, wrap, 'diagram');
       const st = diagramDomStates.get(wrap);
       view.dispatch({
@@ -3872,46 +3519,29 @@ class DiagramBlockWidget extends WidgetType {
         ),
       });
     });
-
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'beread-lp-diagram-btn';
-    copyBtn.textContent = '复制';
-    copyBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+    const copyBtn = createActionButton('beread-lp-diagram-btn', '复制', () => {
       const liveBlock = findLiveBlockAtDom(view, wrap, 'diagram');
       const st = diagramDomStates.get(wrap);
-      const src = liveBlock ? liveBlock.code : st ? st.code : this.block.code;
-      void copyTextToClipboard(src).then(() => {
-        copyBtn.textContent = '已复制';
-        copyBtn.classList.add('is-copied');
-        if (st) {
-          if (st.copyTimer !== null) {
-            window.clearTimeout(st.copyTimer);
-          }
-          st.copyTimer = window.setTimeout(() => {
-            copyBtn.textContent = '复制';
-            copyBtn.classList.remove('is-copied');
-            st.copyTimer = null;
-          }, 1500);
-        }
-      });
+      copyWithButtonFeedback(
+        wrap,
+        copyBtn,
+        liveBlock ? liveBlock.code : st ? st.code : this.block.code
+      );
     });
-
     toolbar.append(editBtn, copyBtn);
 
-    const bodyEl = document.createElement('div');
-    bodyEl.className = 'beread-lp-diagram-body';
+    const bodyEl = el('div', 'beread-lp-diagram-body');
     bodyEl.style.cursor = 'pointer';
-
-    const loadingEl = document.createElement('div');
-    loadingEl.className = 'beread-lp-diagram-loading';
-    loadingEl.textContent =
-      this.block.diagramKind === 'mermaid' ? '正在渲染图表…' : '正在渲染公式…';
-    bodyEl.appendChild(loadingEl);
+    bodyEl.appendChild(
+      el(
+        'div',
+        'beread-lp-diagram-loading',
+        this.block.diagramKind === 'mermaid' ? '正在渲染图表…' : '正在渲染公式…'
+      )
+    );
 
     const state: DiagramDomState = {
+      wrap,
       block: this.block,
       view,
       diagramKind: this.block.diagramKind,
@@ -3919,7 +3549,6 @@ class DiagramBlockWidget extends WidgetType {
       colorMode: this.colorMode,
       blockKey: this.block.key,
       bodyEl,
-      copyTimer: null,
       renderSeq: 0,
       destroyed: false,
     };
@@ -3927,55 +3556,28 @@ class DiagramBlockWidget extends WidgetType {
     DiagramBlockWidget.renderContent(state);
 
     bodyEl.addEventListener('click', (e) => {
-      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return;
+      if ((e.target as HTMLElement | null)?.closest('button, .beread-lp-diagram-toolbar, a')) {
         return;
       }
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('button, .beread-lp-diagram-toolbar, a')) {
-        return;
-      }
-      const sel = typeof window !== 'undefined' ? window.getSelection() : null;
-      if (sel && !sel.isCollapsed && bodyEl.contains(sel.anchorNode)) {
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      const currentView = state.view;
-      const liveBlock =
-        findLiveBlockAtDom(currentView, wrap, 'diagram') ?? state.block;
-      const doc = currentView.state.doc;
-      const startLineNum = Math.max(1, Math.min(doc.lines, liveBlock.startLine));
-      const endLineNum = Math.max(
-        startLineNum,
-        Math.min(doc.lines, liveBlock.endLine)
+      focusBlockSourceOnClick(
+        e,
+        bodyEl,
+        state.view,
+        findLiveBlockAtDom(state.view, wrap, 'diagram') ?? state.block
       );
-      const targetLineNum =
-        endLineNum > startLineNum ? startLineNum + 1 : startLineNum;
-      const targetLine = doc.line(targetLineNum);
-      const cursorPos = Math.max(
-        0,
-        Math.min(doc.length, Math.max(liveBlock.from, Math.min(liveBlock.to, targetLine.from)))
-      );
-      currentView.dispatch({
-        selection: EditorSelection.cursor(cursorPos),
-        scrollIntoView: false,
-      });
-      currentView.focus();
     });
 
-    const card = document.createElement('div');
-    card.className = 'beread-lp-diagram-card';
+    const card = el('div', 'beread-lp-diagram-card');
     card.append(toolbar, bodyEl);
     wrap.appendChild(card);
-    observeWidgetResize(wrap, view, this.heightCacheKey);
+    observeWidgetResize(wrap, view, this.heightCacheKey, true);
     return wrap;
   }
 
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
     const state = diagramDomStates.get(dom);
-    if (!state) {
-      return false;
-    }
+    if (!state) return false;
     const needsRender =
       state.diagramKind !== this.block.diagramKind ||
       state.code !== this.block.code ||
@@ -3991,21 +3593,16 @@ class DiagramBlockWidget extends WidgetType {
     dom.className = `beread-lp-diagram beread-lp-diagram-${this.block.diagramKind}`;
     observedElementCacheKeys.set(dom, this.heightCacheKey);
 
-    if (needsRender) {
-      DiagramBlockWidget.renderContent(state);
-    }
+    if (needsRender) DiagramBlockWidget.renderContent(state);
     return true;
   }
 
   destroy(dom: HTMLElement): void {
     unobserveWidgetResize(dom);
+    clearWidgetCopyTimer(dom);
     const state = diagramDomStates.get(dom);
     if (state) {
       state.destroyed = true;
-      if (state.copyTimer !== null) {
-        window.clearTimeout(state.copyTimer);
-        state.copyTimer = null;
-      }
       diagramDomStates.delete(dom);
     }
   }
@@ -4022,17 +3619,13 @@ class DiagramBlockWidget extends WidgetType {
 interface RichFenceDomState {
   block: CodeBlockDescriptor;
   view: EditorView;
-  copyTimer: number | null;
 }
 
 const richFenceDomStates = new WeakMap<HTMLElement, RichFenceDomState>();
 
 class RichFenceBlockWidget extends WidgetType {
-  private readonly block: CodeBlockDescriptor;
-
-  constructor(block: CodeBlockDescriptor) {
+  constructor(private readonly block: CodeBlockDescriptor) {
     super();
-    this.block = block;
   }
 
   private get heightCacheKey(): string {
@@ -4051,11 +3644,15 @@ class RichFenceBlockWidget extends WidgetType {
     );
   }
 
+  private static classFor(richKind?: CodeBlockDescriptor['richKind']): string {
+    return richKind === 'diff'
+      ? 'beread-lp-rich-fence beread-lp-diff-widget'
+      : 'beread-lp-rich-fence beread-lp-dataview-widget';
+  }
+
   private static renderInnerHtml(block: CodeBlockDescriptor): string {
     if (block.richKind === 'diff') {
-      return formatDiffCodeBlockHtml(block.codeBody, {
-        lang: block.lang || 'diff',
-      });
+      return formatDiffCodeBlockHtml(block.codeBody, { lang: block.lang || 'diff' });
     }
     const dvKind: DataviewBlockKind =
       block.richKind === 'dataviewjs' ? 'dataviewjs' : 'dataview';
@@ -4063,82 +3660,32 @@ class RichFenceBlockWidget extends WidgetType {
   }
 
   toDOM(view: EditorView): HTMLElement {
-    const wrap = document.createElement('div');
-    wrap.className =
-      this.block.richKind === 'diff'
-        ? 'beread-lp-rich-fence beread-lp-diff-widget'
-        : 'beread-lp-rich-fence beread-lp-dataview-widget';
+    const wrap = el('div', RichFenceBlockWidget.classFor(this.block.richKind));
     wrap.dataset.blockKey = this.block.key;
     wrap.dataset.richKind = this.block.richKind ?? '';
     wrap.innerHTML = RichFenceBlockWidget.renderInnerHtml(this.block);
 
-    const state: RichFenceDomState = {
-      block: this.block,
-      view,
-      copyTimer: null,
-    };
+    const state: RichFenceDomState = { block: this.block, view };
     richFenceDomStates.set(wrap, state);
 
     wrap.addEventListener('click', (e) => {
-      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) {
-        return;
-      }
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
-      const copyBtn = target?.closest<HTMLButtonElement>(
-        '[data-beread-copy-code="true"]'
-      );
+      const copyBtn = target?.closest<HTMLButtonElement>('[data-beread-copy-code="true"]');
       if (copyBtn) {
         e.preventDefault();
         e.stopPropagation();
-        const liveBlock =
-          findLiveBlockAtDom(state.view, wrap, 'code') ?? state.block;
-        void copyTextToClipboard(liveBlock.codeBody).then(() => {
-          copyBtn.textContent = '已复制';
-          copyBtn.classList.add('is-copied');
-          if (state.copyTimer !== null) {
-            window.clearTimeout(state.copyTimer);
-          }
-          state.copyTimer = window.setTimeout(() => {
-            copyBtn.textContent = '复制';
-            copyBtn.classList.remove('is-copied');
-            state.copyTimer = null;
-          }, 1500);
-        });
+        const liveBlock = findLiveBlockAtDom(state.view, wrap, 'code') ?? state.block;
+        copyWithButtonFeedback(wrap, copyBtn, liveBlock.codeBody);
         return;
       }
-      if (target?.closest('button, a')) {
-        return;
-      }
-      const sel = typeof window !== 'undefined' ? window.getSelection() : null;
-      if (sel && !sel.isCollapsed && wrap.contains(sel.anchorNode)) {
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      const currentView = state.view;
-      const liveBlock =
-        findLiveBlockAtDom(currentView, wrap, 'code') ?? state.block;
-      const doc = currentView.state.doc;
-      const startLineNum = Math.max(1, Math.min(doc.lines, liveBlock.startLine));
-      const endLineNum = Math.max(
-        startLineNum,
-        Math.min(doc.lines, liveBlock.endLine)
+      if (target?.closest('button, a')) return;
+      focusBlockSourceOnClick(
+        e,
+        wrap,
+        state.view,
+        findLiveBlockAtDom(state.view, wrap, 'code') ?? state.block
       );
-      const targetLineNum =
-        endLineNum > startLineNum ? startLineNum + 1 : startLineNum;
-      const targetLine = doc.line(targetLineNum);
-      const cursorPos = Math.max(
-        0,
-        Math.min(
-          doc.length,
-          Math.max(liveBlock.from, Math.min(liveBlock.to, targetLine.from))
-        )
-      );
-      currentView.dispatch({
-        selection: EditorSelection.cursor(cursorPos),
-        scrollIntoView: false,
-      });
-      currentView.focus();
     });
 
     observeWidgetResize(wrap, view, this.heightCacheKey);
@@ -4147,9 +3694,7 @@ class RichFenceBlockWidget extends WidgetType {
 
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
     const state = richFenceDomStates.get(dom);
-    if (!state) {
-      return false;
-    }
+    if (!state) return false;
     const needsRender =
       state.block.richKind !== this.block.richKind ||
       state.block.lang !== this.block.lang ||
@@ -4158,27 +3703,16 @@ class RichFenceBlockWidget extends WidgetType {
     state.view = view;
     dom.dataset.blockKey = this.block.key;
     dom.dataset.richKind = this.block.richKind ?? '';
-    dom.className =
-      this.block.richKind === 'diff'
-        ? 'beread-lp-rich-fence beread-lp-diff-widget'
-        : 'beread-lp-rich-fence beread-lp-dataview-widget';
+    dom.className = RichFenceBlockWidget.classFor(this.block.richKind);
     observedElementCacheKeys.set(dom, this.heightCacheKey);
-    if (needsRender) {
-      dom.innerHTML = RichFenceBlockWidget.renderInnerHtml(this.block);
-    }
+    if (needsRender) dom.innerHTML = RichFenceBlockWidget.renderInnerHtml(this.block);
     return true;
   }
 
   destroy(dom: HTMLElement): void {
     unobserveWidgetResize(dom);
-    const state = richFenceDomStates.get(dom);
-    if (state) {
-      if (state.copyTimer !== null) {
-        window.clearTimeout(state.copyTimer);
-        state.copyTimer = null;
-      }
-      richFenceDomStates.delete(dom);
-    }
+    clearWidgetCopyTimer(dom);
+    richFenceDomStates.delete(dom);
   }
 
   ignoreEvent(): boolean {
@@ -4194,22 +3728,47 @@ interface MediaDomState {
   block: MediaBlockDescriptor;
   view: EditorView;
   resolvedUrl: string;
-  blobUrls: string[];
-  destroyed: boolean;
-  fallbackAttempted: boolean;
+  destroyCard: () => void;
 }
 
 const mediaDomStates = new WeakMap<HTMLElement, MediaDomState>();
 
-function resolveBlockMediaSource(
+export interface MediaSourceResolverConfig {
+  resolveAssetUrl: (rawSrc: string) => string;
+  resolveWikilinkAsset?: (target: string) => string;
+  getFilePath?: () => string;
+  getVaultPath?: () => string;
+}
+
+const mediaWikilinkTreeCache = new WeakMap<TreeNode[], Map<string, string | null>>();
+
+function resolveWikilinkMediaPathMemoized(
+  tree: TreeNode[],
+  cleanTarget: string,
+  filePath: string,
+  vaultPath: string
+): string | null {
+  let cache = mediaWikilinkTreeCache.get(tree);
+  if (!cache) {
+    cache = new Map();
+    mediaWikilinkTreeCache.set(tree, cache);
+  }
+  const cacheKey = `${vaultPath}\0${filePath}\0${cleanTarget}`;
+  const hit = cache.get(cacheKey);
+  if (hit !== undefined) return hit;
+  const resolved = resolveWikilinkTarget(cleanTarget, '', tree, filePath, vaultPath);
+  const path = resolved.exists && resolved.path ? resolved.path : null;
+  cache.set(cacheKey, path);
+  return path;
+}
+
+export function resolveLivePreviewMediaSource(
   rawSrc: string,
   isWikilink: boolean,
-  config: BlockWidgetsConfig
+  config: MediaSourceResolverConfig
 ): { resolvedUrl: string; binaryTarget: string } {
   const cleanTarget = stripMediaUrlHash(rawSrc).trim();
-  if (!cleanTarget) {
-    return { resolvedUrl: '', binaryTarget: '' };
-  }
+  if (!cleanTarget) return { resolvedUrl: '', binaryTarget: '' };
   if (isWikilink) {
     if (config.resolveWikilinkAsset) {
       return {
@@ -4219,24 +3778,19 @@ function resolveBlockMediaSource(
     }
     const vaultState = useVaultStore.getState();
     if (vaultState.tree.length > 0) {
-      const resolved = resolveWikilinkTarget(
-        cleanTarget,
-        '',
+      const resolvedPath = resolveWikilinkMediaPathMemoized(
         vaultState.tree,
-        config.getFilePath(),
-        config.getVaultPath()
+        cleanTarget,
+        config.getFilePath ? config.getFilePath() : (vaultState.activePath ?? ''),
+        config.getVaultPath ? config.getVaultPath() : vaultState.vaultPath
       );
-      if (resolved.exists && resolved.path) {
+      if (resolvedPath) {
         return {
-          resolvedUrl: config.resolveAssetUrl(resolved.path),
-          binaryTarget: resolved.path,
+          resolvedUrl: config.resolveAssetUrl(resolvedPath),
+          binaryTarget: resolvedPath,
         };
       }
     }
-    return {
-      resolvedUrl: config.resolveAssetUrl(cleanTarget),
-      binaryTarget: cleanTarget,
-    };
   }
   return {
     resolvedUrl: config.resolveAssetUrl(cleanTarget),
@@ -4244,285 +3798,84 @@ function resolveBlockMediaSource(
   };
 }
 
-function decodeBase64ToBlobUrl(base64: string, mime: string): string | null {
-  if (
-    !base64 ||
-    typeof atob !== 'function' ||
-    typeof URL === 'undefined' ||
-    typeof URL.createObjectURL !== 'function'
-  ) {
-    return null;
-  }
-  try {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const blob = new Blob([bytes], {
-      type: mime || 'application/octet-stream',
-    });
-    return URL.createObjectURL(blob);
-  } catch {
-    return null;
-  }
-}
-
 class MediaBlockWidget extends WidgetType {
-  private readonly block: MediaBlockDescriptor;
-  private readonly config: BlockWidgetsConfig;
-  private readonly resolvedUrl: string;
-  private readonly binaryTarget: string;
+  private readonly filePath: string;
   private readonly heightCacheKey: string;
+  private resolvedSourceCache: { resolvedUrl: string; binaryTarget: string } | null = null;
 
-  constructor(block: MediaBlockDescriptor, config: BlockWidgetsConfig) {
+  constructor(
+    private readonly block: MediaBlockDescriptor,
+    private readonly config: BlockWidgetsConfig
+  ) {
     super();
-    this.block = block;
-    this.config = config;
-    const resolved = resolveBlockMediaSource(block.src, block.isWikilink, config);
-    this.resolvedUrl = resolved.resolvedUrl;
-    this.binaryTarget = resolved.binaryTarget;
-    this.heightCacheKey = `media:${block.mediaKind}:${block.rawText}`;
+    this.filePath = config.getFilePath();
+    this.heightCacheKey = `media:${this.filePath}:${block.mediaKind}:${block.rawText}`;
+  }
+
+  private resolveSource(): { resolvedUrl: string; binaryTarget: string } {
+    if (!this.resolvedSourceCache) {
+      this.resolvedSourceCache = resolveLivePreviewMediaSource(
+        this.block.src,
+        this.block.isWikilink,
+        this.config
+      );
+    }
+    return this.resolvedSourceCache;
   }
 
   get estimatedHeight(): number {
     const fallback =
-      this.block.mediaKind === 'audio'
-        ? 96
-        : this.block.mediaKind === 'pdf'
-          ? 576
-          : 320;
+      this.block.mediaKind === 'audio' ? 96 : this.block.mediaKind === 'pdf' ? 576 : 320;
     return getCachedWidgetHeight(this.heightCacheKey, fallback);
   }
 
   eq(other: MediaBlockWidget): boolean {
     return (
+      this.filePath === other.filePath &&
       this.block.mediaKind === other.block.mediaKind &&
       this.block.rawText === other.block.rawText &&
-      this.resolvedUrl === other.resolvedUrl
+      this.config.resolveAssetUrl === other.config.resolveAssetUrl &&
+      this.config.resolveWikilinkAsset === other.config.resolveWikilinkAsset
     );
   }
 
   toDOM(view: EditorView): HTMLElement {
+    const { resolvedUrl, binaryTarget } = this.resolveSource();
     const meta = parseMediaEmbedMeta(
       this.block.src,
       this.block.altOrAlias,
       this.block.heading
     );
-
-    const wrap = document.createElement('div');
-    wrap.className = 'cm-lp-media-block-wrap';
+    const wrap = el('div', 'cm-lp-media-block-wrap');
     wrap.dataset.blockKey = this.block.key;
     wrap.dataset.mediaKind = this.block.mediaKind;
-
-    const card = document.createElement('figure');
-    card.className = `cm-lp-media-card beread-lp-media-card is-${this.block.mediaKind}`;
-    card.dataset.mediaKind = this.block.mediaKind;
-    card.dataset.mediaTarget = this.block.src;
-    if (meta.page !== undefined) {
-      card.dataset.mediaPage = String(meta.page);
-    }
 
     const state: MediaDomState = {
       block: this.block,
       view,
-      resolvedUrl: this.resolvedUrl,
-      blobUrls: [],
-      destroyed: false,
-      fallbackAttempted: false,
+      resolvedUrl,
+      destroyCard: () => {},
     };
     mediaDomStates.set(wrap, state);
 
-    const editBtn = document.createElement('button');
-    editBtn.type = 'button';
-    editBtn.className = 'cm-lp-media-edit-btn';
-    editBtn.textContent = '编辑源码';
-    editBtn.title = '编辑源码';
-    editBtn.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+    const { card, destroy } = createMediaCardDom({
+      variant: 'block',
+      mediaKind: this.block.mediaKind,
+      rawSrc: this.block.src,
+      resolvedUrl,
+      binaryTarget,
+      meta,
+      readBinaryBase64: this.config.readBinaryBase64,
+      onEditSource: () => {
+        const live = findLiveBlockAtDom(state.view, wrap, 'media') ?? state.block;
+        state.view.dispatch({
+          selection: EditorSelection.cursor(live.from),
+          scrollIntoView: true,
+        });
+        state.view.focus();
+      },
     });
-    editBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const live =
-        findLiveBlockAtDom(state.view, wrap, 'media') ?? state.block;
-      state.view.dispatch({
-        selection: EditorSelection.cursor(live.from),
-        scrollIntoView: true,
-      });
-      state.view.focus();
-    });
-    card.appendChild(editBtn);
-
-    const triggerBlobFallback = (
-      defaultMime: string,
-      applyUrl: (blobUrl: string) => void
-    ) => {
-      if (
-        state.fallbackAttempted ||
-        state.destroyed ||
-        !this.config.readBinaryBase64 ||
-        !this.binaryTarget
-      ) {
-        return;
-      }
-      state.fallbackAttempted = true;
-      void this.config
-        .readBinaryBase64(this.binaryTarget)
-        .then((res) => {
-          if (state.destroyed || !res || !res.base64) {
-            return;
-          }
-          const blobUrl = decodeBase64ToBlobUrl(
-            res.base64,
-            res.mime || defaultMime
-          );
-          if (!blobUrl) {
-            return;
-          }
-          if (state.destroyed) {
-            if (
-              typeof URL !== 'undefined' &&
-              typeof URL.revokeObjectURL === 'function'
-            ) {
-              URL.revokeObjectURL(blobUrl);
-            }
-            return;
-          }
-          state.blobUrls.push(blobUrl);
-          applyUrl(blobUrl);
-        })
-        .catch(() => {
-          // Ignore binary fallback errors; keep native fallback UI
-        });
-    };
-
-    const titleText = meta.caption || meta.filename || this.block.src;
-
-    if (this.block.mediaKind === 'video') {
-      const video = document.createElement('video');
-      video.className = 'beread-media-video';
-      video.controls = true;
-      video.preload = 'metadata';
-      video.setAttribute('playsinline', '');
-      if (this.resolvedUrl) {
-        video.src = this.resolvedUrl;
-      }
-      if (meta.width) {
-        video.style.width = `${meta.width}px`;
-        video.style.maxWidth = '100%';
-      }
-      if (meta.height) {
-        video.style.height = `${meta.height}px`;
-      }
-      video.addEventListener('error', () => {
-        triggerBlobFallback('video/mp4', (blobUrl) => {
-          video.src = blobUrl;
-        });
-      });
-      if (!this.resolvedUrl) {
-        triggerBlobFallback('video/mp4', (blobUrl) => {
-          video.src = blobUrl;
-        });
-      }
-      card.appendChild(video);
-
-      if (meta.caption) {
-        const captionEl = document.createElement('figcaption');
-        captionEl.className = 'beread-media-caption';
-        captionEl.textContent = meta.caption;
-        card.appendChild(captionEl);
-      }
-    } else if (this.block.mediaKind === 'audio') {
-      if (meta.width) {
-        card.style.maxWidth = `${meta.width}px`;
-      }
-      const header = document.createElement('div');
-      header.className = 'beread-media-header';
-      const badge = document.createElement('span');
-      badge.className = 'beread-media-badge';
-      badge.textContent = 'AUDIO';
-      const titleEl = document.createElement('span');
-      titleEl.className = 'beread-media-title';
-      titleEl.textContent = titleText;
-      header.appendChild(badge);
-      header.appendChild(titleEl);
-      card.appendChild(header);
-
-      const audio = document.createElement('audio');
-      audio.className = 'beread-media-audio';
-      audio.controls = true;
-      audio.preload = 'metadata';
-      if (this.resolvedUrl) {
-        audio.src = this.resolvedUrl;
-      }
-      audio.addEventListener('error', () => {
-        triggerBlobFallback('audio/mpeg', (blobUrl) => {
-          audio.src = blobUrl;
-        });
-      });
-      if (!this.resolvedUrl) {
-        triggerBlobFallback('audio/mpeg', (blobUrl) => {
-          audio.src = blobUrl;
-        });
-      }
-      card.appendChild(audio);
-    } else {
-      // PDF live card
-      if (meta.width) {
-        card.style.maxWidth = `${meta.width}px`;
-      }
-      const header = document.createElement('div');
-      header.className = 'beread-media-header';
-      const badge = document.createElement('span');
-      badge.className = 'beread-media-badge';
-      badge.textContent = 'PDF';
-      const titleEl = document.createElement('span');
-      titleEl.className = 'beread-media-title';
-      titleEl.textContent = titleText;
-      header.appendChild(badge);
-      header.appendChild(titleEl);
-      if (meta.page !== undefined) {
-        const pageBadge = document.createElement('span');
-        pageBadge.className = 'beread-media-page-badge';
-        pageBadge.textContent = `P.${meta.page}`;
-        header.appendChild(pageBadge);
-      }
-      card.appendChild(header);
-
-      const frameHeight = meta.height ?? 520;
-      const iframe = document.createElement('iframe');
-      iframe.className = 'beread-media-pdf-frame';
-      iframe.title = titleText;
-      iframe.height = String(frameHeight);
-      iframe.style.height = `${frameHeight}px`;
-      iframe.loading = 'lazy';
-
-      const applyPdfBlob = (blobUrl: string) => {
-        iframe.src = appendPdfPageHash(blobUrl, meta.page);
-      };
-
-      const shouldPreferBlobForPdf =
-        Boolean(this.config.readBinaryBase64) &&
-        (!this.resolvedUrl ||
-          /^(?:asset|tauri):\/\//i.test(this.resolvedUrl));
-
-      if (shouldPreferBlobForPdf) {
-        if (this.resolvedUrl) {
-          iframe.src = appendPdfPageHash(this.resolvedUrl, meta.page);
-        }
-        triggerBlobFallback('application/pdf', applyPdfBlob);
-      } else if (this.resolvedUrl) {
-        iframe.src = appendPdfPageHash(this.resolvedUrl, meta.page);
-        iframe.addEventListener('error', () => {
-          triggerBlobFallback('application/pdf', applyPdfBlob);
-        });
-      }
-
-      card.appendChild(iframe);
-    }
-
+    state.destroyCard = destroy;
     wrap.appendChild(card);
     observeWidgetResize(wrap, view, this.heightCacheKey);
     return wrap;
@@ -4534,7 +3887,7 @@ class MediaBlockWidget extends WidgetType {
       !state ||
       state.block.rawText !== this.block.rawText ||
       state.block.mediaKind !== this.block.mediaKind ||
-      state.resolvedUrl !== this.resolvedUrl
+      state.resolvedUrl !== this.resolveSource().resolvedUrl
     ) {
       return false;
     }
@@ -4549,26 +3902,13 @@ class MediaBlockWidget extends WidgetType {
     unobserveWidgetResize(dom);
     const state = mediaDomStates.get(dom);
     if (state) {
-      state.destroyed = true;
-      if (
-        typeof URL !== 'undefined' &&
-        typeof URL.revokeObjectURL === 'function'
-      ) {
-        for (const url of state.blobUrls) {
-          URL.revokeObjectURL(url);
-        }
-      }
-      state.blobUrls.length = 0;
+      state.destroyCard();
       mediaDomStates.delete(dom);
     }
   }
 
   ignoreEvent(event: Event): boolean {
-    const target = event.target as HTMLElement | null;
-    if (target?.closest('.cm-lp-media-edit-btn')) {
-      return false;
-    }
-    return true;
+    return !(event.target as HTMLElement | null)?.closest('.cm-lp-media-edit-btn');
   }
 }
 
@@ -4578,15 +3918,9 @@ class MediaBlockWidget extends WidgetType {
 
 const noWrapCodeLineDeco = Decoration.line({ class: 'is-no-wrap' });
 const fmRawLineDeco = Decoration.line({ class: 'beread-lp-fm-raw-line' });
-const fmRawLineFirstDeco = Decoration.line({
-  class: 'beread-lp-fm-raw-line is-first',
-});
-const fmRawLineLastDeco = Decoration.line({
-  class: 'beread-lp-fm-raw-line is-last',
-});
-const fmRawLineSingleDeco = Decoration.line({
-  class: 'beread-lp-fm-raw-line is-first is-last',
-});
+const fmRawLineFirstDeco = Decoration.line({ class: 'beread-lp-fm-raw-line is-first' });
+const fmRawLineLastDeco = Decoration.line({ class: 'beread-lp-fm-raw-line is-last' });
+const fmRawLineSingleDeco = Decoration.line({ class: 'beread-lp-fm-raw-line is-first is-last' });
 
 function buildBlockDecorations(
   doc: Text,
@@ -4598,16 +3932,28 @@ function buildBlockDecorations(
 ): DecorationSet {
   const ranges: Range<Decoration>[] = [];
   const colorMode = config.getColorMode();
+  const filePath = config.getFilePath();
+
+  const pushRawBar = (key: string, label: string, from: number, to: number) => {
+    ranges.push(
+      Decoration.widget({
+        widget: new RawPreviewBarWidget(key, label, from, to),
+        block: true,
+        side: -1,
+      }).range(from)
+    );
+  };
+  const pushBlockReplace = (widget: WidgetType, from: number, to: number) => {
+    ranges.push(Decoration.replace({ widget, block: true }).range(from, to));
+  };
 
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i];
-
     switch (block.kind) {
       case 'frontmatter': {
         if (selectionOverlaps(selection, block.from, block.to)) {
           const endLine = Math.min(doc.lines, block.endLine);
           for (let ln = block.startLine; ln <= endLine; ln++) {
-            const line = doc.line(ln);
             const isFirst = ln === block.startLine;
             const isLast = ln === endLine;
             const deco =
@@ -4618,83 +3964,47 @@ function buildBlockDecorations(
                   : isLast
                     ? fmRawLineLastDeco
                     : fmRawLineDeco;
-            ranges.push(deco.range(line.from));
+            ranges.push(deco.range(doc.line(ln).from));
           }
         } else {
-          const keys = extractFrontmatterKeys(block.yamlBody);
-          const summaryText = formatFrontmatterPillSummary(keys);
           const targetCursorPos =
             block.startLine + 1 <= doc.lines
               ? doc.line(block.startLine + 1).from
               : block.from;
-          ranges.push(
-            Decoration.replace({
-              widget: new CollapsedFrontmatterPillWidget(
-                summaryText,
-                targetCursorPos
-              ),
-              block: true,
-            }).range(block.from, block.to)
+          pushBlockReplace(
+            new CollapsedFrontmatterPillWidget(
+              formatFrontmatterPillSummary(extractFrontmatterKeys(block.yamlBody)),
+              targetCursorPos
+            ),
+            block.from,
+            block.to
           );
         }
         break;
       }
-
       case 'html': {
-        ranges.push(
-          Decoration.replace({
-            widget: new HtmlBlockWidget(
-              block.slice,
-              config,
-              block.from,
-              block.to
-            ),
-            block: true,
-          }).range(block.from, block.to)
+        pushBlockReplace(
+          new HtmlBlockWidget(block.slice, config, block.from, block.to),
+          block.from,
+          block.to
         );
         break;
       }
-
       case 'table': {
         if (rawOverrideKeys.has(block.key)) {
-          ranges.push(
-            Decoration.widget({
-              widget: new RawPreviewBarWidget(
-                block.key,
-                '表格源码',
-                block.from,
-                block.to
-              ),
-              block: true,
-              side: -1,
-            }).range(block.from)
-          );
+          pushRawBar(block.key, '表格源码', block.from, block.to);
         } else {
-          ranges.push(
-            Decoration.replace({
-              widget: new TableBlockWidget(
-                block,
-                config.onOpenLink,
-                config.resolveAssetUrl
-              ),
-              block: true,
-            }).range(block.from, block.to)
+          pushBlockReplace(
+            new TableBlockWidget(block, filePath, config.onOpenLink, config.resolveAssetUrl),
+            block.from,
+            block.to
           );
         }
         break;
       }
-
       case 'code': {
-        if (
-          block.richKind !== undefined &&
-          !selectionOverlaps(selection, block.from, block.to)
-        ) {
-          ranges.push(
-            Decoration.replace({
-              widget: new RichFenceBlockWidget(block),
-              block: true,
-            }).range(block.from, block.to)
-          );
+        if (block.richKind !== undefined && !selectionOverlaps(selection, block.from, block.to)) {
+          pushBlockReplace(new RichFenceBlockWidget(block), block.from, block.to);
           break;
         }
         const noWrap = noWrapCodeKeys.has(block.key);
@@ -4713,40 +4023,17 @@ function buildBlockDecorations(
         }
         break;
       }
-
       case 'diagram': {
         if (rawOverrideKeys.has(block.key)) {
-          ranges.push(
-            Decoration.widget({
-              widget: new RawPreviewBarWidget(
-                block.key,
-                block.rawLabel,
-                block.from,
-                block.to
-              ),
-              block: true,
-              side: -1,
-            }).range(block.from)
-          );
+          pushRawBar(block.key, block.rawLabel, block.from, block.to);
         } else if (!selectionOverlaps(selection, block.from, block.to)) {
-          ranges.push(
-            Decoration.replace({
-              widget: new DiagramBlockWidget(block, colorMode),
-              block: true,
-            }).range(block.from, block.to)
-          );
+          pushBlockReplace(new DiagramBlockWidget(block, colorMode), block.from, block.to);
         }
         break;
       }
-
       case 'media': {
         if (!selectionOverlaps(selection, block.from, block.to)) {
-          ranges.push(
-            Decoration.replace({
-              widget: new MediaBlockWidget(block, config),
-              block: true,
-            }).range(block.from, block.to)
-          );
+          pushBlockReplace(new MediaBlockWidget(block, config), block.from, block.to);
         }
         break;
       }
@@ -4756,111 +4043,64 @@ function buildBlockDecorations(
   return Decoration.set(ranges, true);
 }
 
-const SAFE_FAST_PATH_MAX_TOUCHED_LINES = 8;
+const SAFE_FAST_PATH_MAX_TOUCHED_LINES = 64;
 const FRONTMATTER_FAST_PATH_LINE_LIMIT = 200;
 
 function startsFenceDelimiter(lineText: string): boolean {
   const indent = countLeadingSpaces(lineText);
-  if (indent > 3 || indent + 3 > lineText.length) {
-    return false;
-  }
+  if (indent > 3 || indent + 3 > lineText.length) return false;
   const ch = lineText.charCodeAt(indent);
-  if (ch !== 96 /* ` */ && ch !== 126 /* ~ */) {
-    return false;
-  }
   return (
+    (ch === 96 || ch === 126) &&
     lineText.charCodeAt(indent + 1) === ch &&
     lineText.charCodeAt(indent + 2) === ch
   );
 }
 
-function looksLikeTopLevelHtmlTag(text: string): boolean {
-  const indentLen = countLeadingSpaces(text);
-  if (indentLen > 3 || indentLen + 2 >= text.length) {
-    return false;
-  }
-  if (text.charCodeAt(indentLen) !== 60 /* < */) {
-    return false;
-  }
-  let nameStart = indentLen + 1;
-  if (text.charCodeAt(nameStart) === 47 /* / */) {
-    nameStart += 1;
-    if (nameStart >= text.length) {
-      return false;
-    }
-  }
-  let end = nameStart;
-  while (end < text.length) {
-    const ch = text.charCodeAt(end);
-    const isAlphaNum =
-      (ch >= 65 && ch <= 90) ||
-      (ch >= 97 && ch <= 122) ||
-      (ch >= 48 && ch <= 57) ||
-      ch === 45 ||
-      ch === 58;
-    if (!isAlphaNum) {
-      break;
-    }
-    end += 1;
-  }
-  if (end === nameStart) {
-    return false;
-  }
-  if (end < text.length) {
-    const nextCh = text.charCodeAt(end);
-    if (
-      nextCh !== 32 &&
-      nextCh !== 9 &&
-      nextCh !== 47 /* / */ &&
-      nextCh !== 62 /* > */
-    ) {
-      return false;
-    }
-  }
-  const tagName = text.slice(nameStart, end).toLowerCase();
-  return HTML_BLOCK_OPEN_TAGS.has(tagName);
+function isFrontmatterDelimiterLine(lineText: string, lineNumber: number): boolean {
+  if (lineNumber > FRONTMATTER_FAST_PATH_LINE_LIMIT) return false;
+  return lineNumber === 1
+    ? isFrontmatterOpenLine(lineText)
+    : matchFrontmatterCloseLine(lineText) !== null;
 }
 
-function looksLikeTableLine(lineText: string): boolean {
-  const firstPipe = lineText.indexOf('|');
-  if (firstPipe === -1) {
-    return false;
-  }
-  if (isTableDelimiterLineFast(lineText)) {
-    return true;
-  }
-  if (lineText.indexOf('|', firstPipe + 1) !== -1) {
-    return true;
-  }
-  const trimmed = lineText.trim();
-  return trimmed.startsWith('|') || trimmed.endsWith('|');
-}
-
-function isFrontmatterDelimiterLine(
-  lineText: string,
-  lineNumber: number
-): boolean {
-  if (lineNumber > FRONTMATTER_FAST_PATH_LINE_LIMIT) {
-    return false;
-  }
-  if (lineNumber === 1) {
-    return isFrontmatterOpenLine(lineText);
-  }
-  return matchFrontmatterCloseLine(lineText) !== null;
-}
-
-function hasProseStructuralBlockTrigger(
-  lineText: string,
-  lineNumber: number
-): boolean {
+function hasProseStructuralBlockTrigger(lineText: string, lineNumber: number): boolean {
   return (
     startsFenceDelimiter(lineText) ||
     lineText.indexOf('$$') !== -1 ||
     lineText.indexOf('![') !== -1 ||
     looksLikeTopLevelHtmlTag(lineText) ||
-    looksLikeTableLine(lineText) ||
+    hasUnescapedPipe(lineText) ||
     isFrontmatterDelimiterLine(lineText, lineNumber)
   );
+}
+
+function touchesHtmlTrailingBlankLine(
+  oldDoc: Text,
+  b: HtmlBlockDescriptor,
+  startLineA: number,
+  endLineA: number
+): boolean {
+  if (b.to >= oldDoc.length) return false;
+  const afterLine = oldDoc.lineAt(b.to).number + 1;
+  return (
+    afterLine <= oldDoc.lines &&
+    startLineA <= afterLine &&
+    endLineA >= afterLine &&
+    oldDoc.line(afterLine).text.trim().length === 0
+  );
+}
+
+function anyLineInRange(
+  doc: Text,
+  startLine: number,
+  endLine: number,
+  predicate: (text: string, ln: number) => boolean
+): boolean {
+  for (let ln = startLine; ln <= endLine; ln++) {
+    if (predicate(doc.line(ln).text, ln)) return true;
+  }
+  return false;
 }
 
 function isSafePlainTextEdit(
@@ -4869,13 +4109,14 @@ function isSafePlainTextEdit(
 ): boolean {
   const oldDoc = tr.startState.doc;
   const newDoc = tr.state.doc;
+  const hasUnclosedFrontmatterCandidate =
+    blocks[0]?.kind !== 'frontmatter' &&
+    ((oldDoc.lines >= 1 && isFrontmatterOpenLine(oldDoc.line(1).text)) ||
+      (newDoc.lines >= 1 && isFrontmatterOpenLine(newDoc.line(1).text)));
   let safe = true;
 
   tr.changes.iterChanges((fromA, toA, fromB, toB) => {
-    if (!safe) {
-      return;
-    }
-
+    if (!safe) return;
     const startLineA = oldDoc.lineAt(fromA).number;
     const endLineA = oldDoc.lineAt(toA).number;
     const startLineB = newDoc.lineAt(fromB).number;
@@ -4889,24 +4130,14 @@ function isSafePlainTextEdit(
       return;
     }
 
-    // (a) Must not intersect [b.from - 1, b.to + 1] of any existing block,
-    // except edits strictly inside the body lines of a closed 'code' block
-    // (after openLineTo and before the closing fence line).
     let insideCodeBlock = false;
-    for (let i = 0; i < blocks.length; i++) {
-      const b = blocks[i];
-      if (fromA <= b.to + 1 && toA >= b.from - 1) {
+    for (const b of blocks) {
+      if (fromA <= b.to && toA >= b.from) {
         if (b.kind === 'code' && b.endLine > b.startLine) {
           const closeLineA = oldDoc.line(b.endLine);
-          const fenceChar: '`' | '~' =
-            b.fenceStr.charCodeAt(0) === 126 ? '~' : '`';
-          const hasClosingFence = isFenceCloseFast(
-            closeLineA.text,
-            fenceChar,
-            b.fenceStr.length
-          );
+          const fenceChar: '`' | '~' = b.fenceStr.charCodeAt(0) === 126 ? '~' : '`';
           if (
-            hasClosingFence &&
+            isFenceCloseFast(closeLineA.text, fenceChar, b.fenceStr.length) &&
             fromA > b.openLineTo &&
             toA < closeLineA.from
           ) {
@@ -4917,40 +4148,186 @@ function isSafePlainTextEdit(
         safe = false;
         return;
       }
-    }
-
-    if (insideCodeBlock) {
-      for (let ln = startLineA; ln <= endLineA; ln++) {
-        if (startsFenceDelimiter(oldDoc.line(ln).text)) {
-          safe = false;
-          return;
-        }
-      }
-      for (let ln = startLineB; ln <= endLineB; ln++) {
-        if (startsFenceDelimiter(newDoc.line(ln).text)) {
-          safe = false;
-          return;
-        }
-      }
-      return;
-    }
-
-    for (let ln = startLineA; ln <= endLineA; ln++) {
-      if (hasProseStructuralBlockTrigger(oldDoc.line(ln).text, ln)) {
+      if (b.kind === 'html' && touchesHtmlTrailingBlankLine(oldDoc, b, startLineA, endLineA)) {
         safe = false;
         return;
       }
     }
 
-    for (let ln = startLineB; ln <= endLineB; ln++) {
-      if (hasProseStructuralBlockTrigger(newDoc.line(ln).text, ln)) {
-        safe = false;
-        return;
-      }
+    const linePred = insideCodeBlock
+      ? (text: string) => startsFenceDelimiter(text)
+      : (text: string, ln: number) =>
+          hasProseStructuralBlockTrigger(text, ln) ||
+          (hasUnclosedFrontmatterCandidate && ln > 1 && matchFrontmatterCloseLine(text) !== null);
+
+    if (
+      anyLineInRange(oldDoc, startLineA, endLineA, linePred) ||
+      anyLineInRange(newDoc, startLineB, endLineB, linePred)
+    ) {
+      safe = false;
     }
   });
 
   return safe;
+}
+
+function updateBlockKeyForStartLine(block: BlockDescriptor, startLine: number): string {
+  switch (block.kind) {
+    case 'frontmatter':
+      return 'frontmatter:1';
+    case 'html':
+      return `html:${block.slice.blockId}:${startLine}`;
+    case 'table':
+      return `table:${startLine}`;
+    case 'code':
+      return `code:${startLine}`;
+    case 'diagram':
+      return block.diagramKind === 'mermaid'
+        ? `mermaid:${startLine}`
+        : block.key.startsWith('math-fence:')
+          ? `math-fence:${startLine}`
+          : `math:${startLine}`;
+    case 'media':
+      return `media:${startLine}`;
+  }
+}
+
+function canReuseHtmlBlocks(
+  prevBlocks: readonly BlockDescriptor[],
+  tr: Transaction
+): boolean {
+  const oldDoc = tr.startState.doc;
+  const newDoc = tr.state.doc;
+  let reusable = true;
+
+  tr.changes.iterChanges((fromA, toA, fromB, toB) => {
+    if (!reusable) return;
+    const startLineA = oldDoc.lineAt(fromA).number;
+    const endLineA = oldDoc.lineAt(toA).number;
+    const startLineB = newDoc.lineAt(fromB).number;
+    const endLineB = newDoc.lineAt(toB).number;
+
+    if (
+      endLineA - startLineA > SAFE_FAST_PATH_MAX_TOUCHED_LINES ||
+      endLineB - startLineB > SAFE_FAST_PATH_MAX_TOUCHED_LINES
+    ) {
+      reusable = false;
+      return;
+    }
+
+    for (const b of prevBlocks) {
+      if (b.kind === 'html') {
+        if (
+          (fromA <= b.to && toA >= b.from) ||
+          touchesHtmlTrailingBlankLine(oldDoc, b, startLineA, endLineA)
+        ) {
+          reusable = false;
+          return;
+        }
+      } else if (b.kind === 'frontmatter' && fromA <= b.to && toA >= b.from) {
+        reusable = false;
+        return;
+      }
+    }
+
+    const htmlLineHazard = (text: string, ln: number) =>
+      ln === 1 ||
+      startsFenceDelimiter(text) ||
+      text.indexOf('<') !== -1 ||
+      isFrontmatterDelimiterLine(text, ln);
+
+    if (
+      anyLineInRange(oldDoc, startLineA, endLineA, htmlLineHazard) ||
+      anyLineInRange(newDoc, startLineB, endLineB, htmlLineHazard)
+    ) {
+      reusable = false;
+    }
+  });
+
+  return reusable;
+}
+
+function scanDocumentBlocksIncremental(
+  prevBlocks: readonly BlockDescriptor[],
+  tr: Transaction
+): BlockDescriptor[] {
+  if (!canReuseHtmlBlocks(prevBlocks, tr)) return scanDocumentBlocks(tr.state.doc);
+  const { nonHtmlBlocks } = scanNonHtmlBlocks(tr.state.doc);
+  const prevHtmlBlocks = prevBlocks.filter((b): b is HtmlBlockDescriptor => b.kind === 'html');
+  if (prevHtmlBlocks.length === 0) return nonHtmlBlocks;
+  const mappedHtmlBlocks = shiftBlocksFrom(
+    prevHtmlBlocks,
+    0,
+    tr.changes,
+    tr.startState.doc,
+    tr.state.doc
+  ) as HtmlBlockDescriptor[];
+  return mergeNonHtmlAndHtmlBlocks(nonHtmlBlocks, mappedHtmlBlocks);
+}
+
+function remapBlockKeySet(
+  keys: ReadonlySet<string>,
+  prevBlocks: readonly BlockDescriptor[],
+  nextBlocks: readonly BlockDescriptor[],
+  changes: ChangeDesc,
+  oldDoc: Text,
+  newDoc: Text
+): ReadonlySet<string> {
+  if (keys.size === 0) return keys;
+  const prevByKey = new Map(prevBlocks.map((b) => [b.key, b]));
+  let changed = false;
+  const remapped = new Set<string>();
+
+  for (const oldKey of keys) {
+    const oldBlock = prevByKey.get(oldKey);
+    let nextKey = oldKey;
+
+    if (oldBlock) {
+      const mappedFrom = changes.mapPos(oldBlock.from, 1);
+      const mappedFromLeft = changes.mapPos(oldBlock.from, -1);
+      const mappedTo = Math.max(mappedFrom, changes.mapPos(oldBlock.to, -1));
+
+      let matched: BlockDescriptor | null = null;
+      for (const candidate of nextBlocks) {
+        if (candidate.kind !== oldBlock.kind) continue;
+        if (
+          candidate.kind === 'diagram' &&
+          oldBlock.kind === 'diagram' &&
+          candidate.diagramKind !== oldBlock.diagramKind
+        ) {
+          continue;
+        }
+        if (candidate.from === mappedFrom || candidate.from === mappedFromLeft) {
+          matched = candidate;
+          break;
+        }
+        if (rangesOverlap(candidate.from, candidate.to, mappedFrom, mappedTo) && matched === null) {
+          matched = candidate;
+        }
+      }
+
+      nextKey = matched
+        ? matched.key
+        : updateBlockKeyForStartLine(
+            oldBlock,
+            newDoc.lineAt(clampPos(mappedFrom, newDoc.length)).number
+          );
+    } else {
+      const colonIdx = oldKey.lastIndexOf(':');
+      if (colonIdx > 0) {
+        const oldLineNum = Number(oldKey.slice(colonIdx + 1));
+        if (Number.isInteger(oldLineNum) && oldLineNum >= 1 && oldLineNum <= oldDoc.lines) {
+          const mappedPos = changes.mapPos(oldDoc.line(oldLineNum).from, 1);
+          nextKey = `${oldKey.slice(0, colonIdx)}:${newDoc.lineAt(clampPos(mappedPos, newDoc.length)).number}`;
+        }
+      }
+    }
+
+    if (nextKey !== oldKey) changed = true;
+    remapped.add(nextKey);
+  }
+
+  return changed ? remapped : keys;
 }
 
 function didNoWrapCodeLineCountChange(
@@ -4958,9 +4335,7 @@ function didNoWrapCodeLineCountChange(
   nextBlocks: readonly BlockDescriptor[],
   noWrapCodeKeys: ReadonlySet<string>
 ): boolean {
-  if (noWrapCodeKeys.size === 0 || prevBlocks.length !== nextBlocks.length) {
-    return false;
-  }
+  if (noWrapCodeKeys.size === 0 || prevBlocks.length !== nextBlocks.length) return false;
   for (let i = 0; i < prevBlocks.length; i++) {
     const prev = prevBlocks[i];
     const next = nextBlocks[i];
@@ -4976,23 +4351,29 @@ function didNoWrapCodeLineCountChange(
   return false;
 }
 
-function mapBlocksThroughChanges(
+function shiftBlocksFrom(
   blocks: readonly BlockDescriptor[],
+  startIndex: number,
   changes: ChangeDesc,
   oldDoc: Text,
-  newDoc: Text
+  newDoc: Text,
+  out?: BlockDescriptor[]
 ): BlockDescriptor[] {
-  if (blocks.length === 0) {
-    return blocks as BlockDescriptor[];
-  }
+  if (startIndex >= blocks.length) return out ?? (blocks as BlockDescriptor[]);
 
   let hasHtmlBlocks = false;
-  for (let i = 0; i < blocks.length; i++) {
+  for (let i = startIndex; i < blocks.length; i++) {
     if (blocks[i].kind === 'html') {
       hasHtmlBlocks = true;
       break;
     }
   }
+
+  const utf8SliceLen = (doc: Text, from: number, to: number) => {
+    if (to <= from) return 0;
+    const s = doc.sliceString(from, to);
+    return charOffsetToByteOffset(s, s.length);
+  };
 
   const changedRanges: Array<{
     fromA: number;
@@ -5002,130 +4383,104 @@ function mapBlocksThroughChanges(
     byteDelta: number;
   }> = [];
   changes.iterChangedRanges((fromA, toA, fromB, toB) => {
-    let byteDelta = 0;
-    if (hasHtmlBlocks) {
-      if (toA > fromA) {
-        const oldSlice = oldDoc.sliceString(fromA, toA);
-        byteDelta -= charOffsetToByteOffset(oldSlice, oldSlice.length);
-      }
-      if (toB > fromB) {
-        const newSlice = newDoc.sliceString(fromB, toB);
-        byteDelta += charOffsetToByteOffset(newSlice, newSlice.length);
-      }
-    }
+    const byteDelta = hasHtmlBlocks
+      ? utf8SliceLen(newDoc, fromB, toB) - utf8SliceLen(oldDoc, fromA, toA)
+      : 0;
     changedRanges.push({ fromA, toA, fromB, toB, byteDelta });
   });
 
-  const mapped: BlockDescriptor[] = new Array(blocks.length);
-  for (let i = 0; i < blocks.length; i++) {
+  const mapped: BlockDescriptor[] = out ?? new Array(blocks.length);
+  if (!out) {
+    for (let i = 0; i < startIndex; i++) mapped[i] = blocks[i];
+  }
+
+  for (let i = startIndex; i < blocks.length; i++) {
     const block = blocks[i];
     const from = changes.mapPos(block.from, 1);
     const to = Math.max(from, changes.mapPos(block.to, -1));
 
     if (block.kind === 'html') {
       let byteDelta = 0;
-      for (let r = 0; r < changedRanges.length; r++) {
-        const ch = changedRanges[r];
-        if (ch.fromA >= block.from && ch.fromB >= from) {
-          break;
-        }
+      for (const ch of changedRanges) {
+        if (ch.fromA >= block.from && ch.fromB >= from) break;
         if (ch.toA <= block.from && ch.toB <= from) {
           byteDelta += ch.byteDelta;
         } else {
-          const oldEnd = Math.min(ch.toA, block.from);
-          const newEnd = Math.min(ch.toB, from);
-          if (oldEnd > ch.fromA) {
-            const oldSlice = oldDoc.sliceString(ch.fromA, oldEnd);
-            byteDelta -= charOffsetToByteOffset(oldSlice, oldSlice.length);
-          }
-          if (newEnd > ch.fromB) {
-            const newSlice = newDoc.sliceString(ch.fromB, newEnd);
-            byteDelta += charOffsetToByteOffset(newSlice, newSlice.length);
-          }
+          byteDelta +=
+            utf8SliceLen(newDoc, ch.fromB, Math.min(ch.toB, from)) -
+            utf8SliceLen(oldDoc, ch.fromA, Math.min(ch.toA, block.from));
         }
       }
 
-      if (from === block.from && to === block.to && byteDelta === 0) {
+      const lineDelta =
+        newDoc.lineAt(from).number -
+        oldDoc.lineAt(Math.min(block.from, oldDoc.length)).number;
+
+      if (from === block.from && to === block.to && byteDelta === 0 && lineDelta === 0) {
         mapped[i] = block;
         continue;
       }
 
-      const oldStartLine = oldDoc.lineAt(
-        Math.min(block.from, oldDoc.length)
-      ).number;
-      const newStartLine = newDoc.lineAt(from).number;
-      const lineDelta = newStartLine - oldStartLine;
+      const nextSliceStart = Math.max(1, block.slice.startLine + lineDelta);
       const fileStartByte = Math.max(0, block.slice.fileStartByte + byteDelta);
-      const fileEndByte = Math.max(
-        fileStartByte,
-        block.slice.fileEndByte + byteDelta
-      );
-
       mapped[i] = {
         ...block,
+        key: lineDelta === 0 ? block.key : updateBlockKeyForStartLine(block, nextSliceStart),
         from,
         to,
         slice: {
           ...block.slice,
           fileStartByte,
-          fileEndByte,
-          startLine: Math.max(1, block.slice.startLine + lineDelta),
-          endLine: Math.max(1, block.slice.endLine + lineDelta),
+          fileEndByte: Math.max(fileStartByte, block.slice.fileEndByte + byteDelta),
+          startLine: nextSliceStart,
+          endLine: Math.max(nextSliceStart, block.slice.endLine + lineDelta),
         },
       };
       continue;
     }
 
+    const startLine = newDoc.lineAt(from).number;
+    const endLine = newDoc.lineAt(to).number;
+
     if (block.kind === 'code') {
       let bodyTouched = false;
-      for (let r = 0; r < changedRanges.length; r++) {
-        const ch = changedRanges[r];
-        if (ch.fromA > block.to) {
-          break;
-        }
+      for (const ch of changedRanges) {
+        if (ch.fromA > block.to) break;
         if (ch.toA >= block.from) {
           bodyTouched = true;
           break;
         }
       }
-
-      if (!bodyTouched && from === block.from && to === block.to) {
+      if (
+        !bodyTouched &&
+        from === block.from &&
+        to === block.to &&
+        startLine === block.startLine &&
+        endLine === block.endLine
+      ) {
         mapped[i] = block;
         continue;
       }
 
-      const startLine = newDoc.lineAt(from).number;
-      const endLine = newDoc.lineAt(to).number;
       const openLineFrom = changes.mapPos(block.openLineFrom, 1);
-      const openLineTo = Math.max(
-        openLineFrom,
-        changes.mapPos(block.openLineTo, -1)
-      );
-
+      const openLineTo = Math.max(openLineFrom, changes.mapPos(block.openLineTo, -1));
       let codeBody = block.codeBody;
       if (bodyTouched) {
-        const bodyStartLine = startLine + 1;
-        const fenceChar: '`' | '~' =
-          block.fenceStr.charCodeAt(0) === 126 ? '~' : '`';
+        const fenceChar: '`' | '~' = block.fenceStr.charCodeAt(0) === 126 ? '~' : '`';
         const hasClose =
           endLine > startLine &&
-          isFenceCloseFast(
-            newDoc.line(endLine).text,
-            fenceChar,
-            block.fenceStr.length
-          );
+          isFenceCloseFast(newDoc.line(endLine).text, fenceChar, block.fenceStr.length);
+        const bodyStartLine = startLine + 1;
         const bodyEndLine = hasClose ? endLine - 1 : endLine;
         codeBody =
           bodyStartLine <= bodyEndLine
-            ? newDoc.sliceString(
-                newDoc.line(bodyStartLine).from,
-                newDoc.line(bodyEndLine).to
-              )
+            ? newDoc.sliceString(newDoc.line(bodyStartLine).from, newDoc.line(bodyEndLine).to)
             : '';
       }
 
       mapped[i] = {
         ...block,
+        key: startLine === block.startLine ? block.key : updateBlockKeyForStartLine(block, startLine),
         from,
         to,
         startLine,
@@ -5137,16 +4492,18 @@ function mapBlocksThroughChanges(
       continue;
     }
 
-    if (from === block.from && to === block.to) {
+    if (
+      from === block.from &&
+      to === block.to &&
+      startLine === block.startLine &&
+      endLine === block.endLine
+    ) {
       mapped[i] = block;
       continue;
     }
-
-    const startLine = newDoc.lineAt(from).number;
-    const endLine = newDoc.lineAt(to).number;
-
     mapped[i] = {
       ...block,
+      key: startLine === block.startLine ? block.key : updateBlockKeyForStartLine(block, startLine),
       from,
       to,
       startLine,
@@ -5166,31 +4523,17 @@ export function tryPatchSingleBlockInPlace(
   blocks: readonly BlockDescriptor[],
   tr: Transaction
 ): BlockDescriptor[] | null {
-  if (blocks.length === 0 || !tr.docChanged) {
-    return null;
-  }
+  if (blocks.length === 0 || !tr.docChanged) return null;
 
   const oldDoc = tr.startState.doc;
   const newDoc = tr.state.doc;
-
   let targetIdx = -1;
   let valid = true;
-  let hasChangedRange = false;
-  const changedRanges: Array<{
-    fromA: number;
-    toA: number;
-    fromB: number;
-    toB: number;
-  }> = [];
+  const changedRanges: Array<{ fromA: number; toA: number; fromB: number; toB: number }> = [];
 
   tr.changes.iterChangedRanges((fromA, toA, fromB, toB) => {
-    if (!valid) {
-      return;
-    }
-    hasChangedRange = true;
-
+    if (!valid) return;
     if (targetIdx === -1) {
-      // Binary search for the last block with block.from <= fromA
       let lo = 0;
       let hi = blocks.length - 1;
       let candidate = -1;
@@ -5203,12 +4546,7 @@ export function tryPatchSingleBlockInPlace(
           hi = mid - 1;
         }
       }
-      if (candidate === -1) {
-        valid = false;
-        return;
-      }
-      const b = blocks[candidate];
-      if (b.kind !== 'table' && b.kind !== 'frontmatter') {
+      if (candidate === -1 || (blocks[candidate].kind !== 'table' && blocks[candidate].kind !== 'frontmatter')) {
         valid = false;
         return;
       }
@@ -5216,8 +4554,6 @@ export function tryPatchSingleBlockInPlace(
     }
 
     const target = blocks[targetIdx];
-    // Must lie within [target.from, target.to] and not be a pure insertion
-    // directly at the outer boundary (which could push/extend the block).
     if (
       fromA < target.from ||
       toA > target.to ||
@@ -5227,87 +4563,57 @@ export function tryPatchSingleBlockInPlace(
       valid = false;
       return;
     }
-
     changedRanges.push({ fromA, toA, fromB, toB });
   });
 
-  if (!valid || !hasChangedRange || targetIdx === -1) {
-    return null;
-  }
-
+  if (!valid || changedRanges.length === 0 || targetIdx === -1) return null;
   const target = blocks[targetIdx];
-  if (target.kind !== 'table' && target.kind !== 'frontmatter') {
-    return null;
-  }
+  if (target.kind !== 'table' && target.kind !== 'frontmatter') return null;
 
-  // Ensure no adjacent block touches or overlaps the target block
-  if (targetIdx > 0 && blocks[targetIdx - 1].to >= target.from) {
-    return null;
-  }
-  if (targetIdx + 1 < blocks.length && blocks[targetIdx + 1].from <= target.to) {
+  if (
+    (targetIdx > 0 && blocks[targetIdx - 1].to >= target.from) ||
+    (targetIdx + 1 < blocks.length && blocks[targetIdx + 1].from <= target.to)
+  ) {
     return null;
   }
 
   const newFrom = tr.changes.mapPos(target.from, -1);
   const newTo = tr.changes.mapPos(target.to, 1);
-  if (newTo <= newFrom || newFrom < 0 || newTo > newDoc.length) {
-    return null;
-  }
+  if (newTo <= newFrom || newFrom < 0 || newTo > newDoc.length) return null;
 
   const startLineObj = newDoc.lineAt(newFrom);
   const endLineObj = newDoc.lineAt(newTo);
-  if (newFrom !== startLineObj.from || newTo !== endLineObj.to) {
-    return null;
-  }
+  if (newFrom !== startLineObj.from || newTo !== endLineObj.to) return null;
 
   const newStartLine = startLineObj.number;
   const newEndLine = endLineObj.number;
   let patchedBlock: FrontmatterBlockDescriptor | TableBlockDescriptor;
 
   if (target.kind === 'frontmatter') {
-    if (newStartLine !== 1 || newEndLine < 2) {
-      return null;
-    }
-    if (!isFrontmatterOpenLine(startLineObj.text)) {
+    if (newStartLine !== 1 || newEndLine < 2 || !isFrontmatterOpenLine(startLineObj.text)) {
       return null;
     }
     const closeDelim = matchFrontmatterCloseLine(endLineObj.text);
-    if (closeDelim === null) {
-      return null;
-    }
+    if (closeDelim === null) return null;
 
-    // Verify edited lines do not introduce blank lines, fence/HTML boundaries,
-    // or an early closing delimiter (`---` / `...`) inside the YAML body.
-    for (let r = 0; r < changedRanges.length; r++) {
-      const ch = changedRanges[r];
+    for (const ch of changedRanges) {
       const editStartLn = newDoc.lineAt(ch.fromB).number;
       const editEndLn = newDoc.lineAt(ch.toB).number;
-      for (let ln = editStartLn; ln <= editEndLn; ln++) {
-        const lineText = newDoc.line(ln).text;
-        if (lineText.trim().length === 0) {
-          return null;
-        }
-        if (
-          startsFenceDelimiter(lineText) ||
-          looksLikeTopLevelHtmlTag(lineText)
-        ) {
-          return null;
-        }
-        if (
-          ln > 1 &&
-          ln < newEndLine &&
-          matchFrontmatterCloseLine(lineText) !== null
-        ) {
-          return null;
-        }
+      if (
+        anyLineInRange(
+          newDoc,
+          editStartLn,
+          editEndLn,
+          (lineText, ln) =>
+            lineText.trim().length === 0 ||
+            startsFenceDelimiter(lineText) ||
+            looksLikeTopLevelHtmlTag(lineText) ||
+            (ln > 1 && ln < newEndLine && matchFrontmatterCloseLine(lineText) !== null)
+        )
+      ) {
+        return null;
       }
     }
-
-    const rawText = newDoc.sliceString(newFrom, newTo);
-    const bodyFrom = newEndLine > 2 ? newDoc.line(2).from : startLineObj.to;
-    const bodyTo =
-      newEndLine > 2 ? newDoc.line(newEndLine - 1).to : startLineObj.to;
-    const yamlBody = newEndLine > 2 ? newDoc.sliceString(bodyFrom, bodyTo) : '';
 
     patchedBlock = {
       kind: 'frontmatter',
@@ -5316,47 +4622,40 @@ export function tryPatchSingleBlockInPlace(
       to: newTo,
       startLine: 1,
       endLine: newEndLine,
-      rawText,
-      yamlBody,
+      rawText: newDoc.sliceString(newFrom, newTo),
+      yamlBody:
+        newEndLine > 2 ? newDoc.sliceString(newDoc.line(2).from, newDoc.line(newEndLine - 1).to) : '',
       closingDelimiter: closeDelim,
     };
   } else {
-    if (newStartLine !== target.startLine || newEndLine < newStartLine + 1) {
+    if (
+      newStartLine !== target.startLine ||
+      newEndLine < newStartLine + 1 ||
+      !isGfmTableRowLine(startLineObj.text) ||
+      !isTableDelimiterLineFast(newDoc.line(newStartLine + 1).text)
+    ) {
       return null;
     }
-    const headerText = startLineObj.text;
-    if (headerText.indexOf('|') === -1) {
+    if (
+      anyLineInRange(
+        newDoc,
+        newStartLine,
+        newEndLine,
+        (lineText, ln) =>
+          lineText.trim().length === 0 ||
+          startsFenceDelimiter(lineText) ||
+          parseFenceOpenFast(lineText) !== null ||
+          looksLikeTopLevelHtmlTag(lineText) ||
+          isDisplayMathDelimiterLine(lineText) ||
+          (ln >= newStartLine + 2 && !isGfmTableRowLine(lineText))
+      )
+    ) {
       return null;
-    }
-    const delimText = newDoc.line(newStartLine + 1).text;
-    if (!isTableDelimiterLineFast(delimText)) {
-      return null;
-    }
-
-    for (let ln = newStartLine; ln <= newEndLine; ln++) {
-      const lineText = newDoc.line(ln).text;
-      if (lineText.trim().length === 0) {
-        return null;
-      }
-      if (
-        startsFenceDelimiter(lineText) ||
-        parseFenceOpenFast(lineText) !== null ||
-        looksLikeTopLevelHtmlTag(lineText) ||
-        isDisplayMathDelimiterLine(lineText)
-      ) {
-        return null;
-      }
-      if (ln >= newStartLine + 2 && lineText.indexOf('|') === -1) {
-        return null;
-      }
     }
 
     const rawText = newDoc.sliceString(newFrom, newTo);
     const parsed = parseGfmTable(rawText);
-    if (!parsed) {
-      return null;
-    }
-
+    if (!parsed) return null;
     patchedBlock = {
       kind: 'table',
       key: `table:${newStartLine}`,
@@ -5369,425 +4668,267 @@ export function tryPatchSingleBlockInPlace(
     };
   }
 
-  const lineDelta = newEndLine - target.endLine;
-  let hasSubsequentHtml = false;
-  for (let i = targetIdx + 1; i < blocks.length; i++) {
-    if (blocks[i].kind === 'html') {
-      hasSubsequentHtml = true;
-      break;
-    }
-  }
-
-  let byteDelta = 0;
-  if (hasSubsequentHtml) {
-    for (let r = 0; r < changedRanges.length; r++) {
-      const ch = changedRanges[r];
-      if (ch.toA > ch.fromA) {
-        const oldSlice = oldDoc.sliceString(ch.fromA, ch.toA);
-        byteDelta -= charOffsetToByteOffset(oldSlice, oldSlice.length);
-      }
-      if (ch.toB > ch.fromB) {
-        const newSlice = newDoc.sliceString(ch.fromB, ch.toB);
-        byteDelta += charOffsetToByteOffset(newSlice, newSlice.length);
-      }
-    }
-  }
-
   const nextBlocks: BlockDescriptor[] = new Array(blocks.length);
-  for (let i = 0; i < targetIdx; i++) {
-    nextBlocks[i] = blocks[i];
-  }
+  for (let i = 0; i < targetIdx; i++) nextBlocks[i] = blocks[i];
   nextBlocks[targetIdx] = patchedBlock;
-
-  for (let i = targetIdx + 1; i < blocks.length; i++) {
-    const block = blocks[i];
-    const from = tr.changes.mapPos(block.from, 1);
-    const to = Math.max(from, tr.changes.mapPos(block.to, -1));
-
-    if (block.kind === 'html') {
-      if (
-        from === block.from &&
-        to === block.to &&
-        lineDelta === 0 &&
-        byteDelta === 0
-      ) {
-        nextBlocks[i] = block;
-        continue;
-      }
-      const nextSliceStart = Math.max(1, block.slice.startLine + lineDelta);
-      const nextSliceEnd = Math.max(
-        nextSliceStart,
-        block.slice.endLine + lineDelta
-      );
-      const fileStartByte = Math.max(0, block.slice.fileStartByte + byteDelta);
-      const fileEndByte = Math.max(
-        fileStartByte,
-        block.slice.fileEndByte + byteDelta
-      );
-      nextBlocks[i] = {
-        ...block,
-        key:
-          lineDelta === 0
-            ? block.key
-            : `html:${block.slice.blockId}:${nextSliceStart}`,
-        from,
-        to,
-        slice: {
-          ...block.slice,
-          fileStartByte,
-          fileEndByte,
-          startLine: nextSliceStart,
-          endLine: nextSliceEnd,
-        },
-      };
-      continue;
-    }
-
-    if (block.kind === 'code') {
-      if (from === block.from && to === block.to && lineDelta === 0) {
-        nextBlocks[i] = block;
-        continue;
-      }
-      const startLine = block.startLine + lineDelta;
-      const endLine = block.endLine + lineDelta;
-      const openLineFrom = tr.changes.mapPos(block.openLineFrom, 1);
-      const openLineTo = Math.max(
-        openLineFrom,
-        tr.changes.mapPos(block.openLineTo, -1)
-      );
-      nextBlocks[i] = {
-        ...block,
-        key: lineDelta === 0 ? block.key : `code:${startLine}`,
-        from,
-        to,
-        startLine,
-        endLine,
-        openLineFrom,
-        openLineTo,
-      };
-      continue;
-    }
-
-    if (from === block.from && to === block.to && lineDelta === 0) {
-      nextBlocks[i] = block;
-      continue;
-    }
-
-    const startLine = block.startLine + lineDelta;
-    const endLine = block.endLine + lineDelta;
-    let key = block.key;
-    if (lineDelta !== 0) {
-      if (block.kind === 'table') {
-        key = `table:${startLine}`;
-      } else if (block.kind === 'diagram') {
-        key =
-          block.diagramKind === 'mermaid'
-            ? `mermaid:${startLine}`
-            : block.key.startsWith('math-fence:')
-              ? `math-fence:${startLine}`
-              : `math:${startLine}`;
-      } else if (block.kind === 'media') {
-        key = `media:${startLine}`;
-      }
-    }
-
-    nextBlocks[i] = {
-      ...block,
-      key,
-      from,
-      to,
-      startLine,
-      endLine,
-    };
-  }
-
-  return nextBlocks;
+  return shiftBlocksFrom(blocks, targetIdx + 1, tr.changes, oldDoc, newDoc, nextBlocks);
 }
 
-export function createBlockWidgetsExtension(
-  config: BlockWidgetsConfig
-): Extension {
+function toggleKeySet(base: ReadonlySet<string>, toggled: readonly string[]): ReadonlySet<string> {
+  if (toggled.length === 0) return base;
+  const copy = new Set(base);
+  for (const k of toggled) {
+    if (copy.has(k)) copy.delete(k);
+    else copy.add(k);
+  }
+  return copy;
+}
+
+export function createBlockWidgetsExtension(config: BlockWidgetsConfig): Extension {
+  const activeViews = new Set<EditorView>();
+  const isAnyViewComposing = (): boolean => {
+    for (const v of activeViews) {
+      if (v.composing) return true;
+    }
+    return false;
+  };
+
   const blockWidgetsField = StateField.define<BlockWidgetsFieldState>({
     create(state) {
       const blocks = scanDocumentBlocks(state.doc);
-      const rawOverrideKeys: ReadonlySet<string> = new Set();
-      const noWrapCodeKeys: ReadonlySet<string> = new Set();
-      const activeSelectionMask = computeSelectionOverlapMask(
-        blocks,
-        state.selection
-      );
-      const decorations = buildBlockDecorations(
-        state.doc,
-        blocks,
-        rawOverrideKeys,
-        noWrapCodeKeys,
-        state.selection,
-        config
-      );
+      const empty = new Set<string>();
+      const colorMode = config.getColorMode();
       return {
         blocks,
-        rawOverrideKeys,
-        noWrapCodeKeys,
-        activeSelectionMask,
-        decorations,
+        rawOverrideKeys: empty,
+        noWrapCodeKeys: empty,
+        activeSelectionMask: computeSelectionOverlapMask(blocks, state.selection),
+        colorMode,
+        decorations: buildBlockDecorations(state.doc, blocks, empty, empty, state.selection, config),
         needsRescan: false,
       };
     },
 
     update(value, tr) {
-      let rawOverrideKeys = value.rawOverrideKeys;
-      let noWrapCodeKeys = value.noWrapCodeKeys;
-      let overridesChanged = false;
-      let noWrapChanged = false;
+      const nextColorMode = config.getColorMode();
+      const themeChanged = nextColorMode !== value.colorMode;
+      const toggledRawKeys: string[] = [];
+      const toggledNoWrapKeys: string[] = [];
       let forceRescan = false;
 
       for (const effect of tr.effects) {
-        if (effect.is(toggleRawBlockEffect)) {
-          const next = new Set(rawOverrideKeys);
-          if (next.has(effect.value)) {
-            next.delete(effect.value);
-          } else {
-            next.add(effect.value);
-          }
-          rawOverrideKeys = next;
-          overridesChanged = true;
-        } else if (effect.is(toggleCodeWrapEffect)) {
-          const next = new Set(noWrapCodeKeys);
-          if (next.has(effect.value)) {
-            next.delete(effect.value);
-          } else {
-            next.add(effect.value);
-          }
-          noWrapCodeKeys = next;
-          noWrapChanged = true;
-        } else if (effect.is(forceRescanBlocksEffect)) {
-          forceRescan = true;
-        }
+        if (effect.is(toggleRawBlockEffect)) toggledRawKeys.push(effect.value);
+        else if (effect.is(toggleCodeWrapEffect)) toggledNoWrapKeys.push(effect.value);
+        else if (effect.is(forceRescanBlocksEffect)) forceRescan = true;
       }
+      const overridesChanged = toggledRawKeys.length > 0;
+      const noWrapChanged = toggledNoWrapKeys.length > 0;
+
+      const buildNext = (
+        blocks: BlockDescriptor[],
+        rawKeys: ReadonlySet<string>,
+        noWrapKeys: ReadonlySet<string>,
+        needsRescan: boolean,
+        mappedDecos?: DecorationSet,
+        preservedSelectionMask?: string
+      ): BlockWidgetsFieldState => {
+        const activeSelectionMask =
+          preservedSelectionMask ?? computeSelectionOverlapMask(blocks, tr.state.selection);
+        return {
+          blocks,
+          rawOverrideKeys: rawKeys,
+          noWrapCodeKeys: noWrapKeys,
+          activeSelectionMask,
+          colorMode: nextColorMode,
+          decorations:
+            mappedDecos ??
+            buildBlockDecorations(
+              tr.state.doc,
+              blocks,
+              rawKeys,
+              noWrapKeys,
+              tr.state.selection,
+              config
+            ),
+          needsRescan,
+        };
+      };
+
+      const viewComposing = isAnyViewComposing();
+      const isComposeEvent =
+        (tr.annotation(Transaction.userEvent) ?? '').endsWith('.compose') ||
+        tr.isUserEvent('input.compose');
+      const isComposing = viewComposing || (!forceRescan && isComposeEvent);
 
       if (tr.docChanged) {
-        // 1. CJK IME composition fast path: map existing blocks & decorations in O(blocks)
-        const isComposeEvent =
-          (tr.annotation(Transaction.userEvent) ?? '').endsWith('.compose') ||
-          tr.isUserEvent('input.compose');
-        if (!forceRescan && isComposeEvent) {
-          const nextNeedsRescan = isSafePlainTextEdit(value.blocks, tr)
-            ? value.needsRescan
-            : true;
-          const mappedBlocks = mapBlocksThroughChanges(
+        const remapAndToggle = (nextBlocks: BlockDescriptor[]) => ({
+          rawKeys: toggleKeySet(
+            remapBlockKeySet(
+              value.rawOverrideKeys,
+              value.blocks,
+              nextBlocks,
+              tr.changes,
+              tr.startState.doc,
+              tr.state.doc
+            ),
+            toggledRawKeys
+          ),
+          noWrapKeys: toggleKeySet(
+            remapBlockKeySet(
+              value.noWrapCodeKeys,
+              value.blocks,
+              nextBlocks,
+              tr.changes,
+              tr.startState.doc,
+              tr.state.doc
+            ),
+            toggledNoWrapKeys
+          ),
+        });
+
+        // 1. IME composition fast path: never rebuild widgets while composing
+        if (isComposing) {
+          const mappedBlocks = shiftBlocksFrom(
             value.blocks,
+            0,
             tr.changes,
             tr.startState.doc,
             tr.state.doc
           );
+          const { rawKeys, noWrapKeys } = remapAndToggle(mappedBlocks);
           const noWrapLineCountChanged = didNoWrapCodeLineCountChange(
             value.blocks,
             mappedBlocks,
-            noWrapCodeKeys
+            noWrapKeys
           );
-          if (!overridesChanged && !noWrapChanged && !noWrapLineCountChanged) {
-            return {
-              blocks: mappedBlocks,
-              rawOverrideKeys,
-              noWrapCodeKeys,
-              activeSelectionMask: value.activeSelectionMask,
-              decorations: value.decorations.map(tr.changes),
-              needsRescan: nextNeedsRescan,
-            };
+          const layoutPending =
+            overridesChanged || noWrapChanged || noWrapLineCountChanged || themeChanged;
+          const nextNeedsRescan =
+            value.needsRescan || layoutPending || !isSafePlainTextEdit(value.blocks, tr);
+
+          // If view.composing is active, never rebuild widgets (would destroy IME composition).
+          if (viewComposing || !layoutPending) {
+            return buildNext(
+              mappedBlocks,
+              rawKeys,
+              noWrapKeys,
+              nextNeedsRescan,
+              value.decorations.map(tr.changes),
+              value.activeSelectionMask
+            );
           }
-          const nextSelectionMask = computeSelectionOverlapMask(
-            mappedBlocks,
-            tr.state.selection
-          );
-          const decorations = buildBlockDecorations(
-            tr.state.doc,
-            mappedBlocks,
-            rawOverrideKeys,
-            noWrapCodeKeys,
-            tr.state.selection,
-            config
-          );
-          return {
-            blocks: mappedBlocks,
-            rawOverrideKeys,
-            noWrapCodeKeys,
-            activeSelectionMask: nextSelectionMask,
-            decorations,
-            needsRescan: nextNeedsRescan,
-          };
+          return buildNext(mappedBlocks, rawKeys, noWrapKeys, nextNeedsRescan);
         }
 
         // 2. Safe plain-text edit fast path: O(blocks) offset map, zero full-doc scan
-        if (
-          !forceRescan &&
-          !value.needsRescan &&
-          isSafePlainTextEdit(value.blocks, tr)
-        ) {
-          const mappedBlocks = mapBlocksThroughChanges(
+        if (!forceRescan && !value.needsRescan && isSafePlainTextEdit(value.blocks, tr)) {
+          const mappedBlocks = shiftBlocksFrom(
             value.blocks,
+            0,
             tr.changes,
             tr.startState.doc,
             tr.state.doc
           );
-          const nextSelectionMask = computeSelectionOverlapMask(
-            mappedBlocks,
-            tr.state.selection
-          );
+          const { rawKeys, noWrapKeys } = remapAndToggle(mappedBlocks);
+          const nextSelectionMask = computeSelectionOverlapMask(mappedBlocks, tr.state.selection);
           const noWrapLineCountChanged = didNoWrapCodeLineCountChange(
             value.blocks,
             mappedBlocks,
-            noWrapCodeKeys
+            noWrapKeys
           );
-          if (
+          const reuseDecos =
             !overridesChanged &&
             !noWrapChanged &&
             !noWrapLineCountChanged &&
-            nextSelectionMask === value.activeSelectionMask
-          ) {
-            return {
-              blocks: mappedBlocks,
-              rawOverrideKeys,
-              noWrapCodeKeys,
-              activeSelectionMask: nextSelectionMask,
-              decorations: value.decorations.map(tr.changes),
-              needsRescan: false,
-            };
-          }
-          const decorations = buildBlockDecorations(
-            tr.state.doc,
+            !themeChanged &&
+            nextSelectionMask === value.activeSelectionMask;
+          return buildNext(
             mappedBlocks,
-            rawOverrideKeys,
-            noWrapCodeKeys,
-            tr.state.selection,
-            config
+            rawKeys,
+            noWrapKeys,
+            false,
+            reuseDecos ? value.decorations.map(tr.changes) : undefined,
+            nextSelectionMask
           );
-          return {
-            blocks: mappedBlocks,
-            rawOverrideKeys,
-            noWrapCodeKeys,
-            activeSelectionMask: nextSelectionMask,
-            decorations,
-            needsRescan: false,
-          };
         }
 
         // 2b. Single-block in-place patch fast path for table / frontmatter edits
         if (!forceRescan && !value.needsRescan) {
           const patchedBlocks = tryPatchSingleBlockInPlace(value.blocks, tr);
           if (patchedBlocks !== null) {
-            const nextSelectionMask = computeSelectionOverlapMask(
-              patchedBlocks,
-              tr.state.selection
-            );
-            const decorations = buildBlockDecorations(
-              tr.state.doc,
-              patchedBlocks,
-              rawOverrideKeys,
-              noWrapCodeKeys,
-              tr.state.selection,
-              config
-            );
-            return {
-              blocks: patchedBlocks,
-              rawOverrideKeys,
-              noWrapCodeKeys,
-              activeSelectionMask: nextSelectionMask,
-              decorations,
-              needsRescan: false,
-            };
+            const { rawKeys, noWrapKeys } = remapAndToggle(patchedBlocks);
+            return buildNext(patchedBlocks, rawKeys, noWrapKeys, false);
           }
         }
 
         // 3. Structural edit or deferred rescan
-        const blocks = scanDocumentBlocks(tr.state.doc);
-        const nextSelectionMask = computeSelectionOverlapMask(
-          blocks,
-          tr.state.selection
-        );
-        const decorations = buildBlockDecorations(
-          tr.state.doc,
-          blocks,
+        const blocks =
+          !forceRescan && !value.needsRescan
+            ? scanDocumentBlocksIncremental(value.blocks, tr)
+            : scanDocumentBlocks(tr.state.doc);
+        const { rawKeys, noWrapKeys } = remapAndToggle(blocks);
+        return buildNext(blocks, rawKeys, noWrapKeys, false);
+      }
+
+      const rawOverrideKeys = toggleKeySet(value.rawOverrideKeys, toggledRawKeys);
+      const noWrapCodeKeys = toggleKeySet(value.noWrapCodeKeys, toggledNoWrapKeys);
+
+      // Never rebuild block widgets during active IME composition on selection/effect updates
+      if (viewComposing) {
+        const nextSelectionMask = computeSelectionOverlapMask(value.blocks, tr.state.selection);
+        const needsRescan =
+          value.needsRescan ||
+          overridesChanged ||
+          noWrapChanged ||
+          themeChanged ||
+          nextSelectionMask !== value.activeSelectionMask;
+        if (!overridesChanged && !noWrapChanged && needsRescan === value.needsRescan) {
+          return value;
+        }
+        return buildNext(
+          value.blocks,
           rawOverrideKeys,
           noWrapCodeKeys,
-          tr.state.selection,
-          config
+          needsRescan,
+          value.decorations,
+          value.activeSelectionMask
         );
-        return {
-          blocks,
-          rawOverrideKeys,
-          noWrapCodeKeys,
-          activeSelectionMask: nextSelectionMask,
-          decorations,
-          needsRescan: false,
-        };
       }
 
       // Deferred rescan requested after IME composition ended
       if (forceRescan && value.needsRescan) {
-        const blocks = scanDocumentBlocks(tr.state.doc);
-        const nextSelectionMask = computeSelectionOverlapMask(
-          blocks,
-          tr.state.selection
-        );
-        const decorations = buildBlockDecorations(
-          tr.state.doc,
-          blocks,
-          rawOverrideKeys,
-          noWrapCodeKeys,
-          tr.state.selection,
-          config
-        );
-        return {
-          blocks,
-          rawOverrideKeys,
-          noWrapCodeKeys,
-          activeSelectionMask: nextSelectionMask,
-          decorations,
-          needsRescan: false,
-        };
+        return buildNext(scanDocumentBlocks(tr.state.doc), rawOverrideKeys, noWrapCodeKeys, false);
       }
 
-      const isPointerSelecting =
-        tr.state.field(pointerSelectingField, false) ?? false;
+      const isPointerSelecting = tr.state.field(pointerSelectingField, false) ?? false;
       if (
         isPointerSelecting &&
         !overridesChanged &&
         !noWrapChanged &&
-        !forceRescan
+        !forceRescan &&
+        !themeChanged
       ) {
         return value;
       }
 
-      const nextSelectionMask = computeSelectionOverlapMask(
-        value.blocks,
-        tr.state.selection
-      );
-
+      const nextSelectionMask = computeSelectionOverlapMask(value.blocks, tr.state.selection);
       if (
         !overridesChanged &&
         !noWrapChanged &&
+        !themeChanged &&
         nextSelectionMask === value.activeSelectionMask
       ) {
         return value;
       }
 
-      const decorations = buildBlockDecorations(
-        tr.state.doc,
+      return buildNext(
         value.blocks,
         rawOverrideKeys,
         noWrapCodeKeys,
-        tr.state.selection,
-        config
+        value.needsRescan,
+        undefined,
+        nextSelectionMask
       );
-
-      return {
-        blocks: value.blocks,
-        rawOverrideKeys,
-        noWrapCodeKeys,
-        activeSelectionMask: nextSelectionMask,
-        decorations,
-        needsRescan: value.needsRescan,
-      };
     },
 
     provide(field) {
@@ -5800,102 +4941,89 @@ export function createBlockWidgetsExtension(
     },
   });
 
-  const BLOCK_INTERACTIVE_POINTER_SELECTOR =
-    'button, input, textarea, select, option, [data-lp-link="true"], .beread-lp-link, .beread-lp-wikilink, .beread-lp-embed-card, .beread-embed-card, .beread-lp-rich-fence, [data-wikilink-raw], .beread-lp-hr-widget, .beread-lp-callout-header, .beread-lp-table-wrap, .beread-lp-fm-pill, .beread-lp-html-block, .beread-lp-code-header, .beread-lp-raw-bar, .beread-lp-diagram, .cm-lp-media-card, .beread-lp-media-card, video, audio, iframe';
+  const blockLifecyclePlugin = ViewPlugin.fromClass(
+    class {
+      private pointerDown = false;
+      private destroyed = false;
+      private wasComposing = false;
+      private compositionFlushRaf: number | null = null;
+      private readonly detachPointerListeners: () => void;
+      private readonly handleCompositionEnd: () => void;
 
-  const pointerSelectingPlugin = ViewPlugin.define((view) => {
-    let pointerDown = false;
-    let destroyed = false;
-
-    const handleMouseDown = (event: MouseEvent) => {
-      if (event.button !== 0 || destroyed) return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest(BLOCK_INTERACTIVE_POINTER_SELECTOR)) {
-        return;
-      }
-      pointerDown = true;
-      if (!view.state.field(pointerSelectingField, false)) {
-        view.dispatch({
-          effects: setPointerSelectingEffect.of(true),
+      constructor(private readonly view: EditorView) {
+        activeViews.add(view);
+        ensureWidgetResizeTracker(view);
+        view.requestMeasure({
+          read(v) {
+            const width = measureViewContentInnerWidth(v);
+            if (width > 0) viewTableContentWidths.set(v, width);
+            return width;
+          },
         });
-      }
-    };
 
-    const handlePointerEnd = () => {
-      const wasActive = view.state.field(pointerSelectingField, false) ?? false;
-      if (!pointerDown && !wasActive) return;
-      pointerDown = false;
-      if (destroyed || !wasActive) return;
-
-      const head = view.state.selection.main.head;
-      const beforeTop = view.coordsAtPos(head)?.top ?? null;
-      const beforeScrollTop = view.scrollDOM.scrollTop;
-
-      view.dispatch({
-        effects: setPointerSelectingEffect.of(false),
-      });
-
-      if (beforeTop !== null) {
-        let targetTop = beforeTop;
-        let expectedScrollTop = beforeScrollTop;
-        const anchorScroll = () => {
-          if (destroyed) return;
-          if (view.state.selection.main.head !== head) return;
-          if (Math.abs(view.scrollDOM.scrollTop - expectedScrollTop) > 1) {
-            return;
-          }
-          const afterTop = view.coordsAtPos(head)?.top ?? null;
-          if (afterTop !== null) {
-            const delta = afterTop - targetTop;
-            if (Math.abs(delta) > 0.5) {
-              view.scrollDOM.scrollTop += delta;
-              expectedScrollTop = view.scrollDOM.scrollTop;
-              const rechecked = view.coordsAtPos(head)?.top ?? null;
-              if (rechecked !== null) {
-                targetTop = rechecked;
-              }
+        this.handleCompositionEnd = () => {
+          const flush = () => {
+            this.compositionFlushRaf = null;
+            if (!this.destroyed && !this.view.composing && hasPendingBlockRescan(this.view.state)) {
+              this.view.dispatch({ effects: forceRescanBlocksEffect.of(null) });
             }
+          };
+          if (this.compositionFlushRaf !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this.compositionFlushRaf);
+          }
+          if (typeof requestAnimationFrame === 'function') {
+            this.compositionFlushRaf = requestAnimationFrame(flush);
+          } else {
+            queueMicrotask(flush);
           }
         };
-        anchorScroll();
-        if (typeof requestAnimationFrame === 'function') {
-          requestAnimationFrame(anchorScroll);
-        }
+        view.contentDOM.addEventListener('compositionend', this.handleCompositionEnd);
+
+        this.detachPointerListeners = attachPointerFreezeListeners(view, {
+          onStart: () => {
+            this.pointerDown = true;
+            if (!view.state.field(pointerSelectingField, false)) {
+              view.dispatch({ effects: setPointerSelectingEffect.of(true) });
+            }
+          },
+          onEnd: () => {
+            const wasActive = view.state.field(pointerSelectingField, false) ?? false;
+            if (!this.pointerDown && !wasActive) return;
+            this.pointerDown = false;
+            if (this.destroyed || !wasActive) return;
+            dispatchEffectsWithScrollAnchor(
+              view,
+              [setPointerSelectingEffect.of(false)],
+              () => this.destroyed
+            );
+          },
+          isDestroyed: () => this.destroyed,
+        });
       }
-    };
 
-    view.dom.addEventListener('mousedown', handleMouseDown, true);
-    window.addEventListener('mouseup', handlePointerEnd);
-    window.addEventListener('pointercancel', handlePointerEnd);
-    window.addEventListener('dragend', handlePointerEnd);
-    window.addEventListener('blur', handlePointerEnd);
+      update(update: ViewUpdate) {
+        const composing = update.view.composing;
+        if (this.wasComposing && !composing && hasPendingBlockRescan(update.state)) {
+          this.handleCompositionEnd();
+        }
+        this.wasComposing = composing;
+      }
 
-    return {
       destroy() {
-        destroyed = true;
-        pointerDown = false;
-        view.dom.removeEventListener('mousedown', handleMouseDown, true);
-        window.removeEventListener('mouseup', handlePointerEnd);
-        window.removeEventListener('pointercancel', handlePointerEnd);
-        window.removeEventListener('dragend', handlePointerEnd);
-        window.removeEventListener('blur', handlePointerEnd);
-      },
-    };
-  });
+        this.destroyed = true;
+        this.pointerDown = false;
+        activeViews.delete(this.view);
+        if (this.compositionFlushRaf !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.compositionFlushRaf);
+          this.compositionFlushRaf = null;
+        }
+        this.view.contentDOM.removeEventListener('compositionend', this.handleCompositionEnd);
+        this.detachPointerListeners();
+        viewTableContentWidths.delete(this.view);
+        destroyWidgetResizeTracker(this.view);
+      }
+    }
+  );
 
-  const widgetResizePlugin = ViewPlugin.define((view) => {
-    ensureWidgetResizeTracker(view);
-    return {
-      destroy() {
-        destroyWidgetResizeTracker(view);
-      },
-    };
-  });
-
-  return [
-    pointerSelectingField,
-    blockWidgetsField,
-    pointerSelectingPlugin,
-    widgetResizePlugin,
-  ];
+  return [pointerSelectingField, blockWidgetsField, blockLifecyclePlugin];
 }

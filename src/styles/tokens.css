@@ -85,6 +85,9 @@
   --beread-tree-dot-idle: rgba(31, 34, 37, 0.2);
   --beread-tree-dot-hover: rgba(31, 34, 37, 0.42);
   --beread-tree-dot-active-halo: rgba(58, 133, 247, 0.18);
+  --beread-pin-dot-idle: rgba(110, 111, 114, 0.56);
+  --beread-pin-dot-hover-bg: rgba(15, 23, 42, 0.08);
+  --beread-pin-dot-active-hover-bg: rgba(58, 133, 247, 0.14);
   --beread-bg-hover: rgba(0, 0, 0, 0.048);
   --beread-bg-hover-strong: rgba(0, 0, 0, 0.075);
   --beread-bg-selected: rgba(0, 0, 0, 0.085);
@@ -133,6 +136,11 @@
   --beread-status-purple-soft: rgba(124, 92, 255, 0.11);
   --beread-status-gold: #b87309;
   --beread-status-gold-soft: rgba(217, 130, 43, 0.14);
+
+  /* Vault Sidebar Sync Micro-Dot Semantics (Light) */
+  --beread-sync-dot-calm: rgba(54, 130, 114, 0.52);
+  --beread-sync-dot-warn: #d9483b;
+  --beread-sync-dot-warn-halo: rgba(217, 72, 59, 0.20);
 
   /* Q3 Pull-Quote, D2 Three-Dot Divider & M3 Glacier Mist Blue Highlight (Light) */
   --beread-quote-line: rgba(31, 34, 37, 0.18);
@@ -296,6 +304,9 @@
   --beread-tree-dot-idle: rgba(228, 229, 231, 0.22);
   --beread-tree-dot-hover: rgba(228, 229, 231, 0.48);
   --beread-tree-dot-active-halo: rgba(82, 150, 255, 0.24);
+  --beread-pin-dot-idle: rgba(152, 154, 158, 0.60);
+  --beread-pin-dot-hover-bg: rgba(255, 255, 255, 0.10);
+  --beread-pin-dot-active-hover-bg: rgba(82, 150, 255, 0.20);
   --beread-bg-hover: rgba(255, 255, 255, 0.06);
   --beread-bg-hover-strong: rgba(255, 255, 255, 0.095);
   --beread-bg-selected: rgba(255, 255, 255, 0.11);
@@ -344,6 +355,11 @@
   --beread-status-purple-soft: rgba(163, 139, 255, 0.15);
   --beread-status-gold: #f5b942;
   --beread-status-gold-soft: rgba(245, 158, 66, 0.18);
+
+  /* Vault Sidebar Sync Micro-Dot Semantics (Dark) */
+  --beread-sync-dot-calm: rgba(112, 196, 174, 0.48);
+  --beread-sync-dot-warn: #f87171;
+  --beread-sync-dot-warn-halo: rgba(248, 113, 113, 0.24);
 
   /* Q3 Pull-Quote, D2 Three-Dot Divider & M3 Glacier Mist Blue Highlight (Dark) */
   --beread-quote-line: rgba(228, 229, 231, 0.22);
@@ -412,8 +428,7 @@
 }
 
 /* AP1 Cool-Mist AI Assistant Panel & Elevated Crisp Composer (Dark) */
-[data-color-mode='dark'],
-[data-theme='dark'] {
+[data-color-mode='dark'] {
   --beread-ai-panel-bg: rgba(32, 36, 44, 0.91);
   --beread-ai-panel-bg-solid: #20242c;
   --beread-ai-panel-shadow:
@@ -449,7 +464,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-color-mode='light']):not([data-theme='light']) {
+  :root:not([data-color-mode='light']) {
     --beread-ai-panel-bg: rgba(32, 36, 44, 0.91);
     --beread-ai-panel-bg-solid: #20242c;
     --beread-ai-panel-shadow:
@@ -514,8 +529,7 @@
     --beread-backdrop-panel: none;
   }
 
-  [data-color-mode='dark'],
-  [data-theme='dark'] {
+  [data-color-mode='dark'] {
     --beread-ai-panel-bg: #20242c;
     --beread-ai-panel-orb-bg: #20242c;
     --beread-ai-panel-card-bg: #292f3a;
@@ -523,7 +537,7 @@
   }
 
   @media (prefers-color-scheme: dark) {
-    :root:not([data-color-mode='light']):not([data-theme='light']) {
+    :root:not([data-color-mode='light']) {
       --beread-ai-panel-bg: #20242c;
       --beread-ai-panel-orb-bg: #20242c;
       --beread-ai-panel-card-bg: #292f3a;

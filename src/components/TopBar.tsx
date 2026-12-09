@@ -1,8 +1,18 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useVaultStore } from '../stores/vaultStore';
-import type { ViewMode } from '../types';
+import type { CustomizableShortcutId, ViewMode } from '../types';
 import { displayFileName } from '../utils/fileName';
+import {
+  isComposingKeyboardEvent,
+  useOverlayDismiss,
+  useOverlayPosition,
+} from '../utils/overlayUtils';
+import {
+  formatShortcutForDisplay,
+  formatShortcutTooltip,
+  resolveShortcut,
+} from '../utils/shortcuts';
 import type { CopyPathMode } from '../utils/vaultPath';
 import {
   BookReadIcon,
@@ -14,31 +24,21 @@ import {
   FocusModeIcon,
   MoreHorizontalIcon,
   OpenFolderIcon,
+  PinIcon,
+  PlusSmallIcon,
   SearchIcon,
   SettingsGearIcon,
   SidebarToggleIcon,
   SourceCodeIcon,
-  TabPinIcon,
-  TabPlusIcon,
   TabsOverviewIcon,
   VisualEditIcon,
 } from './ChromeIcons';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import { VaultSwitcherPopover } from './VaultSwitcherPopover';
-import '../styles/vaultWorkspace.css';
 
 type TopBarContextMenuState =
-  | {
-      kind: 'tab';
-      path: string;
-      x: number;
-      y: number;
-    }
-  | {
-      kind: 'more';
-      x: number;
-      y: number;
-    };
+  | { kind: 'tab'; path: string; x: number; y: number }
+  | { kind: 'more'; x: number; y: number };
 
 interface TabDragVisualState {
   dragPath: string;
@@ -49,7 +49,6 @@ interface TabDragVisualState {
 interface TabsScrollState {
   canScrollLeft: boolean;
   canScrollRight: boolean;
-  isOverflowing: boolean;
 }
 
 interface PopoverTabEntry {
@@ -66,6 +65,31 @@ const TABS_POPOVER_FALLBACK_HEIGHT = 320;
 const TABS_POPOVER_VIEWPORT_MARGIN = 12;
 const TABS_POPOVER_TRIGGER_GAP = 6;
 const SCROLL_EPSILON_PX = 2;
+const TAB_ACTION_SELECTOR = '.beread-inline-tab-close, .beread-inline-tab-pin-btn';
+
+const VIEW_MODE_BUTTONS: ReadonlyArray<{
+  mode: 'read' | 'edit' | 'source';
+  shortcutId: CustomizableShortcutId;
+  ariaLabel: string;
+  shortLabel: string;
+  Icon: React.FC<{ size?: number }>;
+}> = [
+  { mode: 'read', shortcutId: 'viewModeRead', ariaLabel: '阅读模式', shortLabel: '阅读', Icon: BookReadIcon },
+  { mode: 'edit', shortcutId: 'viewModeEdit', ariaLabel: '可视化编辑', shortLabel: '编辑', Icon: VisualEditIcon },
+  { mode: 'source', shortcutId: 'viewModeSource', ariaLabel: '源码模式', shortLabel: '源码', Icon: SourceCodeIcon },
+];
+
+function toElement(target: EventTarget | null): Element | null {
+  return target instanceof Element
+    ? target
+    : target instanceof Node
+      ? target.parentElement
+      : null;
+}
+
+function isTabActionTarget(target: EventTarget | null): boolean {
+  return Boolean(toElement(target)?.closest(TAB_ACTION_SELECTOR));
+}
 
 function condenseHomePath(path: string): string {
   return path.replace(/^\/Users\/[^/]+(?=\/|$)/, '~');
@@ -86,10 +110,7 @@ function getParentFolderDisplay(
   if (normalizedVault && path.startsWith(`${normalizedVault}/`)) {
     const rel = path.slice(normalizedVault.length + 1);
     const parts = rel.split('/').filter(Boolean);
-    if (parts.length <= 1) {
-      return vaultName || '/';
-    }
-    return parts.slice(0, -1).join('/');
+    return parts.length <= 1 ? vaultName || '/' : parts.slice(0, -1).join('/');
   }
   const normalized = path.replace(/\/+$/, '');
   const lastSlash = normalized.lastIndexOf('/');
@@ -101,7 +122,6 @@ interface TopBarProps {
   vaultPath: string;
   vaultName: string;
   activeFilePath: string | null;
-  isDirty?: boolean;
   openTabs: string[];
   pinnedTabs: string[];
   leftSidebarOpen: boolean;
@@ -109,7 +129,6 @@ interface TopBarProps {
   hidden: boolean;
   scrolled: boolean;
   isVaultSwitcherOpen: boolean;
-  onToggleVaultSwitcher: () => void;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onCopyPath?: (path: string, mode: CopyPathMode) => void;
@@ -165,34 +184,27 @@ const TopBarComponent: React.FC<TopBarProps> = ({
   onExportPdf,
 }) => {
   const normalizedVault = vaultPath ? vaultPath.replace(/\/+$/, '') : '';
+  const shortcutOverrides = useVaultStore((s) => s.shortcutOverrides);
 
-  const isReadActive = viewMode === 'read' || viewMode === 'split';
-  const isEditActive = viewMode === 'edit';
-  const isSourceActive = viewMode === 'source';
+  const toggleLeftSidebarBinding = resolveShortcut('toggleLeftSidebar', shortcutOverrides);
+  const newTabBinding = resolveShortcut('newTab', shortcutOverrides);
+  const viewModeBindings: Record<'read' | 'edit' | 'source', string | null> = {
+    read: resolveShortcut('viewModeRead', shortcutOverrides),
+    edit: resolveShortcut('viewModeEdit', shortcutOverrides),
+    source: resolveShortcut('viewModeSource', shortcutOverrides),
+  };
+  const quickSwitcherBinding = resolveShortcut('quickSwitcher', shortcutOverrides);
+  const toggleFocusModeBinding = resolveShortcut('toggleFocusMode', shortcutOverrides);
+  const copyRichTextBinding = resolveShortcut('copyRichText', shortcutOverrides);
+  const exportPdfBinding = resolveShortcut('exportPdf', shortcutOverrides);
+  const toggleSettingsBinding = resolveShortcut('toggleSettings', shortcutOverrides);
 
   const showInlineTabs = openTabs.length >= 1;
   const isSingleTab = openTabs.length === 1;
   const pinnedSet = useMemo(() => new Set(pinnedTabs), [pinnedTabs]);
-  const orderedTabs = useMemo(() => {
-    const pinned: string[] = [];
-    const unpinned: string[] = [];
-    for (const path of openTabs) {
-      if (pinnedSet.has(path)) {
-        pinned.push(path);
-      } else {
-        unpinned.push(path);
-      }
-    }
-    return { pinned, unpinned, list: [...pinned, ...unpinned] };
-  }, [openTabs, pinnedSet]);
-  const firstUnpinnedPath =
-    orderedTabs.pinned.length > 0 && orderedTabs.unpinned.length > 0
-      ? orderedTabs.unpinned[0]
-      : null;
 
   const tabsStripRef = useRef<HTMLDivElement>(null);
   const activeTabRef = useRef<HTMLDivElement>(null);
-  const topVaultTriggerRef = useRef<HTMLButtonElement>(null);
   const tabsListBtnRef = useRef<HTMLButtonElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const tabsPopoverRef = useRef<HTMLDivElement>(null);
@@ -204,16 +216,11 @@ const TopBarComponent: React.FC<TopBarProps> = ({
   const [scrollState, setScrollState] = useState<TabsScrollState>({
     canScrollLeft: false,
     canScrollRight: false,
-    isOverflowing: false,
   });
 
   const [tabsPopoverOpen, setTabsPopoverOpen] = useState(false);
   const [tabsSearchQuery, setTabsSearchQuery] = useState('');
   const [popoverActiveIdx, setPopoverActiveIdx] = useState(0);
-  const [tabsPopoverPos, setTabsPopoverPos] = useState<{ top: number; left: number }>({
-    top: 48,
-    left: 16,
-  });
 
   const effectiveRovingTabPath =
     rovingTabPath && openTabs.includes(rovingTabPath) ? rovingTabPath : activeFilePath;
@@ -232,8 +239,6 @@ const TopBarComponent: React.FC<TopBarProps> = ({
   onContextMenuOpenChangeRef.current = onContextMenuOpenChange;
   const onReorderTabsRef = useRef(onReorderTabs);
   onReorderTabsRef.current = onReorderTabs;
-  const pinnedSetRef = useRef(pinnedSet);
-  pinnedSetRef.current = pinnedSet;
   const dragSessionRef = useRef<{
     dragPath: string;
     startX: number;
@@ -258,53 +263,46 @@ const TopBarComponent: React.FC<TopBarProps> = ({
     };
   }, []);
 
-  const updateScrollOverflow = useCallback(() => {
-    const strip = tabsStripRef.current;
-    if (!strip) {
-      setScrollState((prev) =>
-        !prev.canScrollLeft && !prev.canScrollRight && !prev.isOverflowing
-          ? prev
-          : { canScrollLeft: false, canScrollRight: false, isOverflowing: false }
-      );
-      return;
-    }
-    const maxScroll = strip.scrollWidth - strip.clientWidth;
-    const isOverflowing = maxScroll > SCROLL_EPSILON_PX;
-    const canScrollLeft = strip.scrollLeft > SCROLL_EPSILON_PX;
-    const canScrollRight = isOverflowing && strip.scrollLeft < maxScroll - SCROLL_EPSILON_PX;
+  const resetScrollState = useCallback(() => {
     setScrollState((prev) =>
-      prev.canScrollLeft === canScrollLeft &&
-      prev.canScrollRight === canScrollRight &&
-      prev.isOverflowing === isOverflowing
+      !prev.canScrollLeft && !prev.canScrollRight
         ? prev
-        : { canScrollLeft, canScrollRight, isOverflowing }
+        : { canScrollLeft: false, canScrollRight: false }
     );
   }, []);
 
+  const updateScrollOverflow = useCallback(() => {
+    const strip = tabsStripRef.current;
+    if (!strip) {
+      resetScrollState();
+      return;
+    }
+    const maxScroll = strip.scrollWidth - strip.clientWidth;
+    const canScrollLeft = strip.scrollLeft > SCROLL_EPSILON_PX;
+    const canScrollRight =
+      maxScroll > SCROLL_EPSILON_PX && strip.scrollLeft < maxScroll - SCROLL_EPSILON_PX;
+    setScrollState((prev) =>
+      prev.canScrollLeft === canScrollLeft && prev.canScrollRight === canScrollRight
+        ? prev
+        : { canScrollLeft, canScrollRight }
+    );
+  }, [resetScrollState]);
+
   useEffect(() => {
     if (!showInlineTabs) {
-      setScrollState({ canScrollLeft: false, canScrollRight: false, isOverflowing: false });
+      resetScrollState();
       return;
     }
     const strip = tabsStripRef.current;
     if (!strip) return;
 
     updateScrollOverflow();
-
-    const handleScroll = () => {
-      updateScrollOverflow();
-    };
-
-    strip.addEventListener('scroll', handleScroll, { passive: true });
+    strip.addEventListener('scroll', updateScrollOverflow, { passive: true });
     window.addEventListener('resize', updateScrollOverflow);
 
-    let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined') {
-      observer = new ResizeObserver(() => {
-        updateScrollOverflow();
-      });
-      observer.observe(strip);
-    }
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollOverflow) : null;
+    observer?.observe(strip);
 
     const rafId =
       typeof window.requestAnimationFrame === 'function'
@@ -312,33 +310,32 @@ const TopBarComponent: React.FC<TopBarProps> = ({
         : null;
 
     return () => {
-      strip.removeEventListener('scroll', handleScroll);
+      strip.removeEventListener('scroll', updateScrollOverflow);
       window.removeEventListener('resize', updateScrollOverflow);
       observer?.disconnect();
       if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [showInlineTabs, openTabs, pinnedTabs, leftSidebarOpen, updateScrollOverflow]);
+  }, [showInlineTabs, openTabs, pinnedTabs, leftSidebarOpen, resetScrollState, updateScrollOverflow]);
 
   const popoverTabEntries = useMemo<PopoverTabEntry[]>(() => {
-    return orderedTabs.list.map((path) => {
+    if (!tabsPopoverOpen) return [];
+    return openTabs.map((path) => {
       const basename = path.split('/').filter(Boolean).pop() ?? 'Untitled';
-      const label = displayFileName(basename);
-      const relPath = getRelativeTabPath(path, normalizedVault);
-      const parentFolder = getParentFolderDisplay(path, normalizedVault, vaultName);
       return {
         path,
-        label,
-        parentFolder,
-        relPath,
+        label: displayFileName(basename),
+        parentFolder: getParentFolderDisplay(path, normalizedVault, vaultName),
+        relPath: getRelativeTabPath(path, normalizedVault),
         isPinned: pinnedSet.has(path),
         isActive: path === activeFilePath,
       };
     });
-  }, [orderedTabs.list, normalizedVault, vaultName, pinnedSet, activeFilePath]);
+  }, [tabsPopoverOpen, openTabs, normalizedVault, vaultName, pinnedSet, activeFilePath]);
 
   const filteredPopoverTabs = useMemo(() => {
+    if (!tabsPopoverOpen) return [];
     const q = tabsSearchQuery.trim().toLowerCase();
     if (!q) return popoverTabEntries;
     return popoverTabEntries.filter(
@@ -347,7 +344,7 @@ const TopBarComponent: React.FC<TopBarProps> = ({
         entry.parentFolder.toLowerCase().includes(q) ||
         entry.relPath.toLowerCase().includes(q)
     );
-  }, [popoverTabEntries, tabsSearchQuery]);
+  }, [tabsPopoverOpen, popoverTabEntries, tabsSearchQuery]);
 
   const popoverTabEntriesRef = useRef(popoverTabEntries);
   popoverTabEntriesRef.current = popoverTabEntries;
@@ -358,117 +355,50 @@ const TopBarComponent: React.FC<TopBarProps> = ({
     const activeIdx = popoverTabEntriesRef.current.findIndex((t) => t.isActive);
     setPopoverActiveIdx(activeIdx >= 0 ? activeIdx : 0);
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      const frame = window.requestAnimationFrame(() => {
-        tabsSearchInputRef.current?.focus();
-      });
+      const frame = window.requestAnimationFrame(() => tabsSearchInputRef.current?.focus());
       return () => window.cancelAnimationFrame(frame);
     }
     tabsSearchInputRef.current?.focus();
   }, [tabsPopoverOpen]);
 
-  useEffect(() => {
-    if (filteredPopoverTabs.length === 0) {
-      setPopoverActiveIdx(0);
-    } else if (popoverActiveIdx >= filteredPopoverTabs.length) {
-      setPopoverActiveIdx(filteredPopoverTabs.length - 1);
-    }
-  }, [filteredPopoverTabs.length, popoverActiveIdx]);
+  const effectivePopoverActiveIdx =
+    filteredPopoverTabs.length === 0
+      ? 0
+      : Math.min(popoverActiveIdx, filteredPopoverTabs.length - 1);
 
-  useLayoutEffect(() => {
-    if (!tabsPopoverOpen || typeof window === 'undefined') return;
-    const triggerRect = tabsListBtnRef.current?.getBoundingClientRect();
-    const popRect = tabsPopoverRef.current?.getBoundingClientRect();
-    const width = popRect && popRect.width > 0 ? popRect.width : TABS_POPOVER_FALLBACK_WIDTH;
-    const height = popRect && popRect.height > 0 ? popRect.height : TABS_POPOVER_FALLBACK_HEIGHT;
+  const tabsPopoverPos = useOverlayPosition({
+    enabled: tabsPopoverOpen,
+    containerRef: tabsPopoverRef,
+    triggerRef: tabsListBtnRef,
+    initial: { x: TABS_POPOVER_VIEWPORT_MARGIN, y: 48 },
+    fallbackWidth: TABS_POPOVER_FALLBACK_WIDTH,
+    fallbackHeight: TABS_POPOVER_FALLBACK_HEIGHT,
+    margin: TABS_POPOVER_VIEWPORT_MARGIN,
+    gap: TABS_POPOVER_TRIGGER_GAP,
+    align: 'right',
+    flipVertical: false,
+    repositionKey: filteredPopoverTabs.length,
+  });
 
-    const preferredLeft = triggerRect
-      ? triggerRect.right - width
-      : TABS_POPOVER_VIEWPORT_MARGIN;
-    const preferredTop = triggerRect
-      ? triggerRect.bottom + TABS_POPOVER_TRIGGER_GAP
-      : 48;
-
-    const maxLeft = Math.max(
-      TABS_POPOVER_VIEWPORT_MARGIN,
-      window.innerWidth - width - TABS_POPOVER_VIEWPORT_MARGIN
-    );
-    const maxTop = Math.max(
-      TABS_POPOVER_VIEWPORT_MARGIN,
-      window.innerHeight - height - TABS_POPOVER_VIEWPORT_MARGIN
-    );
-
-    const clampedLeft = Math.max(
-      TABS_POPOVER_VIEWPORT_MARGIN,
-      Math.min(preferredLeft, maxLeft)
-    );
-    const clampedTop = Math.max(
-      TABS_POPOVER_VIEWPORT_MARGIN,
-      Math.min(preferredTop, maxTop)
-    );
-
-    setTabsPopoverPos((prev) =>
-      prev.left === clampedLeft && prev.top === clampedTop
-        ? prev
-        : { left: clampedLeft, top: clampedTop }
-    );
-  }, [tabsPopoverOpen, filteredPopoverTabs.length]);
-
-  useEffect(() => {
-    if (!tabsPopoverOpen || typeof window === 'undefined') return;
-
-    const handleOutsidePointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (tabsPopoverRef.current?.contains(target)) return;
-      if (tabsListBtnRef.current?.contains(target)) return;
+  useOverlayDismiss({
+    enabled: tabsPopoverOpen,
+    containerRef: tabsPopoverRef,
+    triggerRef: tabsListBtnRef,
+    onDismiss: (reason) => {
       setTabsPopoverOpen(false);
-    };
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setTabsPopoverOpen(false);
+      if (reason === 'escape') {
         tabsListBtnRef.current?.focus?.();
       }
-    };
+    },
+    dismissOnOutsidePointerDown: true,
+    dismissOnEscape: true,
+    escapeCapture: true,
+    dismissOnBlur: true,
+    dismissOnResize: true,
+  });
 
-    const handleBlur = () => {
-      setTabsPopoverOpen(false);
-    };
-
-    const handleResize = () => {
-      setTabsPopoverOpen(false);
-    };
-
-    window.addEventListener('pointerdown', handleOutsidePointerDown, true);
-    window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('blur', handleBlur);
-    window.addEventListener('resize', handleResize);
-    return () => {
-      window.removeEventListener('pointerdown', handleOutsidePointerDown, true);
-      window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('blur', handleBlur);
-      window.removeEventListener('resize', handleResize);
-    };
-  }, [tabsPopoverOpen]);
-
-  const handleTabPointerDown = (
-    e: React.PointerEvent<HTMLDivElement>,
-    path: string
-  ) => {
-    if (e.button !== 0) return;
-    const target = e.target;
-    const targetEl =
-      target instanceof Element
-        ? target
-        : target instanceof Node
-          ? target.parentElement
-          : null;
-    if (targetEl?.closest('.beread-inline-tab-close, .beread-inline-tab-pin-btn')) {
-      return;
-    }
+  const handleTabPointerDown = (e: React.PointerEvent<HTMLDivElement>, path: string) => {
+    if (e.button !== 0 || isTabActionTarget(e.target)) return;
 
     dragCleanupRef.current?.();
 
@@ -488,52 +418,34 @@ const TopBarComponent: React.FC<TopBarProps> = ({
       if (!strip) {
         return {
           stripRect: null as DOMRect | null,
-          items: [] as Array<{
-            path: string;
-            left: number;
-            right: number;
-            width: number;
-            midX: number;
-          }>,
+          items: [] as Array<{ path: string; left: number; right: number; width: number; midX: number }>,
         };
       }
       const rawStripRect = strip.getBoundingClientRect();
       const hasStripBounds = rawStripRect.width > 0 && rawStripRect.height > 0;
-      const tabEls = Array.from(
+      const items = Array.from(
         strip.querySelectorAll<HTMLElement>('.beread-inline-tab[data-tab-path]')
-      );
-      const items = tabEls
+      )
         .map((el) => {
           const rect = el.getBoundingClientRect();
-          const clippedLeft = hasStripBounds
-            ? Math.max(rect.left, rawStripRect.left)
-            : rect.left;
-          const clippedRight = hasStripBounds
-            ? Math.min(rect.right, rawStripRect.right)
-            : rect.right;
-          const clippedWidth = clippedRight - clippedLeft;
-          return {
-            path: el.dataset.tabPath ?? '',
-            left: clippedLeft,
-            right: clippedRight,
-            width: clippedWidth,
-            midX: clippedLeft + clippedWidth / 2,
-          };
+          const left = hasStripBounds ? Math.max(rect.left, rawStripRect.left) : rect.left;
+          const right = hasStripBounds ? Math.min(rect.right, rawStripRect.right) : rect.right;
+          const width = right - left;
+          return { path: el.dataset.tabPath ?? '', left, right, width, midX: left + width / 2 };
         })
         .filter((item) => Boolean(item.path) && item.width > 0);
-      return {
-        stripRect: hasStripBounds ? rawStripRect : null,
-        items,
-      };
+      return { stripRect: hasStripBounds ? rawStripRect : null, items };
     };
 
-    const { stripRect, items: measured } = snapshotTabRects();
+    let dragGeometry: ReturnType<typeof snapshotTabRects> | null = null;
     let moveRafId: number | null = null;
     let pendingMoveEvent: PointerEvent | null = null;
 
     const resolveDropTarget = (
       moveEvent: PointerEvent
     ): { overPath: string | null; placeAfter: boolean } => {
+      const stripRect = dragGeometry?.stripRect ?? null;
+      const measured = dragGeometry?.items ?? [];
       if (
         stripRect &&
         (moveEvent.clientY < stripRect.top - VERTICAL_PROXIMITY_PX ||
@@ -542,31 +454,19 @@ const TopBarComponent: React.FC<TopBarProps> = ({
         return { overPath: null, placeAfter: false };
       }
 
-      const dragIsPinned = pinnedSetRef.current.has(session.dragPath);
-
       if (measured.length > 0) {
         const directHit = measured.find(
-          (item) =>
-            moveEvent.clientX >= item.left &&
-            moveEvent.clientX <= item.right
+          (item) => moveEvent.clientX >= item.left && moveEvent.clientX <= item.right
         );
         if (directHit) {
-          if (
-            directHit.path === session.dragPath ||
-            pinnedSetRef.current.has(directHit.path) !== dragIsPinned
-          ) {
-            return { overPath: null, placeAfter: false };
-          }
-          return {
-            overPath: directHit.path,
-            placeAfter: moveEvent.clientX >= directHit.midX,
-          };
+          return directHit.path !== session.dragPath
+            ? { overPath: directHit.path, placeAfter: moveEvent.clientX >= directHit.midX }
+            : { overPath: null, placeAfter: false };
         }
 
         let closest: (typeof measured)[number] | null = null;
         let closestDist = Infinity;
         for (const item of measured) {
-          if (pinnedSetRef.current.has(item.path) !== dragIsPinned) continue;
           const dist =
             moveEvent.clientX < item.left
               ? item.left - moveEvent.clientX
@@ -578,35 +478,19 @@ const TopBarComponent: React.FC<TopBarProps> = ({
             closest = item;
           }
         }
-        if (closest && closest.path !== session.dragPath) {
-          return {
-            overPath: closest.path,
-            placeAfter: moveEvent.clientX >= closest.midX,
-          };
-        }
-        return { overPath: null, placeAfter: false };
+        return closest && closest.path !== session.dragPath
+          ? { overPath: closest.path, placeAfter: moveEvent.clientX >= closest.midX }
+          : { overPath: null, placeAfter: false };
       }
 
-      const evTarget = moveEvent.target;
-      const evEl =
-        evTarget instanceof Element
-          ? evTarget
-          : evTarget instanceof Node
-            ? evTarget.parentElement
-            : null;
-      const hitTab = evEl?.closest<HTMLElement>('.beread-inline-tab[data-tab-path]');
+      const hitTab = toElement(moveEvent.target)?.closest<HTMLElement>(
+        '.beread-inline-tab[data-tab-path]'
+      );
       const overPath = hitTab?.dataset.tabPath ?? null;
-      if (
-        !overPath ||
-        overPath === session.dragPath ||
-        pinnedSetRef.current.has(overPath) !== dragIsPinned
-      ) {
+      if (!overPath || overPath === session.dragPath) {
         return { overPath: null, placeAfter: false };
       }
-      return {
-        overPath,
-        placeAfter: moveEvent.clientX >= session.startX,
-      };
+      return { overPath, placeAfter: moveEvent.clientX >= session.startX };
     };
 
     const flushPendingMove = () => {
@@ -614,7 +498,7 @@ const TopBarComponent: React.FC<TopBarProps> = ({
       const moveEvent = pendingMoveEvent;
       pendingMoveEvent = null;
       const current = dragSessionRef.current;
-      if (!current || !current.active || !moveEvent) return;
+      if (!current?.active || !moveEvent) return;
       const resolved = resolveDropTarget(moveEvent);
       current.overPath = resolved.overPath;
       current.placeAfter = resolved.placeAfter;
@@ -640,16 +524,16 @@ const TopBarComponent: React.FC<TopBarProps> = ({
       pendingMoveEvent = null;
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('pointercancel', handlePointerCancel);
+      window.removeEventListener('pointercancel', cleanup);
       window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('blur', cleanup);
       dragSessionRef.current = null;
       dragCleanupRef.current = null;
       setTabDrag(null);
     };
 
     const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.isComposing || ev.keyCode === 229) return;
+      if (isComposingKeyboardEvent(ev)) return;
       if (dragSessionRef.current?.active && ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -658,16 +542,13 @@ const TopBarComponent: React.FC<TopBarProps> = ({
       }
     };
 
-    const handleWindowBlur = () => {
-      cleanup();
-    };
-
     const handlePointerMove = (moveEvent: PointerEvent) => {
       const current = dragSessionRef.current;
       if (!current) return;
       if (!current.active) {
         if (Math.abs(moveEvent.clientX - current.startX) < 5) return;
         current.active = true;
+        dragGeometry = snapshotTabRects();
       }
       pendingMoveEvent = moveEvent;
       if (moveRafId === null) {
@@ -693,33 +574,26 @@ const TopBarComponent: React.FC<TopBarProps> = ({
           suppressNextTabClickRef.current = false;
         }, 0);
         if (current.overPath && current.overPath !== current.dragPath) {
-          const reorder =
-            onReorderTabsRef.current ?? useVaultStore.getState().reorderTabs;
+          const reorder = onReorderTabsRef.current ?? useVaultStore.getState().reorderTabs;
           reorder(current.dragPath, current.overPath, current.placeAfter);
         }
       }
       cleanup();
     };
 
-    const handlePointerCancel = () => {
-      cleanup();
-    };
-
     dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', handlePointerCancel);
+    window.addEventListener('pointercancel', cleanup);
     window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('blur', cleanup);
   };
 
   useEffect(() => {
     if (!showInlineTabs || !isContextMenuOpen) return;
     const strip = tabsStripRef.current;
     if (!strip) return;
-    const handleScroll = () => {
-      setContextMenu(null);
-    };
+    const handleScroll = () => setContextMenu(null);
     strip.addEventListener('scroll', handleScroll, { passive: true });
     return () => strip.removeEventListener('scroll', handleScroll);
   }, [showInlineTabs, isContextMenuOpen]);
@@ -732,10 +606,10 @@ const TopBarComponent: React.FC<TopBarProps> = ({
           id: 'quick-switcher',
           label: '快速打开文档…',
           icon: <SearchIcon size={15} />,
-          shortcut: '⌘P',
-          onSelect: () => {
-            onOpenQuickSwitcher();
-          },
+          shortcut: quickSwitcherBinding
+            ? formatShortcutForDisplay(quickSwitcherBinding)
+            : undefined,
+          onSelect: () => onOpenQuickSwitcher(),
         },
       ];
       if (onToggleFocusMode) {
@@ -743,10 +617,10 @@ const TopBarComponent: React.FC<TopBarProps> = ({
           id: 'toggle-focus-mode',
           label: focusMode ? '退出专注模式' : '专注模式',
           icon: <FocusModeIcon size={15} />,
-          shortcut: '⌘⇧↩',
-          onSelect: () => {
-            onToggleFocusMode();
-          },
+          shortcut: toggleFocusModeBinding
+            ? formatShortcutForDisplay(toggleFocusModeBinding, { enterSymbol: true })
+            : undefined,
+          onSelect: () => onToggleFocusMode(),
         });
       }
       items.push(
@@ -755,39 +629,38 @@ const TopBarComponent: React.FC<TopBarProps> = ({
           id: 'copy-rich-text',
           label: '复制为富文本',
           icon: <CopyRichTextIcon size={15} />,
-          shortcut: '⌘⇧C',
+          shortcut: copyRichTextBinding
+            ? formatShortcutForDisplay(copyRichTextBinding)
+            : undefined,
           disabled: !activeFilePath,
-          onSelect: () => {
-            onCopyRichText?.();
-          },
+          onSelect: () => onCopyRichText?.(),
         },
         {
           id: 'export-html',
           label: '导出 HTML…',
           icon: <ExportHtmlIcon size={15} />,
           disabled: !activeFilePath,
-          onSelect: () => {
-            onExportHtml?.();
-          },
+          onSelect: () => onExportHtml?.(),
         },
         {
           id: 'export-pdf',
           label: '导出 PDF…',
           icon: <ExportPdfIcon size={15} />,
+          shortcut: exportPdfBinding
+            ? formatShortcutForDisplay(exportPdfBinding)
+            : undefined,
           disabled: !activeFilePath,
-          onSelect: () => {
-            onExportPdf?.();
-          },
+          onSelect: () => onExportPdf?.(),
         },
         { type: 'divider', id: 'div-more-settings' },
         {
           id: 'open-settings',
           label: hasUpdateAvailable ? '设置（发现新版本）…' : '设置…',
           icon: <SettingsGearIcon size={15} />,
-          shortcut: '⌘,',
-          onSelect: () => {
-            onOpenSettings();
-          },
+          shortcut: toggleSettingsBinding
+            ? formatShortcutForDisplay(toggleSettingsBinding)
+            : undefined,
+          onSelect: () => onOpenSettings(),
         }
       );
       return items;
@@ -800,55 +673,45 @@ const TopBarComponent: React.FC<TopBarProps> = ({
         id: 'copy-relative-path',
         label: '复制相对路径',
         icon: <CopyIcon size={14} />,
-        onSelect: () => {
-          onCopyPath?.(targetPath, 'relative');
-        },
+        onSelect: () => onCopyPath?.(targetPath, 'relative'),
       },
       {
         id: 'copy-absolute-path',
         label: '复制绝对路径',
         icon: <CopyIcon size={14} />,
-        onSelect: () => {
-          onCopyPath?.(targetPath, 'absolute');
-        },
+        onSelect: () => onCopyPath?.(targetPath, 'absolute'),
       },
       {
         id: 'reveal-in-finder',
         label: '在 Finder 中显示',
         icon: <OpenFolderIcon size={14} />,
-        onSelect: () => {
-          onRevealInFinder?.(targetPath);
-        },
+        onSelect: () => onRevealInFinder?.(targetPath),
       },
       { type: 'divider', id: 'divider-tab-actions' },
       {
         id: 'toggle-pin-tab',
         label: isPinned ? '取消固定' : '固定页签',
-        icon: <TabPinIcon size={14} />,
-        onSelect: () => {
-          onTogglePinTab?.(targetPath);
-        },
+        icon: <PinIcon size={14} />,
+        onSelect: () => onTogglePinTab?.(targetPath),
       },
       {
         id: 'close-tab',
         label: '关闭页签',
         icon: <CloseIcon size={14} />,
-        onSelect: () => {
-          onCloseTab(targetPath);
-        },
+        onSelect: () => onCloseTab(targetPath),
       },
       {
         id: 'close-other-tabs',
         label: '关闭其他页签',
         disabled: openTabs.length <= 1,
-        onSelect: () => {
-          onCloseOtherTabs?.(targetPath);
-        },
+        onSelect: () => onCloseOtherTabs?.(targetPath),
       },
     ];
   }, [
     activeFilePath,
     contextMenu,
+    copyRichTextBinding,
+    exportPdfBinding,
     focusMode,
     hasUpdateAvailable,
     onCloseOtherTabs,
@@ -864,6 +727,9 @@ const TopBarComponent: React.FC<TopBarProps> = ({
     onTogglePinTab,
     openTabs.length,
     pinnedSet,
+    quickSwitcherBinding,
+    toggleFocusModeBinding,
+    toggleSettingsBinding,
   ]);
 
   useEffect(() => {
@@ -871,12 +737,11 @@ const TopBarComponent: React.FC<TopBarProps> = ({
     const strip = tabsStripRef.current;
     if (!strip) return;
     const handleWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
       if (strip.scrollWidth <= strip.clientWidth) return;
-      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-        e.preventDefault();
-        strip.scrollLeft += e.deltaY;
-        updateScrollOverflow();
-      }
+      e.preventDefault();
+      strip.scrollLeft += e.deltaY;
+      updateScrollOverflow();
     };
     strip.addEventListener('wheel', handleWheel, { passive: false });
     return () => strip.removeEventListener('wheel', handleWheel);
@@ -905,8 +770,8 @@ const TopBarComponent: React.FC<TopBarProps> = ({
     .join(' ');
 
   const popoverStyle = {
-    top: `${tabsPopoverPos.top}px`,
-    left: `${tabsPopoverPos.left}px`,
+    top: `${tabsPopoverPos.y}px`,
+    left: `${tabsPopoverPos.x}px`,
   } as React.CSSProperties;
 
   return (
@@ -928,7 +793,7 @@ const TopBarComponent: React.FC<TopBarProps> = ({
             type="button"
             className="beread-topbar-expand-btn"
             onClick={onToggleLeftSidebar}
-            title="展开侧栏 (⌘\)"
+            title={formatShortcutTooltip('展开侧栏', toggleLeftSidebarBinding)}
             aria-label="展开侧栏"
             tabIndex={leftSidebarOpen ? -1 : 0}
           >
@@ -948,17 +813,15 @@ const TopBarComponent: React.FC<TopBarProps> = ({
                 role="tablist"
                 aria-label="已打开文档"
               >
-                {orderedTabs.list.map((path) => {
+                {openTabs.map((path) => {
                   const isActive = path === activeFilePath;
                   const isPinned = pinnedSet.has(path);
                   const relPathTooltip = getRelativeTabPath(path, normalizedVault);
                   const basename = path.split('/').filter(Boolean).pop() ?? 'Untitled';
                   const label = displayFileName(basename);
                   const isDragging = tabDrag?.dragPath === path;
-                  const isDropBefore =
-                    tabDrag?.overPath === path && !tabDrag.placeAfter;
-                  const isDropAfter =
-                    tabDrag?.overPath === path && tabDrag.placeAfter;
+                  const isDropBefore = tabDrag?.overPath === path && !tabDrag.placeAfter;
+                  const isDropAfter = tabDrag?.overPath === path && tabDrag.placeAfter;
                   const tabClassName = [
                     'beread-inline-tab',
                     isActive ? 'is-active' : '',
@@ -971,160 +834,112 @@ const TopBarComponent: React.FC<TopBarProps> = ({
                     .join(' ');
 
                   return (
-                    <React.Fragment key={path}>
-                      {path === firstUnpinnedPath && (
-                        <span
-                          className="beread-inline-tabs-group-sep"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <div
-                        ref={isActive ? activeTabRef : undefined}
-                        data-tab-path={path}
-                        role="tab"
-                        tabIndex={path === effectiveRovingTabPath ? 0 : -1}
-                        aria-selected={isActive}
-                        className={tabClassName}
-                        title={relPathTooltip}
-                        onPointerDown={(e) => handleTabPointerDown(e, path)}
-                        onClick={() => {
-                          if (suppressNextTabClickRef.current) {
-                            suppressNextTabClickRef.current = false;
-                            return;
-                          }
-                          if (!isActive) onSelectTab(path);
-                        }}
-                        onDoubleClick={(e) => {
-                          const target = e.target;
-                          const targetEl =
-                            target instanceof Element
-                              ? target
-                              : target instanceof Node
-                                ? target.parentElement
-                                : null;
-                          if (
-                            targetEl?.closest(
-                              '.beread-inline-tab-close, .beread-inline-tab-pin-btn'
-                            )
-                          ) {
-                            return;
-                          }
-                          onTogglePinTab?.(path);
-                        }}
-                        onMouseDown={(e) => {
-                          if (e.button === 1) e.preventDefault();
-                        }}
-                        onAuxClick={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            onCloseTab(path);
-                          }
-                        }}
-                        onKeyDown={(e) => {
-                          if (
-                            e.nativeEvent.isComposing ||
-                            e.keyCode === 229 ||
-                            e.nativeEvent.keyCode === 229
-                          ) {
-                            return;
-                          }
-                          const targetEl = e.target as HTMLElement | null;
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            if (
-                              targetEl?.closest(
-                                '.beread-inline-tab-close, .beread-inline-tab-pin-btn'
-                              )
-                            ) {
-                              return;
-                            }
-                            e.preventDefault();
-                            if (!isActive) onSelectTab(path);
-                            return;
-                          }
-                          if (
-                            e.key === 'ArrowRight' ||
-                            e.key === 'ArrowLeft' ||
-                            e.key === 'Home' ||
-                            e.key === 'End'
-                          ) {
-                            const strip = tabsStripRef.current;
-                            if (!strip) return;
-                            const tabEls = Array.from(
-                              strip.querySelectorAll<HTMLElement>(
-                                '.beread-inline-tab[role="tab"]'
-                              )
-                            );
-                            if (tabEls.length <= 1) return;
-                            const currentIdx = tabEls.indexOf(e.currentTarget);
-                            if (currentIdx === -1) return;
-                            e.preventDefault();
-                            const nextIdx =
-                              e.key === 'ArrowRight'
-                                ? (currentIdx + 1) % tabEls.length
-                                : e.key === 'ArrowLeft'
-                                  ? (currentIdx - 1 + tabEls.length) % tabEls.length
-                                  : e.key === 'Home'
-                                    ? 0
-                                    : tabEls.length - 1;
-                            const nextTab = tabEls[nextIdx];
-                            const nextPath = nextTab?.dataset.tabPath;
-                            if (nextTab && nextPath) {
-                              setRovingTabPath(nextPath);
-                              nextTab.focus();
-                              nextTab.scrollIntoView?.({
-                                block: 'nearest',
-                                inline: 'nearest',
-                              });
-                            }
-                          }
-                        }}
-                        onContextMenu={(e) => {
+                    <div
+                      key={path}
+                      ref={isActive ? activeTabRef : undefined}
+                      data-tab-path={path}
+                      role="tab"
+                      tabIndex={path === effectiveRovingTabPath ? 0 : -1}
+                      aria-selected={isActive}
+                      className={tabClassName}
+                      title={relPathTooltip}
+                      onPointerDown={(e) => handleTabPointerDown(e, path)}
+                      onClick={() => {
+                        if (suppressNextTabClickRef.current) {
+                          suppressNextTabClickRef.current = false;
+                          return;
+                        }
+                        if (!isActive) onSelectTab(path);
+                      }}
+                      onDoubleClick={(e) => {
+                        if (isTabActionTarget(e.target)) return;
+                        onTogglePinTab?.(path);
+                      }}
+                      onMouseDown={(e) => {
+                        if (e.button === 1) e.preventDefault();
+                      }}
+                      onAuxClick={(e) => {
+                        if (e.button === 1) {
                           e.preventDefault();
-                          e.stopPropagation();
-                          setTabsPopoverOpen(false);
-                          setContextMenu({
-                            kind: 'tab',
-                            path,
-                            x: e.clientX,
-                            y: e.clientY,
-                          });
-                        }}
-                      >
-                        {isPinned ? (
-                          <>
-                            <button
-                              type="button"
-                              className="beread-inline-tab-pin-btn"
-                              aria-label={`取消固定 ${label}`}
-                              title="取消固定页签"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onTogglePinTab?.(path);
-                              }}
-                            >
-                              <TabPinIcon size={11} />
-                            </button>
-                            <span className="beread-inline-tab-title">{label}</span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="beread-inline-tab-title">{label}</span>
-                            <button
-                              type="button"
-                              className="beread-inline-tab-close"
-                              aria-label={`关闭 ${label}`}
-                              title="关闭页签"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onCloseTab(path);
-                              }}
-                            >
-                              <CloseIcon size={11} />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </React.Fragment>
+                          if (!isPinned) onCloseTab(path);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (isComposingKeyboardEvent(e)) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          if (isTabActionTarget(e.target)) return;
+                          e.preventDefault();
+                          if (!isActive) onSelectTab(path);
+                          return;
+                        }
+                        if (
+                          e.key === 'ArrowRight' ||
+                          e.key === 'ArrowLeft' ||
+                          e.key === 'Home' ||
+                          e.key === 'End'
+                        ) {
+                          const strip = tabsStripRef.current;
+                          if (!strip) return;
+                          const tabEls = Array.from(
+                            strip.querySelectorAll<HTMLElement>('.beread-inline-tab[role="tab"]')
+                          );
+                          if (tabEls.length <= 1) return;
+                          const currentIdx = tabEls.indexOf(e.currentTarget);
+                          if (currentIdx === -1) return;
+                          e.preventDefault();
+                          const nextIdx =
+                            e.key === 'ArrowRight'
+                              ? (currentIdx + 1) % tabEls.length
+                              : e.key === 'ArrowLeft'
+                                ? (currentIdx - 1 + tabEls.length) % tabEls.length
+                                : e.key === 'Home'
+                                  ? 0
+                                  : tabEls.length - 1;
+                          const nextTab = tabEls[nextIdx];
+                          const nextPath = nextTab?.dataset.tabPath;
+                          if (nextTab && nextPath) {
+                            setRovingTabPath(nextPath);
+                            nextTab.focus();
+                            nextTab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+                          }
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setTabsPopoverOpen(false);
+                        setContextMenu({ kind: 'tab', path, x: e.clientX, y: e.clientY });
+                      }}
+                    >
+                      <span className="beread-inline-tab-title">{label}</span>
+                      {isPinned ? (
+                        <button
+                          type="button"
+                          className="beread-inline-tab-pin-btn"
+                          aria-label={`取消固定 ${label}`}
+                          title="已固定 · 点击取消固定"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTogglePinTab?.(path);
+                          }}
+                        >
+                          <span className="beread-inline-tab-pin-dot" aria-hidden="true" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="beread-inline-tab-close"
+                          aria-label={`关闭 ${label}`}
+                          title="关闭页签"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCloseTab(path);
+                          }}
+                        >
+                          <CloseIcon size={11} />
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -1134,10 +949,10 @@ const TopBarComponent: React.FC<TopBarProps> = ({
                   type="button"
                   className="beread-inline-add-btn"
                   onClick={() => (onOpenNewTab ?? onOpenQuickSwitcher)()}
-                  title="在新标签页打开文档 (⌘T)"
+                  title={formatShortcutTooltip('在新标签页打开文档', newTabBinding)}
                   aria-label="在新标签页打开文档"
                 >
-                  <TabPlusIcon size={13} />
+                  <PlusSmallIcon size={13} />
                 </button>
               </div>
             </div>
@@ -1180,42 +995,25 @@ const TopBarComponent: React.FC<TopBarProps> = ({
             aria-label="视图模式"
             data-active-mode={viewMode}
           >
-            <button
-              type="button"
-              role="radio"
-              aria-checked={isReadActive}
-              aria-label="阅读模式"
-              className={`beread-mode-seg-btn${isReadActive ? ' is-active' : ''}`}
-              title="阅读模式 · ⌘1"
-              onClick={() => onSelectViewMode('read')}
-            >
-              <BookReadIcon size={13.5} />
-              <span className="beread-mode-seg-label">阅读</span>
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={isEditActive}
-              aria-label="可视化编辑"
-              className={`beread-mode-seg-btn${isEditActive ? ' is-active' : ''}`}
-              title="可视化编辑 · ⌘2"
-              onClick={() => onSelectViewMode('edit')}
-            >
-              <VisualEditIcon size={13.5} />
-              <span className="beread-mode-seg-label">编辑</span>
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={isSourceActive}
-              aria-label="源码模式"
-              className={`beread-mode-seg-btn${isSourceActive ? ' is-active' : ''}`}
-              title="源码模式 · ⌘3"
-              onClick={() => onSelectViewMode('source')}
-            >
-              <SourceCodeIcon size={13.5} />
-              <span className="beread-mode-seg-label">源码</span>
-            </button>
+            {VIEW_MODE_BUTTONS.map(({ mode, ariaLabel, shortLabel, Icon }) => {
+              const active =
+                mode === 'read' ? viewMode === 'read' || viewMode === 'split' : viewMode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  aria-label={ariaLabel}
+                  className={`beread-mode-seg-btn${active ? ' is-active' : ''}`}
+                  title={formatShortcutTooltip(ariaLabel, viewModeBindings[mode], 'dot')}
+                  onClick={() => onSelectViewMode(mode)}
+                >
+                  <Icon size={13.5} />
+                  <span className="beread-mode-seg-label">{shortLabel}</span>
+                </button>
+              );
+            })}
           </div>
 
           <button
@@ -1229,11 +1027,7 @@ const TopBarComponent: React.FC<TopBarProps> = ({
                 return;
               }
               const rect = e.currentTarget.getBoundingClientRect();
-              setContextMenu({
-                kind: 'more',
-                x: rect.right,
-                y: rect.bottom + 6,
-              });
+              setContextMenu({ kind: 'more', x: rect.right, y: rect.bottom + 6 });
             }}
             data-tooltip={hasUpdateAvailable ? '更多 · 发现新版本' : '更多操作'}
             aria-label={hasUpdateAvailable ? '更多操作（发现新版本）' : '更多操作'}
@@ -1248,7 +1042,7 @@ const TopBarComponent: React.FC<TopBarProps> = ({
         </div>
 
         {!leftSidebarOpen && isVaultSwitcherOpen && (
-          <VaultSwitcherPopover anchor="topbar" triggerRef={topVaultTriggerRef} />
+          <VaultSwitcherPopover anchor="topbar" />
         )}
       </header>
 
@@ -1262,33 +1056,19 @@ const TopBarComponent: React.FC<TopBarProps> = ({
             aria-label="所有已打开页签"
             style={popoverStyle}
             onKeyDown={(e) => {
-              if (
-                e.nativeEvent.isComposing ||
-                e.keyCode === 229 ||
-                e.nativeEvent.keyCode === 229
-              ) {
-                return;
-              }
-              if (e.key === 'ArrowDown') {
+              if (isComposingKeyboardEvent(e)) return;
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 e.preventDefault();
-                if (filteredPopoverTabs.length > 0) {
-                  setPopoverActiveIdx((prev) => (prev + 1) % filteredPopoverTabs.length);
-                }
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                if (filteredPopoverTabs.length > 0) {
-                  setPopoverActiveIdx(
-                    (prev) =>
-                      (prev - 1 + filteredPopoverTabs.length) % filteredPopoverTabs.length
-                  );
+                const len = filteredPopoverTabs.length;
+                if (len > 0) {
+                  const delta = e.key === 'ArrowDown' ? 1 : -1;
+                  setPopoverActiveIdx((prev) => (Math.min(prev, len - 1) + delta + len) % len);
                 }
               } else if (e.key === 'Enter') {
-                const chosen = filteredPopoverTabs[popoverActiveIdx];
+                const chosen = filteredPopoverTabs[effectivePopoverActiveIdx];
                 if (chosen) {
                   e.preventDefault();
-                  if (!chosen.isActive) {
-                    onSelectTab(chosen.path);
-                  }
+                  if (!chosen.isActive) onSelectTab(chosen.path);
                   setTabsPopoverOpen(false);
                 }
               }
@@ -1310,8 +1090,8 @@ const TopBarComponent: React.FC<TopBarProps> = ({
               />
               <span className="beread-tabs-popover-meta">
                 {tabsSearchQuery.trim()
-                  ? `${filteredPopoverTabs.length}/${orderedTabs.list.length}`
-                  : `${orderedTabs.list.length}`}
+                  ? `${filteredPopoverTabs.length}/${openTabs.length}`
+                  : `${openTabs.length}`}
               </span>
             </div>
 
@@ -1324,7 +1104,7 @@ const TopBarComponent: React.FC<TopBarProps> = ({
                 aria-label="已打开页签列表"
               >
                 {filteredPopoverTabs.map((entry, idx) => {
-                  const isHighlighted = idx === popoverActiveIdx;
+                  const isHighlighted = idx === effectivePopoverActiveIdx;
                   const itemClassName = [
                     'beread-tabs-popover-item',
                     entry.isActive ? 'is-active' : '',
@@ -1341,9 +1121,7 @@ const TopBarComponent: React.FC<TopBarProps> = ({
                       className={itemClassName}
                       onMouseEnter={() => setPopoverActiveIdx(idx)}
                       onClick={() => {
-                        if (!entry.isActive) {
-                          onSelectTab(entry.path);
-                        }
+                        if (!entry.isActive) onSelectTab(entry.path);
                         setTabsPopoverOpen(false);
                       }}
                     >
@@ -1356,16 +1134,15 @@ const TopBarComponent: React.FC<TopBarProps> = ({
                               title="已固定"
                               aria-label="已固定"
                             >
-                              <TabPinIcon size={11} />
+                              <span
+                                className="beread-tabs-popover-pin-dot"
+                                aria-hidden="true"
+                              />
                             </span>
                           )}
-                          <span className="beread-tabs-popover-title-text">
-                            {entry.label}
-                          </span>
+                          <span className="beread-tabs-popover-title-text">{entry.label}</span>
                         </span>
-                        <span className="beread-tabs-popover-folder">
-                          {entry.parentFolder}
-                        </span>
+                        <span className="beread-tabs-popover-folder">{entry.parentFolder}</span>
                       </span>
                       <button
                         type="button"

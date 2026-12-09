@@ -1,13 +1,14 @@
 import React from 'react';
 import { act, render } from '@testing-library/react';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
+import { syntaxTree } from '@codemirror/language';
 import { EditorSelection, EditorState, Text } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { EditorView, keymap, type WidgetType } from '@codemirror/view';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { useVaultStore } from '../../stores/vaultStore';
 import { classifyMediaKind, parseMediaEmbedMeta } from '../richMedia';
 import {
   blockWidgetsBlocksFacet,
-  computeFrontmatterRemovalRange,
   createBlockWidgetsExtension,
   extractTableCellMarkdown,
   forceRescanBlocksEffect,
@@ -20,10 +21,12 @@ import {
 import {
   computeListIndentLevel,
   createInlineLivePreviewExtension,
+  documentLinkRefsField,
   findPlainNewlineSplitOrMergeEdit,
   isCalloutLastLine,
   isPlainQuoteFirstLine,
   isPlainQuoteLastLine,
+  multilineObsCommentsField,
   type PlainNewlineEdit,
 } from './inlineDecorations';
 import {
@@ -32,14 +35,13 @@ import {
   handleSmartEnter,
   handleTabIndent,
   htmlToCleanMarkdown,
-  insertMarkdownSnippet,
   isLikelyUrl,
   toggleBlockquote,
   toggleHeadingLevel,
   toggleInlineWrap,
   toggleListType,
 } from './commands';
-import { BubbleToolbar, FRONTMATTER_HEAD_RE, SLASH_MENU_ITEMS } from './overlays';
+import { BubbleToolbar, SLASH_MENU_ITEMS } from './overlays';
 import {
   cycleColumnAlignment,
   deleteTableColumn,
@@ -160,9 +162,10 @@ describe('tableParser', () => {
     expect(parsed).toEqual({
       headers: ['A', 'B', 'C'],
       alignments: [null, 'center', 'right'],
+      // Extra cells survive in the model (never dropped on write) but are not rendered.
       rows: [
         ['1', '2', ''],
-        ['x', 'y', 'z'],
+        ['x', 'y', 'z', 'extra'],
       ],
       leadingIndent: '',
     });
@@ -361,13 +364,6 @@ describe('commands: inline formatting & block toggles', () => {
 
     toggleBlockquote(view);
     expect(view.state.doc.toString()).toBe('line 1\nline 2');
-  });
-
-  it('inserts markdown snippet with custom cursorOffset', () => {
-    const view = createTestView('Hello ', { anchor: 6 });
-    insertMarkdownSnippet(view, '[](https://example.com)', 1);
-    expect(view.state.doc.toString()).toBe('Hello [](https://example.com)');
-    expect(view.state.selection.main.head).toBe(7);
   });
 });
 
@@ -600,6 +596,95 @@ describe('commands: URL detection, HTML-to-Markdown, and keymap', () => {
     expect(md).toContain('| A    | 1    |');
   });
 
+  it('handles tables, nested lists, links, code spans/fences, images, and line breaks in htmlToCleanMarkdown', () => {
+    expect(htmlToCleanMarkdown('   ')).toBe('');
+
+    // Tables: style text-align, ragged rows, <br> inside cells, empty table, nested table ignored
+    const tableMd = htmlToCleanMarkdown(`
+      <table>
+        <tr>
+          <th style="text-align: center">Topic</th>
+          <th>Detail</th>
+        </tr>
+        <tr>
+          <td>Line 1<br>Line 2</td>
+          <td><strong>Important</strong></td>
+          <td>Extra</td>
+        </tr>
+      </table>
+      <table><tr></tr></table>
+    `);
+    expect(tableMd).toBe(
+      [
+        '| Topic            | Detail        |       |',
+        '| :--------------: | ------------- | ----- |',
+        '| Line 1<br>Line 2 | **Important** | Extra |',
+      ].join('\n')
+    );
+
+    const nestedTableMd = htmlToCleanMarkdown(
+      '<table><tr><th>Outer</th></tr><tr><td>Top<table><tr><td>Inner</td></tr></table></td></tr></table>'
+    );
+    expect(nestedTableMd.split('\n')).toHaveLength(3);
+
+    // Nested lists: nested <ul>, <ol start>, <p> inside <li>, checkbox inside <p>
+    const listMd = htmlToCleanMarkdown(`
+      <ul>
+        <li><p>Parent</p>
+          <ul>
+            <li>Child A</li>
+            <li>Child B</li>
+          </ul>
+        </li>
+        <li>
+          <p><input type="checkbox" checked> Nested task</p>
+          <ol start="3">
+            <li>Third</li>
+            <li>Fourth</li>
+          </ol>
+        </li>
+      </ul>
+    `);
+    expect(listMd).toBe(
+      [
+        '- Parent',
+        '  - Child A',
+        '  - Child B',
+        '- [x] Nested task',
+        '  3. Third',
+        '  4. Fourth',
+      ].join('\n')
+    );
+
+    // Links: empty label falls back to href, missing href unwraps, formatted label preserved
+    const linkMd = htmlToCleanMarkdown(
+      '<p><a href="https://example.com"></a> and <a>plain</a> and <a href="/docs"><strong>Docs</strong></a></p>'
+    );
+    expect(linkMd).toBe(
+      '[https://example.com](https://example.com) and plain and [**Docs**](/docs)'
+    );
+
+    // Code: inline backticks, padded spaces, fenced triple backticks, lang- class on <pre>
+    const codeMd = htmlToCleanMarkdown(
+      '<p>Run <code>`a`</code> and <code> b </code></p><pre class="lang-py">print("```")\n</pre>'
+    );
+    expect(codeMd).toBe(
+      'Run `` `a` `` and `  b  `\n\n````py\nprint("```")\n````'
+    );
+
+    // Images: missing alt allowed, missing src omitted
+    const imgMd = htmlToCleanMarkdown(
+      '<p><img src="https://example.com/pic.png"><img alt="missing src"></p>'
+    );
+    expect(imgMd).toBe('![](https://example.com/pic.png)');
+
+    // Line breaks, inline marker variants, skipped tags, and multi-paragraph blockquotes
+    const miscMd = htmlToCleanMarkdown(
+      '<style>.x{color:red}</style><p>a<b> b </b>c<i>d</i><s>e</s><mark>f</mark><strong>   </strong><br>g</p><blockquote><p>First</p><p>Second</p></blockquote>'
+    );
+    expect(miscMd).toBe('a **b** c*d*~~e~~==f==\ng\n\n> First\n>\n> Second');
+  });
+
   it('creates a valid Live Preview keymap extension wiring all expected shortcuts', () => {
     const onOpenLinkPopover = vi.fn();
     const onSendToAi = vi.fn();
@@ -650,89 +735,62 @@ describe('commands: URL detection, HTML-to-Markdown, and keymap', () => {
     expect(aiBinding?.run?.(view)).toBe(true);
     expect(onSendToAi).toHaveBeenCalledWith(view);
   });
+
+  it('supports custom sendToAiKey and null unbinding in createLivePreviewKeymap', () => {
+    const onSendToAi = vi.fn();
+
+    // Custom key via second parameter
+    const customState = EditorState.create({
+      doc: 'hello',
+      extensions: [createLivePreviewKeymap({ onSendToAi }, 'Mod-Shift-l')],
+    });
+    const customBindings = customState.facet(keymap).flat();
+    expect(customBindings.some((b) => b.key === 'Mod-l')).toBe(false);
+    const customAi = customBindings.find((b) => b.key === 'Mod-Shift-l');
+    expect(customAi).toBeDefined();
+
+    const view = createTestView('hello');
+    expect(customAi?.run?.(view)).toBe(true);
+    expect(onSendToAi).toHaveBeenCalledWith(view);
+
+    // Null unbinding removes the sendToAi binding while preserving formatting shortcuts
+    const unboundState = EditorState.create({
+      doc: 'hello',
+      extensions: [createLivePreviewKeymap({ onSendToAi }, null)],
+    });
+    const unboundBindings = unboundState.facet(keymap).flat();
+    expect(unboundBindings.some((b) => b.key === 'Mod-l')).toBe(false);
+    expect(unboundBindings.some((b) => b.key === 'Mod-Shift-l')).toBe(false);
+    expect(unboundBindings.some((b) => b.key === 'Mod-b')).toBe(true);
+
+    // Rebinding sendToAiKey to Mod-b or suppressing formatting keys gives user binding priority over Mod-b bold
+    const reboundToBoldState = EditorState.create({
+      doc: 'hello',
+      extensions: [
+        createLivePreviewKeymap(
+          {
+            onSendToAi,
+            suppressedFormattingKeys: new Set(['Mod-b', 'Mod-k']),
+          },
+          'Mod-b'
+        ),
+      ],
+    });
+    const reboundBindings = reboundToBoldState.facet(keymap).flat();
+    const modBEntries = reboundBindings.filter((b) => b.key === 'Mod-b');
+    expect(modBEntries).toHaveLength(1);
+    expect(reboundBindings.some((b) => b.key === 'Mod-k')).toBe(false);
+    expect(reboundBindings.some((b) => b.key === 'Mod-i')).toBe(true);
+
+    onSendToAi.mockClear();
+    const boldOverrideView = createTestView('hello', { anchor: 0, head: 5 });
+    expect(modBEntries[0]?.run?.(boldOverrideView)).toBe(true);
+    expect(onSendToAi).toHaveBeenCalledWith(boldOverrideView);
+    expect(boldOverrideView.state.doc.toString()).toBe('hello');
+  });
 });
 
-describe('frontmatter helpers: removal range, empty regex, and /frontmatter slash command', () => {
-  it('computes byte-preserving removal ranges for LF, CRLF, separator blank lines, no body, and BOM', () => {
-    // LF with separator blank line + body
-    const lfWithBlank = '---\ntitle: Hello\n---\n\n# Heading\nBody';
-    const lfEnd = '---\ntitle: Hello\n---'.length;
-    const r1 = computeFrontmatterRemovalRange(lfWithBlank, 0, lfEnd);
-    expect(lfWithBlank.slice(0, r1.from) + lfWithBlank.slice(r1.to)).toBe(
-      '# Heading\nBody'
-    );
-
-    // LF with two blank lines consumes at most ONE separator blank line
-    const lfTwoBlanks = '---\ntitle: Hello\n---\n\n\n# Heading';
-    const r2 = computeFrontmatterRemovalRange(lfTwoBlanks, 0, lfEnd);
-    expect(lfTwoBlanks.slice(0, r2.from) + lfTwoBlanks.slice(r2.to)).toBe(
-      '\n# Heading'
-    );
-
-    // LF with no separator blank line before body
-    const lfNoBlank = '---\ntitle: Hello\n---\n# Heading';
-    const r3 = computeFrontmatterRemovalRange(lfNoBlank, 0, lfEnd);
-    expect(lfNoBlank.slice(0, r3.from) + lfNoBlank.slice(r3.to)).toBe(
-      '# Heading'
-    );
-
-    // CRLF with separator blank line + body
-    const crlfWithBlank = '---\r\ntitle: Hello\r\n---\r\n\r\n# Heading\r\nBody';
-    const crlfEnd = '---\r\ntitle: Hello\r\n---'.length;
-    const r4 = computeFrontmatterRemovalRange(crlfWithBlank, 0, crlfEnd);
-    expect(crlfWithBlank.slice(0, r4.from) + crlfWithBlank.slice(r4.to)).toBe(
-      '# Heading\r\nBody'
-    );
-
-    // No body (with and without trailing newline)
-    const noBodyNoNl = '---\ntitle: \n---';
-    const r5 = computeFrontmatterRemovalRange(noBodyNoNl, 0, noBodyNoNl.length);
-    expect(noBodyNoNl.slice(0, r5.from) + noBodyNoNl.slice(r5.to)).toBe('');
-
-    const noBodyWithNl = '---\ntitle: \n---\n';
-    const r6 = computeFrontmatterRemovalRange(
-      noBodyWithNl,
-      0,
-      '---\ntitle: \n---'.length
-    );
-    expect(noBodyWithNl.slice(0, r6.from) + noBodyWithNl.slice(r6.to)).toBe('');
-
-    // Leading UTF-8 BOM is preserved
-    const bomWithBody = '\uFEFF---\ntitle: Hello\n---\n\nBody';
-    const bomEnd = '\uFEFF---\ntitle: Hello\n---'.length;
-    const r7 = computeFrontmatterRemovalRange(bomWithBody, 0, bomEnd);
-    expect(r7.from).toBe(1);
-    expect(bomWithBody.slice(0, r7.from) + bomWithBody.slice(r7.to)).toBe(
-      '\uFEFFBody'
-    );
-
-    const bomNoBody = '\uFEFF---\ntitle: \n---\n';
-    const r8 = computeFrontmatterRemovalRange(
-      bomNoBody,
-      0,
-      '\uFEFF---\ntitle: \n---'.length
-    );
-    expect(r8.from).toBe(1);
-    expect(bomNoBody.slice(0, r8.from) + bomNoBody.slice(r8.to)).toBe('\uFEFF');
-  });
-
-  it('matches empty and non-empty frontmatter consistently with detectYamlFrontmatterEnd', () => {
-    expect(FRONTMATTER_HEAD_RE.test('---\n---')).toBe(true);
-    expect(FRONTMATTER_HEAD_RE.test('---\r\n---')).toBe(true);
-    expect(FRONTMATTER_HEAD_RE.test('---\n...')).toBe(true);
-    expect(FRONTMATTER_HEAD_RE.test('---\r\n...\r\nBody')).toBe(true);
-    expect(FRONTMATTER_HEAD_RE.test('\uFEFF---\n---')).toBe(true);
-    expect(FRONTMATTER_HEAD_RE.test('\uFEFF---\r\ntitle: A\r\n...\r\n')).toBe(
-      true
-    );
-    expect(FRONTMATTER_HEAD_RE.test('---\ntitle: A\n---\n\nBody')).toBe(true);
-
-    expect(FRONTMATTER_HEAD_RE.test('---')).toBe(false);
-    expect(FRONTMATTER_HEAD_RE.test('---\n')).toBe(false);
-    expect(FRONTMATTER_HEAD_RE.test('---\ntitle: A\n')).toBe(false);
-    expect(FRONTMATTER_HEAD_RE.test('---\n---extra\n')).toBe(false);
-  });
-
+describe('frontmatter /frontmatter slash command', () => {
   it('omits /frontmatter (文档属性) from SlashMenu under Scheme A zero-noise frontmatter UX', () => {
     const fmItem = SLASH_MENU_ITEMS.find((item) => item.id === 'frontmatter');
     expect(fmItem).toBeUndefined();
@@ -1252,6 +1310,13 @@ describe('Wave 2 fixes: table <br>/pipes/padding, IME .compose fast path, and Fr
   });
 
   it('mounts Smart Table frame with attachSmartTableFrame and invokes its dispose callback on view destroy', () => {
+    // jsdom has no layout: give table containers a width so smart layout runs.
+    const tableWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return /beread-(?:lp-)?table-(?:wrap|scroll|frame)/.test(this.className) ? 720 : 0;
+      });
+    onTestFinished(() => tableWidthSpy.mockRestore());
     const observedTargets: Element[] = [];
     const disconnectSpy = vi.fn();
     const OriginalResizeObserver = globalThis.ResizeObserver;
@@ -1358,7 +1423,7 @@ describe('Read/Edit parity, newline fast path, live multimedia widgets, and over
         doc: '### Heading\n\nBody line\n> Quote line',
         selection: EditorSelection.cursor(11),
         extensions: [
-          markdown({ base: markdownLanguage }),
+          markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
           createInlineLivePreviewExtension({
             resolveAssetUrl: (s) => s,
             onLinkClick: vi.fn(),
@@ -1429,7 +1494,7 @@ describe('Read/Edit parity, newline fast path, live multimedia widgets, and over
         doc: docText,
         selection: EditorSelection.cursor(docText.length),
         extensions: [
-          markdown({ base: markdownLanguage }),
+          markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
           createInlineLivePreviewExtension({
             resolveAssetUrl: (s) => `asset://rel/${s}`,
             resolveWikilinkAsset,
@@ -1692,5 +1757,638 @@ describe('Read/Edit parity, newline fast path, live multimedia widgets, and over
     expect(onClose3).toHaveBeenCalledTimes(1);
     expect(res3.container.querySelector('.beread-lp-bubble')).toBeNull();
     res3.unmount();
+  });
+});
+
+describe('incremental inline state, per-file embed revisions, media heights/wrappers, width image deletion, math Smart Enter, and BOM', () => {
+  function collectViewWidgets(view: EditorView): WidgetType[] {
+    const widgets: WidgetType[] = [];
+    for (const source of view.state.facet(EditorView.decorations)) {
+      const set = typeof source === 'function' ? source(view) : source;
+      set.between(0, view.state.doc.length, (_from, _to, deco) => {
+        if (deco.spec.widget) {
+          widgets.push(deco.spec.widget);
+        }
+      });
+    }
+    return widgets;
+  }
+
+  it('keeps documentLinkRefsField cached across plain prose edits and recomputes on ref-def, multiline URL, fence, or BOM edits', () => {
+    const doc = [
+      '\uFEFF[bomref]: https://bom.example',
+      'See [docs] and [multi].',
+      '',
+      '[docs]: https://docs.example',
+      '[multi]:',
+      'https://multi.example',
+    ].join('\n');
+
+    let state = EditorState.create({
+      doc,
+      extensions: [documentLinkRefsField],
+    });
+
+    const initialRefs = state.field(documentLinkRefsField);
+    expect(initialRefs.get('bomref')).toBe('https://bom.example');
+    expect(initialRefs.get('docs')).toBe('https://docs.example');
+    expect(initialRefs.get('multi')).toBe('https://multi.example');
+
+    // Editing unrelated prose keeps the exact same Map reference (no full rescan)
+    const prosePos = state.doc.line(2).to;
+    state = state.update({
+      changes: { from: prosePos, to: prosePos, insert: ' extra' },
+    }).state;
+    expect(state.field(documentLinkRefsField)).toBe(initialRefs);
+
+    // Editing a link-reference definition line recomputes
+    const docsLine = state.doc.line(4);
+    state = state.update({
+      changes: {
+        from: docsLine.from,
+        to: docsLine.to,
+        insert: '[docs]: https://updated.example',
+      },
+    }).state;
+    const afterDefEdit = state.field(documentLinkRefsField);
+    expect(afterDefEdit).not.toBe(initialRefs);
+    expect(afterDefEdit.get('docs')).toBe('https://updated.example');
+
+    // Editing the continuation URL line of a 2-line definition recomputes
+    const multiUrlLine = state.doc.line(6);
+    state = state.update({
+      changes: {
+        from: multiUrlLine.from,
+        to: multiUrlLine.to,
+        insert: 'https://multi-v2.example',
+      },
+    }).state;
+    expect(state.field(documentLinkRefsField).get('multi')).toBe(
+      'https://multi-v2.example'
+    );
+
+    // Inserting a code fence above `[docs]` hides it
+    const line3 = state.doc.line(3);
+    state = state.update({
+      changes: { from: line3.from, to: line3.to, insert: '```' },
+    }).state;
+    expect(state.field(documentLinkRefsField).has('docs')).toBe(false);
+  });
+
+  it('tracks multiline Obsidian comments once per transaction in multilineObsCommentsField and remaps on plain edits', () => {
+    const doc = [
+      'Intro line',
+      '',
+      '%%',
+      'Hidden line 1',
+      'Hidden line 2',
+      '%%',
+      '',
+      'Tail line',
+    ].join('\n');
+
+    let state = EditorState.create({
+      doc,
+      extensions: [multilineObsCommentsField],
+    });
+
+    const initialBlocks = state.field(multilineObsCommentsField);
+    expect(initialBlocks).toHaveLength(1);
+    expect(initialBlocks[0].startLine).toBe(3);
+    expect(initialBlocks[0].endLine).toBe(6);
+
+    // Editing after the comment block keeps the exact same array reference
+    const tailPos = state.doc.line(8).to;
+    state = state.update({
+      changes: { from: tailPos, to: tailPos, insert: '!' },
+    }).state;
+    expect(state.field(multilineObsCommentsField)).toBe(initialBlocks);
+
+    // Inserting a newline before the comment remaps line numbers cleanly
+    const introPos = state.doc.line(1).to;
+    state = state.update({
+      changes: { from: introPos, to: introPos, insert: '\nSecond intro' },
+    }).state;
+    const remapped = state.field(multilineObsCommentsField);
+    expect(remapped).toHaveLength(1);
+    expect(remapped[0].startLine).toBe(4);
+    expect(remapped[0].endLine).toBe(7);
+
+    // Removing the closing `%%` recomputes and clears the block
+    const closeLine = state.doc.line(7);
+    state = state.update({
+      changes: { from: closeLine.from, to: closeLine.to, insert: '' },
+    }).state;
+    expect(state.field(multilineObsCommentsField)).toHaveLength(0);
+  });
+
+  it('keys note embeds by fileRevisionByPath so saving the current note does not rebuild embeds of other notes', async () => {
+    const prev = useVaultStore.getState();
+    const targetPath = '/DemoVault/TargetNote.md';
+    const currentPath = '/DemoVault/CurrentNote.md';
+
+    try {
+      useVaultStore.setState({
+        vaultPath: '/DemoVault',
+        activePath: currentPath,
+        tree: [
+          { name: 'CurrentNote.md', path: currentPath, isDir: false },
+          { name: 'TargetNote.md', path: targetPath, isDir: false },
+        ],
+        tabDocs: {
+          ...prev.tabDocs,
+          [targetPath]: {
+            path: targetPath,
+            content: 'Original target content',
+            savedContent: 'Original target content',
+            lastDiskContent: 'Original target content',
+            sha256: 'sha-1',
+            isDirty: false,
+            externalConflict: null,
+            undoStack: [],
+            redoStack: [],
+            loaded: true,
+          },
+        },
+        fileRevisionSeq: 0,
+        fileRevisionByPath: {},
+      });
+
+      const docText = 'Intro\n\n![[TargetNote]]\n\nTail';
+      const parent = document.createElement('div');
+      document.body.appendChild(parent);
+      const view = new EditorView({
+        parent,
+        state: EditorState.create({
+          doc: docText,
+          selection: EditorSelection.cursor(docText.length),
+          extensions: [
+            markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
+            createInlineLivePreviewExtension({
+              resolveAssetUrl: (s) => s,
+              onLinkClick: vi.fn(),
+              getColorMode: () => 'light',
+            }),
+          ],
+        }),
+      });
+      mountedViews.push(view);
+
+      const wrap = parent.querySelector<HTMLElement>('.beread-lp-embed-wrap');
+      expect(wrap).not.toBeNull();
+      const initialCard = wrap!.querySelector<HTMLElement>(
+        '.beread-embed-card.beread-lp-embed-card'
+      );
+      expect(initialCard).not.toBeNull();
+      expect(initialCard!.textContent).toContain('Original target content');
+
+      // Saving the current note increments global seq & currentPath revision only -> embed card DOM stays intact
+      useVaultStore.setState({
+        fileRevisionSeq: 1,
+        fileRevisionByPath: { [currentPath]: 1 },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const afterCurrentSaveCard = parent.querySelector<HTMLElement>(
+        '.beread-embed-card.beread-lp-embed-card'
+      );
+      expect(afterCurrentSaveCard).toBe(initialCard);
+
+      // Saving the embedded target note bumps targetPath revision -> embed card refreshes with updated content
+      useVaultStore.setState({
+        tabDocs: {
+          ...useVaultStore.getState().tabDocs,
+          [targetPath]: {
+            ...useVaultStore.getState().tabDocs[targetPath],
+            content: 'Updated target content',
+            savedContent: 'Updated target content',
+            lastDiskContent: 'Updated target content',
+          },
+        },
+        fileRevisionSeq: 2,
+        fileRevisionByPath: { [currentPath]: 1, [targetPath]: 1 },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const afterTargetSaveCard = parent.querySelector<HTMLElement>(
+        '.beread-embed-card.beread-lp-embed-card'
+      );
+      expect(afterTargetSaveCard).not.toBeNull();
+      expect(afterTargetSaveCard!.textContent).toContain(
+        'Updated target content'
+      );
+
+      view.destroy();
+      parent.remove();
+    } finally {
+      useVaultStore.setState({
+        vaultPath: prev.vaultPath,
+        activePath: prev.activePath,
+        tree: prev.tree,
+        tabDocs: prev.tabDocs,
+        fileRevisionSeq: prev.fileRevisionSeq,
+        fileRevisionByPath: prev.fileRevisionByPath,
+      });
+    }
+  });
+
+  it('wraps inline block widgets in height-map-safe wrappers, provides estimatedHeight, and revokes inline media Blob URLs on destroy', async () => {
+    const createdBlobUrls: string[] = [];
+    const revokedBlobUrls: string[] = [];
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+
+    URL.createObjectURL = vi.fn(() => {
+      const url = `blob:inline-media-${createdBlobUrls.length + 1}`;
+      createdBlobUrls.push(url);
+      return url;
+    });
+    URL.revokeObjectURL = vi.fn((url: string) => {
+      revokedBlobUrls.push(url);
+    });
+
+    try {
+      const docText = [
+        '![Sized|400](sized-test.png)',
+        '![Plain](plain-test.png)',
+        'Watch ![Clip|640x360](clip.mp4) now',
+        'Listen ![Track](voice.mp3) now',
+        'Read ![Deck|800x600](slides.pdf) now',
+        '',
+      ].join('\n');
+
+      const parent = document.createElement('div');
+      document.body.appendChild(parent);
+      const view = new EditorView({
+        parent,
+        state: EditorState.create({
+          doc: docText,
+          selection: EditorSelection.cursor(docText.length),
+          extensions: [
+            markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
+            createInlineLivePreviewExtension({
+              resolveAssetUrl: (s) => `asset://vault/${s}`,
+              readBinaryBase64: vi.fn().mockResolvedValue({
+                base64: 'JVBERi0xLjQK',
+                mime: 'application/pdf',
+              }),
+              onLinkClick: vi.fn(),
+              getColorMode: () => 'light',
+            }),
+          ],
+        }),
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(
+        parent.querySelectorAll('.beread-lp-image-wrap > .beread-lp-image-card')
+      ).toHaveLength(2);
+      expect(
+        parent.querySelectorAll(
+          '.beread-lp-media-inline-wrap > .cm-lp-media-card.beread-lp-media-card.is-inline'
+        )
+      ).toHaveLength(3);
+
+      const widgets = collectViewWidgets(view);
+      const heights = widgets.map((w) => w.estimatedHeight);
+      // Sized image (400px -> 400*0.625 + 20 = 270), plain image (-1), video (360+12+28 = 400), audio (96), pdf (600+48 = 648)
+      expect(heights).toContain(270);
+      expect(heights).toContain(-1);
+      expect(heights).toContain(400);
+      expect(heights).toContain(96);
+      expect(heights).toContain(648);
+
+      // Destroying the view must revoke Blob URLs tracked on the wrapper root
+      view.destroy();
+      parent.remove();
+      expect(revokedBlobUrls).toEqual(['blob:inline-media-1']);
+    } finally {
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('deletes the exact range of an image written with width syntax even after earlier edits shift offsets', () => {
+    const docText = 'Intro line\n\nBefore ![Hero Banner|320](hero.png) after\n';
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: docText,
+        selection: EditorSelection.cursor(docText.length),
+        extensions: [
+          markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
+          createInlineLivePreviewExtension({
+            resolveAssetUrl: (s) => `asset://rel/${s}`,
+            onLinkClick: vi.fn(),
+            getColorMode: () => 'light',
+          }),
+        ],
+      }),
+    });
+    mountedViews.push(view);
+
+    // Edit line 1 via single-line fast path so line 3's image widget keeps stale initial offsets
+    const line1End = view.state.doc.line(1).to;
+    view.dispatch({
+      selection: EditorSelection.cursor(line1End),
+    });
+    view.dispatch({
+      changes: { from: line1End, to: line1End, insert: ' extended' },
+      selection: EditorSelection.cursor(line1End + ' extended'.length),
+    });
+
+    const deleteBtn = parent.querySelector<HTMLButtonElement>(
+      '.beread-lp-image-delete'
+    );
+    expect(deleteBtn).not.toBeNull();
+    deleteBtn!.click();
+
+    expect(view.state.doc.toString()).toBe(
+      'Intro line extended\n\nBefore  after\n'
+    );
+  });
+
+  it('does not continue lists or quotes on Smart Enter inside $$ math blocks (with or without blockWidgets)', () => {
+    const mathDoc = '$$\n- x\n> y\n$$\n\n- outside';
+
+    // 1. Without blockWidgets (fallback scanner)
+    const plainView = createTestView(mathDoc);
+    const mathBullet = plainView.state.doc.line(2);
+    plainView.dispatch({ selection: EditorSelection.cursor(mathBullet.to) });
+    expect(handleSmartEnter(plainView)).toBe(false);
+    expect(plainView.state.doc.toString()).toBe(mathDoc);
+
+    const mathQuote = plainView.state.doc.line(3);
+    plainView.dispatch({ selection: EditorSelection.cursor(mathQuote.to) });
+    expect(handleSmartEnter(plainView)).toBe(false);
+    expect(plainView.state.doc.toString()).toBe(mathDoc);
+
+    const outsideLine = plainView.state.doc.line(6);
+    plainView.dispatch({ selection: EditorSelection.cursor(outsideLine.to) });
+    expect(handleSmartEnter(plainView)).toBe(true);
+    expect(plainView.state.doc.toString()).toBe(
+      '$$\n- x\n> y\n$$\n\n- outside\n- '
+    );
+
+    // 2. With blockWidgets installed (blocks fast path)
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const blockView = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: mathDoc,
+        selection: EditorSelection.cursor(mathDoc.indexOf('- x') + 3),
+        extensions: [
+          createBlockWidgetsExtension({
+            getFilePath: () => '/DemoVault/math.md',
+            getVaultPath: () => '/DemoVault',
+            getColorMode: () => 'light',
+            bridgeCss: '',
+            resolveAssetUrl: (s) => s,
+            onCommitHtmlBlockPatch: vi.fn().mockResolvedValue(undefined),
+            onAskAiForHtmlBlock: vi.fn(),
+            onOpenLink: vi.fn(),
+          }),
+        ],
+      }),
+    });
+    mountedViews.push(blockView);
+
+    expect(handleSmartEnter(blockView)).toBe(false);
+    expect(blockView.state.doc.toString()).toBe(mathDoc);
+  });
+
+  it('handles a leading UTF-8 BOM without breaking frontmatter, first-line decorations, or Smart Enter', () => {
+    const inlineExt = () => [
+      markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
+      createInlineLivePreviewExtension({
+        resolveAssetUrl: (s) => s,
+        onLinkClick: vi.fn(),
+        getColorMode: () => 'light',
+      }),
+    ];
+
+    // 1. BOM + YAML frontmatter
+    const fmDoc = '\uFEFF---\ntitle: BOM\n---\n\n# Heading\nBody';
+    const fmParent = document.createElement('div');
+    document.body.appendChild(fmParent);
+    const fmView = new EditorView({
+      parent: fmParent,
+      state: EditorState.create({
+        doc: fmDoc,
+        selection: EditorSelection.cursor(fmDoc.length),
+        extensions: inlineExt(),
+      }),
+    });
+    mountedViews.push(fmView);
+    expect(fmParent.querySelector('.beread-lp-hr-widget')).toBeNull();
+    expect(fmParent.querySelector('.cm-line.beread-lp-h1')).not.toBeNull();
+
+    // 2. BOM + first-line ATX heading
+    const hDoc = '\uFEFF# First Heading\nBody';
+    const hParent = document.createElement('div');
+    document.body.appendChild(hParent);
+    const hView = new EditorView({
+      parent: hParent,
+      state: EditorState.create({
+        doc: hDoc,
+        selection: EditorSelection.cursor(hDoc.length),
+        extensions: inlineExt(),
+      }),
+    });
+    mountedViews.push(hView);
+    const hLines = Array.from(hParent.querySelectorAll('.cm-line'));
+    expect(hLines[0]?.classList.contains('beread-lp-h1')).toBe(true);
+    expect(hLines[0]?.classList.contains('beread-lp-heading-first')).toBe(true);
+    expect(hLines[0]?.textContent).toBe('First Heading');
+
+    // 3. BOM + first-line quote & task checkbox toggle (preserves BOM)
+    const qDoc = '\uFEFF> First quote\n> Second quote\n';
+    const qParent = document.createElement('div');
+    document.body.appendChild(qParent);
+    const qView = new EditorView({
+      parent: qParent,
+      state: EditorState.create({
+        doc: qDoc,
+        selection: EditorSelection.cursor(qDoc.length),
+        extensions: inlineExt(),
+      }),
+    });
+    mountedViews.push(qView);
+    const qLines = Array.from(qParent.querySelectorAll('.cm-line'));
+    expect(qLines[0]?.classList.contains('beread-lp-quote-first')).toBe(true);
+    expect(qLines[1]?.classList.contains('beread-lp-quote-first')).toBe(false);
+    expect(qLines[1]?.classList.contains('beread-lp-quote-last')).toBe(true);
+
+    const taskDoc = '\uFEFF- [ ] First task\nBody';
+    const taskParent = document.createElement('div');
+    document.body.appendChild(taskParent);
+    const taskView = new EditorView({
+      parent: taskParent,
+      state: EditorState.create({
+        doc: taskDoc,
+        selection: EditorSelection.cursor(taskDoc.length),
+        extensions: inlineExt(),
+      }),
+    });
+    mountedViews.push(taskView);
+    const checkbox = taskParent.querySelector<HTMLInputElement>(
+      'input.beread-lp-checkbox'
+    );
+    expect(checkbox).not.toBeNull();
+    checkbox!.click();
+    expect(taskView.state.doc.toString()).toBe('\uFEFF- [x] First task\nBody');
+
+    // 4. Smart Enter on BOM-prefixed bullet does not copy BOM to the next line
+    const enterView = createTestView('\uFEFF- item', { anchor: 7 });
+    expect(handleSmartEnter(enterView)).toBe(true);
+    expect(enterView.state.doc.toString()).toBe('\uFEFF- item\n- ');
+  });
+
+  it('reflects dynamic sendSelectionToAi shortcutOverrides in BubbleToolbar tooltip', () => {
+    const view = createTestView('Hello world', { anchor: 0, head: 5 });
+    const rect = {
+      left: 100,
+      top: 100,
+      right: 160,
+      bottom: 120,
+      width: 60,
+      height: 20,
+      x: 100,
+      y: 100,
+      toJSON: () => ({}),
+    } as DOMRect;
+
+    const prevOverrides = useVaultStore.getState().shortcutOverrides;
+    try {
+      useVaultStore.setState({ shortcutOverrides: {} });
+      const res = render(
+        React.createElement(BubbleToolbar, {
+          view,
+          rect,
+          onOpenLinkPopover: vi.fn(),
+          onSendToAi: vi.fn(),
+        })
+      );
+      const getAiBtn = () =>
+        res.container.querySelector<HTMLButtonElement>('.beread-lp-bubble-btn.is-ai');
+      expect(getAiBtn()?.getAttribute('title')).toBe('发送选中内容到 AI (⌘L)');
+
+      act(() => {
+        useVaultStore.setState({
+          shortcutOverrides: { sendSelectionToAi: 'Mod+Shift+KeyL' },
+        });
+      });
+      expect(getAiBtn()?.getAttribute('title')).toBe('发送选中内容到 AI (⌘⇧L)');
+
+      act(() => {
+        useVaultStore.setState({
+          shortcutOverrides: { sendSelectionToAi: null },
+        });
+      });
+      expect(getAiBtn()?.getAttribute('title')).toBe('发送选中内容到 AI');
+
+      res.unmount();
+    } finally {
+      useVaultStore.setState({ shortcutOverrides: prevOverrides });
+    }
+  });
+
+  it('disables Setext underline headings while preserving HorizontalRule, ATX headings, and leading YAML frontmatter', () => {
+    const docText = [
+      '---',
+      'title: Note',
+      '---',
+      '',
+      '# H1',
+      '## H2',
+      '',
+      '手机端：',
+      '-',
+      '',
+      'Title',
+      '===',
+      '',
+      '段落',
+      '---',
+      '',
+      'End',
+    ].join('\n');
+
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: docText,
+        selection: EditorSelection.cursor(docText.length),
+        extensions: [
+          markdown({
+            base: markdownLanguage,
+            extensions: [{ remove: ['SetextHeading'] }],
+          }),
+          createInlineLivePreviewExtension({
+            resolveAssetUrl: (s) => s,
+            onLinkClick: vi.fn(),
+            getColorMode: () => 'light',
+          }),
+        ],
+      }),
+    });
+    mountedViews.push(view);
+
+    const nodeNames = new Set<string>();
+    const hrNodes: Array<{ from: number; to: number }> = [];
+    syntaxTree(view.state).iterate({
+      enter(node) {
+        nodeNames.add(node.name);
+        if (node.name === 'HorizontalRule') {
+          hrNodes.push({ from: node.from, to: node.to });
+        }
+      },
+    });
+
+    expect(nodeNames.has('SetextHeading1')).toBe(false);
+    expect(nodeNames.has('SetextHeading2')).toBe(false);
+    expect(nodeNames.has('ATXHeading1')).toBe(true);
+    expect(nodeNames.has('ATXHeading2')).toBe(true);
+
+    const paragraphHrLine = view.state.doc.line(15);
+    expect(paragraphHrLine.text).toBe('---');
+    expect(
+      hrNodes.some(
+        (n) => n.from === paragraphHrLine.from && n.to === paragraphHrLine.to
+      )
+    ).toBe(true);
+
+    const cmLines = Array.from(parent.querySelectorAll<HTMLElement>('.cm-line'));
+    // Leading YAML frontmatter lines must not get heading or HR widget decorations
+    for (const idx of [0, 1, 2]) {
+      expect(cmLines[idx]?.classList.contains('beread-lp-h1')).toBe(false);
+      expect(cmLines[idx]?.classList.contains('beread-lp-h2')).toBe(false);
+      expect(cmLines[idx]?.querySelector('.beread-lp-hr-widget')).toBeNull();
+    }
+
+    // ATX headings stay decorated
+    expect(cmLines[4]?.classList.contains('beread-lp-h1')).toBe(true);
+    expect(cmLines[5]?.classList.contains('beread-lp-h2')).toBe(true);
+
+    // `手机端：\n-` and `Title\n===` must not produce H1/H2 classes
+    for (const idx of [7, 8, 10, 11]) {
+      expect(cmLines[idx]?.classList.contains('beread-lp-h1')).toBe(false);
+      expect(cmLines[idx]?.classList.contains('beread-lp-h2')).toBe(false);
+    }
+
+    // `段落\n---` renders `---` as HR without turning `段落` into H2
+    expect(cmLines[13]?.classList.contains('beread-lp-h1')).toBe(false);
+    expect(cmLines[13]?.classList.contains('beread-lp-h2')).toBe(false);
+    expect(cmLines[14]?.querySelector('.beread-lp-hr-widget')).not.toBeNull();
   });
 });

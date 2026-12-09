@@ -4,7 +4,7 @@ const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true }); // keep a lea
 export interface LineByteSpan {
   /** Inclusive start UTF-8 byte offset of this 0-based line in the full file */
   startByte: number;
-  /** Exclusive end UTF-8 byte offset including trailing `\n` or `\r\n` if present */
+  /** Exclusive end UTF-8 byte offset including trailing `\n`, `\r\n`, or `\r` if present */
   endByte: number;
   /** Exclusive end UTF-8 byte offset excluding trailing `\r\n`, `\n`, or lone `\r` */
   contentEndByte: number;
@@ -54,8 +54,9 @@ function isBlankLineBytes(
 }
 
 /**
- * Single-pass UTF-8 line byte indexer supporting LF, CRLF, UTF-8 BOM, CJK,
- * Emoji, and files without a trailing newline.
+ * Single-pass UTF-8 line byte indexer supporting LF, CRLF, CR-only (matching
+ * markdown-it's `/\r\n?|\n/g` normalization), UTF-8 BOM, CJK, Emoji, and files
+ * without a trailing newline.
  */
 export function computeLineByteSpans(content: string): LineByteIndex {
   const bytes = utf8Encoder.encode(content);
@@ -71,28 +72,40 @@ export function computeLineByteSpans(content: string): LineByteIndex {
   let lfCount = 0;
 
   for (let i = 0; i < bytes.length; i++) {
-    if (bytes[i] === 0x0a) {
-      const hasCr = i > lineStart && bytes[i - 1] === 0x0d;
-      if (hasCr) {
-        crlfCount++;
-      } else {
-        lfCount++;
-      }
+    const b = bytes[i];
+    if (b === 0x0a) {
+      lfCount++;
       lines.push({
         startByte: lineStart,
-        contentEndByte: hasCr ? i - 1 : i,
+        contentEndByte: i,
         endByte: i + 1,
       });
       lineStart = i + 1;
+    } else if (b === 0x0d) {
+      if (i + 1 < bytes.length && bytes[i + 1] === 0x0a) {
+        crlfCount++;
+        lines.push({
+          startByte: lineStart,
+          contentEndByte: i,
+          endByte: i + 2,
+        });
+        i++;
+        lineStart = i + 1;
+      } else {
+        lines.push({
+          startByte: lineStart,
+          contentEndByte: i,
+          endByte: i + 1,
+        });
+        lineStart = i + 1;
+      }
     }
   }
 
   if (lineStart < bytes.length || lines.length === 0) {
-    const hasTrailingCr =
-      bytes.length > lineStart && bytes[bytes.length - 1] === 0x0d;
     lines.push({
       startByte: lineStart,
-      contentEndByte: hasTrailingCr ? bytes.length - 1 : bytes.length,
+      contentEndByte: bytes.length,
       endByte: bytes.length,
     });
   }

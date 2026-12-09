@@ -2,7 +2,7 @@ let aiTypingIdleTimer: number | null = null;
 let activeTypingTargets: HTMLElement[] = [];
 
 const SCOPED_TYPING_SELECTORS =
-  '.beread-assistant-layer, .beread-spotlight-frame, .beread-s1-capsule';
+  '.beread-assistant-layer, .beread-assistant-dock, .beread-spotlight-frame, .beread-s1-capsule';
 
 function resolveAiTypingTargets(): HTMLElement[] {
   const scoped = Array.from(
@@ -12,25 +12,39 @@ function resolveAiTypingTargets(): HTMLElement[] {
 }
 
 function clearTargetAttribute(target: HTMLElement | null): void {
-  if (target) {
+  if (target && target.dataset.aiTyping !== undefined) {
     delete target.dataset.aiTyping;
   }
+}
+
+function hasValidActiveTargets(): boolean {
+  if (activeTypingTargets.length === 0) return false;
+  for (let i = 0; i < activeTypingTargets.length; i += 1) {
+    const target = activeTypingTargets[i];
+    if (!target.isConnected || target.dataset.aiTyping !== 'true') {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function notifyAiTypingActivity(idleMs = 550): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
 
-  const targets = resolveAiTypingTargets();
-  for (const prev of activeTypingTargets) {
-    if (!targets.includes(prev)) {
-      clearTargetAttribute(prev);
+  // Fast path during an active typing burst: skip DOM queries and attribute writes.
+  if (aiTypingIdleTimer === null || !hasValidActiveTargets()) {
+    const targets = resolveAiTypingTargets();
+    for (const prev of activeTypingTargets) {
+      if (!targets.includes(prev)) {
+        clearTargetAttribute(prev);
+      }
     }
-  }
-  activeTypingTargets = targets;
+    activeTypingTargets = targets;
 
-  for (const target of targets) {
-    if (target.dataset.aiTyping !== 'true') {
-      target.dataset.aiTyping = 'true';
+    for (const target of targets) {
+      if (target.dataset.aiTyping !== 'true') {
+        target.dataset.aiTyping = 'true';
+      }
     }
   }
 
@@ -45,7 +59,7 @@ export function notifyAiTypingActivity(idleMs = 550): void {
         clearTargetAttribute(target);
       }
       activeTypingTargets = [];
-      delete document.documentElement.dataset.aiTyping;
+      clearTargetAttribute(document.documentElement);
     }
   }, idleMs);
 }
@@ -62,10 +76,5 @@ export function clearAiTypingActivity(): void {
     clearTargetAttribute(target);
   }
   activeTypingTargets = [];
-  for (const target of document.querySelectorAll<HTMLElement>(
-    SCOPED_TYPING_SELECTORS
-  )) {
-    clearTargetAttribute(target);
-  }
-  delete document.documentElement.dataset.aiTyping;
+  clearTargetAttribute(document.documentElement);
 }

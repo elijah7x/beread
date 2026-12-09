@@ -1,6 +1,7 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CheckmarkIcon } from './ChromeIcons';
+import { useOverlayDismiss, useOverlayPosition } from '../utils/overlayUtils';
 
 export type ContextMenuItem =
   | { type: 'divider'; id: string }
@@ -47,18 +48,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const triggerRefRef = useRef(triggerRef);
-  triggerRefRef.current = triggerRef;
 
-  const [position, setPosition] = useState<{ x: number; y: number }>({ x, y });
   const [activeIndex, setActiveIndex] = useState<number>(-1);
 
   const selectableIndices = useMemo(() => {
     const indices: number[] = [];
     items.forEach((item, index) => {
-      if (isSelectableItem(item)) {
-        indices.push(index);
-      }
+      if (isSelectableItem(item)) indices.push(index);
     });
     return indices;
   }, [items]);
@@ -76,91 +72,60 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     setActiveIndex(-1);
   }, [itemIdsKey]);
 
-  useLayoutEffect(() => {
-    if (typeof window === 'undefined') return;
-    const rect = menuRef.current?.getBoundingClientRect();
-    const width = rect && rect.width > 0 ? rect.width : FALLBACK_MENU_WIDTH;
-    const height = rect && rect.height > 0 ? rect.height : items.length * 30 + 12;
-    const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN);
-    const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - height - VIEWPORT_MARGIN);
-    const clampedX = Math.max(VIEWPORT_MARGIN, Math.min(x, maxX));
-    const clampedY = Math.max(VIEWPORT_MARGIN, Math.min(y, maxY));
-    setPosition((prev) =>
-      prev.x === clampedX && prev.y === clampedY ? prev : { x: clampedX, y: clampedY }
-    );
-  }, [x, y, items.length]);
+  const position = useOverlayPosition({
+    enabled: true,
+    containerRef: menuRef,
+    initial: { x, y },
+    point: { x, y },
+    fallbackWidth: FALLBACK_MENU_WIDTH,
+    fallbackHeight: items.length * 30 + 12,
+    margin: VIEWPORT_MARGIN,
+    repositionKey: items.length,
+  });
+
+  useOverlayDismiss({
+    enabled: true,
+    containerRef: menuRef,
+    triggerRef,
+    onDismiss: () => onCloseRef.current(),
+    dismissOnOutsidePointerDown: true,
+    dismissOnOutsideContextMenu: true,
+    ignoreAriaExpandedWithoutTrigger: true,
+    dismissOnEscape: true,
+    escapeCapture: true,
+    dismissOnBlur: true,
+    dismissOnResize: true,
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const handlePointerDown = (e: PointerEvent) => {
-      const target = e.target;
-      const targetNode = target instanceof Node ? target : null;
-      if (!targetNode) return;
-      if (menuRef.current?.contains(targetNode)) return;
-      const currentTriggerRef = triggerRefRef.current;
-      if (currentTriggerRef?.current?.contains(targetNode)) return;
-      const targetEl =
-        target instanceof Element ? target : targetNode.parentElement;
-      if (!currentTriggerRef && targetEl?.closest('[aria-expanded="true"]')) {
-        return;
-      }
-      onCloseRef.current();
-    };
-    const handleContextMenu = (e: MouseEvent) => {
-      const targetNode = e.target instanceof Node ? e.target : null;
-      if (targetNode && menuRef.current?.contains(targetNode)) return;
-      onCloseRef.current();
+    const focusAt = (index: number) => {
+      setActiveIndex(index);
+      itemRefs.current[index]?.focus();
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-        return;
-      }
-
       const indices = selectableIndicesRef.current;
       if (indices.length === 0) return;
 
-      if (e.key === 'ArrowDown') {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         e.stopPropagation();
         const currentPos = indices.indexOf(activeIndexRef.current);
-        const nextIndex =
-          currentPos === -1 ? indices[0] : indices[(currentPos + 1) % indices.length];
-        setActiveIndex(nextIndex);
-        itemRefs.current[nextIndex]?.focus();
-        return;
-      }
-
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        e.stopPropagation();
-        const currentPos = indices.indexOf(activeIndexRef.current);
-        const prevIndex =
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        const nextPos =
           currentPos === -1
-            ? indices[indices.length - 1]
-            : indices[(currentPos - 1 + indices.length) % indices.length];
-        setActiveIndex(prevIndex);
-        itemRefs.current[prevIndex]?.focus();
+            ? step > 0
+              ? 0
+              : indices.length - 1
+            : (currentPos + step + indices.length) % indices.length;
+        focusAt(indices[nextPos]);
         return;
       }
 
-      if (e.key === 'Home') {
+      if (e.key === 'Home' || e.key === 'End') {
         e.preventDefault();
         e.stopPropagation();
-        const firstIndex = indices[0];
-        setActiveIndex(firstIndex);
-        itemRefs.current[firstIndex]?.focus();
-        return;
-      }
-
-      if (e.key === 'End') {
-        e.preventDefault();
-        e.stopPropagation();
-        const lastIndex = indices[indices.length - 1];
-        setActiveIndex(lastIndex);
-        itemRefs.current[lastIndex]?.focus();
+        focusAt(e.key === 'Home' ? indices[0] : indices[indices.length - 1]);
         return;
       }
 
@@ -175,24 +140,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         }
       }
     };
-    const handleBlur = () => {
-      onCloseRef.current();
-    };
-    const handleResize = () => {
-      onCloseRef.current();
-    };
-    window.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('contextmenu', handleContextMenu, true);
     window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('blur', handleBlur);
-    window.addEventListener('resize', handleResize);
-    return () => {
-      window.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('contextmenu', handleContextMenu, true);
-      window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('blur', handleBlur);
-      window.removeEventListener('resize', handleResize);
-    };
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, []);
 
   if (typeof document === 'undefined') {

@@ -12,6 +12,7 @@
   font-size: var(--beread-doc-font-size, 15px);
   line-height: var(--beread-reading-line-height, 1.65);
   container-type: inline-size;
+  contain: layout;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -22,22 +23,6 @@
 }
 
 :where(.beread-html-root:has(table)) {
-  max-width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
-  -webkit-overflow-scrolling: touch;
-}
-
-:where(.beread-html-root) :where(.beread-table-frame) {
-  position: relative;
-  width: 100%;
-  max-width: 100%;
-  border-radius: var(--beread-radius-md, 12px);
-  overflow: hidden;
-}
-
-:where(.beread-html-root) :where(.beread-table-wrap) {
-  width: 100%;
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
@@ -69,25 +54,14 @@
   font-variant-numeric: tabular-nums;
 }
 
-:where(.beread-html-root) :where(table[data-smart-cols='true']) {
-  table-layout: fixed;
-  width: max-content;
-  min-width: 100%;
-}
-
 :where(.beread-html-root) :where(th, td) {
   padding: 8px 11px;
   border: none;
-  border-right: none;
   border-bottom: 0.5px solid var(--beread-border-subtle, rgba(0, 0, 0, 0.06));
   text-align: left;
   vertical-align: top;
   word-break: normal;
   overflow-wrap: break-word;
-}
-
-:where(.beread-html-root) :where(th:last-child, td:last-child) {
-  border-right: none;
 }
 
 :where(.beread-html-root) :where(th) {
@@ -98,10 +72,6 @@
 
 :where(.beread-html-root) :where(th code, td code, th a, td a) {
   overflow-wrap: anywhere;
-}
-
-:where(.beread-html-root) :where(thead th) {
-  border-bottom: 1px solid var(--beread-border-default, rgba(0, 0, 0, 0.09));
 }
 
 :where(.beread-html-root) :where(tbody tr:last-child > td, tbody tr:last-child > th, table > tr:last-child > td, table > tr:last-child > th, thead:last-child tr:last-child > th) {
@@ -173,9 +143,12 @@
   z-index: 1;
 }
 
-:where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]) > p) {
+:where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]) > :is(p, ul, ol)) {
   margin-top: 0;
-  margin-bottom: var(--beread-doc-p-gap, 18px);
+  margin-bottom: var(--beread-doc-subblock-gap, 8px);
+}
+
+:where(.beread-html-root) :where(blockquote:not(.beread-callout):not([data-callout]) > p) {
   line-height: var(--beread-reading-line-height, 1.65);
 }
 
@@ -233,32 +206,4 @@
   border-radius: 4px;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
-}
-
-/* Subtle in-place edit affordance: strictly scoped to edit mode */
-:host([data-editable='true']) :where([data-beread-text-id]) {
-  transition: outline-color 120ms ease, background-color 120ms ease;
-}
-
-:host([data-editable='true']) :where([data-beread-text-id]:hover) {
-  outline: 1px dashed var(--beread-accent-soft-border, rgba(58, 133, 247, 0.35));
-  outline-offset: 2px;
-  border-radius: 3px;
-  cursor: text;
-}
-
-:host([data-editable='true']) :where(td, th) > :where([data-beread-text-id]:empty) {
-  display: inline-block;
-  min-width: 1.5em;
-  min-height: 1em;
-  vertical-align: top;
-}
-
-:host([data-editable='true']) :where([data-beread-text-id][contenteditable='plaintext-only']:focus),
-:host([data-editable='true']) :where([data-beread-text-id][contenteditable='true']:focus),
-:host([data-editable='true']) :where([data-beread-text-id]:focus-visible) {
-  outline: 1.5px solid var(--beread-accent-primary, #3a85f7);
-  outline-offset: 2px;
-  border-radius: 3px;
-  background-color: var(--beread-accent-soft, rgba(58, 133, 247, 0.10));
 }

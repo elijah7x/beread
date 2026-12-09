@@ -7,28 +7,46 @@ export interface ReleaseNotesDigest {
 }
 
 type LangKey = 'zh' | 'en';
-type SectionCategory = 'features' | 'fixes' | 'improvements' | 'ignored';
+type BucketCategory = 'features' | 'fixes' | 'improvements';
+type SectionCategory = BucketCategory | 'ignored';
 
 interface ParsedHeading {
   level: number;
   title: string;
 }
 
+interface DigestBucket {
+  hasNonEmptyLine: boolean;
+  features: string[];
+  fixes: string[];
+  improvements: string[];
+  fallbackCandidates: string[];
+  currentCategory: SectionCategory | null;
+  ignoredHeadingLevel: number | null;
+}
+
 const ENGLISH_HEADING_RE = /^(?:english(?:\s+release\s+notes|\s+notes)?|en)$/i;
 const CHINESE_HEADING_RE =
   /^(?:简体中文|中文|中文（简体）|中文\(简体\)|更新说明(?:\s*[（(]中文[）)])?|zh(?:-cn)?)$/i;
 
-const THANKS_HEADING_RE =
-  /^(?:thanks|thank\s+you|acknowledgements?|acknowledgments?|contributors?|new\s+contributors?|credits?|致谢|鸣谢|感谢|贡献者|特别感谢)(?:\s*[:：!！].*)?$/i;
-
-const FEATURES_HEADING_RE =
-  /^(?:new\s+features?|features?|added|highlights?|what'?s\s+new|新功能|新增功能|新增|功能新增|亮点)$/i;
-
-const FIXES_HEADING_RE =
-  /^(?:bug\s*fixes?|bug\s+fix|fixes|fix|fixed|resolved|问题修复|缺陷修复|修复|bug\s*修复|已知问题修复)$/i;
-
-const IMPROVEMENTS_HEADING_RE =
-  /^(?:refinements?|improvements?|improved|changed|changes|enhancements?|performance|polish|refactor|other\s+changes|优化改进|优化与改进|优化与体验|体验优化|功能优化|优化|改进|变更|调整|性能提升)$/i;
+const CATEGORY_HEADING_PATTERNS: ReadonlyArray<[SectionCategory, RegExp]> = [
+  [
+    'ignored',
+    /^(?:thanks|thank\s+you|acknowledgements?|acknowledgments?|contributors?|new\s+contributors?|credits?|致谢|鸣谢|感谢|贡献者|特别感谢)(?:\s*[:：!！].*)?$/i,
+  ],
+  [
+    'features',
+    /^(?:new\s+features?|features?|added|highlights?|what'?s\s+new|新功能|新增功能|新增|功能新增|亮点)$/i,
+  ],
+  [
+    'fixes',
+    /^(?:bug\s*fixes?|bug\s+fix|fixes|fix|fixed|resolved|问题修复|缺陷修复|修复|bug\s*修复|已知问题修复)$/i,
+  ],
+  [
+    'improvements',
+    /^(?:refinements?|improvements?|improved|changed|changes|enhancements?|performance|polish|refactor|other\s+changes|优化改进|优化与改进|优化与体验|体验优化|功能优化|优化|改进|变更|调整|性能提升)$/i,
+  ],
+];
 
 const HORIZONTAL_RULE_RE = /^(?:[-*_]\s*){3,}$/;
 const HTML_COMMENT_LINE_RE = /^<!--[\s\S]*-->$/;
@@ -46,55 +64,141 @@ function normalizeHeadingTitle(rawTitle: string): string {
     .trim();
 }
 
-function parseHeadingLine(line: string): ParsedHeading | null {
-  const trimmed = line.trim();
+function parseHeadingLine(trimmed: string): ParsedHeading | null {
   const mdMatch = trimmed.match(/^(#{1,6})\s+(.+?)\s*#*$/);
   if (mdMatch) {
     const title = normalizeHeadingTitle(mdMatch[2]);
-    if (!title) return null;
-    return { level: mdMatch[1].length, title };
+    return title ? { level: mdMatch[1].length, title } : null;
   }
 
   const boldMatch = trimmed.match(/^\*\*(.+?)\*\*\s*[:：]?$/);
   if (boldMatch) {
     const title = normalizeHeadingTitle(boldMatch[1]);
-    if (!title) return null;
-    return { level: 7, title };
+    return title ? { level: 7, title } : null;
   }
 
   return null;
 }
 
-function detectLanguageHeading(heading: ParsedHeading): LangKey | null {
-  if (heading.level > 3) return null;
-  if (CHINESE_HEADING_RE.test(heading.title)) return 'zh';
-  if (ENGLISH_HEADING_RE.test(heading.title)) return 'en';
+function detectLanguageTitle(title: string): LangKey | null {
+  if (CHINESE_HEADING_RE.test(title)) return 'zh';
+  if (ENGLISH_HEADING_RE.test(title)) return 'en';
   return null;
 }
 
 function classifyHeading(title: string): SectionCategory | null {
-  if (THANKS_HEADING_RE.test(title)) return 'ignored';
-  if (FEATURES_HEADING_RE.test(title)) return 'features';
-  if (FIXES_HEADING_RE.test(title)) return 'fixes';
-  if (IMPROVEMENTS_HEADING_RE.test(title)) return 'improvements';
+  for (const [category, re] of CATEGORY_HEADING_PATTERNS) {
+    if (re.test(title)) return category;
+  }
   return null;
 }
 
-function extractPreferredLanguageBody(
-  normalizedText: string,
-  preferLang: LangKey
-): string {
-  const lines = normalizedText.split('\n');
-  const sections: Record<LangKey, string[]> = { zh: [], en: [] };
+function createBucket(): DigestBucket {
+  return {
+    hasNonEmptyLine: false,
+    features: [],
+    fixes: [],
+    improvements: [],
+    fallbackCandidates: [],
+    currentCategory: null,
+    ignoredHeadingLevel: null,
+  };
+}
+
+function emptyDigest(): ReleaseNotesDigest {
+  return {
+    features: [],
+    fixes: [],
+    improvements: [],
+    fallbackLines: [],
+    hasStructuredSections: false,
+  };
+}
+
+function feedBucketLine(
+  bucket: DigestBucket,
+  trimmed: string,
+  heading: ParsedHeading | null
+): void {
+  if (!trimmed) return;
+  bucket.hasNonEmptyLine = true;
+  if (HORIZONTAL_RULE_RE.test(trimmed) || HTML_COMMENT_LINE_RE.test(trimmed)) {
+    return;
+  }
+
+  if (heading) {
+    if (bucket.ignoredHeadingLevel !== null) {
+      if (heading.level > bucket.ignoredHeadingLevel) return;
+      bucket.ignoredHeadingLevel = null;
+    }
+    if (detectLanguageTitle(heading.title)) {
+      bucket.currentCategory = null;
+      return;
+    }
+    const category = classifyHeading(heading.title);
+    bucket.currentCategory = category;
+    if (category === 'ignored') {
+      bucket.ignoredHeadingLevel = heading.level;
+    }
+    return;
+  }
+
+  const category = bucket.currentCategory;
+  if (bucket.ignoredHeadingLevel !== null || category === 'ignored') {
+    return;
+  }
+  if (FULL_CHANGELOG_RE.test(trimmed)) return;
+
+  const bulletMatch = trimmed.match(BULLET_LINE_RE);
+  if (bulletMatch) {
+    const item = bulletMatch[1].trim();
+    if (!item) return;
+    if (category) {
+      bucket[category].push(item);
+    } else {
+      bucket.fallbackCandidates.push(item);
+    }
+    return;
+  }
+
+  bucket.fallbackCandidates.push(trimmed);
+}
+
+function finalizeBucket(bucket: DigestBucket): ReleaseNotesDigest {
+  const { features, fixes, improvements, fallbackCandidates } = bucket;
+  const hasStructuredSections =
+    features.length > 0 || fixes.length > 0 || improvements.length > 0;
+  return {
+    features,
+    fixes,
+    improvements,
+    fallbackLines: hasStructuredSections ? [] : fallbackCandidates,
+    hasStructuredSections,
+  };
+}
+
+export function parseReleaseNotes(
+  rawBody: string,
+  preferLang: LangKey = 'zh'
+): ReleaseNotesDigest {
+  if (!rawBody || !rawBody.trim()) return emptyDigest();
+
+  const allBucket = createBucket();
+  const langBuckets: Record<LangKey, DigestBucket> = {
+    zh: createBucket(),
+    en: createBucket(),
+  };
   const found: Record<LangKey, boolean> = { zh: false, en: false };
 
   let currentLang: LangKey | null = null;
   let currentLangLevel = 0;
 
-  for (const line of lines) {
-    const heading = parseHeadingLine(line);
+  for (const rawLine of rawBody.replace(/\r\n?/g, '\n').split('\n')) {
+    const trimmed = rawLine.trim();
+    const heading = trimmed ? parseHeadingLine(trimmed) : null;
+
     if (heading) {
-      const lang = detectLanguageHeading(heading);
+      const lang = heading.level <= 3 ? detectLanguageTitle(heading.title) : null;
       if (lang) {
         currentLang = lang;
         currentLangLevel = heading.level;
@@ -107,145 +211,35 @@ function extractPreferredLanguageBody(
       }
     }
 
+    if (!found.zh && !found.en) {
+      feedBucketLine(allBucket, trimmed, heading);
+    }
     if (currentLang) {
-      sections[currentLang].push(line);
+      feedBucketLine(langBuckets[currentLang], trimmed, heading);
     }
   }
 
   if (!found.zh && !found.en) {
-    return normalizedText;
+    return finalizeBucket(allBucket);
   }
 
   const fallbackLang: LangKey = preferLang === 'zh' ? 'en' : 'zh';
-  const preferredContent = sections[preferLang].join('\n').trim();
-  if (found[preferLang] && preferredContent.length > 0) {
-    return preferredContent;
+  if (found[preferLang] && langBuckets[preferLang].hasNonEmptyLine) {
+    return finalizeBucket(langBuckets[preferLang]);
   }
-
-  const fallbackContent = sections[fallbackLang].join('\n').trim();
-  if (found[fallbackLang] && fallbackContent.length > 0) {
-    return fallbackContent;
+  if (found[fallbackLang] && langBuckets[fallbackLang].hasNonEmptyLine) {
+    return finalizeBucket(langBuckets[fallbackLang]);
   }
-
-  return '';
+  return emptyDigest();
 }
-
-export function parseReleaseNotes(
-  rawBody: string,
-  preferLang: LangKey = 'zh'
-): ReleaseNotesDigest {
-  const empty: ReleaseNotesDigest = {
-    features: [],
-    fixes: [],
-    improvements: [],
-    fallbackLines: [],
-    hasStructuredSections: false,
-  };
-
-  if (!rawBody || !rawBody.trim()) {
-    return empty;
-  }
-
-  const normalized = rawBody.replace(/\r\n?/g, '\n');
-  const selectedBody = extractPreferredLanguageBody(normalized, preferLang);
-  if (!selectedBody.trim()) {
-    return empty;
-  }
-  const lines = selectedBody.split('\n');
-
-  const features: string[] = [];
-  const fixes: string[] = [];
-  const improvements: string[] = [];
-  const fallbackCandidates: string[] = [];
-
-  let currentCategory: SectionCategory | null = null;
-  let ignoredHeadingLevel: number | null = null;
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    if (HORIZONTAL_RULE_RE.test(trimmed)) continue;
-    if (HTML_COMMENT_LINE_RE.test(trimmed)) continue;
-
-    const heading = parseHeadingLine(trimmed);
-    if (heading) {
-      if (ignoredHeadingLevel !== null) {
-        if (heading.level > ignoredHeadingLevel) {
-          continue;
-        }
-        ignoredHeadingLevel = null;
-      }
-
-      if (CHINESE_HEADING_RE.test(heading.title) || ENGLISH_HEADING_RE.test(heading.title)) {
-        currentCategory = null;
-        continue;
-      }
-
-      const category = classifyHeading(heading.title);
-      if (category === 'ignored') {
-        currentCategory = 'ignored';
-        ignoredHeadingLevel = heading.level;
-        continue;
-      }
-
-      currentCategory = category;
-      continue;
-    }
-
-    if (ignoredHeadingLevel !== null || currentCategory === 'ignored') {
-      continue;
-    }
-
-    if (FULL_CHANGELOG_RE.test(trimmed)) {
-      continue;
-    }
-
-    const bulletMatch = rawLine.match(BULLET_LINE_RE);
-    if (bulletMatch) {
-      const item = bulletMatch[1].trim();
-      if (!item) continue;
-
-      if (currentCategory === 'features') {
-        features.push(item);
-      } else if (currentCategory === 'fixes') {
-        fixes.push(item);
-      } else if (currentCategory === 'improvements') {
-        improvements.push(item);
-      } else {
-        fallbackCandidates.push(item);
-      }
-      continue;
-    }
-
-    fallbackCandidates.push(trimmed);
-  }
-
-  const hasStructuredSections =
-    features.length > 0 || fixes.length > 0 || improvements.length > 0;
-
-  return {
-    features,
-    fixes,
-    improvements,
-    fallbackLines: hasStructuredSections ? [] : fallbackCandidates,
-    hasStructuredSections,
-  };
-}
-
-export const parseReleaseNotesDigest = parseReleaseNotes;
 
 export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
 
   const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
   let value = bytes;
   let unitIndex = 0;
-
   while (value >= 1024 && unitIndex < units.length - 1) {
     value /= 1024;
     unitIndex += 1;
@@ -257,7 +251,6 @@ export function formatBytes(bytes: number): string {
     unitIndex += 1;
     formatted = value >= 100 ? value.toFixed(0) : value.toFixed(1);
   }
-
   return `${formatted} ${units[unitIndex]}`;
 }
 
@@ -277,38 +270,26 @@ export function formatCheckTimestamp(
   iso: string | null,
   now: Date = new Date()
 ): string {
-  if (!iso || !iso.trim()) {
-    return '从未检查';
-  }
+  if (!iso || !iso.trim()) return '从未检查';
 
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return '从未检查';
-  }
+  if (Number.isNaN(date.getTime())) return '从未检查';
 
   const diffMs = now.getTime() - date.getTime();
-  if (diffMs >= -60_000 && diffMs < 60_000) {
-    return '刚刚';
-  }
+  if (diffMs >= -60_000 && diffMs < 60_000) return '刚刚';
   if (diffMs >= 60_000 && diffMs < 60 * 60_000) {
-    const minutes = Math.floor(diffMs / 60_000);
-    return `${minutes} 分钟前`;
+    return `${Math.floor(diffMs / 60_000)} 分钟前`;
   }
 
   const hhmm = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
-  if (isSameLocalDay(date, now)) {
-    return `今天 ${hhmm}`;
-  }
+  if (isSameLocalDay(date, now)) return `今天 ${hhmm}`;
 
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
-  if (isSameLocalDay(date, yesterday)) {
-    return `昨天 ${hhmm}`;
-  }
+  if (isSameLocalDay(date, yesterday)) return `昨天 ${hhmm}`;
 
   if (date.getFullYear() === now.getFullYear()) {
     return `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${hhmm}`;
   }
-
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
 }

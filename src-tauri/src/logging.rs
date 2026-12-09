@@ -11,31 +11,36 @@
 //! Security & retention policy:
 //! - Directories are created with `0o700` permissions; symlinked target paths are refused.
 //! - Log files and `logging.json` are created with `0o600` permissions (`O_NOFOLLOW` on Unix).
-//! - All log targets and messages pass through pre-write redaction (`redact_log_message`) before hitting disk.
-//! - `beread.log` atomically rotates to single backup `beread.log.1` at 1 MiB (`1_048_576` bytes),
-//!   enforcing a strict `<= 2 MiB` cap (`1 MiB x 2`). Legacy `beread-*.log` files are pruned during
-//!   housekeeping while symlinks and unrelated non-BeRead files are preserved.
+//! - All log targets and messages pass through one-pass regex redaction (`redact_log_message`)
+//!   before truncation or disk writes.
+//! - Disk writes run on a dedicated background thread fed by a bounded `sync_channel` (2048 entries);
+//!   if the channel fills, dropped lines are counted and a single `N lines dropped` notice is written
+//!   once space frees up.
+//! - `beread.log` opens and rotates lazily on first write to single backup `beread.log.1` at 1 MiB
+//!   (`1_048_576` bytes), enforcing a strict `<= 2 MiB` cap (`1 MiB x 2`).
 //! - A bounded 256-entry in-memory ring buffer retains redacted log lines (including `debug` events
 //!   in release builds when disk level is `info`) for diagnostics export and inspection.
 
 use crate::CommandError;
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use regex::{Captures, Regex, RegexSet};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CURRENT_LOG_FILENAME: &str = "beread.log";
 const BACKUP_LOG_FILENAME: &str = "beread.log.1";
 const LOG_CONFIG_FILENAME: &str = "logging.json";
 const LOG_WRITER_BUF_BYTES: usize = 8 * 1024;
+const LOG_CHANNEL_CAPACITY: usize = 2048;
 const MAX_LOG_FILE_BYTES: u64 = 1_048_576;
-#[allow(dead_code)]
-const MAX_ROTATED_FILES: usize = 1;
 const MAX_TOTAL_LOG_BYTES: u64 = 2 * MAX_LOG_FILE_BYTES;
 const MEMORY_RING_CAPACITY: usize = 256;
 const DEFAULT_RECENT_LINES: usize = 200;
@@ -53,17 +58,23 @@ pub fn app_library_name() -> &'static str {
     }
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+fn cached_home_dir() -> Option<&'static Path> {
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HOME.get_or_init(|| {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+    .as_deref()
 }
 
 /// Returns the application support directory (`~/Library/Application Support/<name>` on macOS,
 /// `$HOME/.local/share/<name>` on other platforms).
 pub fn app_support_dir() -> PathBuf {
-    let base = home_dir().unwrap_or_else(std::env::temp_dir);
+    let base = cached_home_dir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
     #[cfg(target_os = "macos")]
     {
         base.join("Library")
@@ -81,7 +92,9 @@ pub fn app_support_dir() -> PathBuf {
 pub fn log_dir_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        let base = home_dir().unwrap_or_else(std::env::temp_dir);
+        let base = cached_home_dir()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
         base.join("Library").join("Logs").join(app_library_name())
     }
     #[cfg(not(target_os = "macos"))]
@@ -118,17 +131,39 @@ struct PersistedLogConfig {
     level: String,
 }
 
-struct LogWriter {
+enum WriterMsg {
+    Write {
+        line: String,
+        level: Level,
+    },
+    Flush(mpsc::SyncSender<()>),
+    Clear(mpsc::SyncSender<Result<(usize, u64), CommandError>>),
+    Prune,
+    #[cfg(test)]
+    Gate {
+        entered: mpsc::SyncSender<()>,
+        release: mpsc::Receiver<()>,
+    },
+}
+
+struct DiskLogWriter {
     log_dir: PathBuf,
     current_log_path: PathBuf,
     file: Option<BufWriter<File>>,
     current_size: u64,
     mirror_stderr: bool,
+    initialized: bool,
     disabled_reason: Option<String>,
-    ring: VecDeque<String>,
 }
 
-/// Managed Tauri state holding log paths, persisted level, and synchronized file writer.
+struct LogDispatcher {
+    tx: Mutex<Option<mpsc::SyncSender<WriterMsg>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    dropped: Arc<AtomicUsize>,
+    ring: Arc<Mutex<VecDeque<String>>>,
+}
+
+/// Managed Tauri state holding log paths, persisted level, and background writer dispatcher.
 #[derive(Clone)]
 pub struct LogState {
     log_dir: PathBuf,
@@ -136,12 +171,217 @@ pub struct LogState {
     config_path: PathBuf,
     level: Arc<Mutex<String>>,
     disk_level: Arc<AtomicU8>,
-    writer: Arc<Mutex<LogWriter>>,
+    dispatcher: Arc<LogDispatcher>,
 }
 
 struct BeReadLogger {
-    writer: Arc<Mutex<LogWriter>>,
+    dispatcher: Arc<LogDispatcher>,
     disk_level: Arc<AtomicU8>,
+}
+
+fn push_ring_locked(ring: &Mutex<VecDeque<String>>, line: &str) {
+    let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MEMORY_RING_CAPACITY {
+        guard.pop_front();
+    }
+    guard.push_back(line.to_string());
+}
+
+fn emit_dropped_if_any(
+    writer: &mut DiskLogWriter,
+    dropped: &AtomicUsize,
+    ring: &Mutex<VecDeque<String>>,
+) {
+    let count = dropped.swap(0, Ordering::AcqRel);
+    if count > 0 {
+        let notice = format_log_line(
+            SystemTime::now(),
+            Level::Warn,
+            "beread::logging",
+            &format!("{count} lines dropped"),
+        );
+        push_ring_locked(ring, &notice);
+        writer.write_line(&notice, Level::Warn);
+    }
+}
+
+fn run_writer_loop(
+    rx: mpsc::Receiver<WriterMsg>,
+    mut writer: DiskLogWriter,
+    dropped: Arc<AtomicUsize>,
+    ring: Arc<Mutex<VecDeque<String>>>,
+    batch_limit: usize,
+) {
+    let mut since_dropped_check = 0usize;
+    while let Ok(first) = rx.recv() {
+        let mut next = Some(first);
+        while let Some(msg) = next {
+            match msg {
+                WriterMsg::Write { line, level } => {
+                    writer.write_line(&line, level);
+                    since_dropped_check += 1;
+                    if since_dropped_check >= batch_limit {
+                        emit_dropped_if_any(&mut writer, &dropped, &ring);
+                        since_dropped_check = 0;
+                    }
+                }
+                WriterMsg::Flush(ack) => {
+                    emit_dropped_if_any(&mut writer, &dropped, &ring);
+                    since_dropped_check = 0;
+                    writer.flush();
+                    let _ = ack.send(());
+                }
+                WriterMsg::Clear(ack) => {
+                    dropped.store(0, Ordering::Release);
+                    since_dropped_check = 0;
+                    let _ = ack.send(writer.clear_logs(&ring));
+                }
+                WriterMsg::Prune => {
+                    prune_rotated_logs(&writer.log_dir, &writer.current_log_path);
+                }
+                #[cfg(test)]
+                WriterMsg::Gate { entered, release } => {
+                    let _ = entered.send(());
+                    let _ = release.recv();
+                }
+            }
+            next = match rx.try_recv() {
+                Ok(m) => Some(m),
+                Err(mpsc::TryRecvError::Empty) => {
+                    emit_dropped_if_any(&mut writer, &dropped, &ring);
+                    since_dropped_check = 0;
+                    None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    emit_dropped_if_any(&mut writer, &dropped, &ring);
+                    writer.flush();
+                    return;
+                }
+            };
+        }
+    }
+    emit_dropped_if_any(&mut writer, &dropped, &ring);
+    writer.flush();
+}
+
+impl LogDispatcher {
+    fn new(
+        log_dir: PathBuf,
+        current_log_path: PathBuf,
+        mirror_stderr: bool,
+        capacity: usize,
+    ) -> Self {
+        let capacity = capacity.max(1);
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(MEMORY_RING_CAPACITY)));
+        let writer = DiskLogWriter::new(log_dir, current_log_path, mirror_stderr);
+        let worker_dropped = Arc::clone(&dropped);
+        let worker_ring = Arc::clone(&ring);
+
+        let worker = std::thread::Builder::new()
+            .name("beread-logger".to_string())
+            .spawn(move || run_writer_loop(rx, writer, worker_dropped, worker_ring, capacity))
+            .ok();
+
+        Self {
+            tx: Mutex::new(if worker.is_some() { Some(tx) } else { None }),
+            worker: Mutex::new(worker),
+            dropped,
+            ring,
+        }
+    }
+
+    fn sender_clone(&self) -> Option<mpsc::SyncSender<WriterMsg>> {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn enqueue_line(&self, line: String, level: Level, write_to_disk: bool) {
+        push_ring_locked(&self.ring, &line);
+        if !write_to_disk {
+            return;
+        }
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(WriterMsg::Write { line, level })
+            {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn flush_inner(&self, timeout: Option<Duration>) {
+        if let Some(tx) = self.sender_clone() {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(WriterMsg::Flush(ack_tx)).is_ok() {
+                match timeout {
+                    Some(dur) => {
+                        let _ = ack_rx.recv_timeout(dur);
+                    }
+                    None => {
+                        let _ = ack_rx.recv();
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear_logs(&self) -> Result<(usize, u64), CommandError> {
+        let Some(tx) = self.sender_clone() else {
+            self.ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            return Ok((0, 0));
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(WriterMsg::Clear(ack_tx))
+            .map_err(|_| CommandError::new("LOG_WRITER_STOPPED", "Log writer thread stopped"))?;
+        ack_rx
+            .recv()
+            .map_err(|_| CommandError::new("LOG_WRITER_STOPPED", "Log writer thread stopped"))?
+    }
+
+    fn schedule_prune(&self) {
+        if let Some(tx) = self.sender_clone() {
+            if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(WriterMsg::Prune) {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = tx.send(WriterMsg::Prune);
+                });
+            }
+        }
+    }
+
+    fn snapshot_ring_lines(&self) -> Vec<String> {
+        self.ring
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+impl Drop for LogDispatcher {
+    fn drop(&mut self) {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+static EXIT_DISPATCHER: OnceLock<Arc<LogDispatcher>> = OnceLock::new();
+
+extern "C" fn flush_logger_on_exit() {
+    if let Some(dispatcher) = EXIT_DISPATCHER.get() {
+        dispatcher.flush_inner(Some(Duration::from_secs(1)));
+    }
+}
+
+fn install_exit_flush(dispatcher: &Arc<LogDispatcher>) {
+    if EXIT_DISPATCHER.set(Arc::clone(dispatcher)).is_ok() {
+        unsafe {
+            libc::atexit(flush_logger_on_exit);
+        }
+    }
 }
 
 fn level_filter_to_u8(filter: LevelFilter) -> u8 {
@@ -166,14 +406,6 @@ fn u8_to_level_filter(raw: u8) -> LevelFilter {
     }
 }
 
-fn effective_max_level(disk_filter: LevelFilter) -> LevelFilter {
-    if disk_filter < LevelFilter::Debug {
-        LevelFilter::Debug
-    } else {
-        disk_filter
-    }
-}
-
 fn is_app_target(target: &str) -> bool {
     target == "beread"
         || target.starts_with("beread::")
@@ -185,10 +417,8 @@ fn is_app_target(target: &str) -> bool {
 impl Log for BeReadLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         let disk = u8_to_level_filter(self.disk_level.load(Ordering::Relaxed));
-        if metadata.level() <= disk {
-            return true;
-        }
-        metadata.level() == Level::Debug && is_app_target(metadata.target())
+        metadata.level() <= disk
+            || (metadata.level() == Level::Debug && is_app_target(metadata.target()))
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -197,26 +427,19 @@ impl Log for BeReadLogger {
         }
         let disk = u8_to_level_filter(self.disk_level.load(Ordering::Relaxed));
         let write_to_disk = record.level() <= disk;
-        let redacted_target = redact_log_message(record.target());
-        let raw_msg = record.args().to_string();
-        let redacted_msg = redact_log_message(&raw_msg);
+        let redacted_msg = redact_log_message(&record.args().to_string());
         let line = format_log_line(
             SystemTime::now(),
             record.level(),
-            &redacted_target,
+            record.target(),
             &redacted_msg,
         );
-        let mut guard = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.record_formatted_line(&line, record.level(), write_to_disk);
+        self.dispatcher
+            .enqueue_line(line, record.level(), write_to_disk);
     }
 
     fn flush(&self) {
-        if let Ok(mut guard) = self.writer.lock() {
-            guard.flush();
-        }
+        self.dispatcher.flush_inner(None);
     }
 }
 
@@ -251,14 +474,13 @@ fn parse_event_level(raw: &str) -> Option<Level> {
 }
 
 fn level_severity_rank(raw: &str) -> Option<u8> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "trace" => Some(0),
-        "debug" => Some(1),
-        "info" => Some(2),
-        "warn" | "warning" => Some(3),
-        "error" => Some(4),
-        _ => None,
-    }
+    parse_event_level(raw).map(|lvl| match lvl {
+        Level::Trace => 0,
+        Level::Debug => 1,
+        Level::Info => 2,
+        Level::Warn => 3,
+        Level::Error => 4,
+    })
 }
 
 /// Converts a Unix timestamp (seconds since 1970-01-01T00:00:00Z) into UTC
@@ -316,8 +538,7 @@ fn sanitize_target(target: &str) -> String {
 fn sanitize_frontend_target(target: &str) -> String {
     let trimmed = target.trim();
     let without_prefix = trimmed.strip_prefix("frontend::").unwrap_or(trimmed);
-    let clean = sanitize_target(without_prefix);
-    format!("frontend::{clean}")
+    format!("frontend::{}", sanitize_target(without_prefix))
 }
 
 fn sanitize_single_line_message(message: &str) -> String {
@@ -345,16 +566,16 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
         return s.to_string();
     }
     let suffix = "...";
-    if max_bytes <= suffix.len() {
-        let mut end = max_bytes;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        return s[..end].to_string();
-    }
-    let mut end = max_bytes - suffix.len();
+    let mut end = if max_bytes <= suffix.len() {
+        max_bytes
+    } else {
+        max_bytes - suffix.len()
+    };
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
+    }
+    if max_bytes <= suffix.len() {
+        return s[..end].to_string();
     }
     let mut out = String::with_capacity(end + suffix.len());
     out.push_str(&s[..end]);
@@ -362,10 +583,16 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     out
 }
 
+/// Redacts secrets from a frontend log message BEFORE sanitizing and truncating to `MAX_FRONTEND_MESSAGE_BYTES`.
+fn prepare_frontend_message(message: &str) -> String {
+    let redacted = redact_log_message(message);
+    let sanitized = sanitize_single_line_message(&redacted);
+    truncate_utf8_bytes(&sanitized, MAX_FRONTEND_MESSAGE_BYTES)
+}
+
 fn format_log_line(time: SystemTime, level: Level, target: &str, message: &str) -> String {
     let ts = format_utc_iso_millis(time);
-    let redacted_target = redact_log_message(target);
-    let clean_target = sanitize_target(&redacted_target);
+    let clean_target = sanitize_target(&redact_log_message(target));
     let clean_msg = sanitize_single_line_message(message);
     format!("{ts} [{}] [{clean_target}] {clean_msg}", level.as_str())
 }
@@ -394,23 +621,20 @@ fn looks_like_iso_timestamp(ts: &str) -> bool {
 fn parse_log_line(raw: &str) -> LogEntry {
     if let Some((ts, rest)) = raw.split_once(' ') {
         if looks_like_iso_timestamp(ts) {
-            if let Some(after_l1) = rest.strip_prefix('[') {
-                if let Some((lvl_raw, rest2)) = after_l1.split_once("] [") {
-                    if let Some((target, rest3)) = rest2.split_once(']') {
-                        let message = rest3.strip_prefix(' ').unwrap_or(rest3).to_string();
-                        return LogEntry {
-                            timestamp: ts.to_string(),
-                            level: lvl_raw.trim().to_ascii_lowercase(),
-                            target: target.to_string(),
-                            message,
-                            raw: raw.to_string(),
-                        };
-                    }
+            if let Some((lvl_raw, rest2)) = rest.strip_prefix('[').and_then(|s| s.split_once("] ["))
+            {
+                if let Some((target, rest3)) = rest2.split_once(']') {
+                    return LogEntry {
+                        timestamp: ts.to_string(),
+                        level: lvl_raw.trim().to_ascii_lowercase(),
+                        target: target.to_string(),
+                        message: rest3.strip_prefix(' ').unwrap_or(rest3).to_string(),
+                        raw: raw.to_string(),
+                    };
                 }
             }
         }
     }
-
     LogEntry {
         timestamp: String::new(),
         level: "info".to_string(),
@@ -420,16 +644,61 @@ fn parse_log_line(raw: &str) -> LogEntry {
     }
 }
 
-fn is_legacy_log_filename(name: &str) -> bool {
-    name != CURRENT_LOG_FILENAME
-        && name != BACKUP_LOG_FILENAME
-        && name.is_ascii()
-        && name.starts_with("beread-")
-        && name.ends_with(".log")
+fn is_rotated_log_filename(name: &str) -> bool {
+    name == BACKUP_LOG_FILENAME
+        || (name != CURRENT_LOG_FILENAME
+            && name.is_ascii()
+            && name.starts_with("beread-")
+            && name.ends_with(".log"))
 }
 
-fn is_rotated_log_filename(name: &str) -> bool {
-    name == BACKUP_LOG_FILENAME || is_legacy_log_filename(name)
+fn apply_unix_nofollow(opts: &mut OpenOptions, with_mode_0600: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+        if with_mode_0600 {
+            opts.mode(0o600);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (opts, with_mode_0600);
+    }
+}
+
+fn set_path_mode_0600(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn set_file_mode_0600(file: &File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+    }
+}
+
+fn reject_symlink_dir(dir: &Path, message: &str) -> Result<(), CommandError> {
+    if fs::symlink_metadata(dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(CommandError::new("UNSAFE_LOG_PATH", message));
+    }
+    Ok(())
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
@@ -464,7 +733,6 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
             .map_err(|e| format!("Failed to create directory {}: {e}", dir.display()))?;
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-
     #[cfg(not(unix))]
     {
         fs::create_dir_all(dir)
@@ -482,15 +750,18 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn open_current_log_file(path: &Path) -> Result<(File, u64), String> {
+/// Opens a regular log file with `0o600` permissions and `O_NOFOLLOW` (refusing symlinks).
+/// When `truncate` is true, truncates the file and returns size 0; otherwise opens in append mode.
+fn open_log_file(path: &Path, truncate: bool) -> Result<(File, u64), String> {
     if let Some(parent) = path.parent() {
-        if let Ok(meta) = fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing to open log file in symlinked directory: {}",
-                    parent.display()
-                ));
-            }
+        if fs::symlink_metadata(parent)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "Refusing to open log file in symlinked directory: {}",
+                parent.display()
+            ));
         }
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
@@ -506,55 +777,49 @@ fn open_current_log_file(path: &Path) -> Result<(File, u64), String> {
     }
 
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    opts.create(true);
+    if truncate {
+        opts.write(true).truncate(true);
+    } else {
+        opts.append(true);
     }
+    apply_unix_nofollow(&mut opts, true);
 
     let file = opts
         .open(path)
         .map_err(|e| format!("Failed to open log file {}: {e}", path.display()))?;
+    set_file_mode_0600(&file);
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let size = if truncate {
+        0
+    } else {
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    };
     Ok((file, size))
 }
 
 fn open_log_file_for_read(path: &Path) -> Result<Option<File>, CommandError> {
     match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CommandError::new(
-                    "UNSAFE_LOG_PATH",
-                    "Refusing to read symlinked log file",
-                ));
-            }
-            if !meta.is_file() {
-                return Err(CommandError::new(
-                    "INVALID_LOG_PATH",
-                    "Current log path is not a regular file",
-                ));
-            }
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(CommandError::new(
+                "UNSAFE_LOG_PATH",
+                "Refusing to read symlinked log file",
+            ));
         }
+        Ok(meta) if !meta.is_file() => {
+            return Err(CommandError::new(
+                "INVALID_LOG_PATH",
+                "Current log path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(CommandError::io("Failed to inspect current log file", e)),
     }
 
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
+    apply_unix_nofollow(&mut opts, false);
     opts.open(path)
         .map(Some)
         .map_err(|e| CommandError::io("Failed to open current log file for reading", e))
@@ -564,57 +829,10 @@ fn safe_remove_regular_file(path: &Path) -> bool {
     if path.file_name().and_then(|n| n.to_str()) == Some(CURRENT_LOG_FILENAME) {
         return false;
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    fs::remove_file(path).is_ok()
-}
-
-fn truncate_current_log_file(path: &Path) -> Result<File, String> {
-    if let Some(parent) = path.parent() {
-        if let Ok(meta) = fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing to truncate log file in symlinked directory: {}",
-                    parent.display()
-                ));
-            }
-        }
-    }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "Refusing to truncate symlinked log file: {}",
-                path.display()
-            ));
-        }
-        if !meta.is_file() {
-            return Err(format!("Log path is not a regular file: {}", path.display()));
-        }
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("Failed to truncate log file {}: {e}", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-
-    Ok(file)
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|m| !m.file_type().is_symlink() && m.is_file())
+        && fs::remove_file(path).is_ok()
 }
 
 struct RotatedLogEntry {
@@ -641,25 +859,18 @@ fn collect_rotated_logs(log_dir: &Path) -> Vec<RotatedLogEntry> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
         rotated.push(RotatedLogEntry {
             path,
             name,
             size: meta.len(),
-            mtime,
+            mtime: meta.modified().unwrap_or(UNIX_EPOCH),
         });
     }
-    // Sort `beread.log.1` first (newest backup), `beread-current.log` second (active pre-upgrade log),
-    // then legacy timestamped rotated files newest-first by mtime/name.
     rotated.sort_by(|a, b| {
-        let tier = |name: &str| -> u8 {
-            if name == BACKUP_LOG_FILENAME {
-                2
-            } else if name == "beread-current.log" {
-                1
-            } else {
-                0
-            }
+        let tier = |name: &str| match name {
+            BACKUP_LOG_FILENAME => 2u8,
+            "beread-current.log" => 1,
+            _ => 0,
         };
         tier(&b.name)
             .cmp(&tier(&a.name))
@@ -669,90 +880,13 @@ fn collect_rotated_logs(log_dir: &Path) -> Vec<RotatedLogEntry> {
     rotated
 }
 
-fn read_line_aligned_tail_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    if max_bytes == 0 {
-        return Some(Vec::new());
-    }
-    let mut file = open_log_file_for_read(path).ok().flatten()?;
-    let len = file.metadata().ok()?.len();
-    if len == 0 {
-        return Some(Vec::new());
-    }
-    if len <= max_bytes as u64 {
-        let mut buf = Vec::with_capacity(len as usize);
-        file.read_to_end(&mut buf).ok()?;
-        return Some(buf);
-    }
-    let offset = len - max_bytes as u64;
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut buf = Vec::with_capacity(max_bytes);
-    std::io::Read::by_ref(&mut file)
-        .take(max_bytes as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-        if pos + 1 < buf.len() {
-            return Some(buf[pos + 1..].to_vec());
-        }
-    }
-    // Ensure valid UTF-8 boundary if a single line spans the whole slice.
-    let start = (0..4.min(buf.len()))
-        .find(|&i| std::str::from_utf8(&buf[i..]).is_ok())
-        .unwrap_or(0);
-    Some(buf[start..].to_vec())
-}
-
-fn write_private_log_bytes(dest: &Path, bytes: &[u8]) -> bool {
-    let Ok(mut file) = truncate_current_log_file(dest) else {
-        return false;
-    };
-    file.write_all(bytes).is_ok() && file.flush().is_ok()
-}
-
-fn rename_to_private_log_slot(src: &Path, dest: &Path) -> bool {
-    if let Ok(dest_meta) = fs::symlink_metadata(dest) {
-        if dest_meta.file_type().is_symlink() || !dest_meta.is_file() {
-            return false;
-        }
-    }
-    if fs::rename(src, dest).is_err() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o600));
-    }
-    true
-}
-
-/// Migrates recent pre-upgrade logs (`beread-current.log` and newest `beread-*.log` files)
-/// into vacant `beread.log` and `beread.log.1` slots within the `1 MiB x 2` (`<= 2 MiB`) budget
-/// so upgrading never discards recent diagnostic records.
+/// One-time migration from legacy `beread-current.log` / `beread-*.log` files:
+/// renames the newest legacy file directly into `beread.log` if absent, then cleans up the rest.
 fn migrate_legacy_logs_if_needed(log_dir: &Path, current_log_path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(log_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return;
-        }
-    } else {
+    let Ok(dir_meta) = fs::symlink_metadata(log_dir) else {
         return;
-    }
-
-    if let Ok(meta) = fs::symlink_metadata(current_log_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return;
-        }
-    }
-    let backup_path = log_dir.join(BACKUP_LOG_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&backup_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return;
-        }
-    }
-
-    let mut current_exists = fs::symlink_metadata(current_log_path).is_ok();
-    let mut backup_exists = fs::symlink_metadata(&backup_path).is_ok();
-    if current_exists && backup_exists {
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return;
     }
 
@@ -764,139 +898,29 @@ fn migrate_legacy_logs_if_needed(log_dir: &Path, current_log_path: &Path) {
         return;
     }
 
-    let mut next_idx = 0usize;
-
-    // 1. Populate `beread.log` on first launch after upgrade when it does not exist yet.
-    if !current_exists {
-        let newest = &legacy[0];
-        next_idx = 1;
-        if newest.size < MAX_LOG_FILE_BYTES {
-            if rename_to_private_log_slot(&newest.path, current_log_path) {
-                current_exists = true;
-            }
-        } else if !backup_exists {
-            // Legacy active log is >= 1 MiB (old cap was 2 MiB): split its tail across
-            // `beread.log.1` (older <= 1 MiB) and `beread.log` (newest < 1 MiB).
-            if let Some(tail) =
-                read_line_aligned_tail_bytes(&newest.path, MAX_TOTAL_LOG_BYTES as usize)
-            {
-                let max_file = MAX_LOG_FILE_BYTES as usize;
-                if tail.len() >= max_file {
-                    let desired_curr = (max_file / 2).min(tail.len());
-                    let tentative_split = tail.len() - desired_curr;
-                    let split_at = tail[tentative_split..]
-                        .iter()
-                        .position(|&b| b == b'\n')
-                        .map(|p| tentative_split + p + 1)
-                        .filter(|&idx| idx < tail.len() && idx <= max_file)
-                        .unwrap_or_else(|| tail.len().saturating_sub(max_file - 1).min(max_file));
-                    let older_part = &tail[..split_at.min(max_file)];
-                    let newer_part = &tail[split_at..];
-                    if !older_part.is_empty() && write_private_log_bytes(&backup_path, older_part) {
-                        backup_exists = true;
-                    }
-                    if write_private_log_bytes(current_log_path, newer_part) {
-                        current_exists = true;
-                    }
-                } else if write_private_log_bytes(current_log_path, &tail) {
-                    current_exists = true;
-                }
-                if current_exists {
-                    let _ = safe_remove_regular_file(&newest.path);
-                }
-            }
-        } else if let Some(tail) =
-            read_line_aligned_tail_bytes(&newest.path, (MAX_LOG_FILE_BYTES - 1) as usize)
-        {
-            if write_private_log_bytes(current_log_path, &tail) {
-                let _ = safe_remove_regular_file(&newest.path);
-                current_exists = true;
-            }
-        }
+    let mut migrated_idx: Option<usize> = None;
+    if fs::symlink_metadata(current_log_path).is_err()
+        && fs::rename(&legacy[0].path, current_log_path).is_ok()
+    {
+        set_path_mode_0600(current_log_path);
+        migrated_idx = Some(0);
     }
 
-    // 2. Populate `beread.log.1` from the newest remaining legacy logs within the <= 2 MiB budget.
-    if !backup_exists && next_idx < legacy.len() {
-        let current_size = if current_exists {
-            fs::symlink_metadata(current_log_path)
-                .ok()
-                .map(|m| m.len())
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let backup_budget = MAX_TOTAL_LOG_BYTES
-            .saturating_sub(current_size)
-            .min(MAX_LOG_FILE_BYTES) as usize;
-
-        if backup_budget > 0 {
-            let remaining = &legacy[next_idx..];
-            if remaining.len() == 1 && remaining[0].size <= backup_budget as u64 {
-                let _ = rename_to_private_log_slot(&remaining[0].path, &backup_path);
-            } else {
-                // Take as many newest legacy files as needed to fill `backup_budget`, then
-                // concatenate them in chronological (oldest -> newest) order.
-                let mut selected_indices = Vec::new();
-                let mut gathered = 0usize;
-                for (offset, entry) in remaining.iter().enumerate() {
-                    if entry.size == 0 {
-                        continue;
-                    }
-                    selected_indices.push(next_idx + offset);
-                    gathered = gathered.saturating_add(entry.size as usize);
-                    if gathered >= backup_budget {
-                        break;
-                    }
-                }
-                let mut combined = Vec::new();
-                for &idx in selected_indices.iter().rev() {
-                    if let Some(mut chunk) =
-                        read_line_aligned_tail_bytes(&legacy[idx].path, backup_budget)
-                    {
-                        if !combined.is_empty() && !combined.ends_with(b"\n") {
-                            combined.push(b'\n');
-                        }
-                        combined.append(&mut chunk);
-                    }
-                }
-                let slice_to_write: &[u8] = if combined.len() <= backup_budget {
-                    &combined
-                } else {
-                    let raw_tail = &combined[combined.len() - backup_budget..];
-                    if let Some(pos) = raw_tail.iter().position(|&b| b == b'\n') {
-                        if pos + 1 < raw_tail.len() {
-                            &raw_tail[pos + 1..]
-                        } else {
-                            raw_tail
-                        }
-                    } else {
-                        let start = (0..4.min(raw_tail.len()))
-                            .find(|&i| std::str::from_utf8(&raw_tail[i..]).is_ok())
-                            .unwrap_or(0);
-                        &raw_tail[start..]
-                    }
-                };
-                if !slice_to_write.is_empty() && write_private_log_bytes(&backup_path, slice_to_write)
-                {
-                    for &idx in &selected_indices {
-                        let _ = safe_remove_regular_file(&legacy[idx].path);
-                    }
-                }
-            }
+    for (idx, item) in legacy.iter().enumerate() {
+        if migrated_idx != Some(idx) {
+            let _ = safe_remove_regular_file(&item.path);
         }
     }
 }
 
 fn prune_rotated_logs(log_dir: &Path, current_log_path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(log_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return;
-        }
-    } else {
+    let Ok(meta) = fs::symlink_metadata(log_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return;
     }
 
-    // Migrate recent legacy logs into vacant `beread.log` / `beread.log.1` slots before pruning.
     migrate_legacy_logs_if_needed(log_dir, current_log_path);
 
     let current_size = fs::symlink_metadata(current_log_path)
@@ -905,11 +929,8 @@ fn prune_rotated_logs(log_dir: &Path, current_log_path: &Path) {
         .map(|m| m.len())
         .unwrap_or(0);
 
-    let rotated = collect_rotated_logs(log_dir);
     let mut backup: Option<RotatedLogEntry> = None;
-
-    // 1. Prune all legacy `beread-*.log` files (preserving symlinks and unrelated non-beread files).
-    for item in rotated {
+    for item in collect_rotated_logs(log_dir) {
         if item.name == BACKUP_LOG_FILENAME {
             backup = Some(item);
         } else {
@@ -917,7 +938,6 @@ fn prune_rotated_logs(log_dir: &Path, current_log_path: &Path) {
         }
     }
 
-    // 2. Enforce strict <= 2 MiB total cap across `beread.log` + `beread.log.1`.
     if let Some(backup_item) = backup {
         if current_size.saturating_add(backup_item.size) > MAX_TOTAL_LOG_BYTES {
             let _ = safe_remove_regular_file(&backup_item.path);
@@ -925,34 +945,29 @@ fn prune_rotated_logs(log_dir: &Path, current_log_path: &Path) {
     }
 }
 
-impl LogWriter {
+impl DiskLogWriter {
     fn new(log_dir: PathBuf, current_log_path: PathBuf, mirror_stderr: bool) -> Self {
-        let mut writer = Self {
+        Self {
             log_dir,
             current_log_path,
             file: None,
             current_size: 0,
             mirror_stderr,
+            initialized: false,
             disabled_reason: None,
-            ring: VecDeque::with_capacity(MEMORY_RING_CAPACITY),
-        };
-        if let Err(err) = ensure_private_dir(&writer.log_dir) {
+        }
+    }
+
+    fn ensure_initialized(&mut self) {
+        if self.initialized || self.disabled_reason.is_some() {
+            return;
+        }
+        self.initialized = true;
+        if let Err(err) = ensure_private_dir(&self.log_dir) {
             let _ = writeln!(std::io::stderr(), "[beread::logging] {err}");
-            writer.disabled_reason = Some(err);
-            return writer;
+            self.disabled_reason = Some(err);
+            return;
         }
-        writer.startup_housekeeping();
-        writer
-    }
-
-    fn push_ring(&mut self, line: &str) {
-        if self.ring.len() >= MEMORY_RING_CAPACITY {
-            self.ring.pop_front();
-        }
-        self.ring.push_back(line.to_string());
-    }
-
-    fn startup_housekeeping(&mut self) {
         migrate_legacy_logs_if_needed(&self.log_dir, &self.current_log_path);
         if let Ok(meta) = fs::symlink_metadata(&self.current_log_path) {
             if meta.file_type().is_symlink() {
@@ -966,18 +981,6 @@ impl LogWriter {
             }
             if meta.is_file() && meta.len() >= MAX_LOG_FILE_BYTES {
                 self.rotate_now(false);
-            }
-        }
-        // Rotated/legacy log pruning is deferred out of synchronous init()
-        // via `spawn_background_prune` after setup/window.show().
-        match open_current_log_file(&self.current_log_path) {
-            Ok((file, size)) => {
-                self.file = Some(BufWriter::with_capacity(LOG_WRITER_BUF_BYTES, file));
-                self.current_size = size;
-            }
-            Err(err) => {
-                let _ = writeln!(std::io::stderr(), "[beread::logging] {err}");
-                self.disabled_reason = Some(err);
             }
         }
     }
@@ -1029,38 +1032,40 @@ impl LogWriter {
             );
             return;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
-        }
+        set_path_mode_0600(&backup_path);
         self.current_size = 0;
         if prune {
             prune_rotated_logs(&self.log_dir, &self.current_log_path);
         }
     }
 
-    fn record_formatted_line(&mut self, line: &str, level: Level, write_to_disk: bool) {
-        self.push_ring(line);
-        if !write_to_disk {
-            return;
+    fn open_append(&mut self) -> bool {
+        match open_log_file(&self.current_log_path, false) {
+            Ok((file, size)) => {
+                self.file = Some(BufWriter::with_capacity(LOG_WRITER_BUF_BYTES, file));
+                self.current_size = size;
+                true
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr(), "[beread::logging] {err}");
+                self.disabled_reason = Some(err);
+                false
+            }
         }
+    }
+
+    fn write_line(&mut self, line: &str, level: Level) {
         if self.mirror_stderr {
             let _ = writeln!(std::io::stderr(), "{line}");
         }
+        self.ensure_initialized();
         if self.disabled_reason.is_some() {
             return;
         }
 
         let incoming = line.len() as u64 + 1;
-        if self.file.is_none() {
-            match open_current_log_file(&self.current_log_path) {
-                Ok((file, size)) => {
-                    self.file = Some(BufWriter::with_capacity(LOG_WRITER_BUF_BYTES, file));
-                    self.current_size = size;
-                }
-                Err(_) => return,
-            }
+        if self.file.is_none() && !self.open_append() {
+            return;
         }
 
         if self.current_size >= MAX_LOG_FILE_BYTES
@@ -1068,23 +1073,13 @@ impl LogWriter {
                 && self.current_size.saturating_add(incoming) > MAX_LOG_FILE_BYTES)
         {
             self.rotate_now(true);
-            if self.disabled_reason.is_some() {
+            if self.disabled_reason.is_some() || !self.open_append() {
                 return;
-            }
-            match open_current_log_file(&self.current_log_path) {
-                Ok((file, size)) => {
-                    self.file = Some(BufWriter::with_capacity(LOG_WRITER_BUF_BYTES, file));
-                    self.current_size = size;
-                }
-                Err(_) => return,
             }
         }
 
         if let Some(file) = self.file.as_mut() {
-            let mut framed = Vec::with_capacity(line.len() + 1);
-            framed.extend_from_slice(line.as_bytes());
-            framed.push(b'\n');
-            if file.write_all(&framed).is_ok() {
+            if file.write_all(line.as_bytes()).is_ok() && file.write_all(b"\n").is_ok() {
                 if matches!(level, Level::Error | Level::Warn) {
                     let _ = file.flush();
                 }
@@ -1093,8 +1088,44 @@ impl LogWriter {
         }
     }
 
-    fn write_formatted_line(&mut self, line: &str, level: Level) {
-        self.record_formatted_line(line, level, true);
+    fn clear_logs(
+        &mut self,
+        ring: &Mutex<VecDeque<String>>,
+    ) -> Result<(usize, u64), CommandError> {
+        if let Some(mut f) = self.file.take() {
+            let _ = f.flush();
+        }
+
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for item in collect_rotated_logs(&self.log_dir) {
+            if safe_remove_regular_file(&item.path) {
+                count += 1;
+                bytes = bytes.saturating_add(item.size);
+            }
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(&self.current_log_path) {
+            if meta.file_type().is_symlink() {
+                return Err(CommandError::new(
+                    "UNSAFE_LOG_PATH",
+                    "Refusing to clear symlinked log file",
+                ));
+            }
+            if meta.is_file() {
+                if meta.len() > 0 {
+                    count += 1;
+                    bytes = bytes.saturating_add(meta.len());
+                }
+                let (file, _) = open_log_file(&self.current_log_path, true)
+                    .map_err(|msg| CommandError::new("IO_ERROR", msg))?;
+                self.file = Some(BufWriter::with_capacity(LOG_WRITER_BUF_BYTES, file));
+                self.current_size = 0;
+            }
+        }
+
+        ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        Ok((count, bytes))
     }
 
     fn flush(&mut self) {
@@ -1107,7 +1138,7 @@ impl LogWriter {
     }
 }
 
-impl Drop for LogWriter {
+impl Drop for DiskLogWriter {
     fn drop(&mut self) {
         self.flush();
     }
@@ -1121,18 +1152,12 @@ fn read_persisted_level(config_path: &Path) -> Option<String> {
 
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
+    apply_unix_nofollow(&mut opts, false);
 
-    let mut file = opts.open(config_path).ok()?;
     let mut raw = String::new();
-    file.read_to_string(&mut raw).ok()?;
+    opts.open(config_path).ok()?.read_to_string(&mut raw).ok()?;
     let parsed: PersistedLogConfig = serde_json::from_str(&raw).ok()?;
-    let (normalized, _) = parse_configurable_level(&parsed.level)?;
-    Some(normalized.to_string())
+    parse_configurable_level(&parsed.level).map(|(normalized, _)| normalized.to_string())
 }
 
 fn write_persisted_level(config_path: &Path, level: &str) -> Result<(), CommandError> {
@@ -1141,13 +1166,14 @@ fn write_persisted_level(config_path: &Path, level: &str) -> Result<(), CommandE
     })?;
     ensure_private_dir(parent).map_err(|msg| CommandError::new("UNSAFE_LOG_PATH", msg))?;
 
-    if let Ok(meta) = fs::symlink_metadata(config_path) {
-        if meta.file_type().is_symlink() {
-            return Err(CommandError::new(
-                "UNSAFE_LOG_PATH",
-                "Refusing to overwrite symlinked logging config",
-            ));
-        }
+    if fs::symlink_metadata(config_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(CommandError::new(
+            "UNSAFE_LOG_PATH",
+            "Refusing to overwrite symlinked logging config",
+        ));
     }
 
     let payload = serde_json::to_vec_pretty(&PersistedLogConfig {
@@ -1160,28 +1186,22 @@ fn write_persisted_level(config_path: &Path, level: &str) -> Result<(), CommandE
         )
     })?;
 
-    let tmp_name = format!(
+    let tmp_path = parent.join(format!(
         ".logging.json.tmp.{}.{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
-    );
-    let tmp_path = parent.join(tmp_name);
+    ));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
+    apply_unix_nofollow(&mut opts, true);
 
     let mut file = opts
         .open(&tmp_path)
         .map_err(|e| CommandError::io("Failed to create temporary logging config", e))?;
-
     if let Err(e) = file.write_all(&payload).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(CommandError::io(
@@ -1195,17 +1215,11 @@ fn write_persisted_level(config_path: &Path, level: &str) -> Result<(), CommandE
         let _ = fs::remove_file(&tmp_path);
         return Err(CommandError::io("Failed to save logging config", e));
     }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(config_path, fs::Permissions::from_mode(0o600));
-    }
-
+    set_path_mode_0600(config_path);
     Ok(())
 }
 
-fn install_panic_hook(writer: Arc<Mutex<LogWriter>>) {
+fn install_panic_hook(dispatcher: Arc<LogDispatcher>) {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info
@@ -1221,751 +1235,23 @@ fn install_panic_hook(writer: Arc<Mutex<LogWriter>>) {
         };
         let msg = redact_log_message(&format!("panic at {location}: {payload}"));
         let line = format_log_line(SystemTime::now(), Level::Error, "beread::panic", &msg);
-        match writer.try_lock() {
-            Ok(mut guard) => guard.write_formatted_line(&line, Level::Error),
-            Err(TryLockError::Poisoned(poisoned)) => {
-                poisoned.into_inner().write_formatted_line(&line, Level::Error);
-            }
-            Err(TryLockError::WouldBlock) => {
-                let _ = writeln!(std::io::stderr(), "{line}");
-            }
-        }
+        dispatcher.enqueue_line(line, Level::Error, true);
+        dispatcher.flush_inner(Some(Duration::from_millis(250)));
         prev_hook(info);
     }));
 }
 
-const SECRET_KV_KEYS: &[&str] = &[
-    "primary_api_key",
-    "primary-api-key",
-    "primaryapikey",
-    "client_secret",
-    "client-secret",
-    "clientsecret",
-    "refresh_token",
-    "refresh-token",
-    "refreshtoken",
-    "code_verifier",
-    "code-verifier",
-    "codeverifier",
-    "access_token",
-    "access-token",
-    "accesstoken",
-    "session_key",
-    "session-key",
-    "sessionkey",
-    "private_key",
-    "private-key",
-    "privatekey",
-    "id_token",
-    "id-token",
-    "idtoken",
-    "password",
-    "api_key",
-    "api-key",
-    "apikey",
-    "passwd",
-    "secret",
-    "token",
-];
-
-fn is_json_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    SECRET_KV_KEYS.contains(&lower.as_str())
-        || matches!(
-            lower.as_str(),
-            "authorization" | "x-api-key" | "x_api_key" | "cookie" | "set-cookie"
-        )
-}
-
-fn is_horizontal_ws(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-
-fn is_line_break_at(bytes: &[u8], i: usize) -> bool {
-    if i >= bytes.len() {
-        return true;
-    }
-    if bytes[i] == b'\r' || bytes[i] == b'\n' {
-        return true;
-    }
-    bytes[i] == b'\\' && i + 1 < bytes.len() && (bytes[i + 1] == b'n' || bytes[i + 1] == b'r')
-}
-
-fn starts_with_ignore_ascii_case(bytes: &[u8], pos: usize, needle: &[u8]) -> bool {
-    pos + needle.len() <= bytes.len() && bytes[pos..pos + needle.len()].eq_ignore_ascii_case(needle)
-}
-
 fn is_already_redacted_placeholder(val: &str) -> bool {
-    if !val.starts_with("[REDACTED") || !val.ends_with(']') {
+    let Some(middle) = val
+        .strip_prefix("[REDACTED")
+        .and_then(|s| s.strip_suffix(']'))
+    else {
         return false;
-    }
-    let middle = &val["[REDACTED".len()..val.len() - 1];
+    };
     middle.is_empty()
-        || (middle.starts_with('_')
-            && middle[1..]
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b == b'_'))
-}
-
-fn is_bearer_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'-')
-}
-
-fn is_base64url_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
-}
-
-fn is_kv_value_stop(bytes: &[u8], pos: usize) -> bool {
-    if is_line_break_at(bytes, pos) {
-        return true;
-    }
-    let b = bytes[pos];
-    b.is_ascii_whitespace()
-        || matches!(
-            b,
-            b'&' | b';' | b',' | b')' | b']' | b'}' | b'"' | b'\'' | b'<' | b'>'
-        )
-}
-
-fn redact_http_headers_and_bearer(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        // 1. Authorization header (full line up to CR/LF)
-        if (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
-            && starts_with_ignore_ascii_case(bytes, i, b"authorization")
-        {
-            let mut j = i + "authorization".len();
-            while j < len && is_horizontal_ws(bytes[j]) {
-                j += 1;
-            }
-            if j < len && (bytes[j] == b':' || bytes[j] == b'=') {
-                j += 1;
-                while j < len && is_horizontal_ws(bytes[j]) {
-                    j += 1;
-                }
-                let val_start = j;
-                while j < len && !is_line_break_at(bytes, j) {
-                    j += 1;
-                }
-                if j > val_start {
-                    out.push_str("Authorization: [REDACTED_AUTH]");
-                    i = j;
-                    continue;
-                }
-            }
-        }
-
-        // 2. Set-Cookie header (full line up to CR/LF)
-        if (i == 0
-            || (!bytes[i - 1].is_ascii_alphanumeric()
-                && bytes[i - 1] != b'_'
-                && bytes[i - 1] != b'-'))
-            && starts_with_ignore_ascii_case(bytes, i, b"set-cookie")
-        {
-            let mut j = i + "set-cookie".len();
-            while j < len && is_horizontal_ws(bytes[j]) {
-                j += 1;
-            }
-            if j < len && (bytes[j] == b':' || bytes[j] == b'=') {
-                j += 1;
-                while j < len && is_horizontal_ws(bytes[j]) {
-                    j += 1;
-                }
-                let val_start = j;
-                while j < len && !is_line_break_at(bytes, j) {
-                    j += 1;
-                }
-                if j > val_start {
-                    out.push_str("Set-Cookie: [REDACTED_COOKIE]");
-                    i = j;
-                    continue;
-                }
-            }
-        }
-
-        // 3. Cookie header (full line up to CR/LF so semicolon-separated cookies are fully redacted)
-        if (i == 0
-            || (!bytes[i - 1].is_ascii_alphanumeric()
-                && bytes[i - 1] != b'_'
-                && bytes[i - 1] != b'-'))
-            && starts_with_ignore_ascii_case(bytes, i, b"cookie")
-        {
-            let mut j = i + "cookie".len();
-            while j < len && is_horizontal_ws(bytes[j]) {
-                j += 1;
-            }
-            if j < len && (bytes[j] == b':' || bytes[j] == b'=') {
-                j += 1;
-                while j < len && is_horizontal_ws(bytes[j]) {
-                    j += 1;
-                }
-                let val_start = j;
-                while j < len && !is_line_break_at(bytes, j) {
-                    j += 1;
-                }
-                if j > val_start {
-                    out.push_str("Cookie: [REDACTED_COOKIE]");
-                    i = j;
-                    continue;
-                }
-            }
-        }
-
-        // 4. X-API-Key header
-        if (i == 0
-            || (!bytes[i - 1].is_ascii_alphanumeric()
-                && bytes[i - 1] != b'_'
-                && bytes[i - 1] != b'-'))
-            && starts_with_ignore_ascii_case(bytes, i, b"x-api-key")
-        {
-            let mut j = i + "x-api-key".len();
-            while j < len && is_horizontal_ws(bytes[j]) {
-                j += 1;
-            }
-            if j < len && (bytes[j] == b':' || bytes[j] == b'=') {
-                j += 1;
-                while j < len && is_horizontal_ws(bytes[j]) {
-                    j += 1;
-                }
-                let val_start = j;
-                while j < len && !bytes[j].is_ascii_whitespace() && !is_line_break_at(bytes, j) {
-                    j += 1;
-                }
-                if j > val_start {
-                    out.push_str("X-API-Key: [REDACTED_KEY]");
-                    i = j;
-                    continue;
-                }
-            }
-        }
-
-        // 5. Bearer <token>
-        if (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
-            && starts_with_ignore_ascii_case(bytes, i, b"bearer")
-        {
-            let mut j = i + "bearer".len();
-            let ws_start = j;
-            while j < len && is_horizontal_ws(bytes[j]) {
-                j += 1;
-            }
-            if j > ws_start {
-                let tok_start = j;
-                while j < len && is_bearer_token_char(bytes[j]) {
-                    j += 1;
-                }
-                while j < len && bytes[j] == b'=' {
-                    j += 1;
-                }
-                if j > tok_start {
-                    out.push_str("Bearer [REDACTED]");
-                    i = j;
-                    continue;
-                }
-            }
-        }
-
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn is_cli_flag_boundary_before(bytes: &[u8], i: usize) -> bool {
-    i == 0
-        || bytes[i - 1].is_ascii_whitespace()
-        || matches!(bytes[i - 1], b'(' | b'[' | b'{' | b'"' | b'\'' | b',' | b';')
-}
-
-fn is_cli_token_stop(bytes: &[u8], pos: usize) -> bool {
-    if is_line_break_at(bytes, pos) {
-        return true;
-    }
-    let b = bytes[pos];
-    b.is_ascii_whitespace() || matches!(b, b')' | b']' | b'}' | b',' | b';' | b'"' | b'\'')
-}
-
-/// Redacts macOS `security` CLI secret flags:
-/// - `-X <HEX>` / `-X=<HEX>` -> `-X <redacted-hex>` (or `-X=<redacted-hex>`)
-/// - `-w <secret>` / `-w=<secret>` -> `-w <redacted>` (or `-w=<redacted>`)
-fn redact_cli_security_flags(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        if bytes[i] == b'-'
-            && i + 2 <= len
-            && (bytes[i + 1] == b'X' || bytes[i + 1] == b'w')
-            && is_cli_flag_boundary_before(bytes, i)
-        {
-            let flag = bytes[i + 1];
-            let sep_pos = i + 2;
-            let (sep_is_eq, val_start) = if sep_pos < len && bytes[sep_pos] == b'=' {
-                (true, sep_pos + 1)
-            } else if sep_pos < len && is_horizontal_ws(bytes[sep_pos]) {
-                let mut j = sep_pos;
-                while j < len && is_horizontal_ws(bytes[j]) {
-                    j += 1;
-                }
-                (false, j)
-            } else {
-                (false, len)
-            };
-
-            if val_start < len && !is_line_break_at(bytes, val_start) {
-                if flag == b'X' {
-                    if bytes[val_start..].starts_with(b"<redacted-hex>") {
-                        let end = val_start + "<redacted-hex>".len();
-                        out.push_str(&input[i..end]);
-                        i = end;
-                        continue;
-                    }
-                    let (hex_slice, end_pos) =
-                        if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
-                            let q = bytes[val_start];
-                            if let Some(q_end) = scan_quoted_literal_end(bytes, val_start, q) {
-                                (&input[val_start + 1..q_end], q_end + 1)
-                            } else {
-                                ("", val_start)
-                            }
-                        } else {
-                            let mut j = val_start;
-                            while j < len && !is_cli_token_stop(bytes, j) {
-                                j += 1;
-                            }
-                            (&input[val_start..j], j)
-                        };
-                    if hex_slice.len() >= 2 && hex_slice.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        if sep_is_eq {
-                            out.push_str("-X=<redacted-hex>");
-                        } else {
-                            out.push_str("-X <redacted-hex>");
-                        }
-                        i = end_pos;
-                        continue;
-                    }
-                } else {
-                    // `-w <secret>`: skip boolean `-w` followed by another flag (`-a`, `-s`, ...)
-                    if bytes[val_start..].starts_with(b"<redacted>") {
-                        let end = val_start + "<redacted>".len();
-                        out.push_str(&input[i..end]);
-                        i = end;
-                        continue;
-                    }
-                    let end_pos = if bytes[val_start] == b'"' || bytes[val_start] == b'\'' {
-                        let q = bytes[val_start];
-                        scan_quoted_literal_end(bytes, val_start, q).map(|e| e + 1)
-                    } else if bytes[val_start] == b'-' {
-                        None
-                    } else {
-                        let mut j = val_start;
-                        while j < len && !is_cli_token_stop(bytes, j) {
-                            j += 1;
-                        }
-                        (j > val_start).then_some(j)
-                    };
-                    if let Some(end) = end_pos {
-                        if sep_is_eq {
-                            out.push_str("-w=<redacted>");
-                        } else {
-                            out.push_str("-w <redacted>");
-                        }
-                        i = end;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-/// Redacts OAuth `[?&]code=<value>` query parameters while preserving surrounding URL structure.
-fn redact_oauth_query_codes(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        if (bytes[i] == b'?' || bytes[i] == b'&')
-            && starts_with_ignore_ascii_case(bytes, i + 1, b"code=")
-        {
-            let val_start = i + 1 + "code=".len();
-            if val_start < len && !is_line_break_at(bytes, val_start) {
-                if bytes[val_start] == b'[' {
-                    if let Some(close_rel) = input[val_start..].find(']') {
-                        let candidate = &input[val_start..=val_start + close_rel];
-                        if is_already_redacted_placeholder(candidate) {
-                            out.push_str(&input[i..=val_start + close_rel]);
-                            i = val_start + close_rel + 1;
-                            continue;
-                        }
-                    }
-                }
-                let mut j = val_start;
-                while j < len && !is_kv_value_stop(bytes, j) && bytes[j] != b'#' {
-                    j += 1;
-                }
-                if j > val_start {
-                    out.push_str(&input[i..val_start]);
-                    out.push_str("[REDACTED]");
-                    i = j;
-                    continue;
-                }
-            }
-        }
-
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn scan_quoted_literal_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
-    let mut j = start + 1;
-    let len = bytes.len();
-    while j < len && bytes[j] != b'\r' && bytes[j] != b'\n' {
-        if bytes[j] == b'\\' && j + 1 < len {
-            j += 2;
-            continue;
-        }
-        if bytes[j] == quote {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
-}
-
-fn redact_json_and_kv_secrets(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        // 1. Quoted JSON / object key: "api_key": "..." or 'password': '...'
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let kq = bytes[i];
-            let max_end = (i + 1 + 40).min(len);
-            let mut k_end = i + 1;
-            while k_end < max_end
-                && (bytes[k_end].is_ascii_alphanumeric()
-                    || bytes[k_end] == b'_'
-                    || bytes[k_end] == b'-')
-            {
-                k_end += 1;
-            }
-            if k_end > i + 1
-                && k_end < len
-                && bytes[k_end] == kq
-                && is_json_secret_key(&input[i + 1..k_end])
-            {
-                let mut j = k_end + 1;
-                while j < len && is_horizontal_ws(bytes[j]) {
-                    j += 1;
-                }
-                if j < len && (bytes[j] == b':' || bytes[j] == b'=') {
-                    j += 1;
-                    while j < len && is_horizontal_ws(bytes[j]) {
-                        j += 1;
-                    }
-                    let val_start = j;
-                    if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                        let vq = bytes[j];
-                        if let Some(v_end) = scan_quoted_literal_end(bytes, j, vq) {
-                            out.push_str(&input[i..val_start]);
-                            out.push(vq as char);
-                            out.push_str("[REDACTED]");
-                            out.push(vq as char);
-                            i = v_end + 1;
-                            continue;
-                        }
-                    } else if j < len {
-                        while j < len && !is_kv_value_stop(bytes, j) {
-                            j += 1;
-                        }
-                        let val = &input[val_start..j];
-                        if !val.is_empty()
-                            && !matches!(val, "null" | "true" | "false")
-                            && !is_already_redacted_placeholder(val)
-                        {
-                            out.push_str(&input[i..val_start]);
-                            out.push_str("[REDACTED]");
-                            i = j;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Unquoted key=value / key: value secrets
-        if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
-            let mut matched_key: Option<&str> = None;
-            for key in SECRET_KV_KEYS {
-                if starts_with_ignore_ascii_case(bytes, i, key.as_bytes()) {
-                    let after_key = i + key.len();
-                    if after_key < len
-                        && (is_horizontal_ws(bytes[after_key])
-                            || bytes[after_key] == b'='
-                            || bytes[after_key] == b':')
-                    {
-                        matched_key = Some(*key);
-                        break;
-                    }
-                }
-            }
-
-            if let Some(key) = matched_key {
-                let mut j = i + key.len();
-                while j < len && is_horizontal_ws(bytes[j]) {
-                    j += 1;
-                }
-                if j < len && (bytes[j] == b'=' || bytes[j] == b':') {
-                    j += 1;
-                    while j < len && is_horizontal_ws(bytes[j]) {
-                        j += 1;
-                    }
-                    let val_start = j;
-                    if j < len && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                        let vq = bytes[j];
-                        if let Some(v_end) = scan_quoted_literal_end(bytes, j, vq) {
-                            out.push_str(&input[i..val_start]);
-                            out.push(vq as char);
-                            out.push_str("[REDACTED]");
-                            out.push(vq as char);
-                            i = v_end + 1;
-                            continue;
-                        }
-                    } else if j < len {
-                        // Preserve already-redacted placeholders such as [REDACTED] or [REDACTED_KEY].
-                        let mut already_placeholder = false;
-                        if bytes[j] == b'[' {
-                            if let Some(close_rel) = input[j..].find(']') {
-                                let candidate = &input[j..=j + close_rel];
-                                if is_already_redacted_placeholder(candidate) {
-                                    already_placeholder = true;
-                                    out.push_str(&input[i..=j + close_rel]);
-                                    i = j + close_rel + 1;
-                                }
-                            }
-                        }
-                        if already_placeholder {
-                            continue;
-                        }
-
-                        while j < len && !is_kv_value_stop(bytes, j) {
-                            j += 1;
-                        }
-                        let val = &input[val_start..j];
-                        if !val.is_empty() && !matches!(val, "null" | "true" | "false") {
-                            out.push_str(&input[i..val_start]);
-                            out.push_str("[REDACTED]");
-                            i = j;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn redact_jwts(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        if (i == 0 || !is_base64url_char(bytes[i - 1]))
-            && i + 3 <= len
-            && &bytes[i..i + 3] == b"eyJ"
-        {
-            let mut j = i + 3;
-            while j < len && is_base64url_char(bytes[j]) {
-                j += 1;
-            }
-            if j - (i + 3) >= 6
-                && j + 4 <= len
-                && bytes[j] == b'.'
-                && &bytes[j + 1..j + 4] == b"eyJ"
-            {
-                let p2_start = j + 4;
-                let mut k = p2_start;
-                while k < len && is_base64url_char(bytes[k]) {
-                    k += 1;
-                }
-                if k - p2_start >= 6 && k < len && bytes[k] == b'.' {
-                    let p3_start = k + 1;
-                    let mut m = p3_start;
-                    while m < len && is_base64url_char(bytes[m]) {
-                        m += 1;
-                    }
-                    let sig_len = m - p3_start;
-                    while m < len && bytes[m] == b'=' {
-                        m += 1;
-                    }
-                    if sig_len >= 6 {
-                        out.push_str("[REDACTED_JWT]");
-                        i = m;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn match_secret_prefix_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let len = bytes.len();
-    if start > 0
-        && (bytes[start - 1].is_ascii_alphanumeric()
-            || bytes[start - 1] == b'_'
-            || bytes[start - 1] == b'-')
-    {
-        return None;
-    }
-
-    let rest = &bytes[start..];
-
-    // Ordered longest-prefix first so sk-ant- and sk-proj- match before generic sk-.
-    let rules: &[(&[u8], usize, fn(u8) -> bool, bool)] = &[
-        (
-            b"sk-ant-",
-            16,
-            |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-',
-            false,
-        ),
-        (
-            b"sk-proj-",
-            16,
-            |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-',
-            false,
-        ),
-        (
-            b"sk-",
-            16,
-            |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-',
-            false,
-        ),
-        (
-            b"ya29.",
-            16,
-            |b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-',
-            true,
-        ),
-        (
-            b"GOCSPX-",
-            12,
-            |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-',
-            false,
-        ),
-        (
-            b"github_pat_",
-            20,
-            |b| b.is_ascii_alphanumeric() || b == b'_',
-            false,
-        ),
-        (b"ghp_", 20, |b| b.is_ascii_alphanumeric(), false),
-        (b"gho_", 20, |b| b.is_ascii_alphanumeric(), false),
-        (b"ghu_", 20, |b| b.is_ascii_alphanumeric(), false),
-        (b"ghs_", 20, |b| b.is_ascii_alphanumeric(), false),
-        (b"ghr_", 20, |b| b.is_ascii_alphanumeric(), false),
-        (
-            b"sess-",
-            12,
-            |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-',
-            false,
-        ),
-        (
-            b"1//",
-            12,
-            |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.',
-            true,
-        ),
-        (
-            b"AIza",
-            20,
-            |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-',
-            false,
-        ),
-    ];
-
-    for &(prefix, min_tail, is_body, trim_trailing_dot) in rules {
-        if rest.starts_with(prefix) {
-            let mut end = start + prefix.len();
-            while end < len && is_body(bytes[end]) {
-                end += 1;
-            }
-            if trim_trailing_dot {
-                while end > start + prefix.len() && bytes[end - 1] == b'.' {
-                    end -= 1;
-                }
-            }
-            if end - (start + prefix.len()) >= min_tail {
-                return Some(end);
-            }
-        }
-    }
-
-    None
-}
-
-fn redact_secret_prefixes(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        if let Some(end) = match_secret_prefix_end(bytes, i) {
-            out.push_str("[REDACTED_KEY]");
-            i = end;
-            continue;
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn is_email_local_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
-}
-
-fn is_email_domain_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'.' || b == b'-'
+        || middle
+            .strip_prefix('_')
+            .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
 }
 
 fn is_valid_email_domain(domain: &str) -> bool {
@@ -1984,182 +1270,339 @@ fn is_valid_email_domain(domain: &str) -> bool {
     count >= 2 && last.len() >= 2 && last.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-fn redact_emails(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        if (i == 0 || !is_email_local_char(bytes[i - 1])) && is_email_local_char(bytes[i]) {
-            let mut local_start = i;
-            while local_start < len && bytes[local_start] == b'.' {
-                local_start += 1;
-            }
-            let mut local_end = local_start;
-            while local_end < len && is_email_local_char(bytes[local_end]) {
-                local_end += 1;
-            }
-            if local_end > local_start && local_end < len && bytes[local_end] == b'@' {
-                let domain_start = local_end + 1;
-                let mut domain_end = domain_start;
-                while domain_end < len && is_email_domain_char(bytes[domain_end]) {
-                    domain_end += 1;
-                }
-                while domain_end > domain_start && bytes[domain_end - 1] == b'.' {
-                    domain_end -= 1;
-                }
-                if is_valid_email_domain(&input[domain_start..domain_end]) {
-                    out.push_str(&input[i..local_start]);
-                    out.push_str("[REDACTED_EMAIL]");
-                    i = domain_end;
-                    continue;
-                }
-            }
-        }
-
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn is_path_prefix_boundary_before(bytes: &[u8], i: usize) -> bool {
-    i == 0
-        || (!bytes[i - 1].is_ascii_alphanumeric()
-            && bytes[i - 1] != b'_'
-            && bytes[i - 1] != b'-'
-            && bytes[i - 1] != b'.')
-}
-
 fn is_path_prefix_boundary_after(bytes: &[u8], pos: usize) -> bool {
-    if pos >= bytes.len() {
-        return true;
-    }
-    let b = bytes[pos];
-    b == b'/'
-        || b == b'\\'
-        || b.is_ascii_whitespace()
-        || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b':')
+    pos >= bytes.len()
+        || matches!(
+            bytes[pos],
+            b'/' | b'\\' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b':'
+        )
+        || bytes[pos].is_ascii_whitespace()
 }
 
-fn collapse_exact_home_prefix(input: &str, home_prefix: &str) -> String {
-    let trimmed = home_prefix.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || trimmed == "/" || trimmed.len() < 2 {
-        return input.to_string();
-    }
+fn replace_home_matches<'a>(re: &Regex, input: &'a str, check_username: bool) -> Cow<'a, str> {
     let bytes = input.as_bytes();
-    let needle = trimmed.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
 
-    while i < len {
-        if is_path_prefix_boundary_before(bytes, i)
-            && i + needle.len() <= len
-            && &bytes[i..i + needle.len()] == needle
-            && is_path_prefix_boundary_after(bytes, i + needle.len())
-        {
-            out.push('~');
-            i += needle.len();
+    for caps in re.captures_iter(input) {
+        let m = caps.get(0).unwrap();
+        if !is_path_prefix_boundary_after(bytes, m.end()) {
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        if check_username && matches!(&caps[2], "." | "..") {
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[last..m.start()]);
+        buf.push_str(&caps[1]);
+        buf.push('~');
+        last = m.end();
     }
 
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
 }
 
-fn collapse_unix_home_prefixes(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
+enum RedactAction {
+    Template(&'static str),
+    CliHexFlag,
+    CliSecretFlag,
+    SensitiveQueryParam,
+    KvSecret,
+    RecoveryKey,
+    Email,
+    HomeExact,
+    HomeUnix,
+}
 
-    while i < len {
-        if is_path_prefix_boundary_before(bytes, i) {
-            let prefix_len = if bytes[i..].starts_with(b"/private/Users/") {
-                Some("/private/Users/".len())
-            } else if bytes[i..].starts_with(b"/Users/") {
-                Some("/Users/".len())
-            } else if bytes[i..].starts_with(b"/home/") {
-                Some("/home/".len())
-            } else {
-                None
-            };
+struct RedactRule {
+    regex: Regex,
+    action: RedactAction,
+}
 
-            if let Some(plen) = prefix_len {
-                let name_start = i + plen;
-                let mut j = name_start;
-                while j < len
-                    && (bytes[j].is_ascii_alphanumeric()
-                        || bytes[j] == b'.'
-                        || bytes[j] == b'_'
-                        || bytes[j] == b'-')
-                {
-                    j += 1;
-                }
-                let username = &input[name_start..j];
-                if !username.is_empty()
-                    && username != "."
-                    && username != ".."
-                    && is_path_prefix_boundary_after(bytes, j)
-                {
-                    out.push('~');
-                    i = j;
-                    continue;
-                }
+struct Redactor {
+    set: RegexSet,
+    rules: Vec<RedactRule>,
+}
+
+impl Redactor {
+    fn global() -> &'static Self {
+        static REDACTOR: OnceLock<Redactor> = OnceLock::new();
+        REDACTOR.get_or_init(Self::build)
+    }
+
+    fn build() -> Self {
+        const LINE_VAL: &str =
+            r"(?:[^ \t\\\r\n]|\\(?:[^nr\r\n]|$))(?:[^\\\r\n]|\\(?:[^nr\r\n]|$))*";
+        const KV_KEYS: &str = concat!(
+            "aws[-_]?secret[-_]?access[-_]?key|",
+            "secret[-_]?access[-_]?key|",
+            "aws[-_]?access[-_]?key[-_]?id|",
+            "access[-_]?key[-_]?id|",
+            "x[-_]?amz[-_]?security[-_]?token|",
+            "aws[-_]?session[-_]?token|",
+            "session[-_]?token|",
+            "generated[-_]?recovery[-_]?key|",
+            "e2ee[-_]?recovery[-_]?key|",
+            "current[-_]?passphrase|",
+            "e2ee[-_]?passphrase|",
+            "wrapped[-_]?vmk[-_]?b64|",
+            "new[-_]?passphrase|",
+            "recovery[-_]?key|",
+            "primary[-_]?api[-_]?key|",
+            "client[-_]?secret|",
+            "refresh[-_]?token|",
+            "code[-_]?verifier|",
+            "access[-_]?token|",
+            "session[-_]?key|",
+            "private[-_]?key|",
+            "passphrase|",
+            "id[-_]?token|",
+            "api[-_]?key|",
+            "password|",
+            "passwd|",
+            "secret|",
+            "token"
+        );
+        const KV_VAL: &str = r#"(?:("(?:\\.|[^"\\\r\n])*")|('(?:\\.|[^'\\\r\n])*')|((?-i:\[REDACTED(?:_[A-Z_]+)?\])|(?:[^ \t\r\n\x0c&;,)\]}"'<>\\]|\\(?:[^nr \t\r\n\x0c&;,)\]}"'<>]|$))+))"#;
+
+        let mut specs: Vec<(String, RedactAction)> = vec![
+            // 1. HTTP headers and Bearer tokens
+            (
+                format!(r"(?i)(^|[^A-Za-z0-9_])authorization[ \t]*[:=][ \t]*{LINE_VAL}"),
+                RedactAction::Template("${1}Authorization: [REDACTED_AUTH]"),
+            ),
+            (
+                format!(r"(?i)(^|[^A-Za-z0-9_-])set-cookie[ \t]*[:=][ \t]*{LINE_VAL}"),
+                RedactAction::Template("${1}Set-Cookie: [REDACTED_COOKIE]"),
+            ),
+            (
+                format!(r"(?i)(^|[^A-Za-z0-9_-])cookie[ \t]*[:=][ \t]*{LINE_VAL}"),
+                RedactAction::Template("${1}Cookie: [REDACTED_COOKIE]"),
+            ),
+            (
+                r"(?i)(^|[^A-Za-z0-9_-])x-api-key[ \t]*[:=][ \t]*(?:[^ \t\r\n\x0c\\]|\\(?:[^nr \t\r\n\x0c]|$))+"
+                    .to_string(),
+                RedactAction::Template("${1}X-API-Key: [REDACTED_KEY]"),
+            ),
+            (
+                r"(?i)(^|[^A-Za-z0-9_-])x-amz-security-token[ \t]*:[ \t]*(?:[^ \t\r\n\x0c\\]|\\(?:[^nr \t\r\n\x0c]|$))+"
+                    .to_string(),
+                RedactAction::Template("${1}X-Amz-Security-Token: [REDACTED_TOKEN]"),
+            ),
+            (
+                r"(?i)(^|[^A-Za-z0-9_])bearer[ \t]+(?:[A-Za-z0-9._~+/-]+=*|=+)".to_string(),
+                RedactAction::Template("${1}Bearer [REDACTED]"),
+            ),
+            // 2. macOS `security` CLI `-X <HEX>` and `-w <secret>` flags
+            (
+                r#"(^|[ \t\r\n\x0c(\[{"',;])-X(=|[ \t]+)(?:"([0-9A-Fa-f]{2,})"|'([0-9A-Fa-f]{2,})'|((?:[^ \t\r\n\x0c)\]},;"'\\]|\\(?:[^nr \t\r\n\x0c)\]},;"']|$))+))"#
+                    .to_string(),
+                RedactAction::CliHexFlag,
+            ),
+            (
+                r#"(^|[ \t\r\n\x0c(\[{"',;])-w(=|[ \t]+)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|((?:[^\- \t\r\n\x0c)\]},;"'\\]|\\(?:[^nr \t\r\n\x0c)\]},;"']|$))(?:[^ \t\r\n\x0c)\]},;"'\\]|\\(?:[^nr \t\r\n\x0c)\]},;"']|$))*))"#
+                    .to_string(),
+                RedactAction::CliSecretFlag,
+            ),
+            // 3. OAuth `[?&]code=<value>` and S3/AWS presigned URL query parameters
+            (
+                r#"(?i)([?&](?:x-amz-security-token|x-amz-credential|x-amz-signature|awsaccesskeyid|signature|code)=)((?-i:\[REDACTED(?:_[A-Z_]+)?\])|(?:[^ \t\r\n\x0c&;,)\]}"'<>#\\]|\\(?:[^nr \t\r\n\x0c&;,)\]}"'<>#]|$))+)"#
+                    .to_string(),
+                RedactAction::SensitiveQueryParam,
+            ),
+            // 4. Case-insensitive quoted JSON/object and unquoted key=value secrets
+            (
+                format!(
+                    r#"(?i)((?:"(?:{KV_KEYS}|authorization|x[-_]api[-_]key|set-cookie|cookie)"|'(?:{KV_KEYS}|authorization|x[-_]api[-_]key|set-cookie|cookie)')[ \t]*[:=][ \t]*){KV_VAL}"#
+                ),
+                RedactAction::KvSecret,
+            ),
+            (
+                format!(r#"(?i)((?:^|[^A-Za-z0-9])(?:{KV_KEYS})[ \t]*[:=][ \t]*){KV_VAL}"#),
+                RedactAction::KvSecret,
+            ),
+            // 5. 3-part Base64URL JWTs (`eyJ...`)
+            (
+                r"(^|[^A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}=*"
+                    .to_string(),
+                RedactAction::Template("${1}[REDACTED_JWT]"),
+            ),
+            // 6. Common API/OAuth/session/GitHub/Google secret prefixes
+            (
+                r"(^|[^A-Za-z0-9_-])(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|ya29\.[A-Za-z0-9._-]{15,}[A-Za-z0-9_-]|GOCSPX-[A-Za-z0-9_-]{12,}|github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|sess-[A-Za-z0-9_-]{12,}|1//[A-Za-z0-9._-]{11,}[A-Za-z0-9_-]|AIza[A-Za-z0-9_-]{20,})"
+                    .to_string(),
+                RedactAction::Template("${1}[REDACTED_KEY]"),
+            ),
+            // 6b. Standalone AWS IAM access key IDs, BeRead S3 pairing keys, and E2EE recovery keys
+            (
+                r"(?-u:\b)(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?-u:\b)".to_string(),
+                RedactAction::Template("[REDACTED_KEY]"),
+            ),
+            (
+                r"(?-u:\b)(?i:bereadsync[12]:)[A-Za-z0-9_+=/-]+".to_string(),
+                RedactAction::Template("[REDACTED_SYNC_KEY]"),
+            ),
+            (
+                r"(?-u:\b)(?i:BRK2)(?:(?:[- \t]*[A-Za-z2-7]){52}(?-u:\b)|-[A-Za-z0-9-]{16,})"
+                    .to_string(),
+                RedactAction::RecoveryKey,
+            ),
+            // 7. Email addresses
+            (
+                r"(^|[^A-Za-z0-9_%+-])([A-Za-z0-9_%+-][A-Za-z0-9._%+-]*@)([A-Za-z0-9-]+\.[A-Za-z0-9.-]+)"
+                    .to_string(),
+                RedactAction::Email,
+            ),
+        ];
+
+        // 8. Cached `$HOME` exact prefix and Unix home prefixes
+        if let Some(home) = cached_home_dir() {
+            let home_str = home.to_string_lossy();
+            let trimmed = home_str.trim_end_matches(['/', '\\']);
+            if trimmed.len() >= 2 && trimmed != "/" {
+                specs.push((
+                    format!(r"(^|[^A-Za-z0-9_.-]){}", regex::escape(trimmed)),
+                    RedactAction::HomeExact,
+                ));
             }
         }
+        specs.push((
+            r"(^|[^A-Za-z0-9_.-])(?:/private/Users/|/Users/|/home/)([A-Za-z0-9._-]+)".to_string(),
+            RedactAction::HomeUnix,
+        ));
 
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        let set = RegexSet::new(specs.iter().map(|(p, _)| p.as_str()))
+            .expect("valid redaction RegexSet");
+        let rules = specs
+            .into_iter()
+            .map(|(pat, action)| RedactRule {
+                regex: Regex::new(&pat).expect("valid redaction Regex"),
+                action,
+            })
+            .collect();
+        Self { set, rules }
     }
 
-    out
+    fn apply_rule<'a>(&self, idx: usize, input: &'a str) -> Cow<'a, str> {
+        let rule = &self.rules[idx];
+        match rule.action {
+            RedactAction::Template(rep) => rule.regex.replace_all(input, rep),
+            RedactAction::CliHexFlag => rule.regex.replace_all(input, |caps: &Captures<'_>| {
+                let is_hex = caps.get(3).is_some()
+                    || caps.get(4).is_some()
+                    || caps.get(5).is_some_and(|m| {
+                        let s = m.as_str();
+                        s.len() >= 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    });
+                if is_hex {
+                    let sep = if &caps[2] == "=" { "=" } else { " " };
+                    format!("{}-X{sep}<redacted-hex>", &caps[1])
+                } else {
+                    caps[0].to_string()
+                }
+            }),
+            RedactAction::CliSecretFlag => rule.regex.replace_all(input, |caps: &Captures<'_>| {
+                if caps
+                    .get(3)
+                    .is_some_and(|m| m.as_str().starts_with("<redacted>"))
+                {
+                    caps[0].to_string()
+                } else {
+                    let sep = if &caps[2] == "=" { "=" } else { " " };
+                    format!("{}-w{sep}<redacted>", &caps[1])
+                }
+            }),
+            RedactAction::SensitiveQueryParam => {
+                rule.regex.replace_all(input, |caps: &Captures<'_>| {
+                    if is_already_redacted_placeholder(&caps[2]) {
+                        caps[0].to_string()
+                    } else {
+                        format!("{}[REDACTED]", &caps[1])
+                    }
+                })
+            }
+            RedactAction::KvSecret => rule.regex.replace_all(input, |caps: &Captures<'_>| {
+                if caps.get(2).is_some() {
+                    format!("{}\"[REDACTED]\"", &caps[1])
+                } else if caps.get(3).is_some() {
+                    format!("{}'[REDACTED]'", &caps[1])
+                } else if let Some(m) = caps.get(4) {
+                    let val = m.as_str();
+                    if matches!(val, "null" | "true" | "false")
+                        || is_already_redacted_placeholder(val)
+                    {
+                        caps[0].to_string()
+                    } else {
+                        format!("{}[REDACTED]", &caps[1])
+                    }
+                } else {
+                    caps[0].to_string()
+                }
+            }),
+            RedactAction::RecoveryKey => {
+                let bytes = input.as_bytes();
+                rule.regex.replace_all(input, |caps: &Captures<'_>| {
+                    let m = caps.get(0).unwrap();
+                    if m.end() < bytes.len()
+                        && (bytes[m.end()].is_ascii_alphanumeric() || bytes[m.end()] == b'_')
+                    {
+                        m.as_str().to_string()
+                    } else {
+                        "[REDACTED_RECOVERY_KEY]".to_string()
+                    }
+                })
+            }
+            RedactAction::Email => rule.regex.replace_all(input, |caps: &Captures<'_>| {
+                let domain_raw = &caps[3];
+                let domain = domain_raw.trim_end_matches('.');
+                let trailing_dots = &domain_raw[domain.len()..];
+                if is_valid_email_domain(domain) {
+                    format!("{}[REDACTED_EMAIL]{trailing_dots}", &caps[1])
+                } else {
+                    caps[0].to_string()
+                }
+            }),
+            RedactAction::HomeExact => replace_home_matches(&rule.regex, input, false),
+            RedactAction::HomeUnix => replace_home_matches(&rule.regex, input, true),
+        }
+    }
 }
 
-fn redact_home_paths(input: &str) -> String {
-    let step1 = if let Some(home) = home_dir() {
-        let home_str = home.to_string_lossy();
-        collapse_exact_home_prefix(input, home_str.as_ref())
-    } else {
-        input.to_string()
-    };
-    collapse_unix_home_prefixes(&step1)
+/// Applies pre-write log and error redaction rules (idempotent) using a single-pass `RegexSet`
+/// check followed by only the matched per-rule `Regex` replacements.
+pub fn redact_sensitive_text(input: &str) -> String {
+    let redactor = Redactor::global();
+    let matches = redactor.set.matches(input);
+    if !matches.matched_any() {
+        return input.to_string();
+    }
+    let mut current = Cow::Borrowed(input);
+    for idx in matches.iter() {
+        let next = match redactor.apply_rule(idx, current.as_ref()) {
+            Cow::Owned(updated) => Some(updated),
+            Cow::Borrowed(_) => None,
+        };
+        if let Some(updated) = next {
+            current = Cow::Owned(updated);
+        }
+    }
+    current.into_owned()
 }
 
-/// Applies pre-write log redaction rules (idempotent):
-/// - Full-line HTTP `Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, and `Bearer` headers
-/// - macOS `security` CLI `-X <HEX>` and `-w <secret>` secret flags
-/// - OAuth `[?&]code=` query parameters
-/// - Case-insensitive JSON and `key=value` secret fields (`primaryApiKey`, `code_verifier`, `session_key`, etc.)
-/// - 3-part Base64URL JWTs (`eyJ...`)
-/// - Common API/OAuth/session/GitHub/Google secret prefixes (`sk-`, `sess-`, `1//`, `ya29.`, `ghp_`, etc.)
-/// - Email addresses
-/// - User `$HOME`, `/private/Users/<name>`, `/Users/<name>`, and `/home/<name>` path prefixes collapsed to `~`
 pub fn redact_log_message(input: &str) -> String {
-    let s = redact_http_headers_and_bearer(input);
-    let s = redact_cli_security_flags(&s);
-    let s = redact_oauth_query_codes(&s);
-    let s = redact_json_and_kv_secrets(&s);
-    let s = redact_jwts(&s);
-    let s = redact_secret_prefixes(&s);
-    let s = redact_emails(&s);
-    redact_home_paths(&s)
+    redact_sensitive_text(input)
 }
 
 fn matches_min_level(entry_level: &str, min_rank: Option<u8>) -> bool {
-    let Some(required) = min_rank else {
-        return true;
-    };
-    let rank = level_severity_rank(entry_level).unwrap_or(2);
-    rank >= required
+    min_rank.map_or(true, |required| {
+        level_severity_rank(entry_level).unwrap_or(2) >= required
+    })
 }
 
 fn read_tail_entries_from_file(
@@ -2211,14 +1654,12 @@ fn read_tail_entries_from_file(
             0
         };
 
-        let region = &buf[slice_start..];
-        for raw_bytes in region.rsplit(|&b| b == b'\n') {
+        for raw_bytes in buf[slice_start..].rsplit(|&b| b == b'\n') {
             let raw_bytes = raw_bytes.strip_suffix(b"\r").unwrap_or(raw_bytes);
             if raw_bytes.is_empty() {
                 continue;
             }
-            let line = String::from_utf8_lossy(raw_bytes);
-            let entry = parse_log_line(&line);
+            let entry = parse_log_line(&String::from_utf8_lossy(raw_bytes));
             if matches_min_level(&entry.level, min_rank) {
                 matched_rev.push(entry);
                 if matched_rev.len() >= limit {
@@ -2231,8 +1672,7 @@ fn read_tail_entries_from_file(
     if pos == 0 && !carry.is_empty() && matched_rev.len() < limit {
         let raw_bytes = carry.strip_suffix(b"\r").unwrap_or(&carry);
         if !raw_bytes.is_empty() {
-            let line = String::from_utf8_lossy(raw_bytes);
-            let entry = parse_log_line(&line);
+            let entry = parse_log_line(&String::from_utf8_lossy(raw_bytes));
             if matches_min_level(&entry.level, min_rank) {
                 matched_rev.push(entry);
             }
@@ -2242,6 +1682,31 @@ fn read_tail_entries_from_file(
     Ok(())
 }
 
+fn format_diagnostics_header(
+    title: &str,
+    app_version: &str,
+    info: &LogInfo,
+    storage_line: &str,
+) -> String {
+    let build_mode = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let redacted_dir = redact_log_message(&info.log_dir);
+    format!(
+        "=== {title} ===\n\
+         Version: {app_version} ({build_mode})\n\
+         Platform: {} / {}\n\
+         Log Directory: {redacted_dir}\n\
+         Log Level: {}\n\
+         Log Storage: {storage_line}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        info.level,
+    )
+}
+
 impl LogState {
     fn new_with_paths(
         log_dir: PathBuf,
@@ -2249,63 +1714,53 @@ impl LogState {
         initial_level: String,
         mirror_stderr: bool,
     ) -> Self {
+        Self::new_with_capacity(
+            log_dir,
+            config_path,
+            initial_level,
+            mirror_stderr,
+            LOG_CHANNEL_CAPACITY,
+        )
+    }
+
+    fn new_with_capacity(
+        log_dir: PathBuf,
+        config_path: PathBuf,
+        initial_level: String,
+        mirror_stderr: bool,
+        channel_capacity: usize,
+    ) -> Self {
         let (_, initial_filter) =
             parse_configurable_level(&initial_level).unwrap_or(("info", LevelFilter::Info));
         let current_log_path = log_dir.join(CURRENT_LOG_FILENAME);
-        let writer = Arc::new(Mutex::new(LogWriter::new(
+        let dispatcher = Arc::new(LogDispatcher::new(
             log_dir.clone(),
             current_log_path.clone(),
             mirror_stderr,
-        )));
+            channel_capacity,
+        ));
         Self {
             log_dir,
             current_log_path,
             config_path,
             level: Arc::new(Mutex::new(initial_level)),
             disk_level: Arc::new(AtomicU8::new(level_filter_to_u8(initial_filter))),
-            writer,
+            dispatcher,
         }
     }
 
-    /// Flushes any buffered log bytes to the underlying log file.
+    /// Flushes any queued and buffered log lines to the underlying log file.
     pub fn flush(&self) {
-        let mut guard = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.flush();
-    }
-
-    fn current_level(&self) -> String {
-        self.level
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|e| e.into_inner().clone())
+        self.dispatcher.flush_inner(None);
     }
 
     fn snapshot_ring_lines(&self) -> Vec<String> {
-        let guard = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.ring.iter().cloned().collect()
+        self.dispatcher.snapshot_ring_lines()
     }
 
     fn get_log_info_internal(&self) -> Result<LogInfo, CommandError> {
-        if let Ok(meta) = fs::symlink_metadata(&self.log_dir) {
-            if meta.file_type().is_symlink() {
-                return Err(CommandError::new(
-                    "UNSAFE_LOG_PATH",
-                    "Refusing to inspect symlinked log directory",
-                ));
-            }
-        }
-
-        let mut guard = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.flush();
+        reject_symlink_dir(&self.log_dir, "Refusing to inspect symlinked log directory")?;
+        self.flush();
 
         let (current_exists, current_bytes) = match fs::symlink_metadata(&self.current_log_path) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => (true, meta.len()),
@@ -2314,19 +1769,21 @@ impl LogState {
 
         let rotated = collect_rotated_logs(&self.log_dir);
         let rotated_bytes: u64 = rotated.iter().map(|r| r.size).sum();
-        let file_count = rotated.len() + usize::from(current_exists);
         let total_bytes = rotated_bytes.saturating_add(current_bytes);
-        let cleanable_bytes = total_bytes;
-        let cleanable_count = rotated.len() + usize::from(current_bytes > 0);
+        let level = self
+            .level
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
 
         Ok(LogInfo {
             log_dir: self.log_dir.to_string_lossy().into_owned(),
             current_log_path: self.current_log_path.to_string_lossy().into_owned(),
-            level: self.current_level(),
+            level,
             total_bytes,
-            cleanable_bytes,
-            file_count,
-            cleanable_count,
+            cleanable_bytes: total_bytes,
+            file_count: rotated.len() + usize::from(current_exists),
+            cleanable_count: rotated.len() + usize::from(current_bytes > 0),
         })
     }
 
@@ -2341,16 +1798,10 @@ impl LogState {
         };
 
         write_persisted_level(&self.config_path, normalized)?;
-        {
-            let mut guard = self
-                .level
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = normalized.to_string();
-        }
+        *self.level.lock().unwrap_or_else(|e| e.into_inner()) = normalized.to_string();
         self.disk_level
             .store(level_filter_to_u8(filter), Ordering::Relaxed);
-        log::set_max_level(effective_max_level(filter));
+        log::set_max_level(filter.max(LevelFilter::Debug));
         self.get_log_info_internal()
     }
 
@@ -2377,24 +1828,14 @@ impl LogState {
             None => None,
         };
 
-        if let Ok(meta) = fs::symlink_metadata(&self.log_dir) {
-            if meta.file_type().is_symlink() {
-                return Err(CommandError::new(
-                    "UNSAFE_LOG_PATH",
-                    "Refusing to read from symlinked log directory",
-                ));
-            }
-        }
-
-        // Flush any buffered writes before reading the tail.
+        reject_symlink_dir(&self.log_dir, "Refusing to read from symlinked log directory")?;
         self.flush();
 
         let mut matched_rev: Vec<LogEntry> = Vec::with_capacity(limit.min(256));
         read_tail_entries_from_file(&self.current_log_path, limit, min_rank, &mut matched_rev)?;
 
         if matched_rev.len() < limit {
-            let rotated = collect_rotated_logs(&self.log_dir);
-            for item in rotated {
+            for item in collect_rotated_logs(&self.log_dir) {
                 if matched_rev.len() >= limit {
                     break;
                 }
@@ -2429,8 +1870,7 @@ impl LogState {
                         .then_with(|| a.timestamp.cmp(&b.timestamp))
                 });
                 if matched_rev.len() > limit {
-                    let drop_count = matched_rev.len() - limit;
-                    matched_rev.drain(0..drop_count);
+                    matched_rev.drain(0..(matched_rev.len() - limit));
                 }
             }
         }
@@ -2439,86 +1879,25 @@ impl LogState {
     }
 
     fn clear_old_logs_internal(&self) -> Result<(usize, u64, LogInfo), CommandError> {
-        if let Ok(meta) = fs::symlink_metadata(&self.log_dir) {
-            if meta.file_type().is_symlink() {
-                return Err(CommandError::new(
-                    "UNSAFE_LOG_PATH",
-                    "Refusing to clear logs in symlinked log directory",
-                ));
-            }
-        }
-
-        let (removed_count, removed_bytes) = {
-            let mut guard = self
-                .writer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(mut f) = guard.file.take() {
-                let _ = f.flush();
-            }
-
-            let rotated = collect_rotated_logs(&self.log_dir);
-            let mut count = 0usize;
-            let mut bytes = 0u64;
-            for item in rotated {
-                if safe_remove_regular_file(&item.path) {
-                    count += 1;
-                    bytes = bytes.saturating_add(item.size);
-                }
-            }
-
-            if let Ok(meta) = fs::symlink_metadata(&self.current_log_path) {
-                if meta.file_type().is_symlink() {
-                    return Err(CommandError::new(
-                        "UNSAFE_LOG_PATH",
-                        "Refusing to clear symlinked log file",
-                    ));
-                }
-                if meta.is_file() {
-                    if meta.len() > 0 {
-                        count += 1;
-                        bytes = bytes.saturating_add(meta.len());
-                    }
-                    let file = truncate_current_log_file(&self.current_log_path)
-                        .map_err(|msg| CommandError::new("IO_ERROR", msg))?;
-                    guard.file = Some(BufWriter::with_capacity(LOG_WRITER_BUF_BYTES, file));
-                    guard.current_size = 0;
-                }
-            }
-
-            guard.ring.clear();
-            (count, bytes)
-        };
-
+        reject_symlink_dir(
+            &self.log_dir,
+            "Refusing to clear logs in symlinked log directory",
+        )?;
+        let (removed_count, removed_bytes) = self.dispatcher.clear_logs()?;
         let info = self.get_log_info_internal()?;
         Ok((removed_count, removed_bytes, info))
     }
 
     fn build_diagnostics_summary(&self, app_version: &str) -> Result<String, CommandError> {
-        self.flush();
         let info = self.get_log_info_internal()?;
         let recent = self.read_recent_logs_internal(Some(DIAGNOSTICS_MAX_LOG_LINES), None)?;
-        let build_mode = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
-        let redacted_dir = redact_log_message(&info.log_dir);
-
-        let mut out = String::new();
-        out.push_str("=== BeRead Diagnostics ===\n");
-        out.push_str(&format!("Version: {app_version} ({build_mode})\n"));
-        out.push_str(&format!(
-            "Platform: {} / {}\n",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
-        out.push_str(&format!("Log Directory: {redacted_dir}\n"));
-        out.push_str(&format!("Log Level: {}\n", info.level));
-        out.push_str(&format!(
-            "Log Storage: total={} bytes ({} files), cleanable={} bytes ({} files)\n",
+        let storage_line = format!(
+            "total={} bytes ({} files), cleanable={} bytes ({} files)",
             info.total_bytes, info.file_count, info.cleanable_bytes, info.cleanable_count
-        ));
+        );
+
+        let mut out =
+            format_diagnostics_header("BeRead Diagnostics", app_version, &info, &storage_line);
         out.push_str(&format!("\n--- Recent Logs (last {}) ---\n", recent.len()));
         if recent.is_empty() {
             out.push_str("(no log entries)\n");
@@ -2532,30 +1911,19 @@ impl LogState {
     }
 
     fn build_redacted_diagnostics_export(&self, app_version: &str) -> Result<String, CommandError> {
-        self.flush();
         let info = self.get_log_info_internal()?;
         let ring_lines = self.snapshot_ring_lines();
-        let build_mode = if cfg!(debug_assertions) {
-            "debug"
-        } else {
-            "release"
-        };
-        let redacted_dir = redact_log_message(&info.log_dir);
-
-        let mut out = String::new();
-        out.push_str("=== BeRead Redacted Diagnostics Export ===\n");
-        out.push_str(&format!("Version: {app_version} ({build_mode})\n"));
-        out.push_str(&format!(
-            "Platform: {} / {}\n",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
-        out.push_str(&format!("Log Directory: {redacted_dir}\n"));
-        out.push_str(&format!("Log Level: {}\n", info.level));
-        out.push_str(&format!(
-            "Log Storage: total={} bytes ({} files, 1 MiB x 2 cap)\n",
+        let storage_line = format!(
+            "total={} bytes ({} files, 1 MiB x 2 cap)",
             info.total_bytes, info.file_count
-        ));
+        );
+
+        let mut out = format_diagnostics_header(
+            "BeRead Redacted Diagnostics Export",
+            app_version,
+            &info,
+            &storage_line,
+        );
 
         let append_redacted_file = |out: &mut String, label: &str, path: &Path| {
             let Ok(Some(mut file)) = open_log_file_for_read(path) else {
@@ -2563,20 +1931,26 @@ impl LogState {
             };
             let mut raw = Vec::new();
             let max_read = (MAX_LOG_FILE_BYTES as usize).saturating_add(64 * 1024);
-            let mut limited = std::io::Read::by_ref(&mut file).take(max_read as u64);
-            if limited.read_to_end(&mut raw).is_err() || raw.is_empty() {
+            if std::io::Read::by_ref(&mut file)
+                .take(max_read as u64)
+                .read_to_end(&mut raw)
+                .is_err()
+                || raw.is_empty()
+            {
                 return;
             }
-            let text = String::from_utf8_lossy(&raw);
             out.push_str(&format!("\n--- {label} ---\n"));
-            for line in text.lines() {
+            for line in String::from_utf8_lossy(&raw).lines() {
                 out.push_str(&redact_log_message(line));
                 out.push('\n');
             }
         };
 
-        let backup_path = self.log_dir.join(BACKUP_LOG_FILENAME);
-        append_redacted_file(&mut out, BACKUP_LOG_FILENAME, &backup_path);
+        append_redacted_file(
+            &mut out,
+            BACKUP_LOG_FILENAME,
+            &self.log_dir.join(BACKUP_LOG_FILENAME),
+        );
         append_redacted_file(&mut out, CURRENT_LOG_FILENAME, &self.current_log_path);
 
         out.push_str(&format!(
@@ -2617,20 +1991,14 @@ impl LogState {
 
         let payload = self.build_redacted_diagnostics_export(app_version)?;
 
-        if let Some(parent) = dest.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| CommandError::io("Failed to create export directory", e))?;
-            }
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| CommandError::io("Failed to create export directory", e))?;
         }
 
         let mut opts = OpenOptions::new();
         opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
+        apply_unix_nofollow(&mut opts, true);
 
         let mut file = opts
             .open(dest)
@@ -2638,29 +2006,21 @@ impl LogState {
         file.write_all(payload.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|e| CommandError::io("Failed to write diagnostics export file", e))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        }
+        set_file_mode_0600(&file);
 
         Ok(dest.to_string_lossy().into_owned())
     }
 }
 
-/// Initializes BeRead's rolling file logger, loads persisted/env log level, installs
-/// the panic hook, performs lightweight startup rotation if needed, and returns managed `LogState`.
-/// Directory-wide pruning of legacy/oversized logs is deferred to `spawn_background_prune`.
+/// Initializes BeRead's background rolling file logger, loads persisted/env log level, installs
+/// the panic hook and exit flush handler, and returns managed `LogState`.
+/// Log file opening and rotation happen lazily on the first write on the background thread.
 pub fn init() -> LogState {
-    let support_dir = app_support_dir();
-    let config_path = support_dir.join(LOG_CONFIG_FILENAME);
+    let config_path = app_support_dir().join(LOG_CONFIG_FILENAME);
     let log_dir = log_dir_path();
 
-    let mut level_str = default_log_level().to_string();
-    if let Some(saved) = read_persisted_level(&config_path) {
-        level_str = saved;
-    }
+    let mut level_str = read_persisted_level(&config_path)
+        .unwrap_or_else(|| default_log_level().to_string());
     if let Ok(env_level) = std::env::var("BEREAD_LOG") {
         if let Some((normalized, _)) = parse_configurable_level(&env_level) {
             level_str = normalized.to_string();
@@ -2673,14 +2033,15 @@ pub fn init() -> LogState {
     let state =
         LogState::new_with_paths(log_dir, config_path, level_str.clone(), cfg!(debug_assertions));
     let logger = BeReadLogger {
-        writer: Arc::clone(&state.writer),
+        dispatcher: Arc::clone(&state.dispatcher),
         disk_level: Arc::clone(&state.disk_level),
     };
 
     let _ = log::set_boxed_logger(Box::new(logger));
-    log::set_max_level(effective_max_level(level_filter));
+    log::set_max_level(level_filter.max(LevelFilter::Debug));
 
-    install_panic_hook(Arc::clone(&state.writer));
+    install_panic_hook(Arc::clone(&state.dispatcher));
+    install_exit_flush(&state.dispatcher);
 
     log::info!(
         "BeRead logging initialized (level={}, build={})",
@@ -2695,18 +2056,10 @@ pub fn init() -> LogState {
     state
 }
 
-/// Runs rotated-log retention pruning on a background blocking thread after window setup
+/// Schedules rotated-log retention pruning on the background writer thread after window setup
 /// so cold start never synchronously scans the log directory on the main thread.
 pub fn spawn_background_prune(state: &LogState) {
-    let writer = Arc::clone(&state.writer);
-    let log_dir = state.log_dir.clone();
-    let current_log_path = state.current_log_path.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _guard = writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        prune_rotated_logs(&log_dir, &current_log_path);
-    });
+    state.dispatcher.schedule_prune();
 }
 
 async fn run_blocking<F, T>(f: F) -> Result<T, CommandError>
@@ -2732,13 +2085,8 @@ pub fn log_frontend_event(
         ));
     };
 
-    let redacted_target = redact_log_message(&target);
-    let full_target = sanitize_frontend_target(&redacted_target);
-    let truncated = truncate_utf8_bytes(&message, MAX_FRONTEND_MESSAGE_BYTES);
-    let redacted = redact_log_message(&truncated);
-    let sanitized = sanitize_single_line_message(&redacted);
-    let final_msg = truncate_utf8_bytes(&sanitized, MAX_FRONTEND_MESSAGE_BYTES);
-
+    let full_target = sanitize_frontend_target(&redact_log_message(&target));
+    let final_msg = prepare_frontend_message(&message);
     log::log!(target: &full_target, log_level, "{final_msg}");
     Ok(())
 }
@@ -2775,38 +2123,23 @@ pub fn open_log_dir(state: tauri::State<'_, LogState>) -> Result<(), CommandErro
     ensure_private_dir(&state.log_dir).map_err(|msg| CommandError::new("UNSAFE_LOG_PATH", msg))?;
 
     #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&state.log_dir)
-            .spawn()
-            .map_err(|e| CommandError::io("Failed to open log directory", e))?;
-        Ok(())
-    }
-
+    let cmd = "open";
     #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&state.log_dir)
-            .spawn()
-            .map_err(|e| CommandError::io("Failed to open log directory", e))?;
-        Ok(())
-    }
-
+    let cmd = "explorer";
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&state.log_dir)
-            .spawn()
-            .map_err(|e| CommandError::io("Failed to open log directory", e))?;
-        Ok(())
-    }
+    let cmd = "xdg-open";
+
+    std::process::Command::new(cmd)
+        .arg(&state.log_dir)
+        .spawn()
+        .map_err(|e| CommandError::io("Failed to open log directory", e))?;
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn clear_old_logs(state: tauri::State<'_, LogState>) -> Result<LogInfo, CommandError> {
     let state = state.inner().clone();
-    let (_removed_count, _removed_bytes, info) =
-        run_blocking(move || state.clear_old_logs_internal()).await?;
+    let (_, _, info) = run_blocking(move || state.clear_old_logs_internal()).await?;
     Ok(info)
 }
 
@@ -2824,41 +2157,32 @@ pub async fn get_diagnostics_summary(
 pub async fn export_diagnostics_log(
     app: tauri::AppHandle,
     state: tauri::State<'_, LogState>,
-    dest_path: Option<String>,
 ) -> Result<Option<String>, CommandError> {
     let version = app.package_info().version.to_string();
     let state = state.inner().clone();
-    let explicit_dest = dest_path
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty());
 
     run_blocking(move || {
-        let dest = if let Some(path_str) = explicit_dest {
-            PathBuf::from(path_str)
-        } else {
-            use tauri_plugin_dialog::DialogExt;
+        use tauri_plugin_dialog::DialogExt;
 
-            let default_name = format!(
-                "beread-diagnostics-{}.log",
-                format_utc_date(SystemTime::now())
-            );
-            let picked = app
-                .dialog()
-                .file()
-                .set_file_name(default_name.as_str())
-                .add_filter("Log File", &["log", "txt"])
-                .blocking_save_file();
+        let default_name = format!(
+            "beread-diagnostics-{}.log",
+            format_utc_date(SystemTime::now())
+        );
+        let picked = app
+            .dialog()
+            .file()
+            .set_file_name(default_name.as_str())
+            .add_filter("Log File", &["log", "txt"])
+            .blocking_save_file();
 
-            let Some(file_path) = picked else {
-                return Ok(None);
-            };
-            file_path.into_path().map_err(|e| {
-                CommandError::new("INVALID_PATH", format!("Invalid export destination path: {e}"))
-            })?
+        let Some(file_path) = picked else {
+            return Ok(None);
         };
+        let dest = file_path.into_path().map_err(|e| {
+            CommandError::new("INVALID_PATH", format!("Invalid export destination path: {e}"))
+        })?;
 
-        let saved = state.export_redacted_diagnostics_to_path(&version, &dest)?;
-        Ok(Some(saved))
+        Ok(Some(state.export_redacted_diagnostics_to_path(&version, &dest)?))
     })
     .await
 }
@@ -2866,8 +2190,20 @@ pub async fn export_diagnostics_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tempfile::TempDir;
+
+    fn test_state(level: &str) -> (TempDir, PathBuf, PathBuf, LogState) {
+        let dir = TempDir::new().unwrap();
+        let log_dir = dir.path().join("logs");
+        let config_path = dir.path().join("support").join(LOG_CONFIG_FILENAME);
+        let state = LogState::new_with_paths(
+            log_dir.clone(),
+            config_path.clone(),
+            level.to_string(),
+            false,
+        );
+        (dir, log_dir, config_path, state)
+    }
 
     #[test]
     fn formats_and_parses_log_lines_and_sanitizes_newlines() {
@@ -2903,31 +2239,85 @@ mod tests {
     }
 
     #[test]
+    fn opens_and_rotates_log_file_lazily_on_first_write() {
+        let (_dir, log_dir, _, state) = test_state("info");
+        let current_path = log_dir.join(CURRENT_LOG_FILENAME);
+        assert!(!log_dir.exists());
+        assert!(!current_path.exists());
+
+        let info = state.get_log_info_internal().unwrap();
+        assert_eq!(info.file_count, 0);
+        assert_eq!(info.total_bytes, 0);
+        assert!(!log_dir.exists());
+
+        // Ring-only entry does not touch disk.
+        state
+            .dispatcher
+            .enqueue_line("ring-only-debug".to_string(), Level::Debug, false);
+        assert!(!log_dir.exists());
+        assert_eq!(state.snapshot_ring_lines().len(), 1);
+
+        // First disk-bound write creates directory and log file lazily.
+        let line = format_log_line(SystemTime::now(), Level::Info, "beread::test", "first-write");
+        state.dispatcher.enqueue_line(line, Level::Info, true);
+        state.flush();
+
+        assert!(log_dir.exists());
+        assert!(current_path.exists());
+        assert!(fs::read_to_string(&current_path)
+            .unwrap()
+            .contains("first-write"));
+
+        // Pre-existing oversized beread.log rotates lazily on first write, not at startup.
+        let dir2 = TempDir::new().unwrap();
+        let log_dir2 = dir2.path().join("logs");
+        let config_path2 = dir2.path().join("support").join(LOG_CONFIG_FILENAME);
+        ensure_private_dir(&log_dir2).unwrap();
+        let current_path2 = log_dir2.join(CURRENT_LOG_FILENAME);
+        let backup_path2 = log_dir2.join(BACKUP_LOG_FILENAME);
+        fs::write(&current_path2, vec![b'a'; (MAX_LOG_FILE_BYTES + 64) as usize]).unwrap();
+
+        let state2 = LogState::new_with_paths(log_dir2, config_path2, "info".to_string(), false);
+        assert!(!backup_path2.exists());
+
+        let line2 = format_log_line(
+            SystemTime::now(),
+            Level::Info,
+            "beread::test",
+            "triggers-lazy-rotate",
+        );
+        state2.dispatcher.enqueue_line(line2, Level::Info, true);
+        state2.flush();
+
+        assert!(backup_path2.exists());
+        assert!(fs::read_to_string(&current_path2)
+            .unwrap()
+            .contains("triggers-lazy-rotate"));
+    }
+
+    #[test]
     fn rotates_current_log_at_1_mib_with_single_backup_cap() {
         assert_eq!(CURRENT_LOG_FILENAME, "beread.log");
         assert_eq!(BACKUP_LOG_FILENAME, "beread.log.1");
         assert_eq!(MAX_LOG_FILE_BYTES, 1_048_576);
-        assert_eq!(MAX_ROTATED_FILES, 1);
         assert_eq!(MAX_TOTAL_LOG_BYTES, 2 * 1_048_576);
 
-        // 1. Startup rotation when pre-existing beread.log exceeds 1 MiB.
+        // 1. First-write rotation when pre-existing beread.log exceeds 1 MiB.
         let dir = TempDir::new().unwrap();
         let log_dir = dir.path().join("logs");
-        let config_path = dir.path().join("support").join(LOG_CONFIG_FILENAME);
         ensure_private_dir(&log_dir).unwrap();
-
         let current_path = log_dir.join(CURRENT_LOG_FILENAME);
         let backup_path = log_dir.join(BACKUP_LOG_FILENAME);
-        let oversized = vec![b'a'; (MAX_LOG_FILE_BYTES + 128) as usize];
-        fs::write(&current_path, &oversized).unwrap();
+        fs::write(&current_path, vec![b'a'; (MAX_LOG_FILE_BYTES + 128) as usize]).unwrap();
 
-        let state = LogState::new_with_paths(log_dir.clone(), config_path, "info".to_string(), false);
+        let state = LogState::new_with_paths(
+            log_dir.clone(),
+            dir.path().join("support").join(LOG_CONFIG_FILENAME),
+            "info".to_string(),
+            false,
+        );
         let line = format_log_line(SystemTime::now(), Level::Info, "beread::test", "after rotate");
-        state
-            .writer
-            .lock()
-            .unwrap()
-            .write_formatted_line(&line, Level::Info);
+        state.dispatcher.enqueue_line(line, Level::Info, true);
         state.flush();
 
         assert!(backup_path.exists());
@@ -2935,25 +2325,24 @@ mod tests {
         assert_eq!(rotated.len(), 1);
         assert_eq!(rotated[0].name, BACKUP_LOG_FILENAME);
         assert_eq!(rotated[0].size, MAX_LOG_FILE_BYTES + 128);
-
         let current_content = fs::read_to_string(&current_path).unwrap();
         assert!(current_content.contains("after rotate"));
         assert!((current_content.len() as u64) < MAX_LOG_FILE_BYTES);
 
-        // 2. Runtime rotation when writing a new line would push beread.log past 1 MiB;
-        //    a second rotation overwrites beread.log.1 so total stays <= 2 MiB.
+        // 2. Runtime rotation when writing a new line would push beread.log past 1 MiB.
         let dir2 = TempDir::new().unwrap();
         let log_dir2 = dir2.path().join("logs");
-        let config_path2 = dir2.path().join("support").join(LOG_CONFIG_FILENAME);
         ensure_private_dir(&log_dir2).unwrap();
-
         let current_path2 = log_dir2.join(CURRENT_LOG_FILENAME);
         let backup_path2 = log_dir2.join(BACKUP_LOG_FILENAME);
-        let near_limit = vec![b'b'; (MAX_LOG_FILE_BYTES - 16) as usize];
-        fs::write(&current_path2, &near_limit).unwrap();
+        fs::write(&current_path2, vec![b'b'; (MAX_LOG_FILE_BYTES - 16) as usize]).unwrap();
 
-        let state2 =
-            LogState::new_with_paths(log_dir2.clone(), config_path2, "info".to_string(), false);
+        let state2 = LogState::new_with_paths(
+            log_dir2.clone(),
+            dir2.path().join("support").join(LOG_CONFIG_FILENAME),
+            "info".to_string(),
+            false,
+        );
         assert!(collect_rotated_logs(&log_dir2).is_empty());
 
         let line2 = format_log_line(
@@ -2962,11 +2351,7 @@ mod tests {
             "beread::test",
             "runtime rotate trigger",
         );
-        state2
-            .writer
-            .lock()
-            .unwrap()
-            .write_formatted_line(&line2, Level::Info);
+        state2.dispatcher.enqueue_line(line2, Level::Info, true);
         state2.flush();
 
         let rotated2 = collect_rotated_logs(&log_dir2);
@@ -2994,12 +2379,13 @@ mod tests {
         fs::write(&backup, "backup\n").unwrap();
         fs::write(&unrelated, "keep\n").unwrap();
         fs::write(log_dir.join("beread-current.log"), "legacy-current\n").unwrap();
-
         for day in 1u32..=4 {
-            let name = format!("beread-2026-11-{day:02}T01-00-00Z.log");
-            fs::write(log_dir.join(name), "legacy-rotated\n").unwrap();
+            fs::write(
+                log_dir.join(format!("beread-2026-11-{day:02}T01-00-00Z.log")),
+                "legacy-rotated\n",
+            )
+            .unwrap();
         }
-
         #[cfg(unix)]
         let symlink_path = {
             let target = dir.path().join("outside.txt");
@@ -3010,14 +2396,11 @@ mod tests {
         };
 
         prune_rotated_logs(&log_dir, &current);
-        assert!(current.exists());
-        assert!(backup.exists());
-        assert!(unrelated.exists());
+        assert!(current.exists() && backup.exists() && unrelated.exists());
         assert!(!log_dir.join("beread-current.log").exists());
         let remaining = collect_rotated_logs(&log_dir);
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name, BACKUP_LOG_FILENAME);
-
         #[cfg(unix)]
         assert!(fs::symlink_metadata(&symlink_path).is_ok());
 
@@ -3031,8 +2414,7 @@ mod tests {
         fs::write(&backup2, vec![b'r'; (MAX_LOG_FILE_BYTES + 1024) as usize]).unwrap();
 
         prune_rotated_logs(&log_dir2, &current2);
-        assert!(current2.exists());
-        assert!(!backup2.exists());
+        assert!(current2.exists() && !backup2.exists());
         let total = fs::metadata(&current2).unwrap().len()
             + collect_rotated_logs(&log_dir2)
                 .iter()
@@ -3040,21 +2422,13 @@ mod tests {
                 .sum::<u64>();
         assert!(total <= MAX_TOTAL_LOG_BYTES);
 
-        // 3. Upgrade migration: when beread.log / beread.log.1 do not exist yet, startup & pruning
-        //    migrate beread-current.log -> beread.log and newest rotated logs -> beread.log.1
-        //    within the <= 2 MiB budget instead of deleting pre-upgrade diagnostics.
+        // 3. Simplified legacy migration: direct rename of beread-current.log -> beread.log plus cleanup.
         let dir3 = TempDir::new().unwrap();
         let log_dir3 = dir3.path().join("logs");
-        let cfg3 = dir3.path().join("support").join(LOG_CONFIG_FILENAME);
         ensure_private_dir(&log_dir3).unwrap();
         fs::write(
             log_dir3.join("beread-2026-12-01T00-00-00Z.log"),
             "2026-12-01T00:00:00.000Z [INFO] [beread] old-rotated-1\n",
-        )
-        .unwrap();
-        fs::write(
-            log_dir3.join("beread-2026-12-07T00-00-00Z.log"),
-            "2026-12-07T00:00:00.000Z [INFO] [beread] recent-rotated-2\n",
         )
         .unwrap();
         fs::write(
@@ -3063,69 +2437,35 @@ mod tests {
         )
         .unwrap();
 
-        let state3 = LogState::new_with_paths(log_dir3.clone(), cfg3, "info".to_string(), false);
-        prune_rotated_logs(&log_dir3, &state3.current_log_path);
-
-        let migrated_curr = fs::read_to_string(log_dir3.join(CURRENT_LOG_FILENAME)).unwrap();
-        let migrated_bak = fs::read_to_string(log_dir3.join(BACKUP_LOG_FILENAME)).unwrap();
-        assert!(migrated_curr.contains("pre-upgrade-active"));
-        assert!(migrated_bak.contains("recent-rotated-2"));
+        let current3 = log_dir3.join(CURRENT_LOG_FILENAME);
+        prune_rotated_logs(&log_dir3, &current3);
+        assert!(fs::read_to_string(&current3)
+            .unwrap()
+            .contains("pre-upgrade-active"));
         assert!(!log_dir3.join("beread-current.log").exists());
-        assert!(!log_dir3.join("beread-2026-12-07T00-00-00Z.log").exists());
-
-        // 4. Oversized (> 1 MiB) legacy beread-current.log splits line-aligned across beread.log.1 + beread.log <= 2 MiB.
-        let dir4 = TempDir::new().unwrap();
-        let log_dir4 = dir4.path().join("logs");
-        let cfg4 = dir4.path().join("support").join(LOG_CONFIG_FILENAME);
-        ensure_private_dir(&log_dir4).unwrap();
-        let line_100b = format!(
-            "2026-12-08T01:00:00.000Z [INFO] [beread] {}\n",
-            "x".repeat(54)
-        );
-        let mut big_legacy = String::with_capacity(1_500_000);
-        for i in 0..14_500usize {
-            big_legacy.push_str(&line_100b);
-            if i == 14_499 {
-                big_legacy.push_str("2026-12-08T01:59:59.000Z [ERROR] [beread] latest-tail-marker\n");
-            }
-        }
-        fs::write(log_dir4.join("beread-current.log"), big_legacy).unwrap();
-
-        let state4 = LogState::new_with_paths(log_dir4.clone(), cfg4, "info".to_string(), false);
-        prune_rotated_logs(&log_dir4, &state4.current_log_path);
-
-        let curr4 = fs::read_to_string(log_dir4.join(CURRENT_LOG_FILENAME)).unwrap();
-        let bak4 = fs::read_to_string(log_dir4.join(BACKUP_LOG_FILENAME)).unwrap();
-        assert!(curr4.contains("latest-tail-marker"));
-        assert!(!bak4.is_empty());
-        assert!((curr4.len() as u64) <= MAX_LOG_FILE_BYTES);
-        assert!((bak4.len() as u64) <= MAX_LOG_FILE_BYTES);
-        assert!(((curr4.len() + bak4.len()) as u64) <= MAX_TOTAL_LOG_BYTES);
-        assert!(!log_dir4.join("beread-current.log").exists());
+        assert!(!log_dir3.join("beread-2026-12-01T00-00-00Z.log").exists());
     }
 
     #[test]
     fn clear_old_logs_clears_rotated_current_and_ring_buffer() {
-        let dir = TempDir::new().unwrap();
-        let log_dir = dir.path().join("logs");
-        let config_path = dir.path().join("support").join(LOG_CONFIG_FILENAME);
-        let state = LogState::new_with_paths(log_dir.clone(), config_path, "debug".to_string(), false);
-
-        {
-            let mut w = state.writer.lock().unwrap();
-            for (lvl, msg) in [
-                (Level::Debug, "debug-1"),
-                (Level::Info, "info-1"),
-                (Level::Warn, "warn-1"),
-                (Level::Error, "error-1"),
-            ] {
-                let line = format_log_line(SystemTime::now(), lvl, "beread::test", msg);
-                w.write_formatted_line(&line, lvl);
-            }
+        let (_dir, log_dir, _, state) = test_state("debug");
+        for (lvl, msg) in [
+            (Level::Debug, "debug-1"),
+            (Level::Info, "info-1"),
+            (Level::Warn, "warn-1"),
+            (Level::Error, "error-1"),
+        ] {
+            let line = format_log_line(SystemTime::now(), lvl, "beread::test", msg);
+            state.dispatcher.enqueue_line(line, lvl, true);
         }
+        state.flush();
 
         fs::write(log_dir.join(BACKUP_LOG_FILENAME), "old-backup\n").unwrap();
-        fs::write(log_dir.join("beread-2026-11-21T01-00-00Z.log"), "old-legacy\n").unwrap();
+        fs::write(
+            log_dir.join("beread-2026-11-21T01-00-00Z.log"),
+            "old-legacy\n",
+        )
+        .unwrap();
         fs::write(log_dir.join("unrelated.log"), "keep\n").unwrap();
 
         let warn_and_above = state
@@ -3152,17 +2492,18 @@ mod tests {
         assert!(!log_dir.join("beread-2026-11-21T01-00-00Z.log").exists());
         assert!(log_dir.join("unrelated.log").exists());
         assert!(state.snapshot_ring_lines().is_empty());
-        assert!(state.read_recent_logs_internal(Some(10), None).unwrap().is_empty());
+        assert!(state
+            .read_recent_logs_internal(Some(10), None)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn read_recent_logs_spans_current_backup_and_bounded_memory_ring() {
-        let dir = TempDir::new().unwrap();
-        let log_dir = dir.path().join("logs");
-        let config_path = dir.path().join("support").join(LOG_CONFIG_FILENAME);
-        let state = LogState::new_with_paths(log_dir.clone(), config_path, "info".to_string(), false);
+        let (dir, log_dir, _, state) = test_state("info");
+        ensure_private_dir(&log_dir).unwrap();
         let logger = BeReadLogger {
-            writer: Arc::clone(&state.writer),
+            dispatcher: Arc::clone(&state.dispatcher),
             disk_level: Arc::clone(&state.disk_level),
         };
 
@@ -3174,16 +2515,13 @@ mod tests {
         );
         fs::write(log_dir.join(BACKUP_LOG_FILENAME), format!("{backup_line}\n")).unwrap();
 
-        {
-            let mut w = state.writer.lock().unwrap();
-            let curr_line = format_log_line(
-                UNIX_EPOCH + Duration::from_secs(1_700_000_002),
-                Level::Info,
-                "beread::test",
-                "from-current",
-            );
-            w.write_formatted_line(&curr_line, Level::Info);
-        }
+        let curr_line = format_log_line(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_002),
+            Level::Info,
+            "beread::test",
+            "from-current",
+        );
+        state.dispatcher.enqueue_line(curr_line, Level::Info, true);
 
         // Debug event in info-level mode stays in memory ring without hitting disk.
         logger.log(
@@ -3200,9 +2538,11 @@ mod tests {
 
         let entries = state.read_recent_logs_internal(Some(10), None).unwrap();
         let msgs: Vec<&str> = entries.iter().map(|e| e.message.as_str()).collect();
-        assert_eq!(msgs, vec!["from-backup", "from-current", "in-memory-debug-event"]);
+        assert_eq!(
+            msgs,
+            vec!["from-backup", "from-current", "in-memory-debug-event"]
+        );
 
-        // Export includes backup, current, and in-memory debug ring buffer (redacted).
         let export_path = dir.path().join("exported.log");
         let saved = state
             .export_redacted_diagnostics_to_path("0.1.0", &export_path)
@@ -3214,11 +2554,10 @@ mod tests {
         assert!(exported.contains("in-memory-debug-event"));
 
         // Ring buffer stays strictly bounded to 256 entries.
-        {
-            let mut w = state.writer.lock().unwrap();
-            for idx in 0..300usize {
-                w.record_formatted_line(&format!("ring-line-{idx}"), Level::Debug, false);
-            }
+        for idx in 0..300usize {
+            state
+                .dispatcher
+                .enqueue_line(format!("ring-line-{idx}"), Level::Debug, false);
         }
         let ring = state.snapshot_ring_lines();
         assert_eq!(ring.len(), MEMORY_RING_CAPACITY);
@@ -3227,85 +2566,184 @@ mod tests {
     }
 
     #[test]
-    fn buffers_info_writes_and_flushes_immediately_on_warn_and_drop() {
+    fn buffers_info_writes_and_flushes_on_warn_flush_and_drop() {
+        // 1. DiskLogWriter buffers Info writes and flushes immediately on Warn.
         let dir = TempDir::new().unwrap();
         let log_dir = dir.path().join("logs");
-        let config_path = dir.path().join("support").join(LOG_CONFIG_FILENAME);
         let current_path = log_dir.join(CURRENT_LOG_FILENAME);
-
         {
-            let state =
-                LogState::new_with_paths(log_dir.clone(), config_path, "debug".to_string(), false);
+            let mut writer = DiskLogWriter::new(log_dir.clone(), current_path.clone(), false);
             let info_line =
                 format_log_line(SystemTime::now(), Level::Info, "beread::test", "buffered-info");
-            state
-                .writer
-                .lock()
-                .unwrap()
-                .write_formatted_line(&info_line, Level::Info);
-
-            // Info line stays buffered until flush or Warn/Error.
+            writer.write_line(&info_line, Level::Info);
             assert_eq!(fs::metadata(&current_path).unwrap().len(), 0);
 
             let warn_line =
                 format_log_line(SystemTime::now(), Level::Warn, "beread::test", "immediate-warn");
-            state
-                .writer
-                .lock()
-                .unwrap()
-                .write_formatted_line(&warn_line, Level::Warn);
-
+            writer.write_line(&warn_line, Level::Warn);
             let disk_after_warn = fs::read_to_string(&current_path).unwrap();
             assert!(disk_after_warn.contains("buffered-info"));
             assert!(disk_after_warn.contains("immediate-warn"));
-
-            let tail_info =
-                format_log_line(SystemTime::now(), Level::Info, "beread::test", "flushed-on-drop");
-            state
-                .writer
-                .lock()
-                .unwrap()
-                .write_formatted_line(&tail_info, Level::Info);
         }
 
-        let disk_after_drop = fs::read_to_string(&current_path).unwrap();
-        assert!(disk_after_drop.contains("flushed-on-drop"));
+        // 2. Background LogState flushes synchronously on flush() and drains on drop.
+        let dir2 = TempDir::new().unwrap();
+        let log_dir2 = dir2.path().join("logs");
+        let current_path2 = log_dir2.join(CURRENT_LOG_FILENAME);
+        {
+            let state = LogState::new_with_paths(
+                log_dir2,
+                dir2.path().join("support").join(LOG_CONFIG_FILENAME),
+                "debug".to_string(),
+                false,
+            );
+            let explicit = format_log_line(
+                SystemTime::now(),
+                Level::Info,
+                "beread::test",
+                "flushed-explicitly",
+            );
+            state.dispatcher.enqueue_line(explicit, Level::Info, true);
+            state.flush();
+            assert!(fs::read_to_string(&current_path2)
+                .unwrap()
+                .contains("flushed-explicitly"));
+
+            let tail = format_log_line(
+                SystemTime::now(),
+                Level::Info,
+                "beread::test",
+                "flushed-on-drop",
+            );
+            state.dispatcher.enqueue_line(tail, Level::Info, true);
+        }
+
+        assert!(fs::read_to_string(&current_path2)
+            .unwrap()
+            .contains("flushed-on-drop"));
+    }
+
+    #[test]
+    fn counts_dropped_lines_when_channel_full_and_writes_notice() {
+        let dir = TempDir::new().unwrap();
+        let log_dir = dir.path().join("logs");
+        let current_path = log_dir.join(CURRENT_LOG_FILENAME);
+        let state = LogState::new_with_capacity(
+            log_dir,
+            dir.path().join("support").join(LOG_CONFIG_FILENAME),
+            "info".to_string(),
+            false,
+            2,
+        );
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        state
+            .dispatcher
+            .sender_clone()
+            .unwrap()
+            .send(WriterMsg::Gate {
+                entered: entered_tx,
+                release: release_rx,
+            })
+            .unwrap();
+        entered_rx.recv().unwrap();
+
+        for idx in 1..=5usize {
+            let line = format_log_line(
+                SystemTime::now(),
+                Level::Info,
+                "beread::test",
+                &format!("burst-line-{idx}"),
+            );
+            state.dispatcher.enqueue_line(line, Level::Info, true);
+        }
+
+        drop(release_tx);
+        state.flush();
+
+        let content = fs::read_to_string(&current_path).unwrap();
+        assert!(content.contains("burst-line-1"));
+        assert!(content.contains("burst-line-2"));
+        assert!(!content.contains("burst-line-3"));
+        assert!(!content.contains("burst-line-4"));
+        assert!(!content.contains("burst-line-5"));
+        assert_eq!(content.matches("3 lines dropped").count(), 1);
+
+        state.flush();
+        assert_eq!(
+            fs::read_to_string(&current_path)
+                .unwrap()
+                .matches("3 lines dropped")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn redacts_before_truncating_long_frontend_messages() {
+        // Secret API key straddling the 4096-byte truncation boundary must be redacted first.
+        let key_prefix = "a".repeat(MAX_FRONTEND_MESSAGE_BYTES - 11);
+        let out_key = prepare_frontend_message(&format!("{key_prefix} sk-1234567890abcdef1234"));
+        assert!(out_key.len() <= MAX_FRONTEND_MESSAGE_BYTES);
+        assert!(!out_key.contains("sk-1234"));
+        assert!(!out_key.contains("abcdef"));
+
+        // JWT straddling the 4096-byte truncation boundary must collapse to [REDACTED_JWT] first.
+        let jwt_prefix = "b".repeat(MAX_FRONTEND_MESSAGE_BYTES - 41);
+        let sample_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.demoSignaturePart123456";
+        let out_jwt = prepare_frontend_message(&format!("{jwt_prefix} {sample_jwt}"));
+        assert!(out_jwt.len() <= MAX_FRONTEND_MESSAGE_BYTES);
+        assert!(!out_jwt.contains("eyJhbG"));
+        assert!(!out_jwt.contains("demoSignature"));
+        assert!(out_jwt.contains("[REDACTED_JWT]"));
+
+        // Oversized Cookie header must not leak its value.
+        let huge_cookie = format!("Cookie: session={}", "z".repeat(MAX_FRONTEND_MESSAGE_BYTES));
+        assert_eq!(
+            prepare_frontend_message(&huge_cookie),
+            "Cookie: [REDACTED_COOKIE]"
+        );
     }
 
     #[test]
     fn redacts_http_headers_multi_cookies_and_bearer() {
-        let multi_cookie = "Cookie: theme=dark; session=demo_session_secret; prefs=compact\nStatus: 200";
-        let redacted_cookie = redact_log_message(multi_cookie);
-        assert_eq!(redacted_cookie, "Cookie: [REDACTED_COOKIE]\nStatus: 200");
-        assert!(!redacted_cookie.contains("demo_session_secret"));
-        assert!(!redacted_cookie.contains("theme=dark"));
-
-        let set_cookie = "Set-Cookie: sid=demo_cookie_val; Path=/; HttpOnly; SameSite=Strict\r\nOK";
-        let redacted_set_cookie = redact_log_message(set_cookie);
-        assert_eq!(redacted_set_cookie, "Set-Cookie: [REDACTED_COOKIE]\r\nOK");
-
-        let auth_header = "authorization: Basic ZGVtbzpkZW1v\nHost: example.com";
-        let redacted_auth = redact_log_message(auth_header);
-        assert_eq!(redacted_auth, "Authorization: [REDACTED_AUTH]\nHost: example.com");
-
-        let bearer_inline = "Upstream rejected Bearer abcDEF0123._~+/-== during sync";
-        assert_eq!(
-            redact_log_message(bearer_inline),
-            "Upstream rejected Bearer [REDACTED] during sync"
-        );
-
-        let api_key_header = "X-API-Key: demo_header_key_value status=401";
-        assert_eq!(
-            redact_log_message(api_key_header),
-            "X-API-Key: [REDACTED_KEY] status=401"
-        );
+        for (input, expected) in [
+            (
+                "Cookie: theme=dark; session=demo_session_secret; prefs=compact\nStatus: 200",
+                "Cookie: [REDACTED_COOKIE]\nStatus: 200",
+            ),
+            (
+                "Set-Cookie: sid=demo_cookie_val; Path=/; HttpOnly; SameSite=Strict\r\nOK",
+                "Set-Cookie: [REDACTED_COOKIE]\r\nOK",
+            ),
+            (
+                "authorization: Basic ZGVtbzpkZW1v\nHost: example.com",
+                "Authorization: [REDACTED_AUTH]\nHost: example.com",
+            ),
+            (
+                "Upstream rejected Bearer abcDEF0123._~+/-== during sync",
+                "Upstream rejected Bearer [REDACTED] during sync",
+            ),
+            (
+                "X-API-Key: demo_header_key_value status=401",
+                "X-API-Key: [REDACTED_KEY] status=401",
+            ),
+        ] {
+            let actual = redact_log_message(input);
+            assert_eq!(actual, expected, "input: {input}");
+            assert_eq!(redact_log_message(&actual), expected, "idempotency: {input}");
+        }
     }
 
     #[test]
     fn redacts_case_insensitive_json_and_kv_secrets() {
         let json_payload = r#"{"API_KEY": "k1", "apikey": "k2", "access_token": "at", "refresh_token": "rt", "id_token": "it", "token": "t", "secret": "s", "client_secret": "cs", "password": "pw", "passwd": "pw2", "private_key": "pk", "safe": "ok"}"#;
         let redacted_json = redact_log_message(json_payload);
-        for leaked in ["\"k1\"", "\"k2\"", "\"at\"", "\"rt\"", "\"it\"", "\"t\"", "\"s\"", "\"cs\"", "\"pw\"", "\"pw2\"", "\"pk\""] {
+        for leaked in [
+            "\"k1\"", "\"k2\"", "\"at\"", "\"rt\"", "\"it\"", "\"t\"", "\"s\"", "\"cs\"",
+            "\"pw\"", "\"pw2\"", "\"pk\"",
+        ] {
             assert!(
                 !redacted_json.contains(leaked),
                 "expected {leaked} to be redacted in {redacted_json}"
@@ -3317,7 +2755,9 @@ mod tests {
 
         let kv_payload = "API_KEY=val1&Access_Token=val2&refresh_token=val3&id_token=val4&token=val5&secret=val6&client_secret=val7&password=val8&passwd=val9&private_key=val10&max_tokens=2048";
         let redacted_kv = redact_log_message(kv_payload);
-        for leaked in ["val1", "val2", "val3", "val4", "val5", "val6", "val7", "val8", "val9", "val10"] {
+        for leaked in [
+            "val1", "val2", "val3", "val4", "val5", "val6", "val7", "val8", "val9", "val10",
+        ] {
             assert!(
                 !redacted_kv.contains(leaked),
                 "expected {leaked} to be redacted in {redacted_kv}"
@@ -3353,77 +2793,67 @@ mod tests {
             "AIzaSyDemoKeyValue12345678901234",
         ]
         .join(" ");
-        let redacted_keys = redact_log_message(&keys_line);
         assert_eq!(
-            redacted_keys,
+            redact_log_message(&keys_line),
             vec!["[REDACTED_KEY]"; 14].join(" ")
         );
 
-        let email_line = "Contact demo.user+tag@example.com. Scope @beread/core stays intact.";
-        assert_eq!(
-            redact_log_message(email_line),
-            "Contact [REDACTED_EMAIL]. Scope @beread/core stays intact."
-        );
-
-        let paths_line = "Opened /private/Users/demo_user/Vault/c.md, /Users/demo_user/Notes/a.md and /home/linux_user/docs/b.md";
-        assert_eq!(
-            redact_log_message(paths_line),
-            "Opened ~/Vault/c.md, ~/Notes/a.md and ~/docs/b.md"
-        );
-
-        let security_cmd = "security add-generic-password -U -a acct -s svc -X 48656c6c6f576f726c64 -w mySuperSecret";
-        let redacted_sec = redact_log_message(security_cmd);
-        assert_eq!(
-            redacted_sec,
-            "security add-generic-password -U -a acct -s svc -X <redacted-hex> -w <redacted>"
-        );
-        assert_eq!(redact_log_message(&redacted_sec), redacted_sec);
-
-        let security_find = "security find-generic-password -w -s beread-svc";
-        assert_eq!(redact_log_message(security_find), security_find);
+        for (input, expected) in [
+            (
+                "Contact demo.user+tag@example.com. Scope @beread/core stays intact.",
+                "Contact [REDACTED_EMAIL]. Scope @beread/core stays intact.",
+            ),
+            (
+                "Opened /private/Users/demo_user/Vault/c.md, /Users/demo_user/Notes/a.md and /home/linux_user/docs/b.md",
+                "Opened ~/Vault/c.md, ~/Notes/a.md and ~/docs/b.md",
+            ),
+            (
+                "security add-generic-password -U -a acct -s svc -X 48656c6c6f576f726c64 -w mySuperSecret",
+                "security add-generic-password -U -a acct -s svc -X <redacted-hex> -w <redacted>",
+            ),
+            (
+                "security find-generic-password -w -s beread-svc",
+                "security find-generic-password -w -s beread-svc",
+            ),
+        ] {
+            let actual = redact_log_message(input);
+            assert_eq!(actual, expected, "input: {input}");
+            assert_eq!(redact_log_message(&actual), expected, "idempotency: {input}");
+        }
 
         let oauth_and_keys = r#"GET https://example.com/cb?code=4/0AfSecretCode&state=ok&code=secondSecret {"primaryApiKey":"pk_val","code_verifier":"cv_val","session_key":"sk_val"}"#;
         let redacted_oauth = redact_log_message(oauth_and_keys);
-        assert!(!redacted_oauth.contains("4/0AfSecretCode"));
-        assert!(!redacted_oauth.contains("secondSecret"));
-        assert!(!redacted_oauth.contains("pk_val"));
-        assert!(!redacted_oauth.contains("cv_val"));
-        assert!(!redacted_oauth.contains("sk_val"));
+        for leaked in ["4/0AfSecretCode", "secondSecret", "pk_val", "cv_val", "sk_val"] {
+            assert!(!redacted_oauth.contains(leaked));
+        }
         assert!(redacted_oauth.contains("?code=[REDACTED]&state=ok&code=[REDACTED]"));
         assert!(redacted_oauth.contains(r#""primaryApiKey":"[REDACTED]""#));
         assert!(redacted_oauth.contains(r#""code_verifier":"[REDACTED]""#));
         assert!(redacted_oauth.contains(r#""session_key":"[REDACTED]""#));
         assert_eq!(redact_log_message(&redacted_oauth), redacted_oauth);
 
-        if let Some(home) = home_dir() {
+        if let Some(home) = cached_home_dir() {
             let home_sample = format!("vault={}/Vault/note.md", home.display());
-            let redacted_home = redact_log_message(&home_sample);
-            assert_eq!(redacted_home, "vault=~/Vault/note.md");
+            assert_eq!(redact_log_message(&home_sample), "vault=~/Vault/note.md");
         }
     }
 
     #[test]
     fn redaction_is_idempotent_and_applied_in_logger_and_diagnostics() {
-        let dir = TempDir::new().unwrap();
-        let log_dir = dir.path().join("logs");
-        let config_path = dir.path().join("support").join(LOG_CONFIG_FILENAME);
-        let state = LogState::new_with_paths(log_dir.clone(), config_path, "trace".to_string(), false);
+        let (_dir, log_dir, _, state) = test_state("trace");
         let logger = BeReadLogger {
-            writer: Arc::clone(&state.writer),
+            dispatcher: Arc::clone(&state.dispatcher),
             disk_level: Arc::clone(&state.disk_level),
         };
 
         log::set_max_level(LevelFilter::Trace);
         let raw_secret = "Cookie: theme=dark; session=top_secret_val\nuser=demo@example.com path=/Users/sample/doc.md";
         let once = redact_log_message(raw_secret);
-        let twice = redact_log_message(&once);
-        assert_eq!(once, twice);
+        assert_eq!(once, redact_log_message(&once));
 
-        // Flattened single-line log remains idempotent under second redaction pass.
         let flattened = sanitize_single_line_message(&once);
         assert_eq!(redact_log_message(&flattened), flattened);
 
-        // BeReadLogger::log applies pre-write redaction to both target and message before hitting disk.
         logger.log(
             &Record::builder()
                 .args(format_args!("{raw_secret}"))
@@ -3434,26 +2864,22 @@ mod tests {
         logger.flush();
 
         let disk_content = fs::read_to_string(log_dir.join(CURRENT_LOG_FILENAME)).unwrap();
-        assert!(!disk_content.contains("top_secret_val"));
-        assert!(!disk_content.contains("demo@example.com"));
-        assert!(!disk_content.contains("/Users/sample"));
-        assert!(!disk_content.contains("/private/Users/sample"));
+        for leaked in ["top_secret_val", "demo@example.com", "/Users/sample", "/private/Users/sample"]
+        {
+            assert!(!disk_content.contains(leaked));
+        }
         assert!(disk_content.contains("[beread::~/vault]"));
         assert!(disk_content.contains("Cookie: [REDACTED_COOKIE]"));
         assert!(disk_content.contains("[REDACTED_EMAIL]"));
         assert!(disk_content.contains("~/doc.md"));
 
-        // Diagnostics summary also idempotently redacts any legacy unredacted log lines.
-        {
-            let mut w = state.writer.lock().unwrap();
-            let legacy_line = format_log_line(
-                SystemTime::now(),
-                Level::Info,
-                "beread::legacy",
-                "Authorization: Bearer legacy_secret_token",
-            );
-            w.write_formatted_line(&legacy_line, Level::Info);
-        }
+        let legacy_line = format_log_line(
+            SystemTime::now(),
+            Level::Info,
+            "beread::legacy",
+            "Authorization: Bearer legacy_secret_token",
+        );
+        state.dispatcher.enqueue_line(legacy_line, Level::Info, true);
         let summary = state.build_diagnostics_summary("0.2.0").unwrap();
         assert!(!summary.contains("legacy_secret_token"));
         assert!(summary.contains("Authorization: [REDACTED_AUTH]"));
@@ -3462,17 +2888,18 @@ mod tests {
 
     #[test]
     fn supports_five_level_hierarchy_including_trace() {
-        assert_eq!(parse_configurable_level("error"), Some(("error", LevelFilter::Error)));
-        assert_eq!(parse_configurable_level("warn"), Some(("warn", LevelFilter::Warn)));
-        assert_eq!(parse_configurable_level("info"), Some(("info", LevelFilter::Info)));
-        assert_eq!(parse_configurable_level("debug"), Some(("debug", LevelFilter::Debug)));
-        assert_eq!(parse_configurable_level("TRACE"), Some(("trace", LevelFilter::Trace)));
-        assert_eq!(parse_configurable_level("verbose"), None);
+        for (input, expected) in [
+            ("error", Some(("error", LevelFilter::Error))),
+            ("warn", Some(("warn", LevelFilter::Warn))),
+            ("info", Some(("info", LevelFilter::Info))),
+            ("debug", Some(("debug", LevelFilter::Debug))),
+            ("TRACE", Some(("trace", LevelFilter::Trace))),
+            ("verbose", None),
+        ] {
+            assert_eq!(parse_configurable_level(input), expected);
+        }
 
-        let dir = TempDir::new().unwrap();
-        let log_dir = dir.path().join("logs");
-        let config_path = dir.path().join("support").join(LOG_CONFIG_FILENAME);
-        let state = LogState::new_with_paths(log_dir, config_path.clone(), "info".to_string(), false);
+        let (_dir, _, config_path, state) = test_state("info");
         let updated = state.set_log_level_internal("trace").unwrap();
         assert_eq!(updated.level, "trace");
         assert_eq!(read_persisted_level(&config_path).as_deref(), Some("trace"));
@@ -3483,37 +2910,174 @@ mod tests {
     fn enforces_unix_permissions_and_rejects_symlinks() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = TempDir::new().unwrap();
-        let log_dir = dir.path().join("logs");
-        let config_path = dir.path().join("support").join(LOG_CONFIG_FILENAME);
-        let state = LogState::new_with_paths(log_dir.clone(), config_path.clone(), "info".to_string(), false);
+        let (dir, log_dir, config_path, state) = test_state("info");
         state.set_log_level_internal("debug").unwrap();
+        let line = format_log_line(SystemTime::now(), Level::Info, "beread::test", "perm-check");
+        state.dispatcher.enqueue_line(line, Level::Info, true);
+        state.flush();
 
-        let dir_mode = fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(dir_mode, 0o700);
-        let file_mode = fs::metadata(log_dir.join(CURRENT_LOG_FILENAME))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(file_mode, 0o600);
-        let cfg_mode = fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(cfg_mode, 0o600);
+        assert_eq!(
+            fs::metadata(&log_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(log_dir.join(CURRENT_LOG_FILENAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
-        // Symlinked log directory is refused.
         let real_dir = dir.path().join("real_dir");
         fs::create_dir_all(&real_dir).unwrap();
         let link_dir = dir.path().join("link_dir");
         std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
         assert!(ensure_private_dir(&link_dir).is_err());
 
-        // Symlinked log file is refused for open/read.
         let outside_file = dir.path().join("outside.log");
         fs::write(&outside_file, "secret\n").unwrap();
         let link_log = log_dir.join("symlink.log");
         std::os::unix::fs::symlink(&outside_file, &link_log).unwrap();
-        assert!(open_current_log_file(&link_log).is_err());
-        let read_err = open_log_file_for_read(&link_log).unwrap_err();
-        assert_eq!(read_err.code, "UNSAFE_LOG_PATH");
+        assert!(open_log_file(&link_log, false).is_err());
+        assert_eq!(
+            open_log_file_for_read(&link_log).unwrap_err().code,
+            "UNSAFE_LOG_PATH"
+        );
+    }
+
+    #[test]
+    fn redacts_s3_aws_fields_headers_presigned_urls_iam_keys_and_pairing_keys() {
+        // 1. JSON & env/KV S3/AWS secret fields (case-insensitive)
+        let json_s3 = r#"{"secret_access_key":"sec1","secretAccessKey":"sec2","AWS_SECRET_ACCESS_KEY":"sec3","access_key_id":"ak1","accessKeyId":"ak2","aws_access_key_id":"ak3","session_token":"st1","X-Amz-Security-Token":"st2","bucket":"notes"}"#;
+        let redacted_json = redact_sensitive_text(json_s3);
+        for leaked in ["sec1", "sec2", "sec3", "ak1", "ak2", "ak3", "st1", "st2"] {
+            assert!(
+                !redacted_json.contains(leaked),
+                "expected {leaked} redacted in {redacted_json}"
+            );
+        }
+        assert!(redacted_json.contains(r#""bucket":"notes""#));
+        assert!(redacted_json.contains(r#""secretAccessKey":"[REDACTED]""#));
+        assert!(redacted_json.contains(r#""X-Amz-Security-Token":"[REDACTED]""#));
+        assert_eq!(redact_sensitive_text(&redacted_json), redacted_json);
+
+        let env_s3 = "AWS_ACCESS_KEY_ID=envAk1 AWS_SECRET_ACCESS_KEY=envSec1 secret_access_key=envSec2 access_key_id=envAk2 session_token=envSt1 x-amz-security-token=envSt2 region=auto";
+        let redacted_env = redact_sensitive_text(env_s3);
+        for leaked in ["envAk1", "envSec1", "envSec2", "envAk2", "envSt1", "envSt2"] {
+            assert!(
+                !redacted_env.contains(leaked),
+                "expected {leaked} redacted in {redacted_env}"
+            );
+        }
+        assert!(redacted_env.contains("region=auto"));
+        assert_eq!(redact_sensitive_text(&redacted_env), redacted_env);
+
+        // 2. X-Amz-Security-Token HTTP header
+        let header_line = "X-Amz-Security-Token: FwoGZXIvYXdzEBYaDExampleToken123+/==\nHost: s3.us-east-1.amazonaws.com";
+        let redacted_header = redact_sensitive_text(header_line);
+        assert_eq!(
+            redacted_header,
+            "X-Amz-Security-Token: [REDACTED_TOKEN]\nHost: s3.us-east-1.amazonaws.com"
+        );
+        assert_eq!(redact_sensitive_text(&redacted_header), redacted_header);
+
+        // 3. Presigned URL query parameters (SigV4 and SigV2)
+        let presigned_v4 = "GET https://bucket.s3.us-east-1.amazonaws.com/note.md?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261208%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20261208T000000Z&X-Amz-Signature=abcdef0123456789abcdef&X-Amz-Security-Token=FwoGZX123%2B456&partNumber=1";
+        let redacted_v4 = redact_sensitive_text(presigned_v4);
+        assert!(!redacted_v4.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!redacted_v4.contains("abcdef0123456789abcdef"));
+        assert!(!redacted_v4.contains("FwoGZX123"));
+        assert!(redacted_v4.contains("X-Amz-Credential=[REDACTED]"));
+        assert!(redacted_v4.contains("X-Amz-Signature=[REDACTED]"));
+        assert!(redacted_v4.contains("X-Amz-Security-Token=[REDACTED]"));
+        assert!(redacted_v4.contains("partNumber=1"));
+        assert_eq!(redact_sensitive_text(&redacted_v4), redacted_v4);
+
+        let presigned_v2 = "https://bucket.s3.amazonaws.com/a.png?AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1800000000&Signature=sigVal123%3D";
+        let redacted_v2 = redact_sensitive_text(presigned_v2);
+        assert!(!redacted_v2.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!redacted_v2.contains("sigVal123"));
+        assert!(redacted_v2.contains("AWSAccessKeyId=[REDACTED]"));
+        assert!(redacted_v2.contains("Signature=[REDACTED]"));
+        assert!(redacted_v2.contains("Expires=1800000000"));
+        assert_eq!(redact_sensitive_text(&redacted_v2), redacted_v2);
+
+        // 4. Standalone AWS IAM access key IDs (AKIA/ASIA/ABIA/ACCA) with word boundary
+        let iam_line = "keys: AKIAIOSFODNN7EXAMPLE ASIA1234567890ABCDEF ABIA0000000000000001 ACCA9999999999999999 notkey: AKIA1234567890ABCDEFEXTRA AKIA_SHORT";
+        let redacted_iam = redact_sensitive_text(iam_line);
+        assert_eq!(
+            redacted_iam,
+            "keys: [REDACTED_KEY] [REDACTED_KEY] [REDACTED_KEY] [REDACTED_KEY] notkey: AKIA1234567890ABCDEFEXTRA AKIA_SHORT"
+        );
+        assert_eq!(redact_sensitive_text(&redacted_iam), redacted_iam);
+
+        // 5. BeRead S3 pairing keys (standalone and inside beread:// deep link)
+        let pairing = "Imported bereadsync1:eyJ2ZXJzaW9uIjoxLCJzZWNyZXQiOiJ4In0_-+/= from beread://sync?key=bereadsync1:YWJjMTIz_+/=-";
+        let redacted_pairing = redact_sensitive_text(pairing);
+        assert!(!redacted_pairing.contains("eyJ2ZXJzaW9u"));
+        assert!(!redacted_pairing.contains("YWJjMTIz"));
+        assert_eq!(
+            redacted_pairing,
+            "Imported [REDACTED_SYNC_KEY] from beread://sync?key=[REDACTED_SYNC_KEY]"
+        );
+        assert_eq!(redact_sensitive_text(&redacted_pairing), redacted_pairing);
+        assert_eq!(redact_log_message(pairing), redacted_pairing);
+
+        // 6. BeRead S3 Sync v2 pairing keys (bereadsync2:), E2EE recovery keys (BRK2-...), and E2EE JSON/KV fields
+        let pairing_v2 = "Imported bereadsync2:eyJ2ZXJzaW9uIjoyLCJlbmNyeXB0aW9uTW9kZSI6ImUyZWUifQ_- and BeReadSync2:YWJjNDU2 from beread://sync?key=bereadsync2:ZGVmNzg5_+/=-";
+        let redacted_pairing_v2 = redact_sensitive_text(pairing_v2);
+        assert!(!redacted_pairing_v2.contains("eyJ2ZXJzaW9u"));
+        assert!(!redacted_pairing_v2.contains("YWJjNDU2"));
+        assert!(!redacted_pairing_v2.contains("ZGVmNzg5"));
+        assert_eq!(
+            redacted_pairing_v2,
+            "Imported [REDACTED_SYNC_KEY] and [REDACTED_SYNC_KEY] from beread://sync?key=[REDACTED_SYNC_KEY]"
+        );
+        assert_eq!(redact_sensitive_text(&redacted_pairing_v2), redacted_pairing_v2);
+
+        let recovery_line = "Saved BRK2-ABCD-EFGH-JKLM-NPQR-STUV-WXYZ and spaced bRk2 -- abcd efgh ijkl mnop qrst uvwx yz23 4567 abcd efgh ijkl mnop qrst and short BRK2-1234567890 nonbound xBRK2-ABCD-EFGH-JKLM-NPQR-STUV";
+        let redacted_recovery = redact_sensitive_text(recovery_line);
+        assert!(!redacted_recovery.contains("BRK2-ABCD-EFGH-JKLM-NPQR-STUV-WXYZ"));
+        assert!(!redacted_recovery.contains("efgh ijkl"));
+        assert_eq!(
+            redacted_recovery,
+            "Saved [REDACTED_RECOVERY_KEY] and spaced [REDACTED_RECOVERY_KEY] and short BRK2-1234567890 nonbound xBRK2-ABCD-EFGH-JKLM-NPQR-STUV"
+        );
+        assert_eq!(redact_sensitive_text(&redacted_recovery), redacted_recovery);
+
+        let json_e2ee = r#"{"e2ee_passphrase":"pp1","e2eePassphrase":"pp2","current_passphrase":"cp1","currentPassphrase":"cp2","new_passphrase":"np1","newPassphrase":"np2","recovery_key":"rk1","recoveryKey":"rk2","e2ee_recovery_key":"erk1","e2eeRecoveryKey":"erk2","wrapped_vmk_b64":"wv1","wrappedVmkB64":"wv2","generated_recovery_key":"grk1","generatedRecoveryKey":"grk2","encryptionMode":"e2ee"}"#;
+        let redacted_json_e2ee = redact_sensitive_text(json_e2ee);
+        for leaked in [
+            "\"pp1\"", "\"pp2\"", "\"cp1\"", "\"cp2\"", "\"np1\"", "\"np2\"", "\"rk1\"",
+            "\"rk2\"", "\"erk1\"", "\"erk2\"", "\"wv1\"", "\"wv2\"", "\"grk1\"", "\"grk2\"",
+        ] {
+            assert!(
+                !redacted_json_e2ee.contains(leaked),
+                "expected {leaked} redacted in {redacted_json_e2ee}"
+            );
+        }
+        assert!(redacted_json_e2ee.contains(r#""encryptionMode":"e2ee""#));
+        assert!(redacted_json_e2ee.contains(r#""e2eePassphrase":"[REDACTED]""#));
+        assert!(redacted_json_e2ee.contains(r#""wrappedVmkB64":"[REDACTED]""#));
+        assert!(redacted_json_e2ee.contains(r#""generatedRecoveryKey":"[REDACTED]""#));
+        assert_eq!(redact_sensitive_text(&redacted_json_e2ee), redacted_json_e2ee);
+
+        let kv_e2ee = "e2ee_passphrase=kvpp1 e2eePassphrase=kvpp2 current_passphrase=kvcp1 new_passphrase=kvnp1 recovery_key=kvrk1 e2ee_recovery_key=kverk1 wrapped_vmk_b64=kvwv1 generated_recovery_key=kvgrk1 mode=e2ee";
+        let redacted_kv_e2ee = redact_sensitive_text(kv_e2ee);
+        for leaked in [
+            "kvpp1", "kvpp2", "kvcp1", "kvnp1", "kvrk1", "kverk1", "kvwv1", "kvgrk1",
+        ] {
+            assert!(
+                !redacted_kv_e2ee.contains(leaked),
+                "expected {leaked} redacted in {redacted_kv_e2ee}"
+            );
+        }
+        assert!(redacted_kv_e2ee.contains("mode=e2ee"));
+        assert_eq!(redact_sensitive_text(&redacted_kv_e2ee), redacted_kv_e2ee);
     }
 }

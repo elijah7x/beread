@@ -3,10 +3,9 @@ import {
   formatBytes,
   formatCheckTimestamp,
   parseReleaseNotes,
-  parseReleaseNotesDigest,
 } from './releaseNotes';
 
-describe('parseReleaseNotesDigest', () => {
+describe('parseReleaseNotes', () => {
   const bilingualBody = `
 ## v0.2.0
 
@@ -42,7 +41,7 @@ describe('parseReleaseNotesDigest', () => {
 `;
 
   it('prefers Chinese section by default in bilingual release notes', () => {
-    const digest = parseReleaseNotesDigest(bilingualBody);
+    const digest = parseReleaseNotes(bilingualBody);
     expect(digest.hasStructuredSections).toBe(true);
     expect(digest.features).toEqual([
       '新增内置版本更新与分阶段安装',
@@ -54,7 +53,7 @@ describe('parseReleaseNotesDigest', () => {
   });
 
   it('extracts English section when preferLang is en', () => {
-    const digest = parseReleaseNotesDigest(bilingualBody, 'en');
+    const digest = parseReleaseNotes(bilingualBody, 'en');
     expect(digest.hasStructuredSections).toBe(true);
     expect(digest.features).toEqual([
       'Built-in version updater with staged installation',
@@ -73,7 +72,7 @@ describe('parseReleaseNotesDigest', () => {
 #### 新增
 - 支持诊断摘要一键复制
 `;
-    const digest = parseReleaseNotesDigest(zhOnly, 'en');
+    const digest = parseReleaseNotes(zhOnly, 'en');
     expect(digest.hasStructuredSections).toBe(true);
     expect(digest.features).toEqual(['支持诊断摘要一键复制']);
     expect(digest.fixes).toEqual([]);
@@ -91,7 +90,7 @@ describe('parseReleaseNotesDigest', () => {
 ### ⚡ Changed
 - Improved large file scroll performance
 `;
-    const digest = parseReleaseNotesDigest(body);
+    const digest = parseReleaseNotes(body);
     expect(digest.hasStructuredSections).toBe(true);
     expect(digest.features).toEqual(['Added HTML block search']);
     expect(digest.fixes).toEqual(['Fixed crash on empty frontmatter']);
@@ -111,7 +110,7 @@ describe('parseReleaseNotesDigest', () => {
 ### 致谢
 - 感谢社区测试
 `;
-    const digest = parseReleaseNotesDigest(unstructuredWithThanks);
+    const digest = parseReleaseNotes(unstructuredWithThanks);
     expect(digest.hasStructuredSections).toBe(false);
     expect(digest.fallbackLines).toEqual([
       'Refreshed default reading typography',
@@ -128,7 +127,7 @@ Release 0.2.1 focuses on reliability.
 
 **Full Changelog**: https://github.com/example/beread/compare/v0.2.0...v0.2.1
 `;
-    const digest = parseReleaseNotesDigest(plain);
+    const digest = parseReleaseNotes(plain);
     expect(digest.hasStructuredSections).toBe(false);
     expect(digest.features).toEqual([]);
     expect(digest.fixes).toEqual([]);
@@ -141,14 +140,14 @@ Release 0.2.1 focuses on reliability.
   });
 
   it('returns empty digest for blank input', () => {
-    expect(parseReleaseNotesDigest('')).toEqual({
+    expect(parseReleaseNotes('')).toEqual({
       features: [],
       fixes: [],
       improvements: [],
       fallbackLines: [],
       hasStructuredSections: false,
     });
-    expect(parseReleaseNotesDigest('   \n\t  ')).toEqual({
+    expect(parseReleaseNotes('   \n\t  ')).toEqual({
       features: [],
       fixes: [],
       improvements: [],

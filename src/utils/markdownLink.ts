@@ -14,6 +14,35 @@ function normalizeSegments(baseParts: string[], relParts: string[]): string[] {
   return stack;
 }
 
+function parentDirSegments(filePath: string): string[] {
+  const lastSlash = filePath.lastIndexOf('/');
+  return lastSlash > 0
+    ? filePath.slice(0, lastSlash).split('/').filter(Boolean)
+    : [];
+}
+
+function formatNormalizedPosixPath(
+  baseParts: string[],
+  relParts: string[]
+): string | null {
+  const resolved = normalizeSegments(baseParts, relParts);
+  return resolved.length > 0 ? `/${resolved.join('/')}` : null;
+}
+
+export function safeDecodeUriSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+export function extractPathBasename(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const slashIdx = normalized.lastIndexOf('/');
+  return slashIdx >= 0 ? normalized.slice(slashIdx + 1) : normalized;
+}
+
 const SAFE_LOCAL_FILE_URL_RE =
   /^file:\/\/(?:localhost)?(\/[^\u0000-\u001f\u007f]*)$/i;
 
@@ -32,20 +61,11 @@ export function isSafeLocalFileUrl(rawUrl: string): boolean {
  * POSIX path (stripping query/hash fragments). Rejects remote hosts and control chars.
  */
 export function decodeFileUrlToPosixPath(rawUrl: string): string | null {
-  const trimmed = rawUrl.trim();
-  const match = trimmed.match(SAFE_LOCAL_FILE_URL_RE);
+  const match = rawUrl.trim().match(SAFE_LOCAL_FILE_URL_RE);
   if (!match) return null;
   const pathPart = match[1].split('#')[0].split('?')[0];
   if (!pathPart) return null;
-  let decoded = pathPart;
-  try {
-    decoded = decodeURIComponent(pathPart);
-  } catch {
-    decoded = pathPart;
-  }
-  const normalized = normalizeSegments([], decoded.split('/'));
-  if (normalized.length === 0) return null;
-  return `/${normalized.join('/')}`;
+  return formatNormalizedPosixPath([], safeDecodeUriSegment(pathPart).split('/'));
 }
 
 /**
@@ -57,12 +77,13 @@ export function isMarkdownFilePath(filePath: string): boolean {
 }
 
 /**
- * Resolves an already URI-decoded relative, vault-root-relative, or `file:///`
+ * Resolves an already URI-decoded relative, absolute POSIX, or `file:///`
  * Markdown path against the active file and vault root without decoding `%`
- * sequences again. When `activeFilePath` is an absolute POSIX path, `..`
- * segments resolve naturally against its directory without clamping at
- * `vaultPath` so cross-vault links like `../../OtherVault/note.md` resolve to
- * their real absolute path.
+ * sequences again. A leading `/` means the vault root unless the path is already
+ * inside the vault or under a macOS root such as `/Users`. When `activeFilePath` is
+ * an absolute POSIX path, `..` segments resolve naturally against its directory
+ * without clamping at `vaultPath` so cross-vault links like
+ * `../../OtherVault/note.md` resolve to their real absolute path.
  */
 export function resolveDecodedMarkdownPath(
   decodedPath: string,
@@ -77,79 +98,45 @@ export function resolveDecodedMarkdownPath(
   const fileUrlMatch = decoded.match(SAFE_LOCAL_FILE_URL_RE);
   if (fileUrlMatch) {
     const filePosix = fileUrlMatch[1].split('#')[0].split('?')[0];
-    const resolvedFile = normalizeSegments([], filePosix.split('/'));
-    if (resolvedFile.length === 0) return null;
-    return `/${resolvedFile.join('/')}`;
+    return formatNormalizedPosixPath([], filePosix.split('/'));
   }
 
   const normalizedVault = vaultPath.replace(/\/+$/, '');
+  const relParts = decoded.split('/');
 
   if (decoded.startsWith('/')) {
-    if (normalizedVault) {
-      const vaultParts = normalizedVault.split('/').filter(Boolean);
-      const relToVault = decoded.startsWith(`${normalizedVault}/`)
-        ? decoded.slice(normalizedVault.length + 1)
-        : decoded.slice(1);
-      const resolvedRel = normalizeSegments([], relToVault.split('/'));
-      if (resolvedRel.length === 0) return null;
-      return `/${[...vaultParts, ...resolvedRel].join('/')}`;
-    }
-    const resolvedAbs = normalizeSegments([], decoded.split('/'));
+    const resolvedAbs = normalizeSegments([], relParts);
     if (resolvedAbs.length === 0) return null;
-    return `/${resolvedAbs.join('/')}`;
-  }
-
-  if (activeFilePath.startsWith('/')) {
-    const lastSlash = activeFilePath.lastIndexOf('/');
-    const baseDir = lastSlash > 0 ? activeFilePath.slice(0, lastSlash) : '';
-    const resolved = normalizeSegments(
-      baseDir.split('/').filter(Boolean),
-      decoded.split('/')
-    );
-    if (resolved.length === 0) return null;
-    return `/${resolved.join('/')}`;
-  }
-
-  if (normalizedVault) {
-    const vaultParts = normalizedVault.split('/').filter(Boolean);
-    const fullActive = activeFilePath
-      ? `${normalizedVault}/${activeFilePath}`
-      : normalizedVault;
-    const lastSlash = fullActive.lastIndexOf('/');
-    const activeDir =
-      lastSlash > 0 ? fullActive.slice(0, lastSlash) : normalizedVault;
-
+    const absPath = `/${resolvedAbs.join('/')}`;
+    // "/Folder/Note.md" means "from the vault root" (Obsidian and AI links) unless
+    // the path is already inside the vault or a real macOS path.
     if (
-      activeDir === normalizedVault ||
-      activeDir.startsWith(`${normalizedVault}/`)
+      !normalizedVault ||
+      absPath.toLowerCase().startsWith(`${normalizedVault.toLowerCase()}/`) ||
+      isFilesystemRootPath(absPath, normalizedVault)
     ) {
-      const activeRelDir =
-        activeDir === normalizedVault
-          ? ''
-          : activeDir.slice(normalizedVault.length + 1);
-      const baseRelParts = activeRelDir
-        ? activeRelDir.split('/').filter(Boolean)
-        : [];
-      const resolvedRel = normalizeSegments(baseRelParts, decoded.split('/'));
-      if (resolvedRel.length === 0) return null;
-      return `/${[...vaultParts, ...resolvedRel].join('/')}`;
+      return absPath;
     }
+    const vaultParts = normalizedVault.split('/').filter(Boolean);
+    return `/${[...vaultParts, ...resolvedAbs].join('/')}`;
   }
 
-  const lastSlash = activeFilePath.lastIndexOf('/');
-  const baseDir = lastSlash > 0 ? activeFilePath.slice(0, lastSlash) : '';
-  const resolved = normalizeSegments(
-    baseDir.split('/').filter(Boolean),
-    decoded.split('/')
-  );
-  if (resolved.length === 0) return null;
-  return `/${resolved.join('/')}`;
+  const baseDirParts = parentDirSegments(activeFilePath);
+  if (!activeFilePath.startsWith('/') && normalizedVault) {
+    const resolvedRel = normalizeSegments(baseDirParts, relParts);
+    if (resolvedRel.length === 0) return null;
+    const vaultParts = normalizedVault.split('/').filter(Boolean);
+    return `/${[...vaultParts, ...resolvedRel].join('/')}`;
+  }
+
+  return formatNormalizedPosixPath(baseDirParts, relParts);
 }
 
 /**
- * Resolves a relative, vault-root-relative, or local `file:///` Markdown link
- * against the active file and vault root. When `activeFilePath` is absolute,
- * `../` traverses naturally to support cross-vault links.
+ * Resolves a relative, absolute POSIX, or local `file:///` Markdown link
+ * against the active file and vault root. Absolute POSIX paths stay absolute;
+ * only relative paths are joined. When `activeFilePath` is absolute, `../`
+ * traverses naturally to support cross-vault links.
  */
 export function resolveRelativeMarkdownLink(
   rawHref: string,
@@ -169,14 +156,11 @@ export function resolveRelativeMarkdownLink(
   const pathOnly = trimmed.split('#')[0].split('?')[0];
   if (!pathOnly) return null;
 
-  let decoded = pathOnly;
-  try {
-    decoded = decodeURIComponent(pathOnly);
-  } catch {
-    decoded = pathOnly;
-  }
-
-  return resolveDecodedMarkdownPath(decoded, activeFilePath, vaultPath);
+  return resolveDecodedMarkdownPath(
+    safeDecodeUriSegment(pathOnly),
+    activeFilePath,
+    vaultPath
+  );
 }
 
 /**
@@ -201,84 +185,144 @@ export function isRelativeMarkdownLink(href: string): boolean {
 
 /**
  * Strips inline Markdown syntax and HTML tags from raw heading text to produce
- * clean plain text suitable for heading slug generation.
+ * clean plain text suitable for outline labels and heading slug generation.
  */
-export function stripInlineMarkdownForSlug(raw: string): string {
-  let text = raw.trim().replace(/[ \t]+#+[ \t]*$/, '').trim();
+export function stripInlineMarkdownForSlug(
+  raw: string,
+  options?: { stripClosingHashes?: boolean }
+): string {
+  let text =
+    options?.stripClosingHashes === false
+      ? raw.trim()
+      : raw.trim().replace(/[ \t]+#+[ \t]*$/, '').trim();
   if (!text) return '';
 
-  // Protect inline code spans so tags/markers inside backticks stay intact.
-  const codeSpans: string[] = [];
-  text = text.replace(
-    /(`+)([\s\S]*?)\1/g,
-    (_match, _ticks: string, inner: string) => {
-      const cleaned =
-        inner.length >= 2 &&
-        inner.startsWith(' ') &&
-        inner.endsWith(' ') &&
-        /[^ ]/.test(inner)
-          ? inner.slice(1, -1)
-          : inner;
-      const token = `\u0000CODE${codeSpans.length}\u0000`;
-      codeSpans.push(cleaned);
-      return token;
+  // 1. Protect inline code spans (CommonMark exact backtick-count matching,
+  //    keeping `\` literal inside code spans) and backslash-escaped punctuation
+  //    (leaving `\|` for wikilink alias splitting before unescaping remaining `\|`).
+  const placeholders: string[] = [];
+  const putPlaceholder = (value: string): string => {
+    const token = `\u0000SLG${placeholders.length}\u0000`;
+    placeholders.push(value);
+    return token;
+  };
+
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length) {
+      const next = text[i + 1];
+      if (/[\\`*_{}[\]()#+\-.!~<>]/.test(next)) {
+        out += putPlaceholder(next);
+        i += 2;
+        continue;
+      }
     }
+    if (ch === '`') {
+      let tickEnd = i;
+      while (tickEnd < text.length && text[tickEnd] === '`') {
+        tickEnd++;
+      }
+      const tickLen = tickEnd - i;
+      let search = tickEnd;
+      let closeStart = -1;
+      while (search < text.length) {
+        const idx = text.indexOf('`', search);
+        if (idx === -1) break;
+        let end = idx;
+        while (end < text.length && text[end] === '`') {
+          end++;
+        }
+        if (end - idx === tickLen) {
+          closeStart = idx;
+          break;
+        }
+        search = end;
+      }
+      if (closeStart !== -1) {
+        const inner = text.slice(tickEnd, closeStart);
+        const cleaned =
+          inner.length >= 2 &&
+          inner.startsWith(' ') &&
+          inner.endsWith(' ') &&
+          /[^ ]/.test(inner)
+            ? inner.slice(1, -1)
+            : inner;
+        out += putPlaceholder(cleaned);
+        i = closeStart + tickLen;
+        continue;
+      }
+      out += text.slice(i, tickEnd);
+      i = tickEnd;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  text = out;
+
+  // 2. Strip Obsidian comments and HTML comments.
+  text = text.replace(/%%[\s\S]*?%%/g, '');
+  text = text.replace(/<!--[\s\S]*?-->/g, '');
+
+  // 3. Unwrap autolinks before stripping inline HTML tags.
+  text = text.replace(/<((?:https?|mailto):[^>\s]+)>/gi, '$1');
+  text = text.replace(/<([^\s<>@]+@[^\s<>@]+\.[^\s<>@]+)>/g, '$1');
+
+  // 4. Strip inline HTML tags.
+  text = text.replace(
+    /<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^<>])*?)?\/?>/g,
+    ''
   );
 
-  // Strip HTML comments and HTML tags.
-  text = text.replace(/<!--[\s\S]*?-->/g, '');
-  text = text.replace(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*?)?\/?>/g, '');
-
-  // Markdown images: ![alt](url) / ![alt][ref] -> alt
-  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  // 5. Images: ![alt](url) / ![alt][ref] -> alt (allowing one level of balanced parens in URLs).
+  text = text.replace(/!\[([^\]]*)\]\((?:[^()]*|\([^()]*\))*\)/g, '$1');
   text = text.replace(/!\[([^\]]*)\]\[[^\]]*\]/g, '$1');
 
-  // Wikilinks & embeds: [[target|alias]] -> alias, [[target]] -> target
+  // 6. Wikilinks & embeds: [[target|alias]] -> alias, [[target]] -> target
   text = text.replace(/!?\[\[([^\]]+)\]\]/g, (_match, inner: string) => {
     const unescaped = inner.replace(/\\\|/g, '|');
     const pipeIdx = unescaped.indexOf('|');
     if (pipeIdx !== -1) {
       const alias = unescaped.slice(pipeIdx + 1).trim();
-      if (alias.length > 0) return alias;
-      return unescaped.slice(0, pipeIdx).trim();
+      return alias.length > 0 ? alias : unescaped.slice(0, pipeIdx).trim();
     }
     return unescaped.trim();
   });
+  text = text.replace(/\\\|/g, '|');
 
-  // Inline and reference Markdown links: [label](url) / [label][ref] -> label
-  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  // 7. Inline and reference Markdown links: [label](url) / [label][ref] -> label
+  text = text.replace(/\[([^\]]+)\]\((?:[^()]*|\([^()]*\))*\)/g, '$1');
   text = text.replace(/\[([^\]]+)\]\[[^\]]*\]/g, '$1');
 
-  // Strip nested emphasis, strikethrough, and highlight markers.
-  for (let pass = 0; pass < 3; pass++) {
+  // 8. Strip nested bold/italic/strikethrough/highlight markers.
+  for (let pass = 0; pass < 4; pass++) {
     const prev = text;
     text = text.replace(/~~([^~]+?)~~/g, '$1');
     text = text.replace(/==([^=]+?)==/g, '$1');
-    text = text.replace(/\*\*\*([^*]+?)\*\*\*/g, '$1');
-    text = text.replace(/\*\*([^*]+?)\*\*/g, '$1');
-    text = text.replace(/\*([^*]+?)\*/g, '$1');
+    text = text.replace(/\*\*\*(?!\s)((?:(?!\*\*\*).)+?)(?<!\s)\*\*\*/g, '$1');
+    text = text.replace(/\*\*(?!\s)((?:(?!\*\*).)+?)(?<!\s)\*\*/g, '$1');
+    text = text.replace(/(?<!\*)\*(?!\s|\*)([^*]+?)(?<!\s|\*)\*(?!\*)/g, '$1');
     text = text.replace(
-      /(^|[^\p{L}\p{N}])___([^_]+?)___(?=[^\p{L}\p{N}]|$)/gu,
+      /(^|[^\p{L}\p{N}])___(?!\s)((?:(?!___).)+?)(?<!\s)___(?=[^\p{L}\p{N}]|$)/gu,
       '$1$2'
     );
     text = text.replace(
-      /(^|[^\p{L}\p{N}])__([^_]+?)__(?=[^\p{L}\p{N}]|$)/gu,
+      /(^|[^\p{L}\p{N}])__(?!\s)((?:(?!__).)+?)(?<!\s)__(?=[^\p{L}\p{N}]|$)/gu,
       '$1$2'
     );
     text = text.replace(
-      /(^|[^\p{L}\p{N}])_([^_]+?)_(?=[^\p{L}\p{N}]|$)/gu,
+      /(^|[^\p{L}\p{N}])_(?!\s|_)([^_]+?)(?<!\s|_)_(?=[^\p{L}\p{N}]|$)/gu,
       '$1$2'
     );
     if (text === prev) break;
   }
 
-  // Unescape backslash-escaped Markdown punctuation.
-  text = text.replace(/\\([\\`*_{}[\]()#+\-.!~|<>])/g, '$1');
-
-  // Restore inline code spans without surrounding backticks.
-  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_match, idxStr: string) => {
+  // 9. Restore inline code spans and escaped punctuation.
+  text = text.replace(/\u0000SLG(\d+)\u0000/g, (_match, idxStr: string) => {
     const idx = Number(idxStr);
-    return codeSpans[idx] ?? '';
+    return placeholders[idx] ?? '';
   });
 
   return text.replace(/[ \t]{2,}/g, ' ').trim();
@@ -374,16 +418,85 @@ function stripMarkdownExt(name: string): string {
 }
 
 function basenameWithoutMd(target: string): string {
-  const normalized = target.replace(/\\/g, '/').replace(/\/+$/, '');
-  const slash = normalized.lastIndexOf('/');
-  const base = slash === -1 ? normalized : normalized.slice(slash + 1);
-  return stripMarkdownExt(base);
+  return stripMarkdownExt(extractPathBasename(target));
 }
 
+const KNOWN_ATTACHMENT_EXTS: ReadonlySet<string> = new Set([
+  // Images
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'svg',
+  'avif',
+  'bmp',
+  'ico',
+  'tif',
+  'tiff',
+  'heic',
+  'heif',
+  'jfif',
+  // Video
+  'mp4',
+  'mov',
+  'webm',
+  'm4v',
+  'mkv',
+  'avi',
+  'ogv',
+  '3gp',
+  // Audio
+  'mp3',
+  'wav',
+  'm4a',
+  'ogg',
+  'flac',
+  'aac',
+  'opus',
+  'weba',
+  'aiff',
+  'aif',
+  'wma',
+  // Documents, canvas, diagrams, office, archives
+  'pdf',
+  'canvas',
+  'excalidraw',
+  'drawio',
+  'epub',
+  'djvu',
+  'doc',
+  'docx',
+  'xls',
+  'xlsx',
+  'ppt',
+  'pptx',
+  'odt',
+  'ods',
+  'odp',
+  'pages',
+  'numbers',
+  'key',
+  'rtf',
+  'csv',
+  'tsv',
+  'zip',
+  'tar',
+  'gz',
+  'tgz',
+  '7z',
+  'rar',
+  'bz2',
+  'xz',
+  'psd',
+  'eps',
+  'sketch',
+  'fig',
+  'xd',
+]);
+
 function hasExplicitNonMarkdownExt(target: string): boolean {
-  const normalized = target.replace(/\\/g, '/').replace(/\/+$/, '');
-  const slash = normalized.lastIndexOf('/');
-  const lastSeg = slash === -1 ? normalized : normalized.slice(slash + 1);
+  const lastSeg = extractPathBasename(target);
   if (MARKDOWN_EXT_RE.test(lastSeg)) {
     return false;
   }
@@ -391,8 +504,8 @@ function hasExplicitNonMarkdownExt(target: string): boolean {
   if (dotIdx <= 0 || dotIdx === lastSeg.length - 1) {
     return false;
   }
-  const ext = lastSeg.slice(dotIdx + 1);
-  return /^[a-zA-Z][a-zA-Z0-9]{0,9}$/.test(ext);
+  const ext = lastSeg.slice(dotIdx + 1).toLowerCase();
+  return KNOWN_ATTACHMENT_EXTS.has(ext);
 }
 
 /**
@@ -559,17 +672,62 @@ interface FlatTreeFile {
   dirPath: string;
 }
 
+/** Files of the open vault, so links like "/Users/Note.md" can be checked against it. */
+let openVault: { path: string; tree: TreeNode[] } = { path: '', tree: [] };
+
+export function setOpenVaultTree(vaultPath: string, tree: TreeNode[]): void {
+  openVault = { path: vaultPath.replace(/\/+$/, ''), tree };
+}
+
+// Nothing real sits directly in /Users or /private, so "/Users/Note.md" is a vault link.
+const FILESYSTEM_PATH_RE =
+  /^\/(?:tmp|(?:Users|Volumes|private|var|Applications|System)\/[^/]+)\//;
+
+/**
+ * Whether a link or image path starting with "/" is a real macOS path rather
+ * than a path from the vault root. A file that exists there in the open vault
+ * wins, e.g. in a vault folder named "Users" or "tmp".
+ */
+export function isFilesystemRootPath(path: string, vaultPath: string): boolean {
+  if (!FILESYSTEM_PATH_RE.test(path)) return false;
+  if (openVault.tree.length === 0 || openVault.path !== vaultPath) return true;
+  const relPath = normalizePosixPath(path).slice(1).toLowerCase();
+  return !getVaultTreeIndex(openVault.tree, vaultPath).byLowerRelPath.has(relPath);
+}
+
 interface VaultTreeIndex {
   files: FlatTreeFile[];
-  byExactPath: Map<string, FlatTreeFile>;
-  byLowerPath: Map<string, FlatTreeFile>;
-  byExactRelPath: Map<string, FlatTreeFile>;
-  byLowerRelPath: Map<string, FlatTreeFile>;
-  byExactRelPathNoExt: Map<string, FlatTreeFile>;
-  byLowerRelPathNoExt: Map<string, FlatTreeFile>;
+  byLowerPath: Map<string, FlatTreeFile[]>;
+  byLowerRelPath: Map<string, FlatTreeFile[]>;
+  byLowerRelPathNoExt: Map<string, FlatTreeFile[]>;
   byLowerBasename: Map<string, FlatTreeFile[]>;
   byLowerBasenameNoExt: Map<string, FlatTreeFile[]>;
   markdownCandidates: WikilinkCandidate[];
+}
+
+function pushBucket(
+  map: Map<string, FlatTreeFile[]>,
+  key: string,
+  file: FlatTreeFile
+): void {
+  const lower = key.toLowerCase();
+  let bucket = map.get(lower);
+  if (!bucket) {
+    bucket = [];
+    map.set(lower, bucket);
+  }
+  bucket.push(file);
+}
+
+function findInBucket(
+  map: Map<string, FlatTreeFile[]>,
+  key: string,
+  pickField: (file: FlatTreeFile) => string
+): FlatTreeFile | undefined {
+  const bucket = map.get(key.toLowerCase());
+  if (!bucket || bucket.length === 0) return undefined;
+  if (bucket.length === 1) return bucket[0];
+  return bucket.find((file) => pickField(file) === key) ?? bucket[0];
 }
 
 const NAME_COLLATOR = new Intl.Collator(undefined, {
@@ -605,12 +763,9 @@ function buildVaultTreeIndex(
   vaultPath: string
 ): VaultTreeIndex {
   const files: FlatTreeFile[] = [];
-  const byExactPath = new Map<string, FlatTreeFile>();
-  const byLowerPath = new Map<string, FlatTreeFile>();
-  const byExactRelPath = new Map<string, FlatTreeFile>();
-  const byLowerRelPath = new Map<string, FlatTreeFile>();
-  const byExactRelPathNoExt = new Map<string, FlatTreeFile>();
-  const byLowerRelPathNoExt = new Map<string, FlatTreeFile>();
+  const byLowerPath = new Map<string, FlatTreeFile[]>();
+  const byLowerRelPath = new Map<string, FlatTreeFile[]>();
+  const byLowerRelPathNoExt = new Map<string, FlatTreeFile[]>();
   const byLowerBasename = new Map<string, FlatTreeFile[]>();
   const byLowerBasenameNoExt = new Map<string, FlatTreeFile[]>();
 
@@ -650,45 +805,11 @@ function buildVaultTreeIndex(
       };
       files.push(file);
 
-      if (!byExactPath.has(normalizedPath)) {
-        byExactPath.set(normalizedPath, file);
-      }
-      const lowerPath = normalizedPath.toLowerCase();
-      if (!byLowerPath.has(lowerPath)) {
-        byLowerPath.set(lowerPath, file);
-      }
-
-      if (!byExactRelPath.has(relPath)) {
-        byExactRelPath.set(relPath, file);
-      }
-      const lowerRelPath = relPath.toLowerCase();
-      if (!byLowerRelPath.has(lowerRelPath)) {
-        byLowerRelPath.set(lowerRelPath, file);
-      }
-
-      if (!byExactRelPathNoExt.has(relPathNoExt)) {
-        byExactRelPathNoExt.set(relPathNoExt, file);
-      }
-      const lowerRelPathNoExt = relPathNoExt.toLowerCase();
-      if (!byLowerRelPathNoExt.has(lowerRelPathNoExt)) {
-        byLowerRelPathNoExt.set(lowerRelPathNoExt, file);
-      }
-
-      const lowerBase = basename.toLowerCase();
-      let baseBucket = byLowerBasename.get(lowerBase);
-      if (!baseBucket) {
-        baseBucket = [];
-        byLowerBasename.set(lowerBase, baseBucket);
-      }
-      baseBucket.push(file);
-
-      const lowerBaseNoExt = basenameNoExt.toLowerCase();
-      let baseNoExtBucket = byLowerBasenameNoExt.get(lowerBaseNoExt);
-      if (!baseNoExtBucket) {
-        baseNoExtBucket = [];
-        byLowerBasenameNoExt.set(lowerBaseNoExt, baseNoExtBucket);
-      }
-      baseNoExtBucket.push(file);
+      pushBucket(byLowerPath, normalizedPath, file);
+      pushBucket(byLowerRelPath, relPath, file);
+      pushBucket(byLowerRelPathNoExt, relPathNoExt, file);
+      pushBucket(byLowerBasename, basename, file);
+      pushBucket(byLowerBasenameNoExt, basenameNoExt, file);
 
       const isMd =
         node.isMarkdown === true ||
@@ -744,11 +865,8 @@ function buildVaultTreeIndex(
 
   return {
     files,
-    byExactPath,
     byLowerPath,
-    byExactRelPath,
     byLowerRelPath,
-    byExactRelPathNoExt,
     byLowerRelPathNoExt,
     byLowerBasename,
     byLowerBasenameNoExt,
@@ -805,7 +923,6 @@ export function resolveWikilinkTarget(
   const targetClean = trimmedTarget.replace(/\\/g, '/');
   const explicitNonMd = hasExplicitNonMarkdownExt(targetClean);
   const index = getVaultTreeIndex(tree, vaultPath);
-  const { byExactPath, byLowerPath } = index;
 
   const isExplicitRelative =
     targetClean.startsWith('./') || targetClean.startsWith('../');
@@ -828,19 +945,14 @@ export function resolveWikilinkTarget(
       );
       if (!resolved) continue;
       const normalizedResolved = normalizePosixPath(resolved);
-      const exactMatch = byExactPath.get(normalizedResolved);
-      if (exactMatch) {
+      const match = findInBucket(
+        index.byLowerPath,
+        normalizedResolved,
+        (file) => file.normalizedPath
+      );
+      if (match) {
         return {
-          path: exactMatch.node.path,
-          headingSlug,
-          exists: true,
-          suggestedCreateRelPath: '',
-        };
-      }
-      const ciMatch = byLowerPath.get(normalizedResolved.toLowerCase());
-      if (ciMatch) {
-        return {
-          path: ciMatch.node.path,
+          path: match.node.path,
           headingSlug,
           exists: true,
           suggestedCreateRelPath: '',
@@ -852,32 +964,20 @@ export function resolveWikilinkTarget(
 
   const resolveVaultRelative = (): ResolvedWikilink | null => {
     const relQuery = targetClean.replace(/^\/+/, '').replace(/^\.\//, '');
-    if (explicitNonMd) {
-      const ciRel =
-        index.byExactRelPath.get(relQuery) ??
-        index.byLowerRelPath.get(relQuery.toLowerCase());
-      if (ciRel) {
-        return {
-          path: ciRel.node.path,
-          headingSlug,
-          exists: true,
-          suggestedCreateRelPath: '',
-        };
-      }
-    } else {
-      const relQueryNoExt = stripMarkdownExt(relQuery);
-      const relQueryLower = relQueryNoExt.toLowerCase();
-      const ciRel =
-        index.byExactRelPathNoExt.get(relQueryNoExt) ??
-        index.byLowerRelPathNoExt.get(relQueryLower);
-      if (ciRel) {
-        return {
-          path: ciRel.node.path,
-          headingSlug,
-          exists: true,
-          suggestedCreateRelPath: '',
-        };
-      }
+    const match = explicitNonMd
+      ? findInBucket(index.byLowerRelPath, relQuery, (file) => file.relPath)
+      : findInBucket(
+          index.byLowerRelPathNoExt,
+          stripMarkdownExt(relQuery),
+          (file) => file.relPathNoExt
+        );
+    if (match) {
+      return {
+        path: match.node.path,
+        headingSlug,
+        exists: true,
+        suggestedCreateRelPath: '',
+      };
     }
     return null;
   };
@@ -891,10 +991,8 @@ export function resolveWikilinkTarget(
   } else if (targetClean.includes('/')) {
     const vaultRelHit = resolveVaultRelative();
     if (vaultRelHit) return vaultRelHit;
-    if (!targetClean.startsWith('/')) {
-      const relHit = resolveRelativeAgainstActive();
-      if (relHit) return relHit;
-    }
+    const relHit = resolveRelativeAgainstActive();
+    if (relHit) return relHit;
   }
 
   // Priority 3: Basename match across tree files
@@ -924,10 +1022,17 @@ export function resolveWikilinkTarget(
           )
         : '';
 
+      const activeDirLower = activeDir.toLowerCase();
       const matches = [...bucket];
       matches.sort((a, b) => {
-        const aSameDir = activeDir !== '' && a.dirPath === activeDir ? 0 : 1;
-        const bSameDir = activeDir !== '' && b.dirPath === activeDir ? 0 : 1;
+        const aSameDir =
+          activeDirLower !== '' && a.dirPath.toLowerCase() === activeDirLower
+            ? 0
+            : 1;
+        const bSameDir =
+          activeDirLower !== '' && b.dirPath.toLowerCase() === activeDirLower
+            ? 0
+            : 1;
         if (aSameDir !== bSameDir) return aSameDir - bSameDir;
 
         if (a.relPath.length !== b.relPath.length) {

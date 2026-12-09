@@ -270,16 +270,6 @@ function isMarkdownNode(node: TreeNode): boolean {
   );
 }
 
-function hasMarkdownNode(nodes: TreeNode[]): boolean {
-  for (const node of nodes) {
-    if (isMarkdownNode(node)) return true;
-    if (node.isDir && node.children && hasMarkdownNode(node.children)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function resolveTargetInTree(
   tree: TreeNode[],
   canonicalPath: string,
@@ -351,14 +341,27 @@ async function nextTwoAnimationFrames(): Promise<void> {
 
 function waitForInitialVaultSettled(
   maxWaitMs: number,
-  isAborted: () => boolean
+  isAborted: () => boolean,
+  setActiveCancel?: (fn: (() => void) | null) => void
 ): Promise<void> {
+  let sawSwitching = useVaultStore.getState().isSwitchingVault;
+
   const isSettled = () => {
     const s = useVaultStore.getState();
-    if (!s.vaultName) return false;
+    if (s.isSwitchingVault) {
+      sawSwitching = true;
+      return false;
+    }
+    // Once initVault() clears isSwitchingVault in its finally block, initial
+    // vault setup has finished (even on empty vaults or startup errors).
+    if (sawSwitching) {
+      return true;
+    }
+    // Otherwise initVault() already finished before we subscribed.
     return (
+      Boolean(s.vaultPath) ||
+      Boolean(s.vaultName) ||
       s.activePath !== null ||
-      !hasMarkdownNode(s.tree) ||
       s.statusMessage !== null
     );
   };
@@ -369,16 +372,20 @@ function waitForInitialVaultSettled(
 
   return new Promise((resolve) => {
     let done = false;
+    let timer = 0;
+    let unsubscribe: () => void = () => {};
     const finish = () => {
       if (done) return;
       done = true;
       window.clearTimeout(timer);
       unsubscribe();
+      setActiveCancel?.(null);
       resolve();
     };
 
-    const timer = window.setTimeout(finish, maxWaitMs);
-    const unsubscribe = useVaultStore.subscribe(() => {
+    setActiveCancel?.(finish);
+    timer = window.setTimeout(finish, maxWaitMs);
+    unsubscribe = useVaultStore.subscribe(() => {
       if (isSettled() || isAborted()) {
         finish();
       }
@@ -1142,7 +1149,11 @@ export async function runOpenProbeIfConfigured(): Promise<void> {
 
   try {
     // Wait for App's mount initVault() to finish so it cannot overwrite our vault.
-    await waitForInitialVaultSettled(INITIAL_VAULT_WAIT_MS, isAborted);
+    await waitForInitialVaultSettled(
+      INITIAL_VAULT_WAIT_MS,
+      isAborted,
+      setActiveCancel
+    );
     if (aborted) return;
 
     const normalizedOpenPath = config.openPath.replace(/\/+$/, '');

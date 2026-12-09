@@ -1,5 +1,4 @@
 import type { DocumentSegment, HtmlBlockSlice } from '../types';
-import { createUtf16ToByteMapper } from './offsetMapper';
 
 export type MarkdownDocumentSegment = Extract<DocumentSegment, { kind: 'markdown' }> & {
   isFrontmatter?: boolean;
@@ -23,7 +22,6 @@ interface LineMeta {
   startChar: number;
   contentEndChar: number;
   fullEndChar: number;
-  text: string;
 }
 
 const TOP_LEVEL_BLOCK_TAGS = new Set([
@@ -58,35 +56,30 @@ const VOID_HTML_TAGS = new Set([
   'wbr',
 ]);
 
+/** Splits on "\n", "\r\n" and a lone "\r", like markdown-it and the byte index, with zero string slices. */
 function scanLines(source: string): LineMeta[] {
   const lines: LineMeta[] = [];
-  let pos = 0;
+  const len = source.length;
+  let lineStart = 0;
 
-  while (pos < source.length) {
-    const nlIdx = source.indexOf('\n', pos);
-    if (nlIdx === -1) {
-      const contentEndChar =
-        source.endsWith('\r') && source.length > pos
-          ? source.length - 1
-          : source.length;
-      lines.push({
-        startChar: pos,
-        contentEndChar,
-        fullEndChar: source.length,
-        text: source.slice(pos, contentEndChar),
-      });
-      break;
+  for (let i = 0; i < len; i++) {
+    const ch = source.charCodeAt(i);
+    if (ch === 10) {
+      lines.push({ startChar: lineStart, contentEndChar: i, fullEndChar: i + 1 });
+      lineStart = i + 1;
+    } else if (ch === 13) {
+      if (i + 1 < len && source.charCodeAt(i + 1) === 10) {
+        lines.push({ startChar: lineStart, contentEndChar: i, fullEndChar: i + 2 });
+        i++;
+        lineStart = i + 1;
+      } else {
+        lines.push({ startChar: lineStart, contentEndChar: i, fullEndChar: i + 1 });
+        lineStart = i + 1;
+      }
     }
-
-    const contentEndChar =
-      nlIdx > pos && source.charCodeAt(nlIdx - 1) === 13 ? nlIdx - 1 : nlIdx;
-    lines.push({
-      startChar: pos,
-      contentEndChar,
-      fullEndChar: nlIdx + 1,
-      text: source.slice(pos, contentEndChar),
-    });
-    pos = nlIdx + 1;
+  }
+  if (lineStart < len) {
+    lines.push({ startChar: lineStart, contentEndChar: len, fullEndChar: len });
   }
 
   return lines;
@@ -109,16 +102,20 @@ function findLineIndexForChar(lines: LineMeta[], charOffset: number): number {
   return Math.max(0, Math.min(lines.length - 1, lo));
 }
 
-function detectYamlFrontmatterEnd(lines: LineMeta[]): number | null {
+function detectYamlFrontmatterEnd(source: string, lines: LineMeta[]): number | null {
   if (lines.length < 2) {
     return null;
   }
-  const firstLine = lines[0].text.replace(/^\uFEFF/, '');
+  const firstLine = source.slice(lines[0].startChar, lines[0].contentEndChar).replace(/^\uFEFF/, '');
   if (!/^---[ \t]*$/.test(firstLine)) {
     return null;
   }
   for (let i = 1; i < lines.length; i++) {
-    if (/^(?:---|\.\.\.)[ \t]*$/.test(lines[i].text)) {
+    const start = lines[i].startChar;
+    const end = lines[i].contentEndChar;
+    if (end - start < 3) continue;
+    const c0 = source.charCodeAt(start);
+    if ((c0 === 45 || c0 === 46) && /^(?:---|\.\.\.)[ \t]*$/.test(source.slice(start, end))) {
       return i;
     }
   }
@@ -131,8 +128,23 @@ interface FenceOpen {
   info: string;
 }
 
-function parseFenceOpen(lineText: string): FenceOpen | null {
-  const match = lineText.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+const TOP_BLOCK_OPEN_RE = /^( {0,3})<([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/;
+
+function firstAfterUpTo3SpacesRange(source: string, start: number, end: number): number {
+  let k = start;
+  const lim = Math.min(end, start + 3);
+  while (k < lim && source.charCodeAt(k) === 32) k++;
+  return k < end ? source.charCodeAt(k) : -1;
+}
+
+function parseFenceOpenLine(source: string, line: LineMeta): FenceOpen | null {
+  const fc = firstAfterUpTo3SpacesRange(source, line.startChar, line.contentEndChar);
+  if (fc !== 96 /* '`' */ && fc !== 126 /* '~' */) {
+    return null;
+  }
+  const match = FENCE_OPEN_RE.exec(source.slice(line.startChar, line.contentEndChar));
   if (!match) {
     return null;
   }
@@ -149,8 +161,12 @@ function parseFenceOpen(lineText: string): FenceOpen | null {
   };
 }
 
-function isFenceClose(lineText: string, char: '`' | '~', minLen: number): boolean {
-  const match = lineText.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+function isFenceCloseLine(source: string, line: LineMeta, char: '`' | '~', minLen: number): boolean {
+  const fc = firstAfterUpTo3SpacesRange(source, line.startChar, line.contentEndChar);
+  if (fc !== (char === '`' ? 96 : 126)) {
+    return false;
+  }
+  const match = FENCE_CLOSE_RE.exec(source.slice(line.startChar, line.contentEndChar));
   if (!match) {
     return false;
   }
@@ -161,11 +177,17 @@ function isHtmlRenderFence(info: string): boolean {
   return /^html\s+render(?:\s|$)/i.test(info);
 }
 
-function matchTopLevelBlockOpen(
-  lineText: string,
+function matchTopLevelBlockOpenRange(
+  source: string,
+  start: number,
+  end: number,
   allowedTags: Set<string>
 ): { leadingIndent: number; tagName: string } | null {
-  const match = lineText.match(/^( {0,3})<([a-zA-Z][a-zA-Z0-9:-]*)(?=[\s/>]|$)/);
+  // CommonMark: lines indented 4+ spaces (or starting with a tab) are indented code, not HTML blocks.
+  if (firstAfterUpTo3SpacesRange(source, start, end) !== 60 /* '<' */) {
+    return null;
+  }
+  const match = TOP_BLOCK_OPEN_RE.exec(source.slice(start, end));
   if (!match) {
     return null;
   }
@@ -291,7 +313,10 @@ function getRawTextCloseRegex(tagName: string): RegExp {
  * Scans a balanced HTML element tree starting at `startChar` (pointing at `<`).
  * Returns the char offset immediately after the matching closing tag, or `null` if unbalanced.
  */
-function scanBalancedHtmlBlock(source: string, startChar: number): number | null {
+function scanBalancedHtmlBlock(
+  source: string,
+  startChar: number
+): number | null {
   const stack: string[] = [];
   let pos = startChar;
 
@@ -400,12 +425,51 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
   }
 
   const lines = scanLines(source);
-  let byteMapper: ((utf16Offset: number) => number) | null = null;
+  // Zero-allocation monotonic UTF-16 -> UTF-8 byte cursor (avoids allocating
+  // a full Uint32Array per call while producing byte-identical offsets).
+  let byteCursorUtf16 = 0;
+  let byteCursorBytes = 0;
   const toByte = (utf16Offset: number): number => {
-    if (!byteMapper) {
-      byteMapper = createUtf16ToByteMapper(source, 0);
+    const target =
+      utf16Offset <= 0
+        ? 0
+        : utf16Offset >= source.length
+          ? source.length
+          : utf16Offset;
+    if (target < byteCursorUtf16) {
+      byteCursorUtf16 = 0;
+      byteCursorBytes = 0;
     }
-    return byteMapper(utf16Offset);
+    while (byteCursorUtf16 < target) {
+      const code = source.charCodeAt(byteCursorUtf16);
+      if (code < 0x80) {
+        byteCursorBytes += 1;
+        byteCursorUtf16 += 1;
+      } else if (code < 0x800) {
+        byteCursorBytes += 2;
+        byteCursorUtf16 += 1;
+      } else if (
+        code >= 0xd800 &&
+        code <= 0xdbff &&
+        byteCursorUtf16 + 1 < source.length
+      ) {
+        const next = source.charCodeAt(byteCursorUtf16 + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          if (byteCursorUtf16 + 1 === target) {
+            return byteCursorBytes;
+          }
+          byteCursorBytes += 4;
+          byteCursorUtf16 += 2;
+          continue;
+        }
+        byteCursorBytes += 3;
+        byteCursorUtf16 += 1;
+      } else {
+        byteCursorBytes += 3;
+        byteCursorUtf16 += 1;
+      }
+    }
+    return byteCursorBytes;
   };
   const segments: DetectedDocumentSegment[] = [];
 
@@ -448,6 +512,10 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
     }
     let currentEnd = endChar;
     while (true) {
+      const currentEndLineIdx = findLineIndexForChar(
+        lines,
+        Math.max(0, currentEnd - 1)
+      );
       let lookahead = currentEnd;
       while (lookahead < source.length && /[ \t\r\n]/.test(source[lookahead])) {
         lookahead++;
@@ -458,8 +526,10 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
       const nextLineIdx = findLineIndexForChar(lines, lookahead);
       const nextLine = lines[nextLineIdx];
       let nextOpen: { leadingIndent: number; tagName: string } | null = null;
-      const lineOpen = matchTopLevelBlockOpen(
-        nextLine.text,
+      const lineOpen = matchTopLevelBlockOpenRange(
+        source,
+        nextLine.startChar,
+        nextLine.contentEndChar,
         TOP_LEVEL_BLOCK_TAGS
       );
       if (
@@ -467,9 +537,13 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
         lookahead === nextLine.startChar + lineOpen.leadingIndent
       ) {
         nextOpen = lineOpen;
-      } else {
-        const tail = source.slice(lookahead, nextLine.contentEndChar);
-        const inlineOpen = matchTopLevelBlockOpen(tail, TOP_LEVEL_BLOCK_TAGS);
+      } else if (nextLineIdx === currentEndLineIdx) {
+        const inlineOpen = matchTopLevelBlockOpenRange(
+          source,
+          lookahead,
+          nextLine.contentEndChar,
+          TOP_LEVEL_BLOCK_TAGS
+        );
         if (inlineOpen && inlineOpen.leadingIndent === 0) {
           nextOpen = inlineOpen;
         }
@@ -490,7 +564,7 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
 
   // Emit YAML frontmatter as its own independent segment so subsequent
   // markdown segments keep exact 1-based line alignment with the source file.
-  const fmEnd = detectYamlFrontmatterEnd(lines);
+  const fmEnd = detectYamlFrontmatterEnd(source, lines);
   if (fmEnd !== null) {
     const fmStartChar = lines[0].startChar;
     const fmEndChar = lines[fmEnd].contentEndChar;
@@ -507,13 +581,12 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
 
   while (i < lines.length) {
     const line = lines[i];
-
     // Check fenced code blocks (`html render` vs normal fenced code)
-    const fence = parseFenceOpen(line.text);
+    const fence = parseFenceOpenLine(source, line);
     if (fence) {
       let closeIdx = lines.length;
       for (let j = i + 1; j < lines.length; j++) {
-        if (isFenceClose(lines[j].text, fence.char, fence.length)) {
+        if (isFenceCloseLine(source, lines[j], fence.char, fence.length)) {
           closeIdx = j;
           break;
         }
@@ -553,7 +626,7 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
         continue;
       }
 
-      // Normal fenced code block -> stays in markdown segment
+      // Normal fenced code block (or fence inside a list continuation) -> stays in markdown segment
       if (mdStartLineIdx === null) {
         mdStartLineIdx = i;
         mdStartChar = lines[i].startChar;
@@ -562,8 +635,15 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
       continue;
     }
 
-    // Check top-level HTML block
-    const blockOpen = matchTopLevelBlockOpen(line.text, TOP_LEVEL_BLOCK_TAGS);
+    // Check top-level HTML block (lines indented 4+ spaces are indented code).
+    // HTML indented under a list item is lifted out too, so AI cards keep their
+    // isolated Shadow DOM rendering and styles.
+    const blockOpen = matchTopLevelBlockOpenRange(
+      source,
+      line.startChar,
+      line.contentEndChar,
+      TOP_LEVEL_BLOCK_TAGS
+    );
     if (blockOpen) {
       const startChar = line.startChar + blockOpen.leadingIndent;
       let endChar = scanBalancedHtmlBlock(source, startChar);
@@ -615,9 +695,10 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
             break;
           }
 
-          const trailingSlice = source.slice(trailingStart, endLineContentEnd);
-          const nextBlockOpen = matchTopLevelBlockOpen(
-            trailingSlice,
+          const nextBlockOpen = matchTopLevelBlockOpenRange(
+            source,
+            trailingStart,
+            endLineContentEnd,
             TOP_LEVEL_BLOCK_TAGS
           );
           if (nextBlockOpen && nextBlockOpen.leadingIndent === 0) {
@@ -646,6 +727,9 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
         i = curEndLineIdx + 1;
         continue;
       }
+
+      // No matching close tag: keep the line in the surrounding markdown segment
+      // (a half-typed tag must not turn into an HTML block while editing).
     }
 
     if (mdStartLineIdx === null) {

@@ -8,14 +8,22 @@ import type {
   AppUpdateSnapshot,
   DiskChangeEvent,
   ExternalFileEntry,
-  FileBlockDiffs,
   FileTurnDiff,
   GitStatusInfo,
   GitSyncResult,
+  LocalPickerSelection,
   LogEntry,
   LogInfo,
   LogLevel,
   PersistedChatSession,
+  S3BucketDiscoveryInput,
+  S3ConnectionProbeResult,
+  S3E2eeMigrationResult,
+  S3ParsedPasteResult,
+  S3SyncResult,
+  S3VaultConfigInput,
+  S3VaultConfigView,
+  S3VaultStatusInfo,
   SearchMatch,
   StorageUsageInfo,
   SurgicalPatchRequest,
@@ -29,10 +37,8 @@ import type {
   VaultSummary,
 } from '../types';
 import type { ChatConversation } from '../stores/agentStore';
-import {
-  DEMO_VAULT_ROOT,
-  createInitialDemoFilesMap,
-} from './demoVault';
+import { decodeFileUrlToPosixPath, isFilesystemRootPath } from '../utils/markdownLink';
+import { isPathWithinVault, normalizePosixPath, toVaultRelativePath } from '../utils/vaultPath';
 import { setCachedFrontendLogLevel } from './logger';
 
 export interface DocumentReadResult {
@@ -56,10 +62,7 @@ export interface DocumentWriteResult {
   sha256: string;
 }
 
-export interface PatchDocumentResult {
-  path: string;
-  sha256: string;
-}
+export type PatchDocumentResult = DocumentWriteResult;
 
 export interface RevertTurnResult {
   turnId: string;
@@ -78,62 +81,45 @@ export type AgentTurnRequestWithModel = AgentTurnRequest & {
 };
 
 export type SendAgentTurnRequest = AgentTurnRequestWithModel;
+export type PastedMediaKind = 'image' | 'video' | 'audio' | 'pdf';
 
+export const MAX_PASTED_MEDIA_BYTES = 256 * 1024 * 1024;
+
+const DEMO_VAULT_ROOT = '/DemoVault';
+const SCRATCH_VAULT_ROOT = '__scratch__';
+const MAC_PRIVATE_PREFIX_RE = /^\/private(?=\/(?:tmp|var)(?:\/|$))/;
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-// In-memory Demo Vault state for browser preview (and virtual /DemoVault fallback).
-let demoFilesCache: Map<string, string> | null = null;
-const demoModifiedMs = new Map<string, number>();
+type DemoBridgeModule = typeof import('./demoBridge');
 
-function getDemoFiles(): Map<string, string> {
-  if (!demoFilesCache) {
-    demoFilesCache = createInitialDemoFilesMap();
-    const baseTs = Date.now();
-    let offset = 0;
-    for (const filePath of demoFilesCache.keys()) {
-      if (!demoModifiedMs.has(filePath)) {
-        demoModifiedMs.set(filePath, baseTs - offset * 1000);
-      }
-      offset += 1;
-    }
-  }
-  return demoFilesCache;
-}
-const demoBinaryAssets: Map<string, string> = new Map();
-const demoFolders: Set<string> = new Set();
-const demoBackups: Map<string, string> = new Map();
-const demoSnapshots: Map<string, Map<string, string>> = new Map();
-const demoTurnDiffs: Map<string, FileBlockDiffs[]> = new Map();
-const demoAcceptedBlocks: Map<string, Set<string>> = new Map();
-const demoWatchers: Set<{
-  rootPath: string;
-  onChanged: (events: DiskChangeEvent[]) => void;
-}> = new Set();
-const demoTurnDiffListeners: Set<(payload: TurnDiffsPayload) => void> = new Set();
-interface CachedDemoSession {
-  sessionId: string;
-  providerId: AgentProviderId;
-  vaultPath: string;
-  conversationKey: string;
-  model: string | null;
-  permissionMode: AgentPermissionMode;
-}
-
-const demoSessions = new Map<string, CachedDemoSession>();
-const activeSimulatedTurns: Map<
-  string,
-  { cancelled: boolean; timers: ReturnType<typeof setTimeout>[] }
-> = new Map();
-
+let demoBridgePromise: Promise<DemoBridgeModule> | null = null;
+let loadedDemoBridge: DemoBridgeModule | null = null;
 let activeVaultRoot = '';
+
+function loadDemoBridge(): Promise<DemoBridgeModule> {
+  if (!demoBridgePromise) {
+    demoBridgePromise = import('./demoBridge')
+      .then((mod) => ((loadedDemoBridge = mod), mod))
+      .catch((err) => {
+        demoBridgePromise = null;
+        throw err;
+      });
+  }
+  return demoBridgePromise;
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-function isDemoPath(path: string): boolean {
-  return path === DEMO_VAULT_ROOT || path.startsWith(`${DEMO_VAULT_ROOT}/`);
+const isDemoPath = (path: string): boolean =>
+  path === DEMO_VAULT_ROOT || path.startsWith(`${DEMO_VAULT_ROOT}/`);
+
+const stripMacPrivate = (p: string): string => p.replace(MAC_PRIVATE_PREFIX_RE, '');
+
+function normalizeInputPath(p: string): string {
+  const unix = (p || '').replace(/\\/g, '/').trim();
+  return unix ? normalizePosixPath(unix) : '';
 }
 
 function shouldUseTauriForPath(path?: string): boolean {
@@ -146,210 +132,106 @@ function shouldUseTauriForPath(path?: string): boolean {
   return !isDemoPath(activeVaultRoot);
 }
 
-function resolveDemoPath(relOrAbsPath: string): string {
-  const trimmed = relOrAbsPath.trim();
-  if (!trimmed) {
-    throw new Error('Path cannot be empty');
-  }
-  const raw = isDemoPath(trimmed)
-    ? trimmed
-    : `${DEMO_VAULT_ROOT}/${trimmed.replace(/^\/+/, '')}`;
-  const parts: string[] = [];
-  for (const seg of raw.split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      throw new Error(`Parent directory traversal ('..') is forbidden: ${relOrAbsPath}`);
-    }
-    parts.push(seg);
-  }
-  return '/' + parts.join('/');
+const isTauriForOptionalVault = (vaultPath?: string | null): boolean =>
+  isTauriRuntime() && (!vaultPath || !isDemoPath(vaultPath));
+
+const invokeTauri = <T>(cmd: string, args?: Record<string, unknown>): Promise<T> =>
+  args === undefined ? invoke<T>(cmd) : invoke<T>(cmd, args);
+
+async function callBridge<T>(
+  useTauri: boolean,
+  cmd: string,
+  args: Record<string, unknown> | undefined,
+  demoFallback: (demo: DemoBridgeModule) => T | Promise<T>
+): Promise<T> {
+  return useTauri ? invokeTauri<T>(cmd, args) : demoFallback(await loadDemoBridge());
 }
 
-function toDemoRelPath(absPath: string, rootPath = DEMO_VAULT_ROOT): string {
-  const prefix = rootPath.endsWith('/') ? rootPath : `${rootPath}/`;
-  return absPath.startsWith(prefix) ? absPath.slice(prefix.length) : absPath;
+async function invokeTauriVoid(
+  useTauri: boolean,
+  cmd: string,
+  args?: Record<string, unknown>
+): Promise<void> {
+  if (useTauri) await invokeTauri(cmd, args);
 }
 
-function isMarkdownFilename(name: string): boolean {
-  return /\.(md|markdown|mdx)$/i.test(name);
+const tauriOrDemo = <T>(
+  cmd: string,
+  demoFn: (d: DemoBridgeModule) => T | Promise<T>,
+  args?: Record<string, unknown>
+): Promise<T> => callBridge(isTauriRuntime(), cmd, args, demoFn);
+
+const pathBridge = <T>(
+  path: string | undefined,
+  cmd: string,
+  demoFn: (d: DemoBridgeModule) => T | Promise<T>,
+  args?: Record<string, unknown>
+): Promise<T> => callBridge(shouldUseTauriForPath(path), cmd, args, demoFn);
+
+const storageBridge = (
+  vaultPath: string | null | undefined,
+  cmd: string,
+  demoFn: (d: DemoBridgeModule) => StorageUsageInfo
+): Promise<StorageUsageInfo> =>
+  callBridge(isTauriForOptionalVault(vaultPath), cmd, { vaultPath: vaultPath ?? null }, demoFn);
+
+const updaterBridge = (cmd: string, args?: Record<string, unknown>): Promise<AppUpdateSnapshot> =>
+  tauriOrDemo(cmd, (d) => d.getAppUpdateState(), args);
+
+const isMarkdownFilename = (name: string): boolean => /\.(md|markdown|mdx)$/i.test(name);
+
+interface TauriEventSubscription {
+  ready: Promise<void>;
+  dispose: () => void;
 }
 
-async function computeSha256Hex(content: string): Promise<string> {
-  const bytes = textEncoder.encode(content);
-  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-  }
-
-  // Deterministic fallback hash if Web Crypto subtle is unavailable.
-  let h1 = 0xdeadbeef ^ bytes.length;
-  let h2 = 0x41c6ce57 ^ bytes.length;
-  for (let i = 0; i < bytes.length; i++) {
-    const ch = bytes[i];
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 =
-    Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
-    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 =
-    Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
-    Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (
-    (h2 >>> 0).toString(16).padStart(8, '0') +
-    (h1 >>> 0).toString(16).padStart(8, '0')
-  );
-}
-
-function notifyDemoWatchers(
-  changedPaths: string[],
-  kind: 'modified' | 'deleted' = 'modified'
-): void {
-  if (changedPaths.length === 0) return;
-  for (const watcher of demoWatchers) {
-    const relevant = changedPaths.filter(
-      (p) => p === watcher.rootPath || p.startsWith(`${watcher.rootPath}/`)
-    );
-    if (relevant.length > 0) {
-      const events = relevant.map(
-        (p) =>
-          ({
-            kind,
-            path: p,
-            relPath: toDemoRelPath(p, watcher.rootPath),
-            vaultRoot: watcher.rootPath,
-          }) as unknown as DiskChangeEvent
-      );
-      watcher.onChanged(events);
-    }
-  }
-}
-
-function ensureDemoParentFolders(absFilePath: string): void {
-  const prefix = `${DEMO_VAULT_ROOT}/`;
-  if (!absFilePath.startsWith(prefix)) return;
-  const rel = absFilePath.slice(prefix.length);
-  const segments = rel.split('/').filter(Boolean);
-  let cursor = DEMO_VAULT_ROOT;
-  for (let i = 0; i < segments.length - 1; i++) {
-    cursor = `${cursor}/${segments[i]}`;
-    demoFolders.add(cursor);
-  }
-}
-
-function buildDemoTree(rootPath: string): TreeNode[] {
-  const normalizedRoot = rootPath.replace(/\/+$/, '') || DEMO_VAULT_ROOT;
-  const prefix = `${normalizedRoot}/`;
-
-  interface MutableDir {
-    name: string;
-    path: string;
-    dirs: Map<string, MutableDir>;
-    files: TreeNode[];
-  }
-
-  const rootDir: MutableDir = {
-    name: '',
-    path: normalizedRoot,
-    dirs: new Map(),
-    files: [],
+/**
+ * Race-safe wrapper around Tauri's async `listen(...)`: invoking `dispose()` before
+ * `listen` resolves suppresses event delivery immediately and unregisters as soon as
+ * the Promise settles.
+ */
+function createTauriEventSubscription<T>(
+  eventName: string,
+  onPayload: (payload: T) => void
+): TauriEventSubscription {
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    const fn = unlisten;
+    unlisten = null;
+    fn?.();
   };
-
-  const ensureDirNode = (segments: string[]): MutableDir => {
-    let cur = rootDir;
-    let curPath = normalizedRoot;
-    for (const seg of segments) {
-      curPath = `${curPath}/${seg}`;
-      let next = cur.dirs.get(seg);
-      if (!next) {
-        next = { name: seg, path: curPath, dirs: new Map(), files: [] };
-        cur.dirs.set(seg, next);
-      }
-      cur = next;
-    }
-    return cur;
-  };
-
-  for (const folderPath of demoFolders) {
-    if (folderPath.startsWith(prefix)) {
-      const rel = folderPath.slice(prefix.length);
-      const segs = rel.split('/').filter(Boolean);
-      if (segs.length > 0) {
-        ensureDirNode(segs);
-      }
-    }
-  }
-
-  const demoFiles = getDemoFiles();
-  for (const [filePath, content] of demoFiles.entries()) {
-    if (filePath.startsWith(prefix)) {
-      const rel = filePath.slice(prefix.length);
-      const segs = rel.split('/').filter(Boolean);
-      if (segs.length === 0) continue;
-      const fileName = segs[segs.length - 1];
-      const parent = ensureDirNode(segs.slice(0, -1));
-      parent.files.push({
-        name: fileName,
-        path: filePath,
-        isDir: false,
-        isMarkdown: isMarkdownFilename(fileName),
-        isIcloudPlaceholder: false,
-        modifiedMs: demoModifiedMs.get(filePath),
-        size: textEncoder.encode(content).length,
-      });
-    }
-  }
-
-  const finalize = (dir: MutableDir, isRoot: boolean): TreeNode[] => {
-    const dirNodes: TreeNode[] = Array.from(dir.dirs.values())
-      .sort((a, b) => a.name.localeCompare(b.name))
-      .map((sub) => ({
-        name: sub.name,
-        path: sub.path,
-        isDir: true,
-        isMarkdown: false,
-        isIcloudPlaceholder: false,
-        children: finalize(sub, false),
-      }));
-
-    const fileNodes = [...dir.files].sort((a, b) => {
-      if (isRoot) {
-        const priority = (name: string) =>
-          name === '产品研究路书（回溯）.md'
-            ? 0
-            : name === 'Welcome to BeRead.md'
-              ? 1
-              : 2;
-        const pa = priority(a.name);
-        const pb = priority(b.name);
-        if (pa !== pb) return pa - pb;
-      }
-      return a.name.localeCompare(b.name);
+  const ready = import('@tauri-apps/api/event').then(async ({ listen }) => {
+    if (disposed) return;
+    const fn = await listen<T>(eventName, (event) => {
+      if (!disposed) onPayload(event.payload);
     });
-
-    return [...dirNodes, ...fileNodes];
-  };
-
-  return finalize(rootDir, true);
+    if (disposed) fn();
+    else unlisten = fn;
+  });
+  return { ready, dispose };
 }
 
 export async function pickVaultFolder(): Promise<string | null> {
-  if (isTauriRuntime()) {
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const selected = await open({
-      directory: true,
-      multiple: false,
-      title: 'Open Markdown Vault',
-    });
-    if (typeof selected === 'string') {
-      return selected;
-    }
-    return null;
-  }
+  if (!isTauriRuntime()) return DEMO_VAULT_ROOT;
+  const { open } = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({ directory: true, multiple: false, title: 'Open Markdown Vault' });
+  return typeof selected === 'string' ? selected : null;
+}
 
-  return DEMO_VAULT_ROOT;
+export async function pickLocalVaultOrFiles(): Promise<LocalPickerSelection | null> {
+  if (!isTauriRuntime()) return { directories: [DEMO_VAULT_ROOT], files: [] };
+  const picked = await invoke<LocalPickerSelection | null>('pick_local_vault_or_files');
+  if (!picked) return null;
+  const filterNonEmpty = (items: unknown): string[] =>
+    Array.isArray(items)
+      ? items.filter((item): item is string => typeof item === 'string' && item.length > 0)
+      : [];
+  const directories = filterNonEmpty(picked.directories);
+  const files = filterNonEmpty(picked.files);
+  return directories.length === 0 && files.length === 0 ? null : { directories, files };
 }
 
 export async function openVault(path: string): Promise<VaultInfo> {
@@ -358,22 +240,17 @@ export async function openVault(path: string): Promise<VaultInfo> {
     activeVaultRoot = info.rootPath || path;
     return info;
   }
-
   activeVaultRoot = DEMO_VAULT_ROOT;
-  return {
-    rootPath: DEMO_VAULT_ROOT,
-    name: 'DemoVault',
-    isIcloudDrive: false,
-  };
+  return { rootPath: DEMO_VAULT_ROOT, name: 'DemoVault', isIcloudDrive: false };
 }
 
-function synthesizeDemoVaultSummary(path: string): VaultSummary {
+function synthesizeVaultSummary(path: string): VaultSummary {
   const trimmed = path.replace(/\/+$/, '') || path;
-  const lastSegment = trimmed.split('/').filter(Boolean).pop() || trimmed;
+  const name = trimmed.split('/').filter(Boolean).pop() || trimmed;
   return {
     path,
     rootPath: path,
-    name: lastSegment,
+    name,
     exists: true,
     isIcloudDrive: path.includes('com~apple~CloudDocs'),
     gitStatus: null,
@@ -382,44 +259,20 @@ function synthesizeDemoVaultSummary(path: string): VaultSummary {
 
 export async function inspectVaults(paths: string[]): Promise<VaultSummary[]> {
   if (paths.length === 0) return [];
+  const nonDemoPaths = isTauriRuntime() ? paths.filter((p) => !isDemoPath(p)) : [];
+  if (nonDemoPaths.length === 0) return paths.map(synthesizeVaultSummary);
 
-  if (isTauriRuntime()) {
-    const nonDemoPaths = paths.filter((p) => !isDemoPath(p));
-    if (nonDemoPaths.length === 0) {
-      return paths.map(synthesizeDemoVaultSummary);
+  const inspected = await invoke<VaultSummary[]>('inspect_vaults', { paths: nonDemoPaths });
+  const byPath = new Map(inspected.map((item) => [item.path, item]));
+  let cursor = 0;
+  return paths.map((p) => {
+    if (isDemoPath(p)) return synthesizeVaultSummary(p);
+    const positional = inspected[cursor++];
+    if (positional && (positional.path === p || inspected.length === nonDemoPaths.length)) {
+      return positional;
     }
-
-    const inspected = await invoke<VaultSummary[]>('inspect_vaults', {
-      paths: nonDemoPaths,
-    });
-    const byPath = new Map<string, VaultSummary>();
-    for (const item of inspected) {
-      byPath.set(item.path, item);
-    }
-
-    let nonDemoCursor = 0;
-    return paths.map((p) => {
-      if (isDemoPath(p)) {
-        return synthesizeDemoVaultSummary(p);
-      }
-      const positional = inspected[nonDemoCursor];
-      nonDemoCursor += 1;
-      if (
-        positional &&
-        (positional.path === p || inspected.length === nonDemoPaths.length)
-      ) {
-        return positional;
-      }
-      const matched = byPath.get(p);
-      if (matched) {
-        return matched;
-      }
-      const fallback = synthesizeDemoVaultSummary(p);
-      return { ...fallback, exists: false };
-    });
-  }
-
-  return paths.map(synthesizeDemoVaultSummary);
+    return byPath.get(p) ?? { ...synthesizeVaultSummary(p), exists: false };
+  });
 }
 
 export async function listVaultTree(rootPath: string): Promise<TreeNode[]> {
@@ -446,470 +299,77 @@ export async function listVaultTree(rootPath: string): Promise<TreeNode[]> {
         size: entry.size,
         children: entry.isDir ? mapEntries(entry.children ?? []) : undefined,
       }));
-    const raw = await invoke<RustVaultEntry[]>('list_vault_tree');
-    return mapEntries(raw);
+    return mapEntries(await invoke<RustVaultEntry[]>('list_vault_tree'));
   }
-
-  return buildDemoTree(rootPath);
+  return (await loadDemoBridge()).listVaultTree(rootPath);
 }
 
-export async function readDocument(path: string): Promise<DocumentReadResult> {
-  if (shouldUseTauriForPath(path)) {
-    return invoke<DocumentReadResult>('read_vault_file', { path });
-  }
+export const readDocument = (path: string): Promise<DocumentReadResult> =>
+  pathBridge(path, 'read_vault_file', (d) => d.readDocument(path), { path });
 
-  const absPath = resolveDemoPath(path);
-  const content = getDemoFiles().get(absPath);
-  if (content === undefined) {
-    throw new Error(`Demo document not found: ${path}`);
-  }
-  const sha256 = await computeSha256Hex(content);
-  return {
-    path: absPath,
-    content,
-    sha256,
-    modifiedMs: demoModifiedMs.get(absPath) ?? null,
-  };
-}
+export const statVaultFile = (path: string): Promise<FileStatResult | null> =>
+  pathBridge(path, 'stat_vault_file', (d) => d.statVaultFile(path), { path });
 
-export async function statVaultFile(
-  path: string
-): Promise<FileStatResult | null> {
-  if (shouldUseTauriForPath(path)) {
-    return invoke<FileStatResult | null>('stat_vault_file', { path });
-  }
-
-  const absPath = resolveDemoPath(path);
-  const content = getDemoFiles().get(absPath);
-  if (content === undefined) {
-    return null;
-  }
-  const sha256 = await computeSha256Hex(content);
-  return {
-    path: absPath,
-    relPath: toDemoRelPath(absPath),
-    sha256,
-    byteLen: textEncoder.encode(content).length,
-    modifiedMs: demoModifiedMs.get(absPath) ?? null,
-    isIcloudPlaceholder: false,
-  };
-}
-
-export async function writeDocumentAtomic(
+export const writeDocumentAtomic = (
   path: string,
   content: string,
   expectedSha256?: string
-): Promise<DocumentWriteResult> {
-  if (shouldUseTauriForPath(path)) {
-    return invoke<DocumentWriteResult>('write_vault_file', {
-      path,
-      content,
-      expectedSha256: expectedSha256 ?? null,
-    });
-  }
-
-  const demoFiles = getDemoFiles();
-  const absPath = resolveDemoPath(path);
-  if (expectedSha256) {
-    const existing = demoFiles.get(absPath);
-    if (existing !== undefined) {
-      const currentSha = await computeSha256Hex(existing);
-      if (currentSha !== expectedSha256) {
-        throw new Error(
-          'CONFLICT: File changed on disk since last read; refusing to overwrite'
-        );
-      }
-    }
-  }
-
-  ensureDemoParentFolders(absPath);
-  demoFiles.set(absPath, content);
-  demoModifiedMs.set(absPath, Date.now());
-  const sha256 = await computeSha256Hex(content);
-  return { path: absPath, sha256 };
-}
+): Promise<DocumentWriteResult> =>
+  pathBridge(path, 'write_vault_file', (d) => d.writeDocumentAtomic(path, content, expectedSha256), {
+    path,
+    content,
+    expectedSha256: expectedSha256 ?? null,
+  });
 
 export async function patchDocumentBytes(
   patch: SurgicalPatchRequest,
   expectedBaseSha256?: string
 ): Promise<PatchDocumentResult> {
   if (shouldUseTauriForPath(patch.filePath)) {
-    const res = await invoke<{ path: string; newSha256: string }>(
-      'surgical_patch_file',
-      {
-        patch: {
-          filePath: patch.filePath,
-          blockId: 'html-block',
-          nodeId: 'text-node',
-          startByte: patch.startByte,
-          endByte: patch.endByte,
-          expectedOldUtf8: patch.expectedOldUtf8,
-          newUtf8: patch.newUtf8,
-          expectedBaseSha256: expectedBaseSha256 ?? null,
-        },
-      }
-    );
+    const res = await invoke<{ path: string; newSha256: string }>('surgical_patch_file', {
+      patch: {
+        filePath: patch.filePath,
+        blockId: 'html-block',
+        nodeId: 'text-node',
+        startByte: patch.startByte,
+        endByte: patch.endByte,
+        expectedOldUtf8: patch.expectedOldUtf8,
+        newUtf8: patch.newUtf8,
+        expectedBaseSha256: expectedBaseSha256 ?? null,
+      },
+    });
     return { path: res.path, sha256: res.newSha256 };
   }
+  return (await loadDemoBridge()).patchDocumentBytes(patch, expectedBaseSha256);
+}
 
-  const demoFiles = getDemoFiles();
-  const absPath = resolveDemoPath(patch.filePath);
-  const current = demoFiles.get(absPath);
-  if (current === undefined) {
-    throw new Error(`Demo document not found: ${patch.filePath}`);
-  }
+export const createVaultFile = (relPath: string, content = ''): Promise<DocumentWriteResult> =>
+  pathBridge(relPath, 'create_vault_file', (d) => d.createVaultFile(relPath, content), {
+    path: relPath,
+    content,
+  });
 
-  if (expectedBaseSha256) {
-    const currentSha = await computeSha256Hex(current);
-    if (currentSha !== expectedBaseSha256) {
-      throw new Error(
-        'CONFLICT: Base file hash mismatch; document modified externally before patch'
-      );
-    }
-  }
+export const createVaultFolder = (relPath: string): Promise<void> =>
+  pathBridge<void>(relPath, 'create_vault_folder', (d) => d.createVaultFolder(relPath), { relPath });
 
-  const fileBytes = textEncoder.encode(current);
-  if (
-    patch.startByte < 0 ||
-    patch.endByte < patch.startByte ||
-    patch.endByte > fileBytes.length
-  ) {
-    throw new Error(
-      `Invalid byte range [${patch.startByte}, ${patch.endByte}) for ${patch.filePath} (len=${fileBytes.length})`
-    );
-  }
-
-  const currentSliceText = textDecoder.decode(
-    fileBytes.subarray(patch.startByte, patch.endByte)
-  );
-  if (currentSliceText !== patch.expectedOldUtf8) {
-    throw new Error(
-      `Optimistic lock mismatch at [${patch.startByte}, ${patch.endByte}): expected "${patch.expectedOldUtf8}", found "${currentSliceText}"`
-    );
-  }
-
-  const replacementBytes = textEncoder.encode(patch.newUtf8);
-  const nextBytes = new Uint8Array(
-    fileBytes.length - (patch.endByte - patch.startByte) + replacementBytes.length
-  );
-  nextBytes.set(fileBytes.subarray(0, patch.startByte), 0);
-  nextBytes.set(replacementBytes, patch.startByte);
-  nextBytes.set(
-    fileBytes.subarray(patch.endByte),
-    patch.startByte + replacementBytes.length
+export const renameVaultEntry = (fromPath: string, toPath: string): Promise<string> =>
+  callBridge(
+    shouldUseTauriForPath(fromPath) && shouldUseTauriForPath(toPath),
+    'rename_vault_entry',
+    { fromPath, toPath },
+    (d) => d.renameVaultEntry(fromPath, toPath)
   );
 
-  const nextContent = textDecoder.decode(nextBytes);
-  demoFiles.set(absPath, nextContent);
-  demoModifiedMs.set(absPath, Date.now());
-  const sha256 = await computeSha256Hex(nextContent);
-  return { path: absPath, sha256 };
-}
+export const deleteVaultEntry = (path: string): Promise<void> =>
+  pathBridge<void>(path, 'delete_vault_entry', (d) => d.deleteVaultEntry(path), { path });
 
-export async function createVaultFile(
-  relPath: string,
-  content = ''
-): Promise<DocumentWriteResult> {
-  if (shouldUseTauriForPath(relPath)) {
-    return invoke<DocumentWriteResult>('create_vault_file', {
-      path: relPath,
-      content,
-    });
-  }
+export const deleteEmptyVaultDir = (path: string): Promise<boolean> =>
+  pathBridge(path, 'delete_empty_vault_dir', (d) => d.deleteEmptyVaultDir(path), { path });
 
-  const demoFiles = getDemoFiles();
-  const absPath = resolveDemoPath(relPath);
-  if (demoFiles.has(absPath)) {
-    throw new Error(`File already exists: ${relPath}`);
-  }
-  ensureDemoParentFolders(absPath);
-  demoFiles.set(absPath, content);
-  demoModifiedMs.set(absPath, Date.now());
-  const sha256 = await computeSha256Hex(content);
-  notifyDemoWatchers([absPath], 'modified');
-  return { path: absPath, sha256 };
-}
+export const duplicateVaultFile = (path: string): Promise<DocumentWriteResult> =>
+  pathBridge(path, 'duplicate_vault_file', (d) => d.duplicateVaultFile(path), { path });
 
-export async function createVaultFolder(relPath: string): Promise<void> {
-  if (shouldUseTauriForPath(relPath)) {
-    await invoke('create_vault_folder', { relPath });
-    return;
-  }
-
-  const absPath = resolveDemoPath(relPath);
-  ensureDemoParentFolders(`${absPath}/placeholder`);
-  demoFolders.add(absPath);
-  notifyDemoWatchers([absPath], 'modified');
-}
-
-export async function renameVaultEntry(
-  fromPath: string,
-  toPath: string
-): Promise<string> {
-  if (shouldUseTauriForPath(fromPath) && shouldUseTauriForPath(toPath)) {
-    return invoke<string>('rename_vault_entry', { fromPath, toPath });
-  }
-
-  const fromAbs = resolveDemoPath(fromPath);
-  const toAbs = resolveDemoPath(toPath);
-
-  if (fromAbs === DEMO_VAULT_ROOT) {
-    const err = new Error(
-      'INVALID_PATH: Cannot rename vault root directory'
-    ) as Error & { code: string };
-    err.code = 'INVALID_PATH';
-    throw err;
-  }
-  if (toAbs === DEMO_VAULT_ROOT) {
-    const err = new Error(
-      'INVALID_PATH: Target path cannot be vault root directory'
-    ) as Error & { code: string };
-    err.code = 'INVALID_PATH';
-    throw err;
-  }
-
-  const demoFiles = getDemoFiles();
-  const fromIsFile = demoFiles.has(fromAbs);
-  const fromPrefix = `${fromAbs}/`;
-  const fromIsFolder =
-    !fromIsFile &&
-    (demoFolders.has(fromAbs) ||
-      Array.from(demoFiles.keys()).some((k) => k.startsWith(fromPrefix)) ||
-      Array.from(demoFolders).some((f) => f.startsWith(fromPrefix)));
-
-  if (!fromIsFile && !fromIsFolder) {
-    const err = new Error(
-      `NOT_FOUND: Source entry not found: ${fromPath}`
-    ) as Error & { code: string };
-    err.code = 'NOT_FOUND';
-    throw err;
-  }
-
-  if (fromAbs === toAbs) {
-    return toAbs;
-  }
-
-  if (fromIsFolder && toAbs.startsWith(fromPrefix)) {
-    const err = new Error(
-      'INVALID_MOVE: Cannot move a folder into itself or a subfolder'
-    ) as Error & { code: string };
-    err.code = 'INVALID_MOVE';
-    throw err;
-  }
-
-  const toPrefix = `${toAbs}/`;
-  const toExists =
-    demoFiles.has(toAbs) ||
-    demoFolders.has(toAbs) ||
-    Array.from(demoFiles.keys()).some((k) => k.startsWith(toPrefix)) ||
-    Array.from(demoFolders).some((f) => f.startsWith(toPrefix));
-
-  if (toExists) {
-    const err = new Error(
-      `ALREADY_EXISTS: Destination already exists: ${toPath}`
-    ) as Error & { code: string };
-    err.code = 'ALREADY_EXISTS';
-    throw err;
-  }
-
-  // Reject destination whose parent path is an existing file.
-  const relTo = toDemoRelPath(toAbs, DEMO_VAULT_ROOT);
-  const toSegments = relTo.split('/').filter(Boolean);
-  let ancestorCursor = DEMO_VAULT_ROOT;
-  for (let i = 0; i < toSegments.length - 1; i++) {
-    ancestorCursor = `${ancestorCursor}/${toSegments[i]}`;
-    if (demoFiles.has(ancestorCursor)) {
-      const err = new Error(
-        `NOT_A_DIRECTORY: Destination parent is not a directory: ${ancestorCursor}`
-      ) as Error & { code: string };
-      err.code = 'NOT_A_DIRECTORY';
-      throw err;
-    }
-  }
-
-  if (fromIsFile) {
-    const existing = demoFiles.get(fromAbs)!;
-    demoFiles.delete(fromAbs);
-    demoModifiedMs.delete(fromAbs);
-    ensureDemoParentFolders(toAbs);
-    demoFiles.set(toAbs, existing);
-    demoModifiedMs.set(toAbs, Date.now());
-    notifyDemoWatchers([fromAbs], 'deleted');
-    notifyDemoWatchers([toAbs], 'modified');
-    return toAbs;
-  }
-
-  const movedFiles: Array<[string, string]> = [];
-  for (const [k, v] of Array.from(demoFiles.entries())) {
-    if (k.startsWith(fromPrefix)) {
-      const nextPath = `${toAbs}/${k.slice(fromPrefix.length)}`;
-      movedFiles.push([k, nextPath]);
-      demoFiles.delete(k);
-      demoModifiedMs.delete(k);
-      demoFiles.set(nextPath, v);
-      demoModifiedMs.set(nextPath, Date.now());
-    }
-  }
-
-  const nextFolders: string[] = [];
-  for (const folder of Array.from(demoFolders)) {
-    if (folder === fromAbs || folder.startsWith(fromPrefix)) {
-      demoFolders.delete(folder);
-      const suffix = folder === fromAbs ? '' : folder.slice(fromAbs.length);
-      nextFolders.push(`${toAbs}${suffix}`);
-    }
-  }
-  for (const folder of nextFolders) {
-    demoFolders.add(folder);
-  }
-  ensureDemoParentFolders(`${toAbs}/placeholder`);
-
-  if (movedFiles.length > 0) {
-    notifyDemoWatchers(
-      movedFiles.map(([oldP]) => oldP),
-      'deleted'
-    );
-    notifyDemoWatchers(
-      movedFiles.map(([, newP]) => newP),
-      'modified'
-    );
-  } else {
-    notifyDemoWatchers([fromAbs], 'deleted');
-    notifyDemoWatchers([toAbs], 'modified');
-  }
-
-  return toAbs;
-}
-
-export async function deleteVaultEntry(path: string): Promise<void> {
-  if (shouldUseTauriForPath(path)) {
-    await invoke('delete_vault_entry', { path });
-    return;
-  }
-
-  const demoFiles = getDemoFiles();
-  const absPath = resolveDemoPath(path);
-  const deletedPaths: string[] = [];
-
-  if (demoFiles.delete(absPath)) {
-    demoModifiedMs.delete(absPath);
-    deletedPaths.push(absPath);
-  }
-
-  const prefix = `${absPath}/`;
-  for (const k of Array.from(demoFiles.keys())) {
-    if (k.startsWith(prefix)) {
-      demoFiles.delete(k);
-      demoModifiedMs.delete(k);
-      deletedPaths.push(k);
-    }
-  }
-
-  for (const folder of Array.from(demoFolders)) {
-    if (folder === absPath || folder.startsWith(prefix)) {
-      demoFolders.delete(folder);
-    }
-  }
-
-  if (deletedPaths.length > 0) {
-    notifyDemoWatchers(deletedPaths, 'deleted');
-  }
-}
-
-export async function deleteEmptyVaultDir(path: string): Promise<boolean> {
-  if (shouldUseTauriForPath(path)) {
-    return invoke<boolean>('delete_empty_vault_dir', { path });
-  }
-
-  const absPath = resolveDemoPath(path);
-  if (absPath === DEMO_VAULT_ROOT) return false;
-  const prefix = `${absPath}/`;
-  const demoFiles = getDemoFiles();
-  for (const k of demoFiles.keys()) {
-    if (k === absPath || k.startsWith(prefix)) return false;
-  }
-  for (const k of demoBinaryAssets.keys()) {
-    if (k === absPath || k.startsWith(prefix)) return false;
-  }
-  for (const f of demoFolders) {
-    if (f !== absPath && f.startsWith(prefix)) return false;
-  }
-  return demoFolders.delete(absPath);
-}
-
-export async function duplicateVaultFile(
-  path: string
-): Promise<DocumentWriteResult> {
-  if (shouldUseTauriForPath(path)) {
-    return invoke<DocumentWriteResult>('duplicate_vault_file', { path });
-  }
-
-  const demoFiles = getDemoFiles();
-  const absPath = resolveDemoPath(path);
-  const content = demoFiles.get(absPath);
-  if (content === undefined) {
-    const prefix = `${absPath}/`;
-    const isFolder =
-      absPath === DEMO_VAULT_ROOT ||
-      demoFolders.has(absPath) ||
-      Array.from(demoFiles.keys()).some((k) => k.startsWith(prefix)) ||
-      Array.from(demoFolders).some((f) => f.startsWith(prefix));
-    if (isFolder) {
-      const err = new Error(
-        `IS_A_DIRECTORY: Cannot duplicate a directory: ${path}`
-      ) as Error & { code: string };
-      err.code = 'IS_A_DIRECTORY';
-      throw err;
-    }
-    const err = new Error(
-      `NOT_FOUND: Source file not found: ${path}`
-    ) as Error & { code: string };
-    err.code = 'NOT_FOUND';
-    throw err;
-  }
-
-  const lastSlash = absPath.lastIndexOf('/');
-  const parentDir = lastSlash > 0 ? absPath.slice(0, lastSlash) : DEMO_VAULT_ROOT;
-  const fileName = lastSlash >= 0 ? absPath.slice(lastSlash + 1) : absPath;
-  const dotIdx = fileName.lastIndexOf('.');
-  const rawStem =
-    dotIdx > 0 && dotIdx < fileName.length - 1
-      ? fileName.slice(0, dotIdx)
-      : fileName;
-  const ext =
-    dotIdx > 0 && dotIdx < fileName.length - 1 ? fileName.slice(dotIdx) : '';
-  const stripped = rawStem.replace(/ 副本(?: \d+)?$/, '');
-  const baseStem = stripped.length > 0 ? stripped : rawStem;
-
-  let destAbs: string | null = null;
-  for (let idx = 1; idx <= 9999; idx += 1) {
-    const candidateName =
-      idx === 1 ? `${baseStem} 副本${ext}` : `${baseStem} 副本 ${idx}${ext}`;
-    const candidateAbs = `${parentDir}/${candidateName}`;
-    if (!demoFiles.has(candidateAbs) && !demoFolders.has(candidateAbs)) {
-      destAbs = candidateAbs;
-      break;
-    }
-  }
-  if (!destAbs) {
-    const err = new Error(
-      'ALREADY_EXISTS: Could not find an available duplicate filename'
-    ) as Error & { code: string };
-    err.code = 'ALREADY_EXISTS';
-    throw err;
-  }
-
-  ensureDemoParentFolders(destAbs);
-  demoFiles.set(destAbs, content);
-  demoModifiedMs.set(destAbs, Date.now());
-  const sha256 = await computeSha256Hex(content);
-  notifyDemoWatchers([destAbs], 'modified');
-  return { path: destAbs, sha256 };
-}
-
-export async function readVaultBinaryBase64(
-  path: string
-): Promise<string | null> {
+export async function readVaultBinaryBase64(path: string): Promise<string | null> {
   if (shouldUseTauriForPath(path)) {
     try {
       return await invoke<string>('read_vault_binary_base64', { path });
@@ -917,331 +377,85 @@ export async function readVaultBinaryBase64(
       return null;
     }
   }
-
-  try {
-    const absPath = resolveDemoPath(path);
-    const dataUrl = demoBinaryAssets.get(absPath);
-    if (!dataUrl) return null;
-    const marker = ';base64,';
-    const idx = dataUrl.indexOf(marker);
-    return idx >= 0 ? dataUrl.slice(idx + marker.length) : null;
-  } catch {
-    return null;
-  }
+  return (await loadDemoBridge()).readVaultBinaryBase64(path);
 }
 
-export async function exportHtmlDocument(
-  defaultName: string,
-  htmlContent: string
-): Promise<string | null> {
-  if (isTauriRuntime()) {
-    return invoke<string | null>('export_html_document', {
-      defaultName,
-      htmlContent,
-    });
-  }
+export const exportHtmlDocument = (defaultName: string, htmlContent: string): Promise<string | null> =>
+  tauriOrDemo('export_html_document', (d) => d.exportHtmlDocument(defaultName, htmlContent), {
+    defaultName,
+    htmlContent,
+  });
 
-  if (typeof document === 'undefined' || typeof URL === 'undefined') {
-    return null;
-  }
+export const revealInFinder = (path: string): Promise<void> =>
+  invokeTauriVoid(shouldUseTauriForPath(path), 'reveal_in_finder', { path });
 
-  const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  try {
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = defaultName;
-    anchor.style.display = 'none';
-    document.body?.appendChild(anchor);
-    anchor.click();
-    document.body?.removeChild(anchor);
-    return defaultName;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
+export const downloadIcloudFile = (path: string): Promise<void> =>
+  invokeTauriVoid(shouldUseTauriForPath(path), 'download_icloud_file', { path });
 
-export async function printCurrentWindow(): Promise<void> {
-  if (isTauriRuntime()) {
-    try {
-      await invoke('print_document');
-      return;
-    } catch {
-      // Fall back to window.print() if native print command fails.
-    }
-  }
-  if (typeof window !== 'undefined' && typeof window.print === 'function') {
-    window.print();
-  }
-}
+export const searchVault = (query: string): Promise<SearchMatch[]> =>
+  pathBridge(undefined, 'search_vault', (d) => d.searchVault(query), { query });
 
-export async function revealInFinder(path: string): Promise<void> {
-  if (shouldUseTauriForPath(path)) {
-    await invoke('reveal_in_finder', { path });
-  }
-}
+export const saveUnsavedBackup = (path: string, content: string): Promise<string> =>
+  pathBridge(path, 'save_unsaved_backup', (d) => d.saveUnsavedBackup(path, content), {
+    path,
+    content,
+  });
 
-export async function downloadIcloudFile(path: string): Promise<void> {
-  if (shouldUseTauriForPath(path)) {
-    await invoke('download_icloud_file', { path });
-  }
-}
+export const gitStatus = (vaultPath?: string): Promise<GitStatusInfo> =>
+  pathBridge(vaultPath, 'git_status', (d) => d.gitStatus(), { vaultPath: vaultPath ?? null });
 
-export async function searchVault(query: string): Promise<SearchMatch[]> {
-  if (shouldUseTauriForPath()) {
-    return invoke<SearchMatch[]>('search_vault', { query });
-  }
+export const gitSync = (message?: string, vaultPath?: string): Promise<GitSyncResult> =>
+  pathBridge(vaultPath, 'git_sync', (d) => d.gitSync(), {
+    message: message ?? null,
+    vaultPath: vaultPath ?? null,
+  });
 
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [];
+export const registerExternalFiles = (paths: string[]): Promise<ExternalFileEntry[]> =>
+  tauriOrDemo('register_external_files', (d) => d.registerExternalFiles(paths), { paths });
 
-  const matches: SearchMatch[] = [];
-  const demoFiles = getDemoFiles();
-  for (const [filePath, content] of demoFiles.entries()) {
-    const name = filePath.split('/').pop() ?? filePath;
-    const relPath = toDemoRelPath(filePath);
-    const lines = content.split(/\r?\n/);
+export const unregisterExternalFile = (path: string): Promise<void> =>
+  invokeTauriVoid(isTauriRuntime(), 'unregister_external_file', { path });
 
-    for (let i = 0; i < lines.length; i++) {
-      const lineText = lines[i];
-      if (lineText.toLowerCase().includes(needle) || name.toLowerCase().includes(needle)) {
-        matches.push({
-          path: filePath,
-          relPath,
-          name,
-          line: i + 1,
-          lineNumber: i + 1,
-          snippet: lineText.trim().slice(0, 200),
-          excerpt: lineText.trim().slice(0, 200),
-        } as unknown as SearchMatch);
-        if (matches.length >= 100) {
-          return matches;
-        }
-        if (name.toLowerCase().includes(needle) && !lineText.toLowerCase().includes(needle)) {
-          break;
-        }
-      }
-    }
-  }
-  return matches;
-}
+export const watchExternalFiles = (paths: string[]): Promise<void> =>
+  invokeTauriVoid(isTauriRuntime(), 'watch_external_files', { paths });
 
-export async function saveUnsavedBackup(
-  path: string,
-  content: string
-): Promise<string> {
-  if (shouldUseTauriForPath(path)) {
-    return invoke<string>('save_unsaved_backup', { path, content });
-  }
+export const takePendingOpenedFiles = async (): Promise<string[]> =>
+  isTauriRuntime() ? invoke<string[]>('take_pending_opened_files') : [];
 
-  const stem =
-    (path.split('/').pop() ?? 'untitled').replace(/\.[^.]+$/, '') || 'untitled';
-  const backupPath = `${DEMO_VAULT_ROOT}/.beread/snapshots/unsaved-${Date.now()}-${stem}.md`;
-  demoBackups.set(backupPath, content);
-  return backupPath;
-}
-
-export async function gitStatus(vaultPath?: string): Promise<GitStatusInfo> {
-  if (shouldUseTauriForPath(vaultPath)) {
-    return invoke<GitStatusInfo>('git_status', {
-      vaultPath: vaultPath ?? null,
-    });
-  }
-
-  return {
-    isRepo: false,
-    branch: null,
-    ahead: 0,
-    behind: 0,
-    dirtyCount: 0,
-    hasRemote: false,
-  } as unknown as GitStatusInfo;
-}
-
-export async function gitSync(
-  message?: string,
-  vaultPath?: string
-): Promise<GitSyncResult> {
-  if (shouldUseTauriForPath(vaultPath)) {
-    return invoke<GitSyncResult>('git_sync', {
-      message: message ?? null,
-      vaultPath: vaultPath ?? null,
-    });
-  }
-
-  return {
-    ok: true,
-    committed: false,
-    pushed: false,
-    pulled: false,
-    summary: 'DemoVault (Git sync unavailable in browser preview)',
-    message: 'DemoVault (Git sync unavailable in browser preview)',
-  } as unknown as GitSyncResult;
-}
-
-export async function registerExternalFiles(
-  paths: string[]
-): Promise<ExternalFileEntry[]> {
-  if (isTauriRuntime()) {
-    return invoke<ExternalFileEntry[]>('register_external_files', { paths });
-  }
-
-  const demoFiles = getDemoFiles();
-  const seen = new Set<string>();
-  const entries: ExternalFileEntry[] = [];
-  for (const rawPath of paths) {
-    const trimmed = rawPath.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    const normalized = trimmed.replace(/\\/g, '/');
-    const lastSlash = normalized.lastIndexOf('/');
-    const name = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
-    if (!isMarkdownFilename(name)) continue;
-    seen.add(trimmed);
-    const parentDir = lastSlash > 0 ? normalized.slice(0, lastSlash) : '/';
-    const existingContent = demoFiles.get(trimmed);
-    entries.push({
-      path: trimmed,
-      name,
-      parentDir,
-      sizeBytes:
-        existingContent !== undefined
-          ? textEncoder.encode(existingContent).length
-          : 0,
-      modifiedMs: demoModifiedMs.get(trimmed) ?? Date.now(),
-    });
-  }
-  return entries;
-}
-
-export async function unregisterExternalFile(path: string): Promise<void> {
-  if (isTauriRuntime()) {
-    await invoke('unregister_external_file', { path });
-  }
-}
-
-export async function watchExternalFiles(paths: string[]): Promise<void> {
-  if (isTauriRuntime()) {
-    await invoke('watch_external_files', { paths });
-  }
-}
-
-export async function takePendingOpenedFiles(): Promise<string[]> {
-  if (isTauriRuntime()) {
-    return invoke<string[]>('take_pending_opened_files');
-  }
-  return [];
-}
-
-const SAFE_MEDIA_ASSET_NAME_RE =
-  /\.(?:png|jpe?g|gif|webp|svg|avif|bmp|tiff?|heic|heif|ico|jfif|mp4|mov|webm|m4v|mkv|avi|ogv|3gp|mp3|wav|m4a|ogg|flac|aac|opus|weba|aiff?|pdf)$/i;
-
-export const MAX_PASTED_MEDIA_BYTES = 256 * 1024 * 1024;
-
-export async function writeLooseAsset(
+export const writeLooseAsset = (
   fileName: string,
   base64Data: string,
   notePath?: string
-): Promise<string> {
-  if (isTauriRuntime()) {
-    return invoke<string>('write_loose_asset', {
-      fileName,
-      base64Data,
-      notePath: notePath ?? null,
-    });
-  }
-
-  const safeName = fileName.split(/[\\/]/).pop() || `asset-${nextUniqueAssetSuffix()}`;
-  const absPath = resolveDemoPath(`loose-assets/${safeName}`);
-  ensureDemoParentFolders(absPath);
-  const mime = inferMimeFromExtension(safeName);
-  const dataUrl = `data:${mime};base64,${base64Data}`;
-  demoBinaryAssets.set(absPath, dataUrl);
-  demoModifiedMs.set(absPath, Date.now());
-  return dataUrl;
-}
-
-export async function listVaultAssets(): Promise<VaultAssetEntry[]> {
-  if (shouldUseTauriForPath()) {
-    return invoke<VaultAssetEntry[]>('list_vault_assets');
-  }
-
-  const entries: VaultAssetEntry[] = [];
-  for (const [absPath, dataUrl] of demoBinaryAssets.entries()) {
-    const relPath = toDemoRelPath(absPath);
-    const name = absPath.split('/').pop() ?? absPath;
-    if (!SAFE_MEDIA_ASSET_NAME_RE.test(name)) continue;
-    const marker = ';base64,';
-    const b64Idx = dataUrl.indexOf(marker);
-    const b64Len = b64Idx >= 0 ? dataUrl.length - (b64Idx + marker.length) : 0;
-    const sizeBytes = Math.floor((b64Len * 3) / 4);
-    entries.push({
-      path: absPath,
-      relPath,
-      name,
-      sizeBytes,
-      modifiedMs: demoModifiedMs.get(absPath) ?? null,
-      inRootAssets: relPath.startsWith('assets/'),
-    });
-  }
-  entries.sort(
-    (a, b) =>
-      a.relPath.toLowerCase().localeCompare(b.relPath.toLowerCase()) ||
-      a.relPath.localeCompare(b.relPath)
+): Promise<string> =>
+  tauriOrDemo(
+    'write_loose_asset',
+    (d) => {
+      const safeName = fileName.split(/[\\/]/).pop() || `asset-${nextUniqueAssetSuffix()}`;
+      return d.writeLooseAsset(safeName, base64Data, inferMimeFromExtension(safeName));
+    },
+    { fileName, base64Data, notePath: notePath ?? null }
   );
-  return entries;
-}
 
-function resolveRelativeFsPath(baseDir: string, relPath: string): string {
-  const baseParts = baseDir.replace(/\/+$/, '').split('/').filter(Boolean);
-  const relParts = relPath.split('/');
-  const stack = [...baseParts];
-  for (const seg of relParts) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      if (stack.length > 0) stack.pop();
-    } else {
-      stack.push(seg);
-    }
-  }
-  return '/' + stack.join('/');
-}
+export const listVaultAssets = (): Promise<VaultAssetEntry[]> =>
+  pathBridge(undefined, 'list_vault_assets', (d) => d.listVaultAssets());
 
-const SYSTEM_ABSOLUTE_ROOT_PREFIXES = [
-  '/Users/',
-  '/Volumes/',
-  '/private/',
-  '/tmp/',
-  '/var/',
-  '/Applications/',
-  '/System/',
-];
-
-function resolveRootAssetPath(decodedPath: string, vaultPath: string): string {
-  const normalizedVault = vaultPath.replace(/\/+$/, '');
-  if (!normalizedVault) {
-    return decodedPath;
-  }
+function resolveRootAssetPath(
+  decodedPath: string,
+  vaultPath: string,
+  activeOutsideVault: boolean
+): string {
+  const normalizedAbs = normalizePosixPath(decodedPath);
+  const normalizedVault = normalizeInputPath(vaultPath);
   if (
-    decodedPath === normalizedVault ||
-    decodedPath.startsWith(`${normalizedVault}/`) ||
-    SYSTEM_ABSOLUTE_ROOT_PREFIXES.some((prefix) =>
-      decodedPath.startsWith(prefix)
-    )
+    activeOutsideVault ||
+    !normalizedVault ||
+    isPathWithinVault(stripMacPrivate(normalizedAbs), stripMacPrivate(normalizedVault)) ||
+    isFilesystemRootPath(normalizedAbs, normalizedVault)
   ) {
-    return decodedPath;
+    return normalizedAbs;
   }
-  const relSegments: string[] = [];
-  for (const seg of decodedPath.slice(1).split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') {
-      if (relSegments.length > 0) relSegments.pop();
-    } else {
-      relSegments.push(seg);
-    }
-  }
-  return relSegments.length > 0
-    ? `${normalizedVault}/${relSegments.join('/')}`
-    : normalizedVault;
+  const rel = normalizedAbs.replace(/^\/+/, '');
+  return rel ? `${normalizedVault}/${rel}` : normalizedVault;
 }
 
 export function resolveLocalAssetUrl(
@@ -1254,45 +468,20 @@ export function resolveLocalAssetUrl(
   if (
     !trimmed ||
     trimmed.startsWith('#') ||
+    trimmed.startsWith('//') ||
     /^(https?:\/\/|data:|blob:|asset:|tauri:)/i.test(trimmed)
   ) {
     return rawSrc;
   }
 
-  if (
+  const normalizedActive = normalizeInputPath(activeFilePath);
+  const normalizedVault = normalizeInputPath(vaultPath);
+  const hasRealExternalActive =
+    isTauriRuntime() && normalizedActive.startsWith('/') && !isDemoPath(normalizedActive);
+  const isDemo =
     !isTauriRuntime() ||
-    isDemoPath(vaultPath) ||
-    isDemoPath(activeFilePath)
-  ) {
-    if (demoBinaryAssets.size > 0) {
-      const match = trimmed.match(/^([^?#]+)([?#].*)?$/);
-      const rawPathPart = match ? match[1] : trimmed;
-      let decodedPath = rawPathPart;
-      try {
-        decodedPath = decodeURIComponent(rawPathPart);
-      } catch {
-        decodedPath = rawPathPart;
-      }
-      let baseDir = vaultPath || DEMO_VAULT_ROOT;
-      if (activeFilePath) {
-        const fullActive = activeFilePath.startsWith('/')
-          ? activeFilePath
-          : resolveRelativeFsPath(baseDir, activeFilePath);
-        const lastSlash = fullActive.lastIndexOf('/');
-        if (lastSlash > 0) {
-          baseDir = fullActive.slice(0, lastSlash);
-        }
-      }
-      const resolved = decodedPath.startsWith('/')
-        ? resolveRootAssetPath(decodedPath, vaultPath || DEMO_VAULT_ROOT)
-        : resolveRelativeFsPath(baseDir, decodedPath);
-      const demoDataUrl = demoBinaryAssets.get(resolved);
-      if (demoDataUrl) {
-        return demoDataUrl;
-      }
-    }
-    return rawSrc;
-  }
+    (!hasRealExternalActive && (isDemoPath(normalizedVault) || isDemoPath(normalizedActive)));
+  if (isDemo && !loadedDemoBridge) return rawSrc;
 
   const match = trimmed.match(/^([^?#]+)([?#].*)?$/);
   const rawPathPart = match ? match[1] : trimmed;
@@ -1305,104 +494,76 @@ export function resolveLocalAssetUrl(
     decodedPath = rawPathPart;
   }
 
+  const effectiveVault = isDemo
+    ? normalizedVault || DEMO_VAULT_ROOT
+    : hasRealExternalActive && isDemoPath(normalizedVault)
+      ? ''
+      : normalizedVault;
+  const activeOutsideVault =
+    normalizedActive.startsWith('/') &&
+    (!effectiveVault ||
+      !isPathWithinVault(stripMacPrivate(normalizedActive), stripMacPrivate(effectiveVault)));
+
   let absPath: string;
-  if (decodedPath.startsWith('file://')) {
-    absPath = decodedPath.slice('file://'.length);
+  if (/^file:\/\//i.test(rawPathPart)) {
+    if (isDemo) return rawSrc;
+    const filePosix = decodeFileUrlToPosixPath(rawPathPart);
+    if (!filePosix) return rawSrc;
+    absPath = filePosix;
   } else if (decodedPath.startsWith('/')) {
-    absPath = resolveRootAssetPath(decodedPath, vaultPath);
+    absPath = resolveRootAssetPath(decodedPath, effectiveVault, activeOutsideVault);
   } else {
-    let baseDir = vaultPath;
-    if (activeFilePath) {
-      const fullActive = activeFilePath.startsWith('/')
-        ? activeFilePath
-        : vaultPath
-          ? resolveRelativeFsPath(vaultPath, activeFilePath)
-          : activeFilePath;
+    let baseDir = effectiveVault;
+    if (normalizedActive) {
+      const fullActive = normalizedActive.startsWith('/')
+        ? normalizedActive
+        : effectiveVault
+          ? normalizePosixPath(`${effectiveVault}/${normalizedActive}`)
+          : normalizedActive;
       const lastSlash = fullActive.lastIndexOf('/');
-      if (lastSlash > 0) {
-        baseDir = fullActive.slice(0, lastSlash);
-      }
+      if (lastSlash === 0) baseDir = '/';
+      else if (lastSlash > 0) baseDir = fullActive.slice(0, lastSlash);
     }
-    if (!baseDir) {
-      return rawSrc;
-    }
-    absPath = resolveRelativeFsPath(baseDir, decodedPath);
+    if (!baseDir) return rawSrc;
+    absPath = normalizePosixPath(`${baseDir}/${decodedPath}`);
   }
 
-  return `${convertFileSrc(absPath)}${suffix}`;
+  return isDemo
+    ? loadedDemoBridge!.getDemoBinaryAsset(absPath) ?? rawSrc
+    : `${convertFileSrc(absPath)}${suffix}`;
 }
 
-export type PastedMediaKind = 'image' | 'video' | 'audio' | 'pdf';
-
-const MIME_TO_MEDIA_EXT: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/jpg': 'jpg',
-  'image/gif': 'gif',
-  'image/webp': 'webp',
-  'image/svg+xml': 'svg',
-  'image/avif': 'avif',
-  'image/bmp': 'bmp',
-  'image/tiff': 'tiff',
-  'image/heic': 'heic',
-  'image/heif': 'heif',
-  'image/x-icon': 'ico',
-  'image/vnd.microsoft.icon': 'ico',
-  'video/mp4': 'mp4',
-  'video/quicktime': 'mov',
-  'video/webm': 'webm',
-  'video/x-m4v': 'm4v',
-  'video/ogg': 'ogv',
-  'audio/mpeg': 'mp3',
-  'audio/mp3': 'mp3',
-  'audio/wav': 'wav',
-  'audio/x-wav': 'wav',
-  'audio/wave': 'wav',
-  'audio/mp4': 'm4a',
-  'audio/x-m4a': 'm4a',
-  'audio/m4a': 'm4a',
-  'audio/ogg': 'ogg',
-  'audio/flac': 'flac',
-  'audio/x-flac': 'flac',
-  'audio/aac': 'aac',
-  'application/pdf': 'pdf',
-};
-
 const EXT_TO_MIME: Record<string, string> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  svg: 'image/svg+xml',
-  avif: 'image/avif',
-  bmp: 'image/bmp',
-  tif: 'image/tiff',
-  tiff: 'image/tiff',
-  heic: 'image/heic',
-  heif: 'image/heif',
-  ico: 'image/x-icon',
-  mp4: 'video/mp4',
-  mov: 'video/quicktime',
-  webm: 'video/webm',
-  m4v: 'video/x-m4v',
-  ogv: 'video/ogg',
-  mp3: 'audio/mpeg',
-  wav: 'audio/wav',
-  m4a: 'audio/mp4',
-  ogg: 'audio/ogg',
-  flac: 'audio/flac',
-  aac: 'audio/aac',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', svg: 'image/svg+xml', avif: 'image/avif', bmp: 'image/bmp',
+  tiff: 'image/tiff', tif: 'image/tiff', heic: 'image/heic', heif: 'image/heif',
+  ico: 'image/x-icon', mp4: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm',
+  m4v: 'video/x-m4v', ogv: 'video/ogg', mp3: 'audio/mpeg', wav: 'audio/wav',
+  m4a: 'audio/mp4', ogg: 'audio/ogg', flac: 'audio/flac', aac: 'audio/aac',
   pdf: 'application/pdf',
 };
 
-const VIDEO_MEDIA_EXTS = new Set(['mp4', 'mov', 'webm', 'm4v', 'ogv']);
-const AUDIO_MEDIA_EXTS = new Set(['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac']);
+const MIME_TO_MEDIA_EXT: Record<string, string> = {
+  'image/jpg': 'jpg', 'image/vnd.microsoft.icon': 'ico', 'audio/mp3': 'mp3',
+  'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a', 'audio/x-flac': 'flac',
+};
+for (const [ext, mime] of Object.entries(EXT_TO_MIME)) {
+  if (!(mime in MIME_TO_MEDIA_EXT)) MIME_TO_MEDIA_EXT[mime] = ext;
+}
+
+const FALLBACK_STEM_BY_KIND: Record<PastedMediaKind, string> = {
+  pdf: 'document',
+  video: 'video',
+  audio: 'audio',
+  image: 'image',
+};
 
 function inferMediaKindFromExtOrMime(ext: string, mime?: string): PastedMediaKind {
+  const extMime = EXT_TO_MIME[ext];
   if (ext === 'pdf' || mime === 'application/pdf') return 'pdf';
-  if (VIDEO_MEDIA_EXTS.has(ext) || mime?.startsWith('video/')) return 'video';
-  if (AUDIO_MEDIA_EXTS.has(ext) || mime?.startsWith('audio/')) return 'audio';
+  if (extMime?.startsWith('video/') || mime?.startsWith('video/')) return 'video';
+  if (extMime?.startsWith('audio/') || mime?.startsWith('audio/')) return 'audio';
   return 'image';
 }
 
@@ -1410,18 +571,14 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
   const CHUNK_SIZE = 0x2000;
   const chunks: string[] = [];
   for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
-    const slice = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
-    chunks.push(String.fromCharCode(...slice));
+    chunks.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length))));
   }
   return btoa(chunks.join(''));
 }
 
 function inferMimeFromExtension(path: string): string {
   const match = path.toLowerCase().match(/\.([a-z0-9]+)$/);
-  if (match && EXT_TO_MIME[match[1]]) {
-    return EXT_TO_MIME[match[1]];
-  }
-  return 'application/octet-stream';
+  return (match && EXT_TO_MIME[match[1]]) || 'application/octet-stream';
 }
 
 function inferMediaExtension(file: Blob, nameHint?: string): string {
@@ -1429,26 +586,18 @@ function inferMediaExtension(file: Blob, nameHint?: string): string {
     const base = nameHint.split(/[\\/]/).pop() ?? '';
     const dot = base.lastIndexOf('.');
     if (dot > 0 && dot < base.length - 1) {
-      const candidate = base
-        .slice(dot + 1)
-        .toLowerCase()
-        .replace(/[^a-z0-9]/g, '');
-      if (candidate && EXT_TO_MIME[candidate]) {
-        return candidate;
-      }
+      const candidate = base.slice(dot + 1).toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (candidate && EXT_TO_MIME[candidate]) return candidate;
     }
   }
   const mime = (file.type || '').toLowerCase().split(';')[0].trim();
-  if (mime && MIME_TO_MEDIA_EXT[mime]) {
-    return MIME_TO_MEDIA_EXT[mime];
-  }
-  return 'png';
+  return (mime && MIME_TO_MEDIA_EXT[mime]) || 'png';
 }
 
 function sanitizeAssetStem(nameHint?: string, fallbackStem = 'image'): string {
   const base = (nameHint ?? '').split(/[\\/]/).pop() ?? '';
-  const withoutExt = base.replace(/\.[^.]+$/, '');
-  const cleaned = withoutExt
+  const cleaned = base
+    .replace(/\.[^.]+$/, '')
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/-+/g, '-')
@@ -1457,84 +606,63 @@ function sanitizeAssetStem(nameHint?: string, fallbackStem = 'image'): string {
   return cleaned || fallbackStem;
 }
 
-function encodeMarkdownAssetPath(rawPath: string): string {
-  if (rawPath.startsWith('data:')) return rawPath;
-  return rawPath
-    .replace(/ /g, '%20')
-    .replace(/\(/g, '%28')
-    .replace(/\)/g, '%29');
-}
+const encodeMarkdownAssetPath = (rawPath: string): string =>
+  rawPath.startsWith('data:')
+    ? rawPath
+    : rawPath.replace(/ /g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29');
 
-export async function writeVaultBinaryAsset(
-  relPath: string,
-  bytes: Uint8Array
-): Promise<string> {
+export function writeVaultBinaryAsset(relPath: string, bytes: Uint8Array): Promise<string> {
   const dataBase64 = uint8ArrayToBase64(bytes);
-  if (shouldUseTauriForPath(relPath)) {
-    return invoke<string>('write_vault_binary_file', {
-      relPath,
-      dataBase64,
-    });
-  }
-
-  const absPath = resolveDemoPath(relPath);
-  ensureDemoParentFolders(absPath);
-  const mime = inferMimeFromExtension(relPath);
-  const dataUrl = `data:${mime};base64,${dataBase64}`;
-  demoBinaryAssets.set(absPath, dataUrl);
-  demoModifiedMs.set(absPath, Date.now());
-  return dataUrl;
+  return pathBridge(
+    relPath,
+    'write_vault_binary_file',
+    (d) => d.writeVaultBinaryAsset(relPath, dataBase64, inferMimeFromExtension(relPath)),
+    { relPath, dataBase64 }
+  );
 }
 
 let assetUniqueSeq = 0;
 
 function nextUniqueAssetSuffix(): string {
   assetUniqueSeq = (assetUniqueSeq + 1) & 0xffff;
-  let randPart = '';
-  if (
-    typeof crypto !== 'undefined' &&
-    typeof crypto.randomUUID === 'function'
-  ) {
-    randPart = crypto.randomUUID().replace(/-/g, '').slice(0, 8);
-  } else {
-    randPart = Math.random().toString(36).slice(2, 10);
-  }
+  const randPart =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
   return `${Date.now()}-${assetUniqueSeq.toString(36)}-${randPart}`;
 }
 
 function isAlreadyExistsError(err: unknown): boolean {
   if (typeof err === 'object' && err !== null) {
     const obj = err as { code?: unknown; message?: unknown };
-    if (typeof obj.code === 'string' && /ALREADY_EXISTS/i.test(obj.code)) {
-      return true;
-    }
     if (
-      typeof obj.message === 'string' &&
-      /ALREADY_EXISTS/i.test(obj.message)
+      (typeof obj.code === 'string' && /ALREADY_EXISTS/i.test(obj.code)) ||
+      (typeof obj.message === 'string' && /ALREADY_EXISTS/i.test(obj.message))
     ) {
       return true;
     }
   }
-  const msg = err instanceof Error ? err.message : String(err);
-  return /ALREADY_EXISTS/i.test(msg);
+  return /ALREADY_EXISTS/i.test(err instanceof Error ? err.message : String(err));
 }
 
 async function readBlobBytes(file: Blob): Promise<Uint8Array> {
-  if (typeof file.arrayBuffer === 'function') {
-    return new Uint8Array(await file.arrayBuffer());
-  }
+  if (typeof file.arrayBuffer === 'function') return new Uint8Array(await file.arrayBuffer());
   if (typeof FileReader !== 'undefined') {
     return new Promise<Uint8Array>((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = () => {
-        resolve(new Uint8Array(reader.result as ArrayBuffer));
-      };
-      reader.onerror = () =>
-        reject(reader.error ?? new Error('Failed to read media blob'));
+      reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+      reader.onerror = () => reject(reader.error ?? new Error('Failed to read media blob'));
       reader.readAsArrayBuffer(file);
     });
   }
   return new Uint8Array(await new Response(file).arrayBuffer());
+}
+
+function assertMediaSizeWithinLimit(byteLen: number): void {
+  if (byteLen > MAX_PASTED_MEDIA_BYTES) {
+    const maxMb = Math.round(MAX_PASTED_MEDIA_BYTES / (1024 * 1024));
+    throw new Error(`PAYLOAD_TOO_LARGE: 媒体文件超过 ${maxMb} MB 上限`);
+  }
 }
 
 export async function savePastedMediaToVault(
@@ -1542,251 +670,260 @@ export async function savePastedMediaToVault(
   vaultPath: string,
   file: Blob,
   suggestedName?: string
-): Promise<{
-  relMarkdownPath: string;
-  absPath: string;
-  mediaKind: PastedMediaKind;
-}> {
+): Promise<{ relMarkdownPath: string; absPath: string; mediaKind: PastedMediaKind }> {
   const fileWithName = file as Blob & { name?: unknown };
   const fileNameHint =
-    suggestedName ??
-    (typeof fileWithName.name === 'string' ? fileWithName.name : undefined);
+    suggestedName ?? (typeof fileWithName.name === 'string' ? fileWithName.name : undefined);
   const mime = (file.type || '').toLowerCase().split(';')[0].trim();
   const ext = inferMediaExtension(file, fileNameHint);
   const mediaKind = inferMediaKindFromExtOrMime(ext, mime);
-  const fallbackStem =
-    mediaKind === 'pdf'
-      ? 'document'
-      : mediaKind === 'video'
-        ? 'video'
-        : mediaKind === 'audio'
-          ? 'audio'
-          : 'image';
-  const stem = sanitizeAssetStem(fileNameHint, fallbackStem);
+  const stem = sanitizeAssetStem(fileNameHint, FALLBACK_STEM_BY_KIND[mediaKind]);
 
-  const normalizedVault = (vaultPath || '')
-    .replace(/\\/g, '/')
-    .replace(/\/+$/, '');
-  const normalizedActive = (activeFilePath || '')
-    .replace(/\\/g, '/')
-    .replace(/\/+$/, '');
+  const normalizedVault = normalizeInputPath(vaultPath);
+  const normalizedActive = normalizeInputPath(activeFilePath);
+  const comparableVault = stripMacPrivate(normalizedVault);
 
   let isInsideVault = false;
   let relFile = '';
   if (normalizedVault) {
     if (!normalizedActive) {
       isInsideVault = true;
-    } else if (normalizedActive.startsWith(`${normalizedVault}/`)) {
-      isInsideVault = true;
-      relFile = normalizedActive.slice(normalizedVault.length + 1);
-    } else if (!normalizedActive.startsWith('/')) {
-      isInsideVault = true;
-      relFile = normalizedActive.replace(/^\.\//, '');
+    } else if (normalizedActive.startsWith('/')) {
+      const comparableActive = stripMacPrivate(normalizedActive);
+      if (isPathWithinVault(comparableActive, comparableVault)) {
+        isInsideVault = true;
+        relFile = toVaultRelativePath(comparableActive, comparableVault);
+      }
+    } else {
+      const joined = normalizePosixPath(`${comparableVault}/${normalizedActive}`);
+      if (isPathWithinVault(joined, comparableVault)) {
+        isInsideVault = true;
+        relFile = toVaultRelativePath(joined, comparableVault);
+      }
     }
   }
 
-  if (typeof file.size === 'number' && file.size > MAX_PASTED_MEDIA_BYTES) {
-    const maxMb = Math.round(MAX_PASTED_MEDIA_BYTES / (1024 * 1024));
-    throw new Error(`PAYLOAD_TOO_LARGE: 媒体文件超过 ${maxMb} MB 上限`);
-  }
-
+  if (typeof file.size === 'number') assertMediaSizeWithinLimit(file.size);
   const bytes = await readBlobBytes(file);
-  if (bytes.byteLength > MAX_PASTED_MEDIA_BYTES) {
-    const maxMb = Math.round(MAX_PASTED_MEDIA_BYTES / (1024 * 1024));
-    throw new Error(`PAYLOAD_TOO_LARGE: 媒体文件超过 ${maxMb} MB 上限`);
-  }
+  assertMediaSizeWithinLimit(bytes.byteLength);
 
   if (!isInsideVault) {
-    const dataBase64 = uint8ArrayToBase64(bytes);
     const fileName = `${stem}-${nextUniqueAssetSuffix()}.${ext}`;
     const absPath = await writeLooseAsset(
       fileName,
-      dataBase64,
+      uint8ArrayToBase64(bytes),
       normalizedActive || undefined
     );
-    const stripMacPrivatePrefix = (p: string): string =>
-      p.replace(/^\/private(?=\/(?:tmp|var)(?:\/|$))/, '');
-    const normalizedSaved = absPath.replace(/\\/g, '/');
-    const canonicalComparableSaved = stripMacPrivatePrefix(normalizedSaved);
+    const comparableSaved = stripMacPrivate(normalizeInputPath(absPath));
     const activeSlash = normalizedActive.lastIndexOf('/');
     const activeParentDir =
-      normalizedActive.startsWith('/') && activeSlash > 0
-        ? stripMacPrivatePrefix(normalizedActive.slice(0, activeSlash))
+      normalizedActive.startsWith('/') && activeSlash >= 0
+        ? stripMacPrivate(activeSlash === 0 ? '/' : normalizedActive.slice(0, activeSlash))
         : '';
-    const portableTarget =
-      activeParentDir &&
-      canonicalComparableSaved.startsWith(`${activeParentDir}/assets/`)
-        ? `./${canonicalComparableSaved.slice(activeParentDir.length + 1)}`
-        : absPath;
-    return {
-      relMarkdownPath: encodeMarkdownAssetPath(portableTarget),
-      absPath,
-      mediaKind,
-    };
+    const relFromActive =
+      activeParentDir && isPathWithinVault(comparableSaved, activeParentDir)
+        ? toVaultRelativePath(comparableSaved, activeParentDir)
+        : '';
+    const portableTarget = /^assets\//i.test(relFromActive) ? `./${relFromActive}` : absPath;
+    return { relMarkdownPath: encodeMarkdownAssetPath(portableTarget), absPath, mediaKind };
   }
 
   const lastSlash = relFile.lastIndexOf('/');
   const activeRelDir = lastSlash > 0 ? relFile.slice(0, lastSlash) : '';
-  const folderDepth = activeRelDir
-    ? activeRelDir.split('/').filter(Boolean).length
-    : 0;
+  const folderDepth = activeRelDir ? activeRelDir.split('/').filter(Boolean).length : 0;
   const relPrefix = folderDepth === 0 ? './' : '../'.repeat(folderDepth);
+  const forceDemo = isDemoPath(normalizedVault);
 
   const MAX_ATTEMPTS = 4;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     const fileName = `${stem}-${nextUniqueAssetSuffix()}.${ext}`;
-    const vaultRelAssetPath = `assets/${fileName}`;
+    const relAssetPath = `assets/${fileName}`;
     try {
-      const absPath = await writeVaultBinaryAsset(vaultRelAssetPath, bytes);
-      return {
-        relMarkdownPath: `${relPrefix}assets/${fileName}`,
-        absPath,
-        mediaKind,
-      };
+      const absPath = forceDemo
+        ? (await loadDemoBridge()).writeVaultBinaryAsset(
+            relAssetPath,
+            uint8ArrayToBase64(bytes),
+            inferMimeFromExtension(relAssetPath)
+          )
+        : await writeVaultBinaryAsset(relAssetPath, bytes);
+      return { relMarkdownPath: `${relPrefix}${relAssetPath}`, absPath, mediaKind };
     } catch (err) {
-      if (attempt + 1 < MAX_ATTEMPTS && isAlreadyExistsError(err)) {
-        continue;
-      }
+      if (attempt + 1 < MAX_ATTEMPTS && isAlreadyExistsError(err)) continue;
       throw err;
     }
   }
   throw new Error('Failed to allocate unique asset filename');
 }
 
-export async function savePastedImageToVault(
-  activeFilePath: string,
-  vaultPath: string,
-  file: Blob,
-  suggestedName?: string
-): Promise<{ relMarkdownPath: string; absPath: string }> {
-  const result = await savePastedMediaToVault(
-    activeFilePath,
-    vaultPath,
-    file,
-    suggestedName
+let activeTauriWatchToken = 0;
+let hasActiveRealVaultWatch = false;
+let desiredRealVaultWatch = false;
+let pendingStopWatching: Promise<void> | null = null;
+let activeWatchCleanup: (() => void) | null = null;
+
+function releaseActiveWatch(): void {
+  const prev = activeWatchCleanup;
+  activeWatchCleanup = null;
+  prev?.();
+}
+
+function requestStopTauriWatching(): Promise<void> {
+  let raw: unknown;
+  try {
+    raw = invoke('stop_watching');
+  } catch {
+    return Promise.resolve();
+  }
+  const p = Promise.resolve(raw).then(() => undefined, () => undefined);
+  pendingStopWatching = p;
+  void p.finally(() => {
+    if (pendingStopWatching === p) pendingStopWatching = null;
+  });
+  return p;
+}
+
+function normalizeDiskChangePayload(payload: DiskChangeEvent | DiskChangeEvent[]): DiskChangeEvent[] {
+  if (Array.isArray(payload)) return payload.map((item) => ({ ...item }));
+  if (payload && typeof payload === 'object' && 'path' in payload) return [{ ...payload }];
+  return [];
+}
+
+function subscribeVaultFileChanged(
+  onEvents: (events: DiskChangeEvent[]) => void
+): TauriEventSubscription {
+  return createTauriEventSubscription<DiskChangeEvent | DiskChangeEvent[]>(
+    'vault:file-changed',
+    (payload) => {
+      const normalized = normalizeDiskChangePayload(payload);
+      if (normalized.length > 0) onEvents(normalized);
+    }
   );
-  return {
-    relMarkdownPath: result.relMarkdownPath,
-    absPath: result.absPath,
-  };
 }
 
 export async function watchVault(
   rootPath: string,
   onChanged: (events: DiskChangeEvent[]) => void
 ): Promise<() => void> {
-  if (isTauriRuntime() && !isDemoPath(rootPath)) {
-    const { listen } = await import('@tauri-apps/api/event');
-    const unlisten = await listen<DiskChangeEvent | DiskChangeEvent[]>(
-      'vault:file-changed',
-      (event) => {
-        const p = event.payload;
-        if (Array.isArray(p)) {
-          if (p.length > 0) {
-            onChanged(
-              p.map((item) => ({
-                ...item,
-                ...(item.vaultRoot !== undefined
-                  ? { vaultRoot: item.vaultRoot }
-                  : {}),
-              }))
-            );
-          }
-        } else if (p && typeof p === 'object' && 'path' in p) {
-          onChanged([
-            {
-              ...p,
-              ...(p.vaultRoot !== undefined ? { vaultRoot: p.vaultRoot } : {}),
-            },
-          ]);
+  if (!isTauriRuntime()) {
+    return (await loadDemoBridge()).watchVault(rootPath, onChanged);
+  }
+
+  const token = ++activeTauriWatchToken;
+  releaseActiveWatch();
+
+  if (!isDemoPath(rootPath)) {
+    desiredRealVaultWatch = true;
+    const sub = subscribeVaultFileChanged(onChanged);
+    let stopped = false;
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      sub.dispose();
+      if (activeWatchCleanup === cleanup) activeWatchCleanup = null;
+      if (activeTauriWatchToken === token) {
+        activeTauriWatchToken = 0;
+        desiredRealVaultWatch = false;
+        if (hasActiveRealVaultWatch) {
+          hasActiveRealVaultWatch = false;
+          void requestStopTauriWatching();
         }
       }
-    );
+    };
+    activeWatchCleanup = cleanup;
+
+    try {
+      await sub.ready;
+    } catch (err) {
+      cleanup();
+      throw err;
+    }
+    if (stopped || activeTauriWatchToken !== token) {
+      cleanup();
+      return () => {};
+    }
+    if (pendingStopWatching) {
+      await pendingStopWatching;
+      if (stopped || activeTauriWatchToken !== token) {
+        cleanup();
+        return () => {};
+      }
+    }
     try {
       await invoke('start_watching', { path: rootPath });
     } catch (err) {
-      unlisten();
+      cleanup();
       throw err;
     }
-    return () => {
-      unlisten();
-    };
-  }
-
-  const entry = { rootPath, onChanged };
-  demoWatchers.add(entry);
-  return () => {
-    demoWatchers.delete(entry);
-  };
-}
-
-export async function captureTurnSnapshot(
-  turnId: string,
-  paths: string[]
-): Promise<void> {
-  const allDemo =
-    paths.length === 0
-      ? !shouldUseTauriForPath()
-      : paths.every((p) => !shouldUseTauriForPath(p));
-
-  if (isTauriRuntime() && !allDemo) {
-    await invoke('capture_pre_turn_snapshot', { turnId, paths });
-    return;
-  }
-
-  const demoFiles = getDemoFiles();
-  const snap = new Map<string, string>();
-  for (const path of paths) {
-    const absPath = resolveDemoPath(path);
-    const content = demoFiles.get(absPath);
-    if (content !== undefined) {
-      snap.set(absPath, content);
+    if (stopped || activeTauriWatchToken !== token) {
+      cleanup();
+      if (!desiredRealVaultWatch) void requestStopTauriWatching();
+      return () => {};
     }
+    hasActiveRealVaultWatch = true;
+    return cleanup;
   }
-  demoSnapshots.set(turnId, snap);
+
+  desiredRealVaultWatch = false;
+  if (hasActiveRealVaultWatch) {
+    hasActiveRealVaultWatch = false;
+    void requestStopTauriWatching();
+  }
+
+  const demo = await loadDemoBridge();
+  if (activeTauriWatchToken !== token) return () => {};
+
+  let stopped = false;
+  const stopDemoWatch = demo.watchVault(rootPath, (events) => {
+    if (!stopped && activeTauriWatchToken === token) onChanged(events);
+  });
+  const sub = subscribeVaultFileChanged((events) => {
+    const scratchEvents = events.filter((item) => item.vaultRoot === SCRATCH_VAULT_ROOT);
+    if (scratchEvents.length > 0) onChanged(scratchEvents);
+  });
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    stopDemoWatch();
+    sub.dispose();
+    if (activeWatchCleanup === cleanup) activeWatchCleanup = null;
+    if (activeTauriWatchToken === token) activeTauriWatchToken = 0;
+  };
+  activeWatchCleanup = cleanup;
+
+  try {
+    await sub.ready;
+  } catch {
+    // Non-fatal if Tauri event plugin is unavailable in partial test mocks.
+    sub.dispose();
+  }
+  if (stopped || activeTauriWatchToken !== token) {
+    cleanup();
+    return () => {};
+  }
+  return cleanup;
 }
 
-export async function revertTurnSnapshot(
-  turnId: string
-): Promise<RevertTurnResult> {
-  const hasDemoSnap = demoSnapshots.has(turnId);
+export function captureTurnSnapshot(turnId: string, paths: string[]): Promise<void> {
+  const allDemo =
+    paths.length === 0 ? !shouldUseTauriForPath() : paths.every((p) => !shouldUseTauriForPath(p));
+  return callBridge<void>(
+    isTauriRuntime() && !allDemo,
+    'capture_pre_turn_snapshot',
+    { turnId, paths },
+    (d) => d.captureTurnSnapshot(turnId, paths)
+  );
+}
 
-  if (isTauriRuntime() && !hasDemoSnap) {
+export async function revertTurnSnapshot(turnId: string): Promise<RevertTurnResult> {
+  if (isTauriRuntime() && !(loadedDemoBridge?.hasDemoSnapshot(turnId) ?? false)) {
     const revertedPaths = await invoke<string[]>('revert_ai_turn', { turnId });
     return { turnId, revertedPaths };
   }
-
-  const snap = demoSnapshots.get(turnId);
-  if (!snap) {
-    return { turnId, revertedPaths: [] };
-  }
-
-  const demoFiles = getDemoFiles();
-  const revertedPaths: string[] = [];
-  for (const [path, originalContent] of snap.entries()) {
-    demoFiles.set(path, originalContent);
-    demoModifiedMs.set(path, Date.now());
-    revertedPaths.push(path);
-  }
-  demoSnapshots.delete(turnId);
-  demoTurnDiffs.delete(turnId);
-  for (const key of Array.from(demoAcceptedBlocks.keys())) {
-    if (key.startsWith(`${turnId}::`)) {
-      demoAcceptedBlocks.delete(key);
-    }
-  }
-  notifyDemoWatchers(revertedPaths, 'modified');
-  return { turnId, revertedPaths };
+  return (await loadDemoBridge()).revertTurnSnapshot(turnId);
 }
 
 export async function detectAgents(): Promise<AgentProviderInfo[]> {
   if (isTauriRuntime()) {
-    interface RustProviderModel {
-      id: string;
-      label: string;
-      providerName?: string | null;
-      isDefault: boolean;
-    }
     interface RustProviderInfo {
       id: AgentProviderId;
       displayName: string;
@@ -1794,7 +931,12 @@ export async function detectAgents(): Promise<AgentProviderInfo[]> {
       executablePath?: string;
       version?: string;
       capabilities?: AgentProviderCapabilities;
-      models?: RustProviderModel[];
+      models?: Array<{
+        id: string;
+        label: string;
+        providerName?: string | null;
+        isDefault: boolean;
+      }>;
     }
     const raw = await invoke<RustProviderInfo[]>('probe_agent_providers');
     return raw.map((p) => ({
@@ -1812,322 +954,26 @@ export async function detectAgents(): Promise<AgentProviderInfo[]> {
       })),
     }));
   }
-
-  return [
-    {
-      id: 'claude' as AgentProviderId,
-      label: 'Claude Code',
-      available: true,
-      binaryPath: 'claude (Demo Simulator)',
-      version: 'demo',
-      capabilities: {
-        protocol: 'cli_stream_json',
-        supportsResume: true,
-        supportsPermissionGate: true,
-        supportsModelSwitch: true,
-        supportsThinkingStream: true,
-      },
-    },
-    {
-      id: 'codex' as AgentProviderId,
-      label: 'Codex CLI',
-      available: true,
-      binaryPath: 'codex (Demo Simulator)',
-      version: 'demo',
-      capabilities: {
-        protocol: 'cli_stream_json',
-        supportsResume: true,
-        supportsPermissionGate: true,
-        supportsModelSwitch: true,
-        supportsThinkingStream: true,
-      },
-    },
-    {
-      id: 'opencode' as AgentProviderId,
-      label: 'OpenCode',
-      available: true,
-      binaryPath: 'opencode (Demo Simulator)',
-      version: 'demo',
-      capabilities: {
-        protocol: 'acp_stdio',
-        supportsResume: false,
-        supportsPermissionGate: true,
-        supportsModelSwitch: false,
-        supportsThinkingStream: true,
-      },
-    },
-    {
-      id: 'tivano' as AgentProviderId,
-      label: 'Tivano',
-      available: false,
-      capabilities: {
-        protocol: 'cli_stream_json',
-        supportsResume: true,
-        supportsPermissionGate: true,
-        supportsModelSwitch: true,
-        supportsThinkingStream: true,
-      },
-      models: [],
-    },
-  ];
+  return (await loadDemoBridge()).detectAgents();
 }
 
 const BEREAD_CONTEXT_HEADER_RE =
   /^(?:Active document: |Context \[(?:active_doc|file|html_block|selection)\]\s)/;
 
 export function stripContextFromPrompt(wirePrompt: string): string {
-  if (!BEREAD_CONTEXT_HEADER_RE.test(wirePrompt)) {
-    return wirePrompt;
-  }
+  if (!BEREAD_CONTEXT_HEADER_RE.test(wirePrompt)) return wirePrompt;
   const lines = wirePrompt.split('\n');
   let inFence = false;
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (line.trimStart().startsWith('```')) {
+    if (lines[i].trimStart().startsWith('```')) {
       inFence = !inFence;
       continue;
     }
-    if (
-      !inFence &&
-      line === '' &&
-      i + 1 < lines.length &&
-      lines[i + 1] === 'User instruction:'
-    ) {
+    if (!inFence && lines[i] === '' && lines[i + 1] === 'User instruction:') {
       return lines.slice(i + 2).join('\n');
     }
   }
   return wirePrompt;
-}
-
-function pickSimulatedEditForDemo(
-  targetPath: string,
-  currentContent: string,
-  wirePrompt: string
-): { nextContent: string; summary: string } | null {
-  const prompt = stripContextFromPrompt(wirePrompt);
-  const lower = prompt.toLowerCase();
-  const wantsEdit =
-    /(update|edit|change|patch|fix|add|improve|rewrite|modify|translate|改|修改|更新|优化|加|替换|调整)/i.test(
-      prompt
-    );
-
-  if (!wantsEdit) {
-    return null;
-  }
-
-  if (
-    lower.includes('note') ||
-    lower.includes('总结') ||
-    lower.includes('卡片') ||
-    lower.includes('加')
-  ) {
-    const callout = `\n<div class="beread-agent-note" style="background:var(--beread-accent-soft,rgba(37,99,235,0.08));border-left:3px solid var(--beread-accent-primary,#2563eb);border-radius:var(--beread-radius-sm,6px);padding:12px 16px;">\n  <!-- Agent appended note -->\n  <strong style="display:block;font-size:13px;color:var(--beread-accent-primary,#2563eb);margin-bottom:4px;">AI Collaborator Note</strong>\n  <p style="margin:0;font-size:13.5px;color:var(--beread-text-primary,#0f172a);">已根据指令审阅当前文档结构；点击本段任意文字可直接无标签微调，或点击侧边栏 Revert 一键回退。</p>\n</div>\n`;
-    return {
-      nextContent: currentContent + callout,
-      summary: 'Appended a styled AI collaborator callout HTML block.',
-    };
-  }
-
-  if (
-    targetPath.endsWith('Welcome to BeRead.md') &&
-    currentContent.includes('14ms')
-  ) {
-    const nextContent = currentContent
-      .replace('>14ms<', '>11ms<')
-      .replace('较上月优化 38%', '较上月优化 52% · Agent 已刷新指标');
-    if (nextContent !== currentContent) {
-      return {
-        nextContent,
-        summary:
-          'Updated P99 latency card from 14ms to 11ms while preserving HTML comments and layout styles.',
-      };
-    }
-  }
-
-  if (
-    targetPath.endsWith('Q4 Product Review.md') &&
-    currentContent.includes('延后一阶')
-  ) {
-    const nextContent = currentContent.replace('延后一阶', '优先排期');
-    if (nextContent !== currentContent) {
-      return {
-        nextContent,
-        summary:
-          'Updated "Rust 原生 Git 自动同步" status pill in the decision matrix to "优先排期".',
-      };
-    }
-  }
-
-  // Fallback safe surgical edit on any demo doc: append a concise AI summary note.
-  const timestampNote = `\n> **Agent Update**: Reviewed and refined document per prompt (*"${prompt.slice(0, 60)}"*).\n`;
-  return {
-    nextContent: currentContent + timestampNote,
-    summary: 'Appended a concise review note to the active document.',
-  };
-}
-
-interface DemoLogicalBlock {
-  blockType: 'markdown' | 'html';
-  startByte: number;
-  endByte: number;
-  startLine: number;
-  endLine: number;
-  raw: string;
-}
-
-function splitDemoLogicalBlocks(text: string): DemoLogicalBlock[] {
-  const blocks: DemoLogicalBlock[] = [];
-  const rawLines = text.match(/[^\n]*\n|[^\n]+/g) ?? [];
-  const lines: Array<{ startByte: number; endByte: number; trimmed: string; raw: string }> = [];
-  let byteOffset = 0;
-  for (const chunk of rawLines) {
-    const byteLen = textEncoder.encode(chunk).length;
-    lines.push({
-      startByte: byteOffset,
-      endByte: byteOffset + byteLen,
-      trimmed: chunk.replace(/\r?\n$/, '').trim(),
-      raw: chunk,
-    });
-    byteOffset += byteLen;
-  }
-
-  let i = 0;
-  while (i < lines.length) {
-    if (!lines[i].trimmed) {
-      i++;
-      continue;
-    }
-    const startIdx = i;
-    const startByte = lines[i].startByte;
-    let endByte = lines[i].endByte;
-    let raw = lines[i].raw;
-    const isHtml = /^<(?:div|section|article|table|figure|details|svg|style|aside|header|footer|nav)(?:[\s>]|$)/i.test(
-      lines[i].trimmed
-    );
-    i++;
-    while (i < lines.length && lines[i].trimmed) {
-      endByte = lines[i].endByte;
-      raw += lines[i].raw;
-      i++;
-    }
-    blocks.push({
-      blockType: isHtml ? 'html' : 'markdown',
-      startByte,
-      endByte,
-      startLine: startIdx + 1,
-      endLine: i,
-      raw,
-    });
-  }
-  return blocks;
-}
-
-function buildDemoFileBlockDiff(
-  filePath: string,
-  oldContent: string,
-  newContent: string
-): FileBlockDiffs[] {
-  if (oldContent === newContent) return [];
-
-  const oldBlocks = splitDemoLogicalBlocks(oldContent);
-  const newBlocks = splitDemoLogicalBlocks(newContent);
-  const diffs: Array<
-    FileBlockDiffs['diffs'][number] & { newStartLine?: number; newEndLine?: number }
-  > = [];
-
-  let prefix = 0;
-  while (
-    prefix < oldBlocks.length &&
-    prefix < newBlocks.length &&
-    oldBlocks[prefix].raw === newBlocks[prefix].raw
-  ) {
-    prefix++;
-  }
-
-  let oldTail = oldBlocks.length - 1;
-  let newTail = newBlocks.length - 1;
-  while (
-    oldTail >= prefix &&
-    newTail >= prefix &&
-    oldBlocks[oldTail].raw === newBlocks[newTail].raw
-  ) {
-    oldTail--;
-    newTail--;
-  }
-
-  const oldMid = oldBlocks.slice(prefix, oldTail + 1);
-  const newMid = newBlocks.slice(prefix, newTail + 1);
-  const pairs = Math.min(oldMid.length, newMid.length);
-  let seq = 0;
-
-  for (let k = 0; k < pairs; k++) {
-    const o = oldMid[k];
-    const nw = newMid[k];
-    diffs.push({
-      blockId: `diff-${++seq}`,
-      blockIndex: diffs.length,
-      kind: 'modified',
-      blockType: nw.blockType,
-      oldText: o.raw,
-      newText: nw.raw,
-      oldStartByte: o.startByte,
-      oldEndByte: o.endByte,
-      newStartByte: nw.startByte,
-      newEndByte: nw.endByte,
-      newStartLine: nw.startLine,
-      newEndLine: nw.endLine,
-    });
-  }
-
-  for (let k = pairs; k < oldMid.length; k++) {
-    const o = oldMid[k];
-    const insertByte =
-      newBlocks[prefix + pairs]?.startByte ?? textEncoder.encode(newContent).length;
-    const insertLine = newBlocks[prefix + pairs]?.startLine ?? 1;
-    diffs.push({
-      blockId: `diff-${++seq}`,
-      blockIndex: diffs.length,
-      kind: 'removed',
-      blockType: o.blockType,
-      oldText: o.raw,
-      newText: '',
-      oldStartByte: o.startByte,
-      oldEndByte: o.endByte,
-      newStartByte: insertByte,
-      newEndByte: insertByte,
-      newStartLine: insertLine,
-      newEndLine: insertLine,
-    });
-  }
-
-  for (let k = pairs; k < newMid.length; k++) {
-    const nw = newMid[k];
-    const oldInsertByte =
-      oldBlocks[prefix + pairs]?.startByte ?? textEncoder.encode(oldContent).length;
-    diffs.push({
-      blockId: `diff-${++seq}`,
-      blockIndex: diffs.length,
-      kind: 'added',
-      blockType: nw.blockType,
-      oldText: '',
-      newText: nw.raw,
-      oldStartByte: oldInsertByte,
-      oldEndByte: oldInsertByte,
-      newStartByte: nw.startByte,
-      newEndByte: nw.endByte,
-      newStartLine: nw.startLine,
-      newEndLine: nw.endLine,
-    });
-  }
-
-  if (diffs.length === 0) return [];
-  return [
-    {
-      path: filePath,
-      relPath: toDemoRelPath(filePath),
-      diffs,
-    },
-  ];
 }
 
 interface RustBlockDiff {
@@ -2153,9 +999,7 @@ interface RustFileBlockDiffs {
   diffs?: RustBlockDiff[];
 }
 
-function normalizeRawFileBlockDiffs(
-  rawDiffs?: RustFileBlockDiffs[]
-): FileTurnDiff[] {
+function normalizeRawFileBlockDiffs(rawDiffs?: RustFileBlockDiffs[]): FileTurnDiff[] {
   return (rawDiffs ?? []).map((fd) => ({
     path: fd.path ?? fd.filePath ?? fd.relPath,
     relPath: fd.relPath,
@@ -2176,352 +1020,269 @@ function normalizeRawFileBlockDiffs(
   }));
 }
 
-function isTurnScopedAgentEvent(ev: UnifiedAgentEvent): boolean {
-  switch (ev.type) {
-    case 'thinking_delta':
-    case 'text_delta':
-    case 'tool_call_start':
-    case 'tool_call_end':
-    case 'permission_request':
-    case 'file_touched':
-    case 'turn_diffs':
-    case 'turn_complete':
-    case 'turn_error':
-      return true;
-    default:
-      return false;
-  }
-}
+const TURN_SCOPED_EVENT_TYPES = new Set<UnifiedAgentEvent['type']>([
+  'thinking_delta', 'text_delta', 'tool_call_start', 'tool_call_end',
+  'permission_request', 'file_touched', 'turn_diffs', 'turn_complete', 'turn_error',
+]);
 
 function normalizeIncomingAgentEvent(rawEv: UnifiedAgentEvent): UnifiedAgentEvent {
-  if (rawEv.type === 'turn_diffs') {
-    return {
-      type: 'turn_diffs',
-      turnId: rawEv.turnId,
-      vaultRoot: rawEv.vaultRoot ?? '',
-      diffs: normalizeRawFileBlockDiffs(
-        rawEv.diffs as unknown as RustFileBlockDiffs[]
-      ),
-    };
-  }
-  return rawEv;
+  if (rawEv.type !== 'turn_diffs') return rawEv;
+  return {
+    type: 'turn_diffs',
+    turnId: rawEv.turnId,
+    vaultRoot: rawEv.vaultRoot ?? '',
+    diffs: normalizeRawFileBlockDiffs(rawEv.diffs as unknown as RustFileBlockDiffs[]),
+  };
 }
 
-interface CachedTauriSession {
+const NOOP_AGENT_EVENT_HANDLER = (): void => {};
+
+function stopRustSessionBestEffort(sessionId: string): void {
+  if (!sessionId || !isTauriRuntime() || sessionId.startsWith('demo-session-')) return;
+  try {
+    void Promise.resolve(invoke('stop_agent_session', { sessionId })).catch(() => {});
+  } catch {
+    // Ignore synchronous errors during best-effort cleanup.
+  }
+}
+
+interface CachedAgentSession {
   sessionId: string;
   providerId: AgentProviderId;
   vaultPath: string;
   conversationKey: string;
   model: string | null;
   permissionMode: AgentPermissionMode;
-  sessionChannel: Channel<UnifiedAgentEvent>;
 }
 
-const tauriSessions = new Map<string, CachedTauriSession>();
-const tauriSessionChannels = new Map<string, Channel<UnifiedAgentEvent>>();
+interface SessionFilter {
+  sessionId?: string;
+  providerId?: string;
+  vaultPath?: string;
+  conversationKey?: string;
+}
+
+const agentSessions = new Map<string, CachedAgentSession>();
 const tauriTurnToSession = new Map<string, string>();
+const tauriTurnCleanups = new Map<string, () => void>();
 const cancelledTurnIds = new Set<string>();
+const localTurnDiffListeners = new Set<(payload: TurnDiffsPayload) => void>();
+
+const notifyLocalTurnDiffs = (payload: TurnDiffsPayload): void => {
+  for (const listener of localTurnDiffListeners) listener(payload);
+};
 
 function markTurnCancelled(turnId: string): void {
   if (!turnId) return;
   if (cancelledTurnIds.size >= 128) {
     const oldest = cancelledTurnIds.values().next().value;
-    if (oldest !== undefined) {
-      cancelledTurnIds.delete(oldest);
-    }
+    if (oldest !== undefined) cancelledTurnIds.delete(oldest);
   }
   cancelledTurnIds.add(turnId);
 }
 
-function buildSessionCacheKey(
-  providerId: AgentProviderId,
-  vaultPath: string,
-  conversationKey: string,
-  model: string | null,
-  permissionMode: AgentPermissionMode
-): string {
-  return `${providerId}::${vaultPath}::${conversationKey}::${model ?? ''}::${permissionMode}`;
+function cleanupSessionTurns(sessionId: string): void {
+  for (const [turnId, sid] of Array.from(tauriTurnToSession.entries())) {
+    if (sid === sessionId) {
+      tauriTurnToSession.delete(turnId);
+      tauriTurnCleanups.get(turnId)?.();
+    }
+  }
 }
 
-export function invalidateCachedAgentSessions(filter?: {
-  sessionId?: string;
-  providerId?: string;
-  vaultPath?: string;
-  conversationKey?: string;
-}): void {
+function evictAgentSessions(filter?: SessionFilter, stopRust = true): void {
   const evictedSessionIds = new Set<string>();
-  for (const [key, entry] of Array.from(tauriSessions.entries())) {
-    if (filter) {
-      if (filter.sessionId !== undefined && entry.sessionId !== filter.sessionId) {
-        continue;
-      }
-      if (filter.providerId !== undefined && entry.providerId !== filter.providerId) {
-        continue;
-      }
-      if (filter.vaultPath !== undefined && entry.vaultPath !== filter.vaultPath) {
-        continue;
-      }
-      if (
-        filter.conversationKey !== undefined &&
-        entry.conversationKey !== filter.conversationKey
-      ) {
-        continue;
-      }
+  for (const [key, entry] of Array.from(agentSessions.entries())) {
+    if (
+      filter &&
+      ((filter.sessionId !== undefined && entry.sessionId !== filter.sessionId) ||
+        (filter.providerId !== undefined && entry.providerId !== filter.providerId) ||
+        (filter.vaultPath !== undefined && entry.vaultPath !== filter.vaultPath) ||
+        (filter.conversationKey !== undefined && entry.conversationKey !== filter.conversationKey))
+    ) {
+      continue;
     }
-    tauriSessions.delete(key);
+    agentSessions.delete(key);
     evictedSessionIds.add(entry.sessionId);
   }
-
-  if (filter?.sessionId && tauriSessionChannels.has(filter.sessionId)) {
-    evictedSessionIds.add(filter.sessionId);
-  }
-
   for (const sid of evictedSessionIds) {
-    tauriSessionChannels.delete(sid);
-    for (const [t, s] of Array.from(tauriTurnToSession.entries())) {
-      if (s === sid) tauriTurnToSession.delete(t);
-    }
-    if (isTauriRuntime() && !sid.startsWith('demo-session-')) {
-      void invoke('stop_agent_session', { sessionId: sid }).catch(() => {
-        // Ignore already-stopped session errors when evicting cache entries.
-      });
-    }
+    cleanupSessionTurns(sid);
+    if (stopRust) stopRustSessionBestEffort(sid);
   }
+  if (filter?.sessionId && !evictedSessionIds.has(filter.sessionId)) {
+    cleanupSessionTurns(filter.sessionId);
+  }
+}
 
-  for (const [key, entry] of Array.from(demoSessions.entries())) {
-    if (filter) {
-      if (filter.sessionId !== undefined && entry.sessionId !== filter.sessionId) {
-        continue;
-      }
-      if (filter.providerId !== undefined && entry.providerId !== filter.providerId) {
-        continue;
-      }
-      if (filter.vaultPath !== undefined && entry.vaultPath !== filter.vaultPath) {
-        continue;
-      }
-      if (
-        filter.conversationKey !== undefined &&
-        entry.conversationKey !== filter.conversationKey
-      ) {
-        continue;
-      }
+export function invalidateCachedAgentSessions(filter?: SessionFilter): void {
+  evictAgentSessions(filter, true);
+}
+
+const toPositiveLine = (value?: number | null): number | null =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : null;
+
+function normalizeLineRange(
+  start?: number | null,
+  end?: number | null
+): { startLine: number; endLine: number } {
+  const validStart = toPositiveLine(start);
+  const validEnd = toPositiveLine(end);
+  const startLine = validStart ?? validEnd ?? 1;
+  return { startLine, endLine: validEnd !== null ? Math.max(startLine, validEnd) : startLine };
+}
+
+function mapContextChipsForRust(chips: SendAgentTurnRequest['contextChips']): unknown[] {
+  return (chips ?? []).map((chip) => {
+    if (chip.kind === 'active_doc') {
+      return { kind: 'active_doc', path: chip.path, cursorLine: toPositiveLine(chip.cursorLine) };
     }
-    demoSessions.delete(key);
-  }
+    if (chip.kind === 'html_block') {
+      return {
+        kind: 'html_block',
+        path: chip.path,
+        ...normalizeLineRange(chip.startLine, chip.endLine),
+        focusedNodeText: chip.focusedNodeText ?? null,
+        rawHtmlByteLen:
+          chip.rawHtmlByteLen ?? (chip.excerpt ? textEncoder.encode(chip.excerpt).length : null),
+        excerpt: chip.excerpt ?? null,
+      };
+    }
+    if (chip.kind === 'selection') {
+      return {
+        kind: 'selection',
+        path: chip.path,
+        ...normalizeLineRange(chip.startLine, chip.endLine),
+        excerpt: chip.excerpt ?? '',
+      };
+    }
+    return { kind: 'file', path: chip.path };
+  });
 }
 
 export async function sendAgentTurn(
   request: SendAgentTurnRequest,
   onEvent: (ev: UnifiedAgentEvent) => void
 ): Promise<string> {
-  const isRealVault =
-    isTauriRuntime() && !isDemoPath(request.vaultPath || DEMO_VAULT_ROOT);
+  const isRealVault = isTauriRuntime() && !isDemoPath(request.vaultPath || DEMO_VAULT_ROOT);
   const normalizedModel = request.model?.trim() || null;
   const conversationKey = request.conversationId ?? '';
-  const effectivePermissionMode: AgentPermissionMode =
-    request.permissionMode ?? 'full_access';
+  const effectivePermissionMode: AgentPermissionMode = request.permissionMode ?? 'full_access';
+  const { turnId } = request;
+
+  if (cancelledTurnIds.delete(turnId)) return '';
+
+  const effectiveVaultPath = isRealVault ? request.vaultPath : request.vaultPath || DEMO_VAULT_ROOT;
+  const sessionKey = `${request.providerId}::${effectiveVaultPath}::${conversationKey}::${normalizedModel ?? ''}::${effectivePermissionMode}`;
+
+  let requestedSessionId = request.sessionId;
+  for (const entry of Array.from(agentSessions.values())) {
+    const sameScope =
+      entry.providerId === request.providerId &&
+      entry.vaultPath === effectiveVaultPath &&
+      entry.conversationKey === conversationKey;
+    const sameSessionId = requestedSessionId !== undefined && entry.sessionId === requestedSessionId;
+    if ((sameScope || sameSessionId) && entry.permissionMode !== effectivePermissionMode) {
+      if (sameSessionId) requestedSessionId = undefined;
+      evictAgentSessions({ sessionId: entry.sessionId }, true);
+    }
+  }
+
+  const cachedEntry = agentSessions.get(sessionKey);
 
   if (isRealVault) {
-    if (cancelledTurnIds.delete(request.turnId)) {
-      return '';
-    }
+    let turnEnded = false;
+    let listenersReleased = false;
+    let sessionChannel: Channel<UnifiedAgentEvent> | undefined;
+    const turnChannel = new Channel<UnifiedAgentEvent>();
 
-    const sessionKey = buildSessionCacheKey(
-      request.providerId,
-      request.vaultPath,
-      conversationKey,
-      normalizedModel,
-      effectivePermissionMode
-    );
-
-    const dispatchSessionEvent = (rawEv: UnifiedAgentEvent) => {
-      const ev = normalizeIncomingAgentEvent(rawEv);
-      if (isTurnScopedAgentEvent(ev)) {
-        if (!('turnId' in ev) || ev.turnId !== request.turnId) {
-          return;
-        }
-      }
-      onEvent(ev);
+    const releaseTurnListeners = () => {
+      if (listenersReleased) return;
+      listenersReleased = true;
+      turnChannel.onmessage = NOOP_AGENT_EVENT_HANDLER;
+      if (sessionChannel) sessionChannel.onmessage = NOOP_AGENT_EVENT_HANDLER;
+      if (tauriTurnCleanups.get(turnId) === releaseTurnListeners) tauriTurnCleanups.delete(turnId);
     };
 
-    let requestedSessionId = request.sessionId;
-    for (const entry of Array.from(tauriSessions.values())) {
-      const sameScope =
-        entry.providerId === request.providerId &&
-        entry.vaultPath === request.vaultPath &&
-        entry.conversationKey === conversationKey;
-      const sameSessionId =
-        requestedSessionId !== undefined && entry.sessionId === requestedSessionId;
-      if (
-        (sameScope || sameSessionId) &&
-        entry.permissionMode !== effectivePermissionMode
-      ) {
-        if (sameSessionId) {
-          requestedSessionId = undefined;
-        }
-        invalidateCachedAgentSessions({ sessionId: entry.sessionId });
+    const dispatchTurnEvent = (rawEv: UnifiedAgentEvent) => {
+      const ev = normalizeIncomingAgentEvent(rawEv);
+      if (TURN_SCOPED_EVENT_TYPES.has(ev.type) && (!('turnId' in ev) || ev.turnId !== turnId)) {
+        return;
       }
-    }
+      const isTerminal = ev.type === 'turn_complete' || ev.type === 'turn_error';
+      if (isTerminal) {
+        turnEnded = true;
+        tauriTurnToSession.delete(turnId);
+      }
+      try {
+        onEvent(ev);
+      } finally {
+        if (isTerminal) releaseTurnListeners();
+      }
+    };
 
-    const cachedEntry = tauriSessions.get(sessionKey);
     let sessionId = requestedSessionId || cachedEntry?.sessionId;
     if (!sessionId) {
-      // Evict any prior cached session for the same provider/vault/conversation (e.g. different model)
-      // so Rust session handles never leak.
-      invalidateCachedAgentSessions({
-        providerId: request.providerId,
-        vaultPath: request.vaultPath,
-        conversationKey,
-      });
-
-      // Tauri 2 drops the Rust Channel when a command returns, which sends an
-      // `end` frame and unregisters the JS callback. Always allocate a dedicated
-      // Channel for `start_agent_session` instead of reusing it for `send_agent_turn`.
-      const sessionChannel = new Channel<UnifiedAgentEvent>();
-      sessionChannel.onmessage = dispatchSessionEvent;
-      sessionId = await invoke<string>('start_agent_session', {
-        config: {
-          providerId: request.providerId,
-          vaultPath: request.vaultPath || null,
-          model: normalizedModel,
-          executableOverride: null,
-          resumeSessionId: request.resumeSessionId ?? null,
-          permissionMode: effectivePermissionMode,
-        },
-        onEvent: sessionChannel,
-      });
-      if (cancelledTurnIds.delete(request.turnId)) {
-        if (sessionId) {
-          void invoke('stop_agent_session', { sessionId }).catch(() => {
-            // Ignore cleanup errors when a turn is cancelled during session startup.
-          });
-        }
+      evictAgentSessions(
+        { providerId: request.providerId, vaultPath: effectiveVaultPath, conversationKey },
+        true
+      );
+      // Rust drops `start_agent_session`'s Channel on return; use a dedicated Channel here
+      // and a fresh `turnChannel` for `send_agent_turn`.
+      sessionChannel = new Channel<UnifiedAgentEvent>();
+      sessionChannel.onmessage = dispatchTurnEvent;
+      try {
+        sessionId = await invoke<string>('start_agent_session', {
+          config: {
+            providerId: request.providerId,
+            vaultPath: request.vaultPath || null,
+            model: normalizedModel,
+            executableOverride: null,
+            resumeSessionId: request.resumeSessionId ?? null,
+            permissionMode: effectivePermissionMode,
+          },
+          onEvent: sessionChannel,
+        });
+      } catch (err) {
+        releaseTurnListeners();
+        throw err;
+      }
+      if (cancelledTurnIds.delete(turnId)) {
+        releaseTurnListeners();
+        stopRustSessionBestEffort(sessionId);
         return '';
       }
-      tauriSessions.set(sessionKey, {
+      agentSessions.set(sessionKey, {
         sessionId,
         providerId: request.providerId,
-        vaultPath: request.vaultPath,
+        vaultPath: effectiveVaultPath,
         conversationKey,
         model: normalizedModel,
         permissionMode: effectivePermissionMode,
-        sessionChannel,
       });
-      tauriSessionChannels.set(sessionId, sessionChannel);
-    } else {
-      if (cancelledTurnIds.delete(request.turnId)) {
-        return '';
-      }
-      // Rebind sessionChannel.onmessage on every turn so session-level events
-      // (external_session_bound / external_session_cleared) always route to the current turn's handler.
-      const existingChannel =
-        tauriSessionChannels.get(sessionId) ?? cachedEntry?.sessionChannel;
-      if (existingChannel) {
-        existingChannel.onmessage = dispatchSessionEvent;
-      }
+    } else if (cancelledTurnIds.delete(turnId)) {
+      releaseTurnListeners();
+      return '';
     }
 
-    let turnEnded = false;
-    const turnChannel = new Channel<UnifiedAgentEvent>();
-    turnChannel.onmessage = (rawEv: UnifiedAgentEvent) => {
-      const ev = normalizeIncomingAgentEvent(rawEv);
-      if (isTurnScopedAgentEvent(ev)) {
-        if (!('turnId' in ev) || ev.turnId !== request.turnId) {
-          return;
-        }
-      }
-      if (ev.type === 'turn_complete' || ev.type === 'turn_error') {
-        turnEnded = true;
-        tauriTurnToSession.delete(request.turnId);
-      }
-      onEvent(ev);
-    };
-
-    const context = (request.contextChips ?? []).map((chip) => {
-      if (chip.kind === 'active_doc') {
-        const cursorLine =
-          typeof chip.cursorLine === 'number' &&
-          Number.isFinite(chip.cursorLine) &&
-          chip.cursorLine >= 1
-            ? Math.floor(chip.cursorLine)
-            : null;
-        return { kind: 'active_doc', path: chip.path, cursorLine };
-      }
-      if (chip.kind === 'html_block') {
-        const validStart =
-          typeof chip.startLine === 'number' &&
-          Number.isFinite(chip.startLine) &&
-          chip.startLine >= 1
-            ? Math.floor(chip.startLine)
-            : null;
-        const validEnd =
-          typeof chip.endLine === 'number' &&
-          Number.isFinite(chip.endLine) &&
-          chip.endLine >= 1
-            ? Math.floor(chip.endLine)
-            : null;
-        const startLine = validStart ?? validEnd ?? 1;
-        const endLine =
-          validEnd !== null ? Math.max(startLine, validEnd) : startLine;
-        return {
-          kind: 'html_block',
-          path: chip.path,
-          startLine,
-          endLine,
-          focusedNodeText: chip.focusedNodeText ?? null,
-          rawHtmlByteLen:
-            chip.rawHtmlByteLen ??
-            (chip.excerpt ? textEncoder.encode(chip.excerpt).length : null),
-          excerpt: chip.excerpt ?? null,
-        };
-      }
-      if (chip.kind === 'selection') {
-        const validStart =
-          typeof chip.startLine === 'number' &&
-          Number.isFinite(chip.startLine) &&
-          chip.startLine >= 1
-            ? Math.floor(chip.startLine)
-            : null;
-        const validEnd =
-          typeof chip.endLine === 'number' &&
-          Number.isFinite(chip.endLine) &&
-          chip.endLine >= 1
-            ? Math.floor(chip.endLine)
-            : null;
-        const startLine = validStart ?? validEnd ?? 1;
-        const endLine =
-          validEnd !== null ? Math.max(startLine, validEnd) : startLine;
-        return {
-          kind: 'selection',
-          path: chip.path,
-          startLine,
-          endLine,
-          excerpt: chip.excerpt ?? '',
-        };
-      }
-      return { kind: 'file', path: chip.path };
-    });
-
-    // Evict any stale turn mappings for this session (e.g. a prior turn that never emitted turn_complete/turn_error)
-    for (const [prevTurnId, prevSessionId] of Array.from(tauriTurnToSession.entries())) {
-      if (prevSessionId === sessionId) {
-        tauriTurnToSession.delete(prevTurnId);
-      }
-    }
+    turnChannel.onmessage = dispatchTurnEvent;
+    cleanupSessionTurns(sessionId);
     if (tauriTurnToSession.size >= 64) {
       const oldestTurnId = tauriTurnToSession.keys().next().value;
       if (oldestTurnId !== undefined) {
         tauriTurnToSession.delete(oldestTurnId);
+        tauriTurnCleanups.get(oldestTurnId)?.();
       }
     }
-    tauriTurnToSession.set(request.turnId, sessionId);
+    tauriTurnToSession.set(turnId, sessionId);
+    tauriTurnCleanups.set(turnId, releaseTurnListeners);
+
     let invokeSucceeded = false;
     try {
       await invoke<string>('send_agent_turn', {
         sessionId,
-        turnId: request.turnId,
+        turnId,
         prompt: stripContextFromPrompt(request.prompt),
-        context,
+        context: mapContextChipsForRust(request.contextChips),
         handoff: request.handoff ?? null,
         fallbackHandoff: request.fallbackHandoff ?? null,
         surface: request.surface ?? null,
@@ -2530,392 +1291,119 @@ export async function sendAgentTurn(
       invokeSucceeded = true;
       return sessionId;
     } catch (err) {
-      tauriSessions.delete(sessionKey);
-      tauriSessionChannels.delete(sessionId);
+      releaseTurnListeners();
+      evictAgentSessions({ sessionId }, false);
+      tauriTurnToSession.delete(turnId);
+      stopRustSessionBestEffort(sessionId);
       throw err;
     } finally {
-      cancelledTurnIds.delete(request.turnId);
+      cancelledTurnIds.delete(turnId);
       if (!invokeSucceeded || turnEnded) {
-        tauriTurnToSession.delete(request.turnId);
+        tauriTurnToSession.delete(turnId);
+        releaseTurnListeners();
       }
     }
   }
 
-  if (cancelledTurnIds.delete(request.turnId)) {
-    return '';
-  }
-
-  const vaultRoot = request.vaultPath || DEMO_VAULT_ROOT;
-  const sessionKey = buildSessionCacheKey(
-    request.providerId,
-    vaultRoot,
-    conversationKey,
-    normalizedModel,
-    effectivePermissionMode
-  );
-  let requestedDemoSessionId = request.sessionId;
-  for (const [key, entry] of Array.from(demoSessions.entries())) {
-    const sameScope =
-      entry.providerId === request.providerId &&
-      entry.vaultPath === vaultRoot &&
-      entry.conversationKey === conversationKey;
-    const sameSessionId =
-      requestedDemoSessionId !== undefined &&
-      entry.sessionId === requestedDemoSessionId;
-    if (
-      (sameScope || sameSessionId) &&
-      entry.permissionMode !== effectivePermissionMode
-    ) {
-      if (sameSessionId) {
-        requestedDemoSessionId = undefined;
-      }
-      demoSessions.delete(key);
-    }
-  }
-  const existingDemo = demoSessions.get(sessionKey);
-  const sessionId =
-    requestedDemoSessionId ||
-    existingDemo?.sessionId ||
+  const demo = await loadDemoBridge();
+  if (cancelledTurnIds.delete(turnId)) return '';
+  const demoSessionId =
+    requestedSessionId ||
+    cachedEntry?.sessionId ||
     `demo-session-${request.providerId}-${conversationKey || 'default'}`;
-  demoSessions.set(sessionKey, {
-    sessionId,
+  agentSessions.set(sessionKey, {
+    sessionId: demoSessionId,
     providerId: request.providerId,
-    vaultPath: vaultRoot,
+    vaultPath: effectiveVaultPath,
     conversationKey,
     model: normalizedModel,
     permissionMode: effectivePermissionMode,
   });
-
-  const turnState = {
-    cancelled: false,
-    timers: [] as ReturnType<typeof setTimeout>[],
-  };
-  activeSimulatedTurns.set(request.turnId, turnState);
-
-  const scheduleStep = (delayMs: number, fn: () => void) =>
-    new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        if (!turnState.cancelled) {
-          fn();
-        }
-        resolve();
-      }, delayMs);
-      turnState.timers.push(timer);
-    });
-
-  const demoFiles = getDemoFiles();
-  const targetPath =
-    request.activePath && demoFiles.has(request.activePath)
-      ? request.activePath
-      : `${DEMO_VAULT_ROOT}/Welcome to BeRead.md`;
-  const currentContent = demoFiles.get(targetPath) ?? '';
-  const fileName = targetPath.split('/').pop() ?? targetPath;
-
-  try {
-    onEvent({
-      type: 'session_ready',
-      sessionId,
-      providerId: request.providerId,
-      model: normalizedModel ?? `${request.providerId}-preview`,
-    });
-
-    await scheduleStep(140, () => {
-      onEvent({
-        type: 'thinking_delta',
-        turnId: request.turnId,
-        text: `Inspecting ${fileName} in ${vaultRoot} (${currentContent.length} chars)...\n`,
-      });
-    });
-    if (turnState.cancelled) return sessionId;
-
-    const readCallId = `call-read-${request.turnId}`;
-    await scheduleStep(160, () => {
-      onEvent({
-        type: 'tool_call_start',
-        turnId: request.turnId,
-        callId: readCallId,
-        toolName: 'Read',
-        inputPreview: targetPath,
-      });
-    });
-    if (turnState.cancelled) return sessionId;
-
-    await scheduleStep(180, () => {
-      onEvent({
-        type: 'tool_call_end',
-        turnId: request.turnId,
-        callId: readCallId,
-        ok: true,
-        summary: `Read ${currentContent.split('\n').length} lines`,
-      });
-    });
-    if (turnState.cancelled) return sessionId;
-
-    const plannedEdit = pickSimulatedEditForDemo(
-      targetPath,
-      currentContent,
-      request.prompt
-    );
-
-    let replyChunks: string[];
-
-    if (plannedEdit) {
-      const editCallId = `call-edit-${request.turnId}`;
-      await scheduleStep(160, () => {
-        onEvent({
-          type: 'tool_call_start',
-          turnId: request.turnId,
-          callId: editCallId,
-          toolName: 'Edit',
-          inputPreview: `${targetPath} — ${plannedEdit.summary}`,
-        });
-      });
-      if (turnState.cancelled) return sessionId;
-
-      await scheduleStep(240, () => {
-        demoFiles.set(targetPath, plannedEdit.nextContent);
-        demoModifiedMs.set(targetPath, Date.now());
-        const diffs = buildDemoFileBlockDiff(
-          targetPath,
-          currentContent,
-          plannedEdit.nextContent
-        );
-        if (diffs.length > 0) {
-          demoTurnDiffs.set(request.turnId, diffs);
-        }
-        onEvent({
-          type: 'file_touched',
-          turnId: request.turnId,
-          path: targetPath,
-          kind: 'write',
-        });
-        notifyDemoWatchers([targetPath], 'modified');
-        onEvent({
-          type: 'tool_call_end',
-          turnId: request.turnId,
-          callId: editCallId,
-          ok: true,
-          summary: plannedEdit.summary,
-        });
-      });
-      if (turnState.cancelled) return sessionId;
-
-      replyChunks = [
-        `已完成对 **${fileName}** 的更新：\n\n`,
-        `- ${plannedEdit.summary}\n`,
-        `- 其余 Markdown 段落、Frontmatter 与 HTML 注释均保持原样。\n\n`,
-        `你可以直接在画布中点击卡片文字做进一步微调，或点击下方 **Revert** 一键回退本轮修改。`,
-      ];
-    } else {
-      const headingMatches = currentContent
-        .split('\n')
-        .filter((line) => /^#{1,3}\s+/.test(line))
-        .slice(0, 4)
-        .map((line) => line.replace(/^#+\s+/, '').trim());
-
-      replyChunks = [
-        `我已读取 **${fileName}**（共 ${currentContent.split('\n').length} 行）。`,
-        headingMatches.length > 0
-          ? `\n\n文档主要结构包括：${headingMatches.map((h) => `「${h}」`).join('、')}。`
-          : '',
-        `\n\n当前为浏览器预览模式（${request.providerId} Demo 适配器）。如果你希望我直接改写文档中的卡片或段落，可以输入例如：「*更新 KPI 卡片延迟指标*」或「*在文末加一段 AI 总结卡片*」。`,
-      ];
-    }
-
-    for (const chunk of replyChunks) {
-      if (!chunk) continue;
-      await scheduleStep(110, () => {
-        onEvent({
-          type: 'text_delta',
-          turnId: request.turnId,
-          text: chunk,
-        });
-      });
-      if (turnState.cancelled) return sessionId;
-    }
-
-    await scheduleStep(80, () => {
-      const diffs = demoTurnDiffs.get(request.turnId);
-      if (diffs && diffs.length > 0) {
-        onEvent({
-          type: 'turn_diffs',
-          turnId: request.turnId,
-          vaultRoot: activeVaultRoot || vaultRoot,
-          diffs,
-        });
-        const payload: TurnDiffsPayload = {
-          turnId: request.turnId,
-          vaultRoot: activeVaultRoot || vaultRoot,
-          diffs,
-        };
-        for (const listener of demoTurnDiffListeners) {
-          listener(payload);
-        }
-      }
-      onEvent({
-        type: 'turn_complete',
-        turnId: request.turnId,
-        usage: {
-          inputTokens: 420,
-          outputTokens: 168,
-        },
-      });
-    });
-    return sessionId;
-  } finally {
-    activeSimulatedTurns.delete(request.turnId);
-  }
+  return demo.sendDemoAgentTurn(
+    request,
+    demoSessionId,
+    stripContextFromPrompt(request.prompt),
+    onEvent,
+    activeVaultRoot,
+    notifyLocalTurnDiffs
+  );
 }
 
 export async function cancelAgentTurn(turnId: string): Promise<void> {
-  const simTurn = activeSimulatedTurns.get(turnId);
-  if (simTurn) {
-    simTurn.cancelled = true;
-    for (const timer of simTurn.timers) {
-      clearTimeout(timer);
-    }
-    activeSimulatedTurns.delete(turnId);
+  if (loadedDemoBridge?.cancelDemoTurn(turnId)) {
     cancelledTurnIds.delete(turnId);
     return;
   }
-
   if (isTauriRuntime()) {
     const sessionId = tauriTurnToSession.get(turnId);
     if (sessionId) {
       await invoke('cancel_agent_turn', { sessionId });
       tauriTurnToSession.delete(turnId);
+      tauriTurnCleanups.get(turnId)?.();
       return;
     }
   }
-
   markTurnCancelled(turnId);
 }
 
-export async function respondAgentPermission(
+export const respondAgentPermission = (
   sessionId: string,
   requestId: string,
   approved: boolean
-): Promise<void> {
-  if (isTauriRuntime() && !sessionId.startsWith('demo-session-')) {
-    await invoke('respond_agent_permission', {
-      sessionId,
-      requestId,
-      approved,
-    });
-  }
-}
+): Promise<void> =>
+  invokeTauriVoid(
+    isTauriRuntime() && !sessionId.startsWith('demo-session-'),
+    'respond_agent_permission',
+    { sessionId, requestId, approved }
+  );
 
 export async function stopAgentSession(sessionId: string): Promise<void> {
-  for (const [k, v] of Array.from(tauriSessions.entries())) {
-    if (v.sessionId === sessionId) tauriSessions.delete(k);
-  }
-  tauriSessionChannels.delete(sessionId);
-  for (const [t, s] of Array.from(tauriTurnToSession.entries())) {
-    if (s === sessionId) tauriTurnToSession.delete(t);
-  }
-  for (const [k, v] of Array.from(demoSessions.entries())) {
-    if (v.sessionId === sessionId) demoSessions.delete(k);
-  }
-
-  if (isTauriRuntime() && !sessionId.startsWith('demo-session-')) {
-    await invoke('stop_agent_session', { sessionId });
-  }
+  evictAgentSessions({ sessionId }, false);
+  await invokeTauriVoid(
+    isTauriRuntime() && !sessionId.startsWith('demo-session-'),
+    'stop_agent_session',
+    { sessionId }
+  );
 }
 
-export async function setAgentSessionModel(
-  sessionId: string,
-  model: string | null
-): Promise<void> {
-  if (!sessionId) return;
-  const normalized = model?.trim() || null;
-  if (isTauriRuntime() && !sessionId.startsWith('demo-session-')) {
-    await invoke('set_agent_session_model', {
-      sessionId,
-      model: normalized,
-    });
-  }
-  for (const [key, entry] of Array.from(tauriSessions.entries())) {
-    if (entry.sessionId === sessionId) {
-      tauriSessions.delete(key);
-      const nextKey = buildSessionCacheKey(
-        entry.providerId,
-        entry.vaultPath,
-        entry.conversationKey,
-        normalized,
-        entry.permissionMode
-      );
-      tauriSessions.set(nextKey, { ...entry, model: normalized });
-    }
-  }
-}
-
-const CHAT_SESSION_STORAGE_PREFIX = 'beread.chatSessions.v1::';
-
-function chatSessionStorageKey(vaultPath: string): string {
-  return `${CHAT_SESSION_STORAGE_PREFIX}${vaultPath}`;
-}
-
-function emptyVaultChatStoreData(vaultPath: string): VaultChatStoreData {
-  return {
-    version: 1,
-    vaultPath,
-    activeSessionId: null,
-    sessions: [],
-  };
-}
-
-function normalizeVaultChatStoreData(
-  vaultPath: string,
-  raw: unknown
-): VaultChatStoreData {
+function normalizeVaultChatStoreData(vaultPath: string, raw: unknown): VaultChatStoreData {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return emptyVaultChatStoreData(vaultPath);
+    return { version: 1, vaultPath, activeSessionId: null, sessions: [] };
   }
   const obj = raw as Partial<VaultChatStoreData>;
-  const sessions = Array.isArray(obj.sessions)
-    ? (obj.sessions.filter(
-        (s): s is PersistedChatSession =>
-          Boolean(s && typeof s === 'object' && typeof s.id === 'string')
-      ) as PersistedChatSession[])
-    : [];
-  const activeSessionId =
-    typeof obj.activeSessionId === 'string' && obj.activeSessionId.length > 0
-      ? obj.activeSessionId
-      : null;
   return {
     version: typeof obj.version === 'number' && Number.isFinite(obj.version) ? obj.version : 1,
     vaultPath,
-    activeSessionId,
-    sessions,
+    activeSessionId:
+      typeof obj.activeSessionId === 'string' && obj.activeSessionId.length > 0
+        ? obj.activeSessionId
+        : null,
+    sessions: Array.isArray(obj.sessions)
+      ? obj.sessions.filter(
+          (s): s is PersistedChatSession =>
+            Boolean(s && typeof s === 'object' && typeof s.id === 'string')
+        )
+      : [],
   };
 }
 
-export async function loadVaultChatSessions(
-  vaultPath: string
-): Promise<VaultChatStoreData> {
-  if (isTauriRuntime() && vaultPath && !isDemoPath(vaultPath)) {
-    const loaded = await invoke<VaultChatStoreData>('load_vault_chat_sessions', {
-      vaultPath,
-    });
-    return normalizeVaultChatStoreData(vaultPath, loaded);
-  }
-
-  if (typeof window === 'undefined' || !window.localStorage || !vaultPath) {
-    return emptyVaultChatStoreData(vaultPath);
-  }
-  try {
-    const raw = window.localStorage.getItem(chatSessionStorageKey(vaultPath));
-    if (!raw) return emptyVaultChatStoreData(vaultPath);
-    return normalizeVaultChatStoreData(vaultPath, JSON.parse(raw));
-  } catch {
-    return emptyVaultChatStoreData(vaultPath);
-  }
+export async function loadVaultChatSessions(vaultPath: string): Promise<VaultChatStoreData> {
+  const raw = await callBridge<unknown>(
+    isTauriRuntime() && Boolean(vaultPath) && !isDemoPath(vaultPath),
+    'load_vault_chat_sessions',
+    { vaultPath },
+    (d) => d.loadVaultChatSessionsRaw(vaultPath)
+  );
+  return normalizeVaultChatStoreData(vaultPath, raw);
 }
 
-function toPersistedSession(
-  session: ChatConversation | PersistedChatSession
-): PersistedChatSession {
-  return {
+export function saveVaultChatSession(
+  vaultPath: string,
+  session: ChatConversation | PersistedChatSession,
+  activeSessionId: string | null
+): Promise<void> {
+  if (!vaultPath) return Promise.resolve();
+  const persisted: PersistedChatSession = {
     id: session.id,
     title: session.title,
     createdAt: session.createdAt,
@@ -2927,740 +1415,178 @@ function toPersistedSession(
     associatedDocs: [...session.associatedDocs],
     messages: session.messages,
   };
+  return callBridge<void>(
+    isTauriRuntime() && !isDemoPath(vaultPath),
+    'save_vault_chat_session',
+    { vaultPath, session: persisted, activeSessionId },
+    (d) => d.saveVaultChatSession(vaultPath, persisted, activeSessionId, normalizeVaultChatStoreData)
+  );
 }
 
-export async function saveVaultChatSession(
-  vaultPath: string,
-  session: ChatConversation | PersistedChatSession,
-  activeSessionId: string | null
-): Promise<void> {
-  if (!vaultPath) return;
-  const persisted = toPersistedSession(session);
-  if (isTauriRuntime() && !isDemoPath(vaultPath)) {
-    await invoke<void>('save_vault_chat_session', {
-      vaultPath,
-      session: persisted,
-      activeSessionId,
-    });
-    return;
-  }
-
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      const raw = window.localStorage.getItem(chatSessionStorageKey(vaultPath));
-      const existing = raw
-        ? normalizeVaultChatStoreData(vaultPath, JSON.parse(raw))
-        : emptyVaultChatStoreData(vaultPath);
-      const nextSessions = existing.sessions.filter((s) => s.id !== persisted.id);
-      nextSessions.push(persisted);
-      nextSessions.sort((a, b) => {
-        if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
-        if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
-        return a.id.localeCompare(b.id);
-      });
-      const normalized = normalizeVaultChatStoreData(vaultPath, {
-        version: existing.version || 1,
-        vaultPath,
-        activeSessionId,
-        sessions: nextSessions.slice(0, 50),
-      });
-      window.localStorage.setItem(
-        chatSessionStorageKey(vaultPath),
-        JSON.stringify(normalized)
-      );
-    } catch {
-      // Ignore storage quota or private-mode errors.
-    }
-  }
-}
-
-export async function saveVaultChatSessions(
-  vaultPath: string,
-  data: VaultChatStoreData
-): Promise<void> {
+export function saveVaultChatSessions(vaultPath: string, data: VaultChatStoreData): Promise<void> {
   const normalized = normalizeVaultChatStoreData(vaultPath, data);
-  if (isTauriRuntime() && vaultPath && !isDemoPath(vaultPath)) {
-    await invoke<void>('save_vault_chat_sessions', {
-      vaultPath,
-      data: normalized,
-    });
-    return;
-  }
-
-  if (typeof window !== 'undefined' && window.localStorage && vaultPath) {
-    try {
-      window.localStorage.setItem(
-        chatSessionStorageKey(vaultPath),
-        JSON.stringify(normalized)
-      );
-    } catch {
-      // Ignore storage quota or private-mode errors.
-    }
-  }
+  return callBridge<void>(
+    isTauriRuntime() && Boolean(vaultPath) && !isDemoPath(vaultPath),
+    'save_vault_chat_sessions',
+    { vaultPath, data: normalized },
+    (d) => d.saveVaultChatSessions(vaultPath, normalized)
+  );
 }
 
-function getDemoChatStorageUsage(vaultPath?: string | null): StorageUsageInfo {
-  const dirPath = `${DEMO_VAULT_ROOT}/.beread/chat-sessions`;
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return { dirPath, totalBytes: 0, cleanableBytes: 0, fileCount: 0, cleanableCount: 0 };
+export const getChatHistoryStorageUsage = (vaultPath?: string | null): Promise<StorageUsageInfo> =>
+  storageBridge(vaultPath, 'get_chat_history_storage_usage', (d) =>
+    d.getChatHistoryStorageUsage(vaultPath)
+  );
+
+export const clearChatHistoryStorage = (vaultPath?: string | null): Promise<StorageUsageInfo> =>
+  storageBridge(vaultPath, 'clear_chat_history_storage', (d) =>
+    d.clearChatHistoryStorage(vaultPath)
+  );
+
+export const getSnapshotStorageUsage = (vaultPath?: string | null): Promise<StorageUsageInfo> =>
+  storageBridge(vaultPath, 'get_snapshot_storage_usage', (d) => d.getSnapshotStorageUsage());
+
+export const clearSnapshotStorage = (vaultPath?: string | null): Promise<StorageUsageInfo> =>
+  storageBridge(vaultPath, 'clear_snapshot_storage', (d) => d.clearSnapshotStorage());
+
+export const pruneVaultSnapshots = (vaultPath?: string | null): Promise<StorageUsageInfo> =>
+  storageBridge(vaultPath, 'prune_vault_snapshots', (d) => d.getSnapshotStorageUsage());
+
+export async function computeTurnDiffs(turnId: string): Promise<FileTurnDiff[]> {
+  if (!(loadedDemoBridge?.hasDemoTurnData(turnId) ?? false) && shouldUseTauriForPath()) {
+    return normalizeRawFileBlockDiffs(
+      await invoke<RustFileBlockDiffs[]>('compute_turn_diffs', { turnId })
+    );
   }
-  try {
-    let totalBytes = 0;
-    let fileCount = 0;
-    if (vaultPath) {
-      const raw = window.localStorage.getItem(chatSessionStorageKey(vaultPath));
-      if (raw !== null) {
-        totalBytes = textEncoder.encode(raw).length;
-        fileCount = 1;
-      }
-    } else {
-      for (let i = 0; i < window.localStorage.length; i++) {
-        const key = window.localStorage.key(i);
-        if (key && key.startsWith(CHAT_SESSION_STORAGE_PREFIX)) {
-          const val = window.localStorage.getItem(key) ?? '';
-          totalBytes += textEncoder.encode(val).length;
-          fileCount += 1;
-        }
-      }
-    }
-    return {
-      dirPath,
-      totalBytes,
-      cleanableBytes: totalBytes,
-      fileCount,
-      cleanableCount: fileCount,
-    };
-  } catch {
-    return { dirPath, totalBytes: 0, cleanableBytes: 0, fileCount: 0, cleanableCount: 0 };
-  }
+  return (await loadDemoBridge()).computeTurnDiffs(turnId);
 }
 
-export async function getChatHistoryStorageUsage(
-  vaultPath?: string | null
-): Promise<StorageUsageInfo> {
-  if (isTauriRuntime() && (!vaultPath || !isDemoPath(vaultPath))) {
-    return invoke<StorageUsageInfo>('get_chat_history_storage_usage', {
-      vaultPath: vaultPath ?? null,
-    });
-  }
-  return getDemoChatStorageUsage(vaultPath);
-}
-
-export async function clearChatHistoryStorage(
-  vaultPath?: string | null
-): Promise<StorageUsageInfo> {
-  if (isTauriRuntime() && (!vaultPath || !isDemoPath(vaultPath))) {
-    return invoke<StorageUsageInfo>('clear_chat_history_storage', {
-      vaultPath: vaultPath ?? null,
-    });
-  }
-
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
-      if (vaultPath) {
-        window.localStorage.removeItem(chatSessionStorageKey(vaultPath));
-      } else {
-        const keysToRemove: string[] = [];
-        for (let i = 0; i < window.localStorage.length; i++) {
-          const key = window.localStorage.key(i);
-          if (key && key.startsWith(CHAT_SESSION_STORAGE_PREFIX)) {
-            keysToRemove.push(key);
-          }
-        }
-        for (const key of keysToRemove) {
-          window.localStorage.removeItem(key);
-        }
-      }
-    } catch {
-      // Ignore storage errors.
-    }
-  }
-  return {
-    dirPath: `${DEMO_VAULT_ROOT}/.beread/chat-sessions`,
-    totalBytes: 0,
-    cleanableBytes: 0,
-    fileCount: 0,
-    cleanableCount: 0,
-  };
-}
-
-function getDemoSnapshotStorageUsage(): StorageUsageInfo {
-  let totalBytes = 0;
-  let fileCount = 0;
-  for (const snap of demoSnapshots.values()) {
-    for (const content of snap.values()) {
-      totalBytes += textEncoder.encode(content).length;
-      fileCount += 1;
-    }
-  }
-  for (const content of demoBackups.values()) {
-    totalBytes += textEncoder.encode(content).length;
-    fileCount += 1;
-  }
-  return {
-    dirPath: `${DEMO_VAULT_ROOT}/.beread/snapshots`,
-    totalBytes,
-    cleanableBytes: totalBytes,
-    fileCount,
-    cleanableCount: fileCount,
-  };
-}
-
-export async function getSnapshotStorageUsage(
-  vaultPath?: string | null
-): Promise<StorageUsageInfo> {
-  if (isTauriRuntime() && (!vaultPath || !isDemoPath(vaultPath))) {
-    return invoke<StorageUsageInfo>('get_snapshot_storage_usage', {
-      vaultPath: vaultPath ?? null,
-    });
-  }
-  return getDemoSnapshotStorageUsage();
-}
-
-export async function clearSnapshotStorage(
-  vaultPath?: string | null
-): Promise<StorageUsageInfo> {
-  if (isTauriRuntime() && (!vaultPath || !isDemoPath(vaultPath))) {
-    return invoke<StorageUsageInfo>('clear_snapshot_storage', {
-      vaultPath: vaultPath ?? null,
-    });
-  }
-  demoSnapshots.clear();
-  demoBackups.clear();
-  demoTurnDiffs.clear();
-  demoAcceptedBlocks.clear();
-  return {
-    dirPath: `${DEMO_VAULT_ROOT}/.beread/snapshots`,
-    totalBytes: 0,
-    cleanableBytes: 0,
-    fileCount: 0,
-    cleanableCount: 0,
-  };
-}
-
-export async function pruneVaultSnapshots(
-  vaultPath?: string | null
-): Promise<StorageUsageInfo> {
-  if (isTauriRuntime() && (!vaultPath || !isDemoPath(vaultPath))) {
-    return invoke<StorageUsageInfo>('prune_vault_snapshots', {
-      vaultPath: vaultPath ?? null,
-    });
-  }
-  return getDemoSnapshotStorageUsage();
-}
-
-export async function computeTurnDiffs(
-  turnId: string
-): Promise<FileTurnDiff[]> {
-  if (
-    !demoTurnDiffs.has(turnId) &&
-    !demoSnapshots.has(turnId) &&
-    shouldUseTauriForPath()
-  ) {
-    const raw = await invoke<RustFileBlockDiffs[]>('compute_turn_diffs', {
-      turnId,
-    });
-    return normalizeRawFileBlockDiffs(raw);
-  }
-
-  const snap = demoSnapshots.get(turnId);
-  if (!snap) {
-    return demoTurnDiffs.get(turnId) ?? [];
-  }
-
-  const demoFiles = getDemoFiles();
-  const refreshed: FileTurnDiff[] = [];
-  for (const [filePath, oldContent] of snap.entries()) {
-    const currentContent = demoFiles.get(filePath) ?? '';
-    const fileDiffs = buildDemoFileBlockDiff(filePath, oldContent, currentContent);
-    const acceptedSet = demoAcceptedBlocks.get(`${turnId}::${filePath}`);
-    for (const fd of fileDiffs) {
-      const remaining = acceptedSet
-        ? fd.diffs.filter((b) => !b.blockId || !acceptedSet.has(b.blockId))
-        : fd.diffs;
-      if (remaining.length > 0) {
-        refreshed.push({ ...fd, diffs: remaining });
-      }
-    }
-  }
-
-  if (refreshed.length > 0) {
-    demoTurnDiffs.set(turnId, refreshed);
-  } else {
-    demoTurnDiffs.delete(turnId);
-  }
-  return refreshed;
-}
-
-export async function acceptBlockDiff(
+export const acceptBlockDiff = (
   vaultPath: string,
   turnId: string,
   filePath: string,
   blockId: string
-): Promise<void> {
-  if (!isTauriRuntime() || isDemoPath(vaultPath) || isDemoPath(filePath)) {
-    try {
-      const absPath = resolveDemoPath(filePath);
-      const key = `${turnId}::${absPath}`;
-      let setForFile = demoAcceptedBlocks.get(key);
-      if (!setForFile) {
-        setForFile = new Set<string>();
-        demoAcceptedBlocks.set(key, setForFile);
-      }
-      setForFile.add(blockId);
-    } catch {
-      // Ignore invalid demo path in non-Tauri preview.
-    }
-    return;
-  }
-  await invoke('accept_block_diff', {
-    vaultRoot: vaultPath,
-    turnId,
-    filePath,
-    blockId,
-  });
-}
+): Promise<void> =>
+  callBridge<void>(
+    isTauriRuntime() && !isDemoPath(vaultPath) && !isDemoPath(filePath),
+    'accept_block_diff',
+    { vaultRoot: vaultPath, turnId, filePath, blockId },
+    (d) => d.acceptBlockDiff(turnId, filePath, blockId)
+  );
 
-export async function acceptAllBlockDiffs(
-  turnId: string,
-  vaultRoot?: string | null
-): Promise<void> {
-  const effectiveVault = vaultRoot?.trim() || activeVaultRoot;
-  if (!isTauriRuntime() || isDemoPath(effectiveVault)) {
-    demoTurnDiffs.delete(turnId);
-    for (const key of Array.from(demoAcceptedBlocks.keys())) {
-      if (key.startsWith(`${turnId}::`)) {
-        demoAcceptedBlocks.delete(key);
-      }
-    }
-    return;
-  }
-  await invoke('accept_all_block_diffs', {
-    turnId,
-    vaultRoot: vaultRoot ?? null,
-  });
-}
+export const acceptAllBlockDiffs = (turnId: string, vaultRoot?: string | null): Promise<void> =>
+  callBridge<void>(
+    isTauriRuntime() && !isDemoPath(vaultRoot?.trim() || activeVaultRoot),
+    'accept_all_block_diffs',
+    { turnId, vaultRoot: vaultRoot ?? null },
+    (d) => d.acceptAllBlockDiffs(turnId)
+  );
 
-export async function rejectBlockDiff(
+export const rejectBlockDiff = (
   turnId: string,
   path: string,
   blockIndex: number,
   blockId?: string,
   expectedSha256?: string
-): Promise<void> {
-  if (!demoTurnDiffs.has(turnId) && !demoSnapshots.has(turnId) && shouldUseTauriForPath(path)) {
-    await invoke('reject_block_diff', {
+): Promise<void> =>
+  callBridge<void>(
+    !(loadedDemoBridge?.hasDemoTurnData(turnId) ?? false) && shouldUseTauriForPath(path),
+    'reject_block_diff',
+    {
       turnId,
       filePath: path,
       blockId: blockId ?? `blk-${blockIndex}`,
       expectedSha256: expectedSha256 ?? null,
-    });
-    return;
-  }
-
-  const absPath = resolveDemoPath(path);
-  const fileDiffs = demoTurnDiffs.get(turnId);
-  const targetDiff = fileDiffs?.find(
-    (d) => d.path === absPath || d.relPath === path || d.path === path
+    },
+    (d) => d.rejectBlockDiff(turnId, path, blockIndex, blockId, expectedSha256)
   );
-  const block =
-    (blockId ? targetDiff?.diffs?.find((b) => b.blockId === blockId) : undefined) ??
-    targetDiff?.diffs?.[blockIndex];
-
-  const demoFiles = getDemoFiles();
-  const currentContent = demoFiles.get(absPath);
-  if (expectedSha256 && currentContent !== undefined) {
-    const currentSha = await computeSha256Hex(currentContent);
-    if (currentSha !== expectedSha256) {
-      throw new Error('该文件在 AI 修改后又被改动过，已停止撤销以免覆盖新内容。');
-    }
-  }
-  if (block && currentContent !== undefined) {
-    const fileBytes = textEncoder.encode(currentContent);
-    const inRange =
-      block.newStartByte >= 0 &&
-      block.newEndByte >= block.newStartByte &&
-      block.newEndByte <= fileBytes.length;
-    // Only revert when the span still holds exactly what the AI wrote; otherwise the
-    // user or a later turn changed it and reverting would clobber that newer content.
-    const stillAiText =
-      inRange &&
-      textDecoder.decode(fileBytes.subarray(block.newStartByte, block.newEndByte)) ===
-        (block.newText ?? '');
-    if (!stillAiText) {
-      throw new Error('该段内容在 AI 修改后又被改动过，已停止撤销以免覆盖新内容。');
-    }
-    {
-      const replacementBytes = textEncoder.encode(block.oldText ?? '');
-      const nextBytes = new Uint8Array(
-        fileBytes.length - (block.newEndByte - block.newStartByte) + replacementBytes.length
-      );
-      nextBytes.set(fileBytes.subarray(0, block.newStartByte), 0);
-      nextBytes.set(replacementBytes, block.newStartByte);
-      nextBytes.set(
-        fileBytes.subarray(block.newEndByte),
-        block.newStartByte + replacementBytes.length
-      );
-      demoFiles.set(absPath, textDecoder.decode(nextBytes));
-      demoModifiedMs.set(absPath, Date.now());
-      notifyDemoWatchers([absPath], 'modified');
-      return;
-    }
-  }
-
-  const snap = demoSnapshots.get(turnId);
-  const original = snap?.get(absPath);
-  if (original !== undefined) {
-    demoFiles.set(absPath, original);
-    demoModifiedMs.set(absPath, Date.now());
-    notifyDemoWatchers([absPath], 'modified');
-  }
-}
 
 export async function listenTurnDiffs(
   onDiffs: (payload: TurnDiffsPayload) => void
 ): Promise<() => void> {
-  demoTurnDiffListeners.add(onDiffs);
-
-  let unlistenTauri: (() => void) | null = null;
-  if (isTauriRuntime()) {
-    const { listen } = await import('@tauri-apps/api/event');
-    interface RustTurnDiffsPayload {
-      turnId: string;
-      vaultRoot?: string;
-      diffs: RustFileBlockDiffs[];
-    }
-    unlistenTauri = await listen<RustTurnDiffsPayload>('agent:turn-diffs', (event) => {
-      if (!event.payload) return;
-      const normalized: TurnDiffsPayload = {
-        turnId: event.payload.turnId,
-        vaultRoot: event.payload.vaultRoot,
-        diffs: normalizeRawFileBlockDiffs(event.payload.diffs),
-      };
-      onDiffs(normalized);
-    });
+  interface RustTurnDiffsPayload {
+    turnId: string;
+    vaultRoot?: string;
+    diffs: RustFileBlockDiffs[];
   }
-
-  return () => {
-    demoTurnDiffListeners.delete(onDiffs);
-    if (unlistenTauri) {
-      unlistenTauri();
-      unlistenTauri = null;
+  localTurnDiffListeners.add(onDiffs);
+  let sub: TauriEventSubscription | null = null;
+  if (isTauriRuntime()) {
+    sub = createTauriEventSubscription<RustTurnDiffsPayload>('agent:turn-diffs', (payload) => {
+      if (!payload) return;
+      onDiffs({
+        turnId: payload.turnId,
+        vaultRoot: payload.vaultRoot,
+        diffs: normalizeRawFileBlockDiffs(payload.diffs),
+      });
+    });
+    try {
+      await sub.ready;
+    } catch (err) {
+      localTurnDiffListeners.delete(onDiffs);
+      sub.dispose();
+      throw err;
     }
+  }
+  return () => {
+    localTurnDiffListeners.delete(onDiffs);
+    sub?.dispose();
   };
 }
 
 // --- Diagnostics logging & App updater IPC bridges ---
 
-const LOG_LEVEL_SEVERITY: Record<LogLevel, number> = {
-  debug: 10,
-  info: 20,
-  warn: 30,
-  error: 40,
-};
-
-const MAX_DEMO_LOG_ENTRIES = 200;
-let demoLogLevel: LogLevel = 'info';
-const demoLogEntries: LogEntry[] = [];
-
-const demoUpdaterListeners: Set<(snapshot: AppUpdateSnapshot) => void> = new Set();
-
-let demoUpdateSnapshot: AppUpdateSnapshot = {
-  currentVersion: '0.1.0',
-  currentBuild: 0,
-  edition: 'dev',
-  runningChannel: 'stable',
-  updateChannel: 'stable',
-  allowsAppUpdates: false,
-  autoUpdateEnabled: true,
-  checkStatus: 'neverChecked',
-  lastCheckedAt: null,
-  lastError: null,
-  availableUpdate: null,
-  stagedVersion: null,
-  installProgress: {
-    phase: 'idle',
-    targetVersion: null,
-    downloadedBytes: 0,
-    totalBytes: null,
-    fraction: 0,
-    message: null,
-  },
-  whatsNew: null,
-  changelogEntries: [],
-  openVersionPageOnLaunch: false,
-};
-
-function cloneDemoUpdateSnapshot(): AppUpdateSnapshot {
-  return {
-    ...demoUpdateSnapshot,
-    availableUpdate: demoUpdateSnapshot.availableUpdate
-      ? { ...demoUpdateSnapshot.availableUpdate }
-      : null,
-    installProgress: { ...demoUpdateSnapshot.installProgress },
-    whatsNew: demoUpdateSnapshot.whatsNew
-      ? {
-          ...demoUpdateSnapshot.whatsNew,
-          entries: demoUpdateSnapshot.whatsNew.entries.map((e) => ({ ...e })),
-        }
-      : null,
-    changelogEntries: demoUpdateSnapshot.changelogEntries.map((e) => ({ ...e })),
-  };
-}
-
-function notifyDemoUpdaterListeners(): void {
-  const snapshot = cloneDemoUpdateSnapshot();
-  for (const listener of demoUpdaterListeners) {
-    listener(snapshot);
-  }
-}
-
-function buildDemoLogInfo(): LogInfo {
-  const totalBytes = demoLogEntries.reduce(
-    (sum, entry) => sum + textEncoder.encode(entry.raw).length + 1,
-    0
-  );
-  return {
-    logDir: `${DEMO_VAULT_ROOT}/.beread/logs`,
-    currentLogPath: `${DEMO_VAULT_ROOT}/.beread/logs/beread.log`,
-    level: demoLogLevel,
-    totalBytes,
-    cleanableBytes: 0,
-    fileCount: demoLogEntries.length > 0 ? 1 : 0,
-    cleanableCount: 0,
-  };
-}
-
-export async function logFrontendEvent(
+export const logFrontendEvent = (
   level: LogLevel,
   target: string,
   message: string
-): Promise<void> {
-  if (isTauriRuntime()) {
-    await invoke('log_frontend_event', { level, target, message });
-    return;
-  }
-
-  if (LOG_LEVEL_SEVERITY[level] < LOG_LEVEL_SEVERITY[demoLogLevel]) {
-    return;
-  }
-  const timestamp = new Date().toISOString();
-  const raw = `${timestamp} [${level.toUpperCase()}] ${target}: ${message}`;
-  demoLogEntries.push({ timestamp, level, target, message, raw });
-  if (demoLogEntries.length > MAX_DEMO_LOG_ENTRIES) {
-    demoLogEntries.splice(0, demoLogEntries.length - MAX_DEMO_LOG_ENTRIES);
-  }
-}
+): Promise<void> =>
+  tauriOrDemo<void>('log_frontend_event', (d) => d.logFrontendEvent(level, target, message), {
+    level,
+    target,
+    message,
+  });
 
 export async function getLogInfo(): Promise<LogInfo> {
-  const info = isTauriRuntime()
-    ? await invoke<LogInfo>('get_log_info')
-    : buildDemoLogInfo();
-  if (info?.level) {
-    setCachedFrontendLogLevel(info.level);
-  }
+  const info = await tauriOrDemo('get_log_info', (d) => d.getLogInfo());
+  if (info?.level) setCachedFrontendLogLevel(info.level);
   return info;
 }
 
 export async function setLogLevel(level: LogLevel): Promise<LogInfo> {
-  let info: LogInfo;
-  if (isTauriRuntime()) {
-    info = await invoke<LogInfo>('set_log_level', { level });
-  } else {
-    demoLogLevel = level;
-    info = buildDemoLogInfo();
-  }
+  const info = await tauriOrDemo('set_log_level', (d) => d.setLogLevel(level), { level });
   setCachedFrontendLogLevel(info?.level ?? level);
   return info;
 }
 
-export async function readRecentLogs(
-  maxLines?: number,
-  minLevel?: LogLevel
-): Promise<LogEntry[]> {
-  if (isTauriRuntime()) {
-    return invoke<LogEntry[]>('read_recent_logs', {
-      maxLines: maxLines ?? null,
-      minLevel: minLevel ?? null,
-    });
-  }
+export const readRecentLogs = (maxLines?: number, minLevel?: LogLevel): Promise<LogEntry[]> =>
+  tauriOrDemo('read_recent_logs', (d) => d.readRecentLogs(maxLines, minLevel), {
+    maxLines: maxLines ?? null,
+    minLevel: minLevel ?? null,
+  });
 
-  const threshold = minLevel ? LOG_LEVEL_SEVERITY[minLevel] : 0;
-  const filtered = demoLogEntries.filter(
-    (entry) => LOG_LEVEL_SEVERITY[entry.level] >= threshold
-  );
-  if (maxLines !== undefined) {
-    if (maxLines <= 0) {
-      return [];
-    }
-    return filtered.slice(-maxLines);
-  }
-  return [...filtered];
-}
+export const openLogDir = (): Promise<void> => invokeTauriVoid(isTauriRuntime(), 'open_log_dir');
 
-export async function openLogDir(): Promise<void> {
-  if (isTauriRuntime()) {
-    await invoke('open_log_dir');
-  }
-}
+export const clearOldLogs = (): Promise<LogInfo> =>
+  tauriOrDemo('clear_old_logs', (d) => d.clearOldLogs());
 
-export async function clearOldLogs(): Promise<LogInfo> {
-  if (isTauriRuntime()) {
-    return invoke<LogInfo>('clear_old_logs');
-  }
-  demoLogEntries.length = 0;
-  return buildDemoLogInfo();
-}
+export const getDiagnosticsSummary = (): Promise<string> =>
+  tauriOrDemo('get_diagnostics_summary', (d) => d.getDiagnosticsSummary());
 
-export async function getDiagnosticsSummary(): Promise<string> {
-  if (isTauriRuntime()) {
-    return invoke<string>('get_diagnostics_summary');
-  }
+export const exportDiagnosticsLog = (): Promise<string | null> =>
+  tauriOrDemo('export_diagnostics_log', (d) => d.exportDiagnosticsLog());
 
-  const info = buildDemoLogInfo();
-  return [
-    `BeRead Diagnostics Summary (Browser Preview)`,
-    `Version: ${demoUpdateSnapshot.currentVersion} (${demoUpdateSnapshot.edition})`,
-    `Log Level: ${info.level}`,
-    `Log Entries: ${demoLogEntries.length}`,
-    `Update Check Status: ${demoUpdateSnapshot.checkStatus}`,
-  ].join('\n');
-}
+export const getAppUpdateState = (): Promise<AppUpdateSnapshot> =>
+  updaterBridge('get_app_update_state');
 
-export async function exportDiagnosticsLog(
-  destPath?: string
-): Promise<string | null> {
-  if (isTauriRuntime()) {
-    return invoke<string | null>('export_diagnostics_log', {
-      destPath: destPath ?? null,
-    });
-  }
+export const checkForUpdates = (manual?: boolean): Promise<AppUpdateSnapshot> =>
+  updaterBridge('check_for_updates', { manual: Boolean(manual) });
 
-  const summary = await getDiagnosticsSummary();
-  const lines = demoLogEntries.map((entry) => entry.raw);
-  const content = [
-    summary,
-    '',
-    '--- In-Memory Ring Buffer ---',
-    ...(lines.length > 0 ? lines : ['(no buffered entries)']),
-    '',
-  ].join('\n');
+export const setAutoUpdateEnabled = (enabled: boolean): Promise<AppUpdateSnapshot> =>
+  updaterBridge('set_auto_update_enabled', { enabled });
 
-  if (typeof document === 'undefined' || typeof URL === 'undefined') {
-    return null;
-  }
-
-  const today = new Date().toISOString().slice(0, 10);
-  const defaultName = `beread-diagnostics-${today}.log`;
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  try {
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = defaultName;
-    anchor.style.display = 'none';
-    document.body?.appendChild(anchor);
-    anchor.click();
-    document.body?.removeChild(anchor);
-    return defaultName;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-export async function getAppUpdateState(): Promise<AppUpdateSnapshot> {
-  if (isTauriRuntime()) {
-    return invoke<AppUpdateSnapshot>('get_app_update_state');
-  }
-  return cloneDemoUpdateSnapshot();
-}
-
-export async function checkForUpdates(
-  manual?: boolean
-): Promise<AppUpdateSnapshot> {
-  if (isTauriRuntime()) {
-    return invoke<AppUpdateSnapshot>('check_for_updates', {
-      manual: Boolean(manual),
-    });
-  }
-
-  demoUpdateSnapshot = {
-    ...demoUpdateSnapshot,
-    checkStatus: 'upToDate',
-    lastCheckedAt: new Date().toISOString(),
-    lastError: null,
-  };
-  notifyDemoUpdaterListeners();
-  return cloneDemoUpdateSnapshot();
-}
-
-export async function setAutoUpdateEnabled(
-  enabled: boolean
-): Promise<AppUpdateSnapshot> {
-  if (isTauriRuntime()) {
-    return invoke<AppUpdateSnapshot>('set_auto_update_enabled', { enabled });
-  }
-
-  demoUpdateSnapshot = {
-    ...demoUpdateSnapshot,
-    autoUpdateEnabled: enabled,
-  };
-  notifyDemoUpdaterListeners();
-  return cloneDemoUpdateSnapshot();
-}
-
-export async function setUpdateChannel(
-  channel: UpdateChannel
-): Promise<AppUpdateSnapshot> {
-  if (isTauriRuntime()) {
-    return invoke<AppUpdateSnapshot>('set_update_channel', { channel });
-  }
-
-  const channelIncludes = (sub: UpdateChannel, cand: UpdateChannel): boolean => {
-    if (sub === 'beta') return true;
-    if (sub === 'preview') return cand === 'stable' || cand === 'preview';
-    return cand === 'stable';
-  };
-  const inferChannel = (version: string): UpdateChannel => {
-    if (/-beta\.\d+$/i.test(version)) return 'beta';
-    if (/-preview\.\d+$/i.test(version)) return 'preview';
-    return 'stable';
-  };
-
-  let nextAvailable = demoUpdateSnapshot.availableUpdate;
-  let nextStaged = demoUpdateSnapshot.stagedVersion;
-  let nextStatus = demoUpdateSnapshot.checkStatus;
-  let nextProgress = demoUpdateSnapshot.installProgress;
-
-  if (nextAvailable && !channelIncludes(channel, inferChannel(nextAvailable.version))) {
-    nextAvailable = null;
-    nextStatus = 'upToDate';
-  }
-  if (nextStaged && !channelIncludes(channel, inferChannel(nextStaged))) {
-    nextStaged = null;
-    if (nextProgress.phase === 'ready') {
-      nextProgress = {
-        phase: 'idle',
-        targetVersion: null,
-        downloadedBytes: 0,
-        totalBytes: null,
-        fraction: 0,
-        message: null,
-      };
-    }
-  }
-
-  demoUpdateSnapshot = {
-    ...demoUpdateSnapshot,
-    updateChannel: channel,
-    availableUpdate: nextAvailable,
-    stagedVersion: nextStaged,
-    checkStatus: nextStatus,
-    installProgress: nextProgress,
-  };
-  notifyDemoUpdaterListeners();
-  return cloneDemoUpdateSnapshot();
-}
+export const setUpdateChannel = (channel: UpdateChannel): Promise<AppUpdateSnapshot> =>
+  updaterBridge('set_update_channel', { channel });
 
 export async function syncInstallBlockers(
   hasUnsavedEdits: boolean,
@@ -3668,115 +1594,154 @@ export async function syncInstallBlockers(
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
-    await invoke('sync_install_blockers', {
-      hasUnsavedEdits,
-      hasActiveAgentTurn,
-    });
+    await invoke('sync_install_blockers', { hasUnsavedEdits, hasActiveAgentTurn });
   } catch {
     // Non-fatal; installAvailableUpdate also passes blocker flags explicitly.
   }
 }
 
-export async function installAvailableUpdate(
+export const installAvailableUpdate = (
   hasUnsavedEdits: boolean,
   hasActiveAgentTurn: boolean
-): Promise<AppUpdateSnapshot> {
-  if (isTauriRuntime()) {
-    return invoke<AppUpdateSnapshot>('install_available_update', {
-      hasUnsavedEdits,
-      hasActiveAgentTurn,
-    });
-  }
+): Promise<AppUpdateSnapshot> =>
+  updaterBridge('install_available_update', { hasUnsavedEdits, hasActiveAgentTurn });
 
-  return cloneDemoUpdateSnapshot();
-}
+export const dismissWhatsNew = (version: string): Promise<AppUpdateSnapshot> =>
+  updaterBridge('dismiss_whats_new', { version });
 
-export async function dismissWhatsNew(
-  version: string
-): Promise<AppUpdateSnapshot> {
-  if (isTauriRuntime()) {
-    return invoke<AppUpdateSnapshot>('dismiss_whats_new', { version });
-  }
+export const getUpdateCacheUsage = (): Promise<StorageUsageInfo> =>
+  tauriOrDemo('get_update_cache_usage', (d) => d.getUpdateCacheUsage());
 
-  if (
-    demoUpdateSnapshot.whatsNew &&
-    demoUpdateSnapshot.whatsNew.toVersion === version
-  ) {
-    demoUpdateSnapshot = {
-      ...demoUpdateSnapshot,
-      whatsNew: {
-        ...demoUpdateSnapshot.whatsNew,
-        dismissed: true,
-      },
-      openVersionPageOnLaunch: false,
-    };
-    notifyDemoUpdaterListeners();
-  }
-  return cloneDemoUpdateSnapshot();
-}
+export const clearUpdateCache = (): Promise<StorageUsageInfo> =>
+  tauriOrDemo('clear_update_cache', (d) => d.getUpdateCacheUsage());
 
-export async function getUpdateCacheUsage(): Promise<StorageUsageInfo> {
-  if (isTauriRuntime()) {
-    return invoke<StorageUsageInfo>('get_update_cache_usage');
-  }
-
-  return {
-    dirPath: `${DEMO_VAULT_ROOT}/.beread/updates`,
-    totalBytes: 0,
-    cleanableBytes: 0,
-    fileCount: 0,
-    cleanableCount: 0,
-  };
-}
-
-export async function clearUpdateCache(): Promise<StorageUsageInfo> {
-  if (isTauriRuntime()) {
-    return invoke<StorageUsageInfo>('clear_update_cache');
-  }
-
-  return {
-    dirPath: `${DEMO_VAULT_ROOT}/.beread/updates`,
-    totalBytes: 0,
-    cleanableBytes: 0,
-    fileCount: 0,
-    cleanableCount: 0,
-  };
-}
-
-export async function openReleasePage(url: string): Promise<void> {
-  if (isTauriRuntime()) {
-    await invoke('open_release_page', { url });
-    return;
-  }
-
-  if (typeof window !== 'undefined' && /^https?:\/\//i.test(url)) {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  }
-}
+export const openReleasePage = (url: string): Promise<void> =>
+  tauriOrDemo<void>('open_release_page', (d) => d.openReleasePage(url), { url });
 
 export async function listenUpdaterState(
   onChange: (snapshot: AppUpdateSnapshot) => void
 ): Promise<() => void> {
-  demoUpdaterListeners.add(onChange);
+  if (!isTauriRuntime()) return () => {};
+  const sub = createTauriEventSubscription<AppUpdateSnapshot>('updater:state-changed', (payload) => {
+    if (payload) onChange(payload);
+  });
+  await sub.ready;
+  return sub.dispose;
+}
 
-  let unlistenTauri: (() => void) | null = null;
-  if (isTauriRuntime()) {
-    const { listen } = await import('@tauri-apps/api/event');
-    unlistenTauri = await listen<AppUpdateSnapshot>(
-      'updater:state-changed',
-      (event) => {
-        if (event.payload) {
-          onChange(event.payload);
-        }
-      }
-    );
-  }
+// --- S3 Sync IPC bridges ---
 
-  return () => {
-    demoUpdaterListeners.delete(onChange);
-    if (unlistenTauri) {
-      unlistenTauri();
-      unlistenTauri = null;
+const s3VaultBridge = <T>(
+  vaultPath: string,
+  cmd: string,
+  demoFn: (d: DemoBridgeModule) => T | Promise<T>,
+  args?: Record<string, unknown>
+): Promise<T> => callBridge(isTauriRuntime() && !isDemoPath(vaultPath), cmd, args ?? { vaultPath }, demoFn);
+
+export const s3GetVaultConfig = (vaultPath: string): Promise<S3VaultConfigView> =>
+  s3VaultBridge(vaultPath, 's3_get_vault_config', (d) => d.s3GetVaultConfig(vaultPath));
+
+export const s3SaveVaultConfig = (
+  vaultPath: string,
+  input: S3VaultConfigInput,
+  verify = true
+): Promise<S3VaultConfigView> =>
+  s3VaultBridge(
+    vaultPath,
+    's3_save_vault_config',
+    (d) => d.s3SaveVaultConfig(vaultPath, input),
+    { vaultPath, input, verify }
+  );
+
+export async function s3DeleteVaultConfig(vaultPath: string): Promise<void> {
+  await s3VaultBridge<unknown>(vaultPath, 's3_delete_vault_config', (d) =>
+    d.s3DeleteVaultConfig(vaultPath)
+  );
+}
+
+export const s3TestConnection = (
+  vaultPath: string | null,
+  input: S3VaultConfigInput
+): Promise<S3ConnectionProbeResult> =>
+  callBridge(
+    isTauriForOptionalVault(vaultPath),
+    's3_test_connection',
+    { vaultPath, input },
+    (d) => d.s3TestConnection(input)
+  );
+
+export const s3ListBuckets = (input: S3BucketDiscoveryInput): Promise<string[]> =>
+  tauriOrDemo('s3_list_buckets', (d) => d.s3ListBuckets(), { input });
+
+export const s3SyncVault = (vaultPath: string): Promise<S3SyncResult> =>
+  s3VaultBridge(vaultPath, 's3_sync_vault', (d) => d.s3SyncVault(vaultPath));
+
+export const s3GetVaultStatus = (vaultPath: string): Promise<S3VaultStatusInfo> =>
+  s3VaultBridge(vaultPath, 's3_get_vault_status', (d) => d.s3GetVaultStatus(vaultPath));
+
+export const s3ExportSyncKey = (vaultPath: string): Promise<string> =>
+  s3VaultBridge(vaultPath, 's3_export_sync_key', (d) => d.s3ExportSyncKey(vaultPath));
+
+export const s3ParseSmartPaste = (
+  rawText: string,
+  vaultName?: string | null
+): Promise<S3ParsedPasteResult> =>
+  tauriOrDemo('s3_parse_smart_paste', (d) => d.s3ParseSmartPaste(), {
+    rawText,
+    vaultName: vaultName ?? null,
+  });
+
+export const s3UnlockE2eeVault = (
+  vaultPath: string,
+  options: { passphrase?: string; recoveryKey?: string; rememberDeviceKey?: boolean }
+): Promise<S3VaultConfigView> =>
+  s3VaultBridge(
+    vaultPath,
+    's3_unlock_e2ee_vault',
+    (d) => d.s3UnlockE2eeVault(vaultPath, options),
+    {
+      vaultPath,
+      passphrase: options.passphrase ?? null,
+      recoveryKey: options.recoveryKey ?? null,
+      rememberDeviceKey: options.rememberDeviceKey ?? true,
     }
-  };
+  );
+
+export const s3LockE2eeVault = (vaultPath: string): Promise<S3VaultConfigView> =>
+  s3VaultBridge(vaultPath, 's3_lock_e2ee_vault', (d) => d.s3LockE2eeVault(vaultPath));
+
+export const s3ChangeE2eePassphrase = (
+  vaultPath: string,
+  options: { currentPassphrase?: string; recoveryKey?: string; newPassphrase: string }
+): Promise<S3VaultConfigView> =>
+  s3VaultBridge(
+    vaultPath,
+    's3_change_e2ee_passphrase',
+    (d) => d.s3ChangeE2eePassphrase(vaultPath, options),
+    {
+      vaultPath,
+      currentPassphrase: options.currentPassphrase ?? null,
+      recoveryKey: options.recoveryKey ?? null,
+      newPassphrase: options.newPassphrase,
+    }
+  );
+
+export const s3MigrateVaultToE2ee = (
+  vaultPath: string,
+  options: { passphrase: string; rememberDeviceKey?: boolean; newPrefix?: string }
+): Promise<S3E2eeMigrationResult> =>
+  s3VaultBridge(
+    vaultPath,
+    's3_migrate_vault_to_e2ee',
+    (d) => d.s3MigrateVaultToE2ee(vaultPath, options),
+    {
+      vaultPath,
+      passphrase: options.passphrase,
+      rememberDeviceKey: options.rememberDeviceKey ?? true,
+      newPrefix: options.newPrefix ?? null,
+    }
+  );
+
+export function resetDemoS3State(): void {
+  loadedDemoBridge?.resetDemoS3State();
 }

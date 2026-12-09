@@ -1,2 +1,4 @@
 allowBuilds:
   esbuild: true
+patchedDependencies:
+  '@codemirror/view@6.43.15': patches/@codemirror__view@6.43.15.patch

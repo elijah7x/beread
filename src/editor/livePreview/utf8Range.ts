@@ -57,58 +57,6 @@ export function charOffsetToByteOffset(text: string, charOffset: number): number
 }
 
 /**
- * Converts a UTF-8 byte offset in `text` to the corresponding UTF-16 code unit offset.
- * If `byteOffset` falls inside a multi-byte UTF-8 sequence, returns the UTF-16 offset
- * of the start of that character so multi-byte characters and surrogate pairs are never split.
- */
-export function byteOffsetToCharOffset(text: string, byteOffset: number): number {
-  if (byteOffset <= 0 || text.length === 0) {
-    return 0;
-  }
-
-  const len = text.length;
-  let bytes = 0;
-  let i = 0;
-
-  while (i < len) {
-    if (bytes >= byteOffset) {
-      return i;
-    }
-
-    const code = text.charCodeAt(i);
-    let charBytes: number;
-    let codeUnits: number;
-
-    if (code < 0x80) {
-      charBytes = 1;
-      codeUnits = 1;
-    } else if (code < 0x800) {
-      charBytes = 2;
-      codeUnits = 1;
-    } else if (
-      isHighSurrogate(code) &&
-      i + 1 < len &&
-      isLowSurrogate(text.charCodeAt(i + 1))
-    ) {
-      charBytes = 4;
-      codeUnits = 2;
-    } else {
-      charBytes = 3;
-      codeUnits = 1;
-    }
-
-    if (bytes + charBytes > byteOffset) {
-      return i;
-    }
-
-    bytes += charBytes;
-    i += codeUnits;
-  }
-
-  return len;
-}
-
-/**
  * Computes the minimal surrogate-pair-safe UTF-8 byte patch transforming `oldText`
  * into `newText`, or `null` if the two strings are identical.
  */

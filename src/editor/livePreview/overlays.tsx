@@ -39,6 +39,10 @@ import {
 import { resolveLocalAssetUrl } from '../../services/bridge';
 import { useVaultStore } from '../../stores/vaultStore';
 import { SparklesAiIcon } from '../../components/ChromeIcons';
+import {
+  formatShortcutTooltip,
+  resolveShortcut,
+} from '../../utils/shortcuts';
 
 /* ==========================================================================
    Slash Menu Definitions & Filtering
@@ -52,9 +56,6 @@ export interface SlashMenuItem {
   icon: string;
   apply: (view: EditorView, slashFrom: number, slashTo: number) => void;
 }
-
-export const FRONTMATTER_HEAD_RE =
-  /^(?:\uFEFF)?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)??(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
 
 function replaceSlashRange(
   view: EditorView,
@@ -73,131 +74,52 @@ function replaceSlashRange(
   view.focus();
 }
 
+function createSlashItem(
+  id: string,
+  label: string,
+  keywords: string[],
+  description: string,
+  insert: string,
+  cursorOffset?: number
+): SlashMenuItem {
+  return {
+    id,
+    label,
+    keywords,
+    description,
+    icon: id,
+    apply: (view, from, to) => replaceSlashRange(view, from, to, insert, cursorOffset),
+  };
+}
+
 export const SLASH_MENU_ITEMS: SlashMenuItem[] = [
-  {
-    id: 'h1',
-    label: '标题 1',
-    keywords: ['h1', 'heading', 'title', 'biaoti', '#'],
-    description: '大号主标题',
-    icon: 'h1',
-    apply: (view, from, to) => replaceSlashRange(view, from, to, '# '),
-  },
-  {
-    id: 'h2',
-    label: '标题 2',
-    keywords: ['h2', 'heading', 'subtitle', 'biaoti', '##'],
-    description: '章节标题',
-    icon: 'h2',
-    apply: (view, from, to) => replaceSlashRange(view, from, to, '## '),
-  },
-  {
-    id: 'h3',
-    label: '标题 3',
-    keywords: ['h3', 'heading', 'subheading', 'biaoti', '###'],
-    description: '小节标题',
-    icon: 'h3',
-    apply: (view, from, to) => replaceSlashRange(view, from, to, '### '),
-  },
-  {
-    id: 'task',
-    label: '待办列表',
-    keywords: ['todo', 'task', 'checkbox', 'check', 'daiban', '[]'],
-    description: '带勾选框的任务清单',
-    icon: 'task',
-    apply: (view, from, to) => replaceSlashRange(view, from, to, '- [ ] '),
-  },
-  {
-    id: 'bullet',
-    label: '无序列表',
-    keywords: ['ul', 'bullet', 'list', 'liebiao', '-'],
-    description: '圆点项目列表',
-    icon: 'bullet',
-    apply: (view, from, to) => replaceSlashRange(view, from, to, '- '),
-  },
-  {
-    id: 'ordered',
-    label: '有序列表',
-    keywords: ['ol', 'ordered', 'number', 'list', 'liebiao', '1.'],
-    description: '自动编号列表',
-    icon: 'ordered',
-    apply: (view, from, to) => replaceSlashRange(view, from, to, '1. '),
-  },
-  {
-    id: 'table',
-    label: '表格 3x3',
-    keywords: ['table', 'grid', 'biaoge', '3x3', '|'],
-    description: '插入 3 列 Markdown 表格',
-    icon: 'table',
-    apply: (view, from, to) => {
-      const snippet = [
-        '| 列 1 | 列 2 | 列 3 |',
-        '| --- | --- | --- |',
-        '|  |  |  |',
-        '|  |  |  |',
-      ].join('\n');
-      replaceSlashRange(view, from, to, snippet, 2);
-    },
-  },
-  {
-    id: 'code',
-    label: '代码块',
-    keywords: ['code', 'fence', 'snippet', 'daima', '```'],
-    description: '语法高亮多行代码',
-    icon: 'code',
-    apply: (view, from, to) => {
-      const snippet = '```\n\n```';
-      replaceSlashRange(view, from, to, snippet, 4);
-    },
-  },
-  {
-    id: 'callout',
-    label: '提示框 Callout',
-    keywords: ['callout', 'admonition', 'note', 'tip', 'tishi', 'alert'],
-    description: '高亮标注提示块',
-    icon: 'callout',
-    apply: (view, from, to) => {
-      const snippet = '> [!note] \n> ';
-      replaceSlashRange(view, from, to, snippet, 10);
-    },
-  },
-  {
-    id: 'quote',
-    label: '引用块',
-    keywords: ['quote', 'blockquote', 'yinyong', '>'],
-    description: '引用文本或摘录',
-    icon: 'quote',
-    apply: (view, from, to) => replaceSlashRange(view, from, to, '> '),
-  },
-  {
-    id: 'hr',
-    label: '分割线',
-    keywords: ['hr', 'divider', 'line', 'rule', 'fengexian', '---'],
-    description: '水平内容分隔线',
-    icon: 'hr',
-    apply: (view, from, to) => replaceSlashRange(view, from, to, '---\n'),
-  },
-  {
-    id: 'math',
-    label: '数学公式块',
-    keywords: ['math', 'latex', 'katex', 'formula', 'gongshi', '$$'],
-    description: 'LaTeX 块级数学公式',
-    icon: 'math',
-    apply: (view, from, to) => {
-      const snippet = '$$\n\n$$';
-      replaceSlashRange(view, from, to, snippet, 3);
-    },
-  },
-  {
-    id: 'mermaid',
-    label: 'Mermaid 图表',
-    keywords: ['mermaid', 'diagram', 'chart', 'flow', 'tubiao'],
-    description: '流程图、时序图与架构图',
-    icon: 'mermaid',
-    apply: (view, from, to) => {
-      const snippet = '```mermaid\ngraph TD\n  A[开始] --> B[结束]\n```';
-      replaceSlashRange(view, from, to, snippet, 11);
-    },
-  },
+  createSlashItem('h1', '标题 1', ['h1', 'heading', 'title', 'biaoti', '#'], '大号主标题', '# '),
+  createSlashItem('h2', '标题 2', ['h2', 'heading', 'subtitle', 'biaoti', '##'], '章节标题', '## '),
+  createSlashItem('h3', '标题 3', ['h3', 'heading', 'subheading', 'biaoti', '###'], '小节标题', '### '),
+  createSlashItem('task', '待办列表', ['todo', 'task', 'checkbox', 'check', 'daiban', '[]'], '带勾选框的任务清单', '- [ ] '),
+  createSlashItem('bullet', '无序列表', ['ul', 'bullet', 'list', 'liebiao', '-'], '圆点项目列表', '- '),
+  createSlashItem('ordered', '有序列表', ['ol', 'ordered', 'number', 'list', 'liebiao', '1.'], '自动编号列表', '1. '),
+  createSlashItem(
+    'table',
+    '表格 3x3',
+    ['table', 'grid', 'biaoge', '3x3', '|'],
+    '插入 3 列 Markdown 表格',
+    '| 列 1 | 列 2 | 列 3 |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |',
+    2
+  ),
+  createSlashItem('code', '代码块', ['code', 'fence', 'snippet', 'daima', '```'], '语法高亮多行代码', '```\n\n```', 4),
+  createSlashItem('callout', '提示框 Callout', ['callout', 'admonition', 'note', 'tip', 'tishi', 'alert'], '高亮标注提示块', '> [!note] \n> ', 10),
+  createSlashItem('quote', '引用块', ['quote', 'blockquote', 'yinyong', '>'], '引用文本或摘录', '> '),
+  createSlashItem('hr', '分割线', ['hr', 'divider', 'line', 'rule', 'fengexian', '---'], '水平内容分隔线', '---\n'),
+  createSlashItem('math', '数学公式块', ['math', 'latex', 'katex', 'formula', 'gongshi', '$$'], 'LaTeX 块级数学公式', '$$\n\n$$', 3),
+  createSlashItem(
+    'mermaid',
+    'Mermaid 图表',
+    ['mermaid', 'diagram', 'chart', 'flow', 'tubiao'],
+    '流程图、时序图与架构图',
+    '```mermaid\ngraph TD\n  A[开始] --> B[结束]\n```',
+    11
+  ),
 ];
 
 export function filterSlashItems(query: string): SlashMenuItem[] {
@@ -211,38 +133,28 @@ export function filterSlashItems(query: string): SlashMenuItem[] {
   });
 }
 
+const SLASH_ICON_MAP: Record<
+  string,
+  React.ComponentType<{ size?: number; strokeWidth?: number }>
+> = {
+  h1: Heading1,
+  h2: Heading2,
+  h3: Heading3,
+  task: ListTodo,
+  bullet: List,
+  ordered: ListOrdered,
+  table: Table,
+  code: FileCode2,
+  callout: Info,
+  quote: Quote,
+  hr: Minus,
+  math: Sigma,
+  mermaid: Workflow,
+};
+
 function renderSlashIcon(icon: string): React.ReactNode {
-  const props = { size: 15, strokeWidth: 1.8 };
-  switch (icon) {
-    case 'h1':
-      return <Heading1 {...props} />;
-    case 'h2':
-      return <Heading2 {...props} />;
-    case 'h3':
-      return <Heading3 {...props} />;
-    case 'task':
-      return <ListTodo {...props} />;
-    case 'bullet':
-      return <List {...props} />;
-    case 'ordered':
-      return <ListOrdered {...props} />;
-    case 'table':
-      return <Table {...props} />;
-    case 'code':
-      return <FileCode2 {...props} />;
-    case 'callout':
-      return <Info {...props} />;
-    case 'quote':
-      return <Quote {...props} />;
-    case 'hr':
-      return <Minus {...props} />;
-    case 'math':
-      return <Sigma {...props} />;
-    case 'mermaid':
-      return <Workflow {...props} />;
-    default:
-      return <Code {...props} />;
-  }
+  const Icon = SLASH_ICON_MAP[icon] ?? Code;
+  return <Icon size={15} strokeWidth={1.8} />;
 }
 
 /* ==========================================================================
@@ -348,28 +260,61 @@ export function computeAnchoredPosition(
   return { left, top, placement };
 }
 
+const preventMouseDownBlur = (e: React.MouseEvent) => {
+  e.preventDefault();
+};
+
+interface AnchoredOverlayOptions {
+  active: boolean;
+  anchorRect: DOMRect | null;
+  fallbackWidth: number;
+  fallbackHeight: number;
+  preferAbove: boolean;
+  gap: number;
+  align: 'center' | 'start';
+  extraDep?: unknown;
+}
+
 function useOverlayReposition(
-  active: boolean,
   overlayRef: React.RefObject<HTMLElement | null>,
-  recompute: () => void
-): void {
+  {
+    active,
+    anchorRect,
+    fallbackWidth,
+    fallbackHeight,
+    preferAbove,
+    gap,
+    align,
+    extraDep,
+  }: AnchoredOverlayOptions
+): { left: number; top: number } {
+  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+
+  const recompute = useCallback(() => {
+    if (!anchorRect) return;
+    const el = overlayRef.current;
+    const width = el?.offsetWidth || fallbackWidth;
+    const height = el?.offsetHeight || fallbackHeight;
+    const next = computeAnchoredPosition(anchorRect, width, height, preferAbove, gap, align);
+    setPos((prev) =>
+      prev.left === next.left && prev.top === next.top
+        ? prev
+        : { left: next.left, top: next.top }
+    );
+  }, [overlayRef, anchorRect, fallbackWidth, fallbackHeight, preferAbove, gap, align]);
+
   useLayoutEffect(() => {
     if (!active) return;
     recompute();
-  }, [active, recompute]);
+  }, [active, recompute, extraDep]);
 
   useEffect(() => {
     if (!active) return;
-    const handleResize = () => {
-      recompute();
-    };
-    window.addEventListener('resize', handleResize);
+    window.addEventListener('resize', recompute);
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => {
-        recompute();
-      });
+      ro = new ResizeObserver(recompute);
       const host = document.querySelector<HTMLElement>('.beread-live-preview-host');
       const viewport = document.querySelector<HTMLElement>('.beread-editor-viewport');
       const findBar = document.querySelector<HTMLElement>('.beread-find-bar');
@@ -380,10 +325,56 @@ function useOverlayReposition(
     }
 
     return () => {
-      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('resize', recompute);
       ro?.disconnect();
     };
   }, [active, overlayRef, recompute]);
+
+  return pos;
+}
+
+function useDismissOnOutsideAndEscape(
+  active: boolean,
+  overlayRef: React.RefObject<HTMLElement | null>,
+  onDismiss: (() => void) | undefined,
+  options?: { escape?: boolean; stopEscape?: boolean }
+): void {
+  const handleEscape = options?.escape ?? true;
+  const stopEscape = options?.stopEscape ?? false;
+
+  useEffect(() => {
+    if (!active || !onDismiss) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (overlayRef.current && (!target || !overlayRef.current.contains(target))) {
+        onDismiss();
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (stopEscape) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        onDismiss();
+      }
+    };
+    const handleWindowBlur = () => {
+      onDismiss();
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    if (handleEscape) {
+      document.addEventListener('keydown', handleKeyDown, true);
+    }
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      if (handleEscape) {
+        document.removeEventListener('keydown', handleKeyDown, true);
+      }
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [active, overlayRef, onDismiss, handleEscape, stopEscape]);
 }
 
 /* ==========================================================================
@@ -398,6 +389,14 @@ export interface BubbleToolbarProps {
   onClose?: () => void;
 }
 
+function countConsecutive(text: string, start: number, step: -1 | 1, ch: string): number {
+  let count = 0;
+  for (let i = start; i >= 0 && i < text.length && text[i] === ch; i += step) {
+    count += 1;
+  }
+  return count;
+}
+
 function hasInlineWrap(view: EditorView, marker: string): boolean {
   const { from, to } = view.state.selection.main;
   const mLen = marker.length;
@@ -408,24 +407,21 @@ function hasInlineWrap(view: EditorView, marker: string): boolean {
     selected.startsWith(marker) &&
     selected.endsWith(marker)
   ) {
-    if (marker === '*') {
-      const startsBold = selected.startsWith('**') && !selected.startsWith('***');
-      const endsBold = selected.endsWith('**') && !selected.endsWith('***');
-      if (startsBold && endsBold) return false;
-    }
-    return true;
+    if (marker !== '*') return true;
+    const leftCount = countConsecutive(selected, 0, 1, '*');
+    const rightCount = countConsecutive(selected, selected.length - 1, -1, '*');
+    if (leftCount % 2 === 1 && rightCount % 2 === 1) return true;
   }
   if (from >= mLen && to + mLen <= view.state.doc.length) {
     const before = view.state.doc.sliceString(from - mLen, from);
     const after = view.state.doc.sliceString(to, to + mLen);
     if (before === marker && after === marker) {
-      if (marker === '*') {
-        const before2 = from >= 2 ? view.state.doc.sliceString(from - 2, from) : '';
-        const after2 =
-          to + 2 <= view.state.doc.length ? view.state.doc.sliceString(to, to + 2) : '';
-        if (before2 === '**' && after2 === '**') return false;
-      }
-      return true;
+      if (marker !== '*') return true;
+      const startLine = view.state.doc.lineAt(from);
+      const leftCount = countConsecutive(startLine.text, from - startLine.from - 1, -1, '*');
+      const endLine = view.state.doc.lineAt(to);
+      const rightCount = countConsecutive(endLine.text, to - endLine.from, 1, '*');
+      return leftCount % 2 === 1 && rightCount % 2 === 1;
     }
   }
   return false;
@@ -443,6 +439,20 @@ function isSelectionQuoted(view: EditorView): boolean {
   return /^[ \t]*>[ \t]?/.test(line.text);
 }
 
+const INLINE_FORMAT_BUTTONS: ReadonlyArray<{
+  marker: string;
+  title: string;
+  ariaLabel: string;
+  Icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
+  strokeWidth: number;
+}> = [
+  { marker: '**', title: '加粗 (⌘B)', ariaLabel: '加粗', Icon: Bold, strokeWidth: 2.2 },
+  { marker: '*', title: '斜体 (⌘I)', ariaLabel: '斜体', Icon: Italic, strokeWidth: 2 },
+  { marker: '~~', title: '删除线 (⌘⇧X)', ariaLabel: '删除线', Icon: Strikethrough, strokeWidth: 2 },
+  { marker: '`', title: '行内代码', ariaLabel: '行内代码', Icon: Code, strokeWidth: 2 },
+  { marker: '==', title: '高亮 (⌘⇧H)', ariaLabel: '高亮', Icon: Highlighter, strokeWidth: 2 },
+];
+
 export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
   view,
   rect,
@@ -450,8 +460,12 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
   onSendToAi,
   onClose,
 }) => {
+  const shortcutOverrides = useVaultStore((s) => s.shortcutOverrides);
+  const sendToAiTooltip = formatShortcutTooltip(
+    '发送选中内容到 AI',
+    resolveShortcut('sendSelectionToAi', shortcutOverrides)
+  );
   const toolbarRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   const [dismissedRect, setDismissedRect] = useState<DOMRect | null>(null);
 
   const isDismissed = rect !== null && dismissedRect === rect;
@@ -464,70 +478,26 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
     onClose?.();
   }, [rect, onClose]);
 
-  const recomputePosition = useCallback(() => {
-    if (!rect) return;
-    const el = toolbarRef.current;
-    const width = el?.offsetWidth || (onSendToAi ? 352 : 284);
-    const height = el?.offsetHeight || 36;
-    const next = computeAnchoredPosition(rect, width, height, true, 10, 'center');
-    setPos((prev) =>
-      prev.left === next.left && prev.top === next.top
-        ? prev
-        : { left: next.left, top: next.top }
-    );
-  }, [rect, onSendToAi]);
+  const pos = useOverlayReposition(toolbarRef, {
+    active: isVisible,
+    anchorRect: rect,
+    fallbackWidth: onSendToAi ? 352 : 284,
+    fallbackHeight: 36,
+    preferAbove: true,
+    gap: 10,
+    align: 'center',
+  });
 
-  useOverlayReposition(isVisible, toolbarRef, recomputePosition);
-
-  useEffect(() => {
-    if (!isVisible) return;
-    const handlePointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (toolbarRef.current && (!target || !toolbarRef.current.contains(target))) {
-        dismiss();
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        dismiss();
-      }
-    };
-    const handleWindowBlur = () => {
-      dismiss();
-    };
-    document.addEventListener('pointerdown', handlePointerDown, true);
-    document.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown, true);
-      document.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [isVisible, dismiss]);
+  useDismissOnOutsideAndEscape(isVisible, toolbarRef, dismiss, { escape: true });
 
   if (!view || !rect || isDismissed) return null;
 
-  const isBold = hasInlineWrap(view, '**');
-  const isItalic = hasInlineWrap(view, '*');
-  const isStrike = hasInlineWrap(view, '~~');
-  const isCode = hasInlineWrap(view, '`');
-  const isHighlight = hasInlineWrap(view, '==');
   const headingLevel = getCurrentHeadingLevel(view);
   const isQuote = isSelectionQuoted(view);
 
-  const preventBlur = (e: React.MouseEvent) => {
-    e.preventDefault();
-  };
-
   const handleHeadingCycle = () => {
     const nextLevel: HeadingLevel =
-      headingLevel === 0
-        ? 1
-        : headingLevel === 1
-          ? 2
-          : headingLevel === 2
-            ? 3
-            : 0;
+      headingLevel < 3 ? ((headingLevel + 1) as HeadingLevel) : 0;
     toggleHeadingLevel(view, nextLevel);
   };
 
@@ -538,67 +508,25 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
       role="toolbar"
       aria-label="文本格式工具栏"
       style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
-      onMouseDown={preventBlur}
+      onMouseDown={preventMouseDownBlur}
     >
-      <button
-        type="button"
-        className={`beread-lp-bubble-btn${isBold ? ' is-active' : ''}`}
-        title="加粗 (⌘B)"
-        aria-label="加粗"
-        aria-pressed={isBold}
-        onMouseDown={preventBlur}
-        onClick={() => toggleInlineWrap(view, '**')}
-      >
-        <Bold size={14} strokeWidth={2.2} />
-      </button>
-
-      <button
-        type="button"
-        className={`beread-lp-bubble-btn${isItalic ? ' is-active' : ''}`}
-        title="斜体 (⌘I)"
-        aria-label="斜体"
-        aria-pressed={isItalic}
-        onMouseDown={preventBlur}
-        onClick={() => toggleInlineWrap(view, '*')}
-      >
-        <Italic size={14} strokeWidth={2} />
-      </button>
-
-      <button
-        type="button"
-        className={`beread-lp-bubble-btn${isStrike ? ' is-active' : ''}`}
-        title="删除线 (⌘⇧X)"
-        aria-label="删除线"
-        aria-pressed={isStrike}
-        onMouseDown={preventBlur}
-        onClick={() => toggleInlineWrap(view, '~~')}
-      >
-        <Strikethrough size={14} strokeWidth={2} />
-      </button>
-
-      <button
-        type="button"
-        className={`beread-lp-bubble-btn${isCode ? ' is-active' : ''}`}
-        title="行内代码"
-        aria-label="行内代码"
-        aria-pressed={isCode}
-        onMouseDown={preventBlur}
-        onClick={() => toggleInlineWrap(view, '`')}
-      >
-        <Code size={14} strokeWidth={2} />
-      </button>
-
-      <button
-        type="button"
-        className={`beread-lp-bubble-btn${isHighlight ? ' is-active' : ''}`}
-        title="高亮 (⌘⇧H)"
-        aria-label="高亮"
-        aria-pressed={isHighlight}
-        onMouseDown={preventBlur}
-        onClick={() => toggleInlineWrap(view, '==')}
-      >
-        <Highlighter size={14} strokeWidth={2} />
-      </button>
+      {INLINE_FORMAT_BUTTONS.map(({ marker, title, ariaLabel, Icon, strokeWidth }) => {
+        const active = hasInlineWrap(view, marker);
+        return (
+          <button
+            key={marker}
+            type="button"
+            className={`beread-lp-bubble-btn${active ? ' is-active' : ''}`}
+            title={title}
+            aria-label={ariaLabel}
+            aria-pressed={active}
+            onMouseDown={preventMouseDownBlur}
+            onClick={() => toggleInlineWrap(view, marker)}
+          >
+            <Icon size={14} strokeWidth={strokeWidth} />
+          </button>
+        );
+      })}
 
       <span className="beread-lp-bubble-sep" aria-hidden="true" />
 
@@ -607,7 +535,7 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
         className="beread-lp-bubble-btn"
         title="链接 (⌘K)"
         aria-label="链接"
-        onMouseDown={preventBlur}
+        onMouseDown={preventMouseDownBlur}
         onClick={onOpenLinkPopover}
       >
         <Link2 size={14} strokeWidth={2} />
@@ -619,7 +547,7 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
         title="切换标题 H1 / H2 / H3"
         aria-label="切换标题层级"
         aria-pressed={headingLevel > 0}
-        onMouseDown={preventBlur}
+        onMouseDown={preventMouseDownBlur}
         onClick={handleHeadingCycle}
       >
         <span className="beread-lp-bubble-heading-label">
@@ -633,7 +561,7 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
         title="引用块"
         aria-label="引用块"
         aria-pressed={isQuote}
-        onMouseDown={preventBlur}
+        onMouseDown={preventMouseDownBlur}
         onClick={() => toggleBlockquote(view)}
       >
         <Quote size={14} strokeWidth={2} />
@@ -645,9 +573,9 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
           <button
             type="button"
             className="beread-lp-bubble-btn is-ai"
-            title="发送选中内容到 AI (⌘L)"
+            title={sendToAiTooltip}
             aria-label="问 AI"
-            onMouseDown={preventBlur}
+            onMouseDown={preventMouseDownBlur}
             onClick={onSendToAi}
           >
             <SparklesAiIcon size={13} />
@@ -658,6 +586,107 @@ export const BubbleToolbar: React.FC<BubbleToolbarProps> = ({
     </div>
   );
 };
+
+/* ==========================================================================
+   Shared SuggestMenu (SlashMenu & WikilinkSuggestMenu)
+   ========================================================================== */
+
+interface SuggestMenuProps<T extends { id: string }> {
+  active: boolean;
+  anchorRect: DOMRect | null;
+  items: T[];
+  selectedIndex: number;
+  className: string;
+  ariaLabel: string;
+  emptyText: string;
+  fallbackWidth: number;
+  minFallbackHeight: number;
+  onHover: (idx: number) => void;
+  onSelect: (item: T, idx: number) => void;
+  onClose?: () => void;
+  renderIcon: (item: T) => React.ReactNode;
+  renderMeta: (item: T) => React.ReactNode;
+}
+
+function SuggestMenu<T extends { id: string }>({
+  active,
+  anchorRect,
+  items,
+  selectedIndex,
+  className,
+  ariaLabel,
+  emptyText,
+  fallbackWidth,
+  minFallbackHeight,
+  onHover,
+  onSelect,
+  onClose,
+  renderIcon,
+  renderMeta,
+}: SuggestMenuProps<T>): React.ReactElement | null {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const activeItemRef = useRef<HTMLButtonElement | null>(null);
+
+  const safeIndex =
+    items.length === 0 ? -1 : ((selectedIndex % items.length) + items.length) % items.length;
+
+  const pos = useOverlayReposition(menuRef, {
+    active,
+    anchorRect,
+    fallbackWidth,
+    fallbackHeight: Math.min(340, Math.max(minFallbackHeight, items.length * 42 + 12)),
+    preferAbove: false,
+    gap: 6,
+    align: 'start',
+  });
+
+  useEffect(() => {
+    activeItemRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [safeIndex]);
+
+  useDismissOnOutsideAndEscape(active, menuRef, onClose, { escape: false });
+
+  if (!active || !anchorRect) return null;
+
+  return (
+    <div
+      ref={menuRef}
+      className={className}
+      role="listbox"
+      aria-label={ariaLabel}
+      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+      onMouseDown={preventMouseDownBlur}
+    >
+      {items.length === 0 ? (
+        <div className="beread-lp-slash-empty">{emptyText}</div>
+      ) : (
+        <div className="beread-lp-slash-list">
+          {items.map((item, idx) => {
+            const isActive = idx === safeIndex;
+            return (
+              <button
+                key={item.id}
+                ref={isActive ? activeItemRef : null}
+                type="button"
+                role="option"
+                aria-selected={isActive}
+                className={`beread-lp-slash-item${isActive ? ' is-active' : ''}`}
+                onMouseDown={preventMouseDownBlur}
+                onMouseEnter={() => onHover(idx)}
+                onClick={() => onSelect(item, idx)}
+              >
+                <span className="beread-lp-slash-icon" aria-hidden="true">
+                  {renderIcon(item)}
+                </span>
+                <span className="beread-lp-slash-meta">{renderMeta(item)}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 /* ==========================================================================
    SlashMenu
@@ -684,101 +713,34 @@ export const SlashMenu: React.FC<SlashMenuProps> = ({
   onSelectIndex,
   onClose,
 }) => {
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const activeItemRef = useRef<HTMLButtonElement | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
-
   const items = useMemo(() => filterSlashItems(query), [query]);
-  const safeIndex =
-    items.length === 0 ? -1 : ((selectedIndex % items.length) + items.length) % items.length;
-
-  const recomputePosition = useCallback(() => {
-    if (!anchorRect) return;
-    const el = menuRef.current;
-    const width = el?.offsetWidth || 264;
-    const height = el?.offsetHeight || Math.min(340, Math.max(80, items.length * 42 + 12));
-    const next = computeAnchoredPosition(anchorRect, width, height, false, 6, 'start');
-    setPos((prev) =>
-      prev.left === next.left && prev.top === next.top
-        ? prev
-        : { left: next.left, top: next.top }
-    );
-  }, [anchorRect, items.length]);
-
-  useOverlayReposition(Boolean(view && anchorRect), menuRef, recomputePosition);
-
-  useEffect(() => {
-    activeItemRef.current?.scrollIntoView({ block: 'nearest' });
-  }, [safeIndex]);
-
-  useEffect(() => {
-    if (!view || !anchorRect) return;
-    const handlePointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (menuRef.current && (!target || !menuRef.current.contains(target))) {
-        onClose();
-      }
-    };
-    const handleWindowBlur = () => {
-      onClose();
-    };
-    document.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [view, anchorRect, onClose]);
-
-  if (!view || !anchorRect) return null;
-
-  const preventBlur = (e: React.MouseEvent) => {
-    e.preventDefault();
-  };
 
   return (
-    <div
-      ref={menuRef}
+    <SuggestMenu
+      active={Boolean(view && anchorRect)}
+      anchorRect={anchorRect}
+      items={items}
+      selectedIndex={selectedIndex}
       className="beread-lp-slash-menu"
-      role="listbox"
-      aria-label="插入块"
-      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
-      onMouseDown={preventBlur}
-    >
-      {items.length === 0 ? (
-        <div className="beread-lp-slash-empty">没有匹配的块类型</div>
-      ) : (
-        <div className="beread-lp-slash-list">
-          {items.map((item, idx) => {
-            const isActive = idx === safeIndex;
-            return (
-              <button
-                key={item.id}
-                ref={isActive ? activeItemRef : null}
-                type="button"
-                role="option"
-                aria-selected={isActive}
-                className={`beread-lp-slash-item${isActive ? ' is-active' : ''}`}
-                onMouseDown={preventBlur}
-                onMouseEnter={() => onSelectIndex(idx)}
-                onClick={() => {
-                  item.apply(view, slashFrom, slashTo);
-                  onClose();
-                }}
-              >
-                <span className="beread-lp-slash-icon" aria-hidden="true">
-                  {renderSlashIcon(item.icon)}
-                </span>
-                <span className="beread-lp-slash-meta">
-                  <span className="beread-lp-slash-label">{item.label}</span>
-                  <span className="beread-lp-slash-desc">{item.description}</span>
-                </span>
-              </button>
-            );
-          })}
-        </div>
+      ariaLabel="插入块"
+      emptyText="没有匹配的块类型"
+      fallbackWidth={264}
+      minFallbackHeight={80}
+      onHover={onSelectIndex}
+      onSelect={(item) => {
+        if (!view) return;
+        item.apply(view, slashFrom, slashTo);
+        onClose();
+      }}
+      onClose={onClose}
+      renderIcon={(item) => renderSlashIcon(item.icon)}
+      renderMeta={(item) => (
+        <>
+          <span className="beread-lp-slash-label">{item.label}</span>
+          <span className="beread-lp-slash-desc">{item.description}</span>
+        </>
       )}
-    </div>
+    />
   );
 };
 
@@ -809,107 +771,142 @@ export const WikilinkSuggestMenu: React.FC<WikilinkSuggestMenuProps> = ({
   onSelect,
   onHover,
   onClose,
+}) => (
+  <SuggestMenu
+    active
+    anchorRect={anchorRect}
+    items={items}
+    selectedIndex={selectedIndex}
+    className="beread-lp-slash-menu beread-lp-wikilink-menu"
+    ariaLabel="双链补全"
+    emptyText="没有匹配的笔记或标题"
+    fallbackWidth={300}
+    minFallbackHeight={72}
+    onHover={onHover}
+    onSelect={(_item, idx) => onSelect(idx)}
+    onClose={onClose}
+    renderIcon={(item) =>
+      item.subtitle?.startsWith('#') ? (
+        <Hash size={14} strokeWidth={1.8} />
+      ) : (
+        <FileText size={14} strokeWidth={1.8} />
+      )
+    }
+    renderMeta={(item) => (
+      <>
+        <span className="beread-lp-slash-label">{item.title}</span>
+        {item.subtitle &&
+          (item.subtitle.startsWith('#') ? (
+            <span className="beread-lp-wikilink-badge">{item.subtitle}</span>
+          ) : (
+            <span className="beread-lp-slash-desc">{item.subtitle}</span>
+          ))}
+      </>
+    )}
+  />
+);
+
+/* ==========================================================================
+   Shared Popover Shell (LinkPopover & ImagePopover)
+   ========================================================================== */
+
+interface OverlayPopoverShellProps {
+  anchorRect: DOMRect;
+  className: string;
+  title: string;
+  fallbackWidth: number;
+  fallbackHeight: number;
+  repositionDep?: unknown;
+  onClose: () => void;
+  onSubmit: (e: React.FormEvent) => void;
+  children: React.ReactNode;
+}
+
+const OverlayPopoverShell: React.FC<OverlayPopoverShellProps> = ({
+  anchorRect,
+  className,
+  title,
+  fallbackWidth,
+  fallbackHeight,
+  repositionDep,
+  onClose,
+  onSubmit,
+  children,
 }) => {
-  const menuRef = useRef<HTMLDivElement | null>(null);
-  const activeItemRef = useRef<HTMLButtonElement | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const safeIndex =
-    items.length === 0 ? -1 : ((selectedIndex % items.length) + items.length) % items.length;
+  const pos = useOverlayReposition(popoverRef, {
+    active: true,
+    anchorRect,
+    fallbackWidth,
+    fallbackHeight,
+    preferAbove: false,
+    gap: 8,
+    align: 'center',
+    extraDep: repositionDep,
+  });
 
-  const recomputePosition = useCallback(() => {
-    const el = menuRef.current;
-    const width = el?.offsetWidth || 300;
-    const height = el?.offsetHeight || Math.min(340, Math.max(72, items.length * 42 + 12));
-    const next = computeAnchoredPosition(anchorRect, width, height, false, 6, 'start');
-    setPos((prev) =>
-      prev.left === next.left && prev.top === next.top
-        ? prev
-        : { left: next.left, top: next.top }
-    );
-  }, [anchorRect, items.length]);
-
-  useOverlayReposition(true, menuRef, recomputePosition);
-
-  useEffect(() => {
-    activeItemRef.current?.scrollIntoView({ block: 'nearest' });
-  }, [safeIndex]);
-
-  useEffect(() => {
-    if (!onClose) return;
-    const handlePointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (menuRef.current && (!target || !menuRef.current.contains(target))) {
-        onClose();
-      }
-    };
-    const handleWindowBlur = () => {
-      onClose();
-    };
-    document.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [onClose]);
-
-  const preventBlur = (e: React.MouseEvent) => {
-    e.preventDefault();
-  };
+  useDismissOnOutsideAndEscape(true, popoverRef, onClose, {
+    escape: true,
+    stopEscape: true,
+  });
 
   return (
     <div
-      ref={menuRef}
-      className="beread-lp-slash-menu beread-lp-wikilink-menu"
-      role="listbox"
-      aria-label="双链补全"
+      ref={popoverRef}
+      className={className}
+      role="dialog"
+      aria-label={title}
       style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
-      onMouseDown={preventBlur}
     >
-      {items.length === 0 ? (
-        <div className="beread-lp-slash-empty">没有匹配的笔记或标题</div>
-      ) : (
-        <div className="beread-lp-slash-list">
-          {items.map((item, idx) => {
-            const isActive = idx === safeIndex;
-            const isHeading = Boolean(item.subtitle?.startsWith('#'));
-            return (
-              <button
-                key={item.id}
-                ref={isActive ? activeItemRef : null}
-                type="button"
-                role="option"
-                aria-selected={isActive}
-                className={`beread-lp-slash-item${isActive ? ' is-active' : ''}`}
-                onMouseDown={preventBlur}
-                onMouseEnter={() => onHover(idx)}
-                onClick={() => onSelect(idx)}
-              >
-                <span className="beread-lp-slash-icon" aria-hidden="true">
-                  {isHeading ? (
-                    <Hash size={14} strokeWidth={1.8} />
-                  ) : (
-                    <FileText size={14} strokeWidth={1.8} />
-                  )}
-                </span>
-                <span className="beread-lp-slash-meta">
-                  <span className="beread-lp-slash-label">{item.title}</span>
-                  {item.subtitle &&
-                    (isHeading ? (
-                      <span className="beread-lp-wikilink-badge">{item.subtitle}</span>
-                    ) : (
-                      <span className="beread-lp-slash-desc">{item.subtitle}</span>
-                    ))}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <div className="beread-lp-popover-header">
+        <span className="beread-lp-popover-title">{title}</span>
+        <button
+          type="button"
+          className="beread-lp-popover-close"
+          aria-label="关闭"
+          onClick={onClose}
+        >
+          <X size={13} strokeWidth={2} />
+        </button>
+      </div>
+
+      <form className="beread-lp-popover-body" onSubmit={onSubmit}>
+        {children}
+      </form>
     </div>
   );
 };
+
+interface PopoverFieldProps {
+  label: string;
+  value: string;
+  placeholder: string;
+  onChange: (value: string) => void;
+  inputRef?: React.RefObject<HTMLInputElement | null>;
+  mono?: boolean;
+}
+
+const PopoverField: React.FC<PopoverFieldProps> = ({
+  label,
+  value,
+  placeholder,
+  onChange,
+  inputRef,
+  mono,
+}) => (
+  <label className="beread-lp-popover-field">
+    <span className="beread-lp-popover-label">{label}</span>
+    <input
+      ref={inputRef}
+      type="text"
+      className={mono ? 'beread-lp-popover-input is-mono' : 'beread-lp-popover-input'}
+      value={value}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+    />
+  </label>
+);
 
 /* ==========================================================================
    LinkPopover
@@ -934,14 +931,12 @@ export const LinkPopover: React.FC<LinkPopoverProps> = ({
   onOpen,
   onClose,
 }) => {
-  const popoverRef = useRef<HTMLDivElement | null>(null);
   const hrefInputRef = useRef<HTMLInputElement | null>(null);
   const labelInputRef = useRef<HTMLInputElement | null>(null);
 
   const [label, setLabel] = useState(initialLabel);
   const [href, setHref] = useState(initialHref);
   const [copied, setCopied] = useState(false);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
 
   useEffect(() => {
     setLabel(initialLabel);
@@ -953,47 +948,6 @@ export const LinkPopover: React.FC<LinkPopoverProps> = ({
     target?.focus();
     target?.select();
   }, [initialHref]);
-
-  const recomputePosition = useCallback(() => {
-    const el = popoverRef.current;
-    const width = el?.offsetWidth || 312;
-    const height = el?.offsetHeight || 168;
-    const next = computeAnchoredPosition(anchorRect, width, height, false, 8, 'center');
-    setPos((prev) =>
-      prev.left === next.left && prev.top === next.top
-        ? prev
-        : { left: next.left, top: next.top }
-    );
-  }, [anchorRect]);
-
-  useOverlayReposition(true, popoverRef, recomputePosition);
-
-  useEffect(() => {
-    const handlePointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (popoverRef.current && (!target || !popoverRef.current.contains(target))) {
-        onClose();
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    const handleWindowBlur = () => {
-      onClose();
-    };
-    document.addEventListener('pointerdown', handlePointerDown, true);
-    document.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown, true);
-      document.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [onClose]);
 
   const handleSubmit = useCallback(
     (e?: React.FormEvent) => {
@@ -1018,89 +972,70 @@ export const LinkPopover: React.FC<LinkPopoverProps> = ({
   const trimmedHref = href.trim();
 
   return (
-    <div
-      ref={popoverRef}
+    <OverlayPopoverShell
+      anchorRect={anchorRect}
       className="beread-lp-popover is-link beread-lp-link-popover"
-      role="dialog"
-      aria-label="编辑链接"
-      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+      title="编辑链接"
+      fallbackWidth={312}
+      fallbackHeight={168}
+      onClose={onClose}
+      onSubmit={handleSubmit}
     >
-      <div className="beread-lp-popover-header">
-        <span className="beread-lp-popover-title">编辑链接</span>
-        <button
-          type="button"
-          className="beread-lp-popover-close"
-          aria-label="关闭"
-          onClick={onClose}
-        >
-          <X size={13} strokeWidth={2} />
-        </button>
-      </div>
+      <PopoverField
+        label="显示文本"
+        value={label}
+        placeholder="链接标题"
+        inputRef={labelInputRef}
+        onChange={setLabel}
+      />
 
-      <form className="beread-lp-popover-body" onSubmit={handleSubmit}>
-        <label className="beread-lp-popover-field">
-          <span className="beread-lp-popover-label">显示文本</span>
-          <input
-            ref={labelInputRef}
-            type="text"
-            className="beread-lp-popover-input"
-            value={label}
-            placeholder="链接标题"
-            onChange={(e) => setLabel(e.target.value)}
-          />
-        </label>
+      <PopoverField
+        label="链接地址"
+        value={href}
+        placeholder="https:// 或相对路径"
+        inputRef={hrefInputRef}
+        mono
+        onChange={setHref}
+      />
 
-        <label className="beread-lp-popover-field">
-          <span className="beread-lp-popover-label">链接地址</span>
-          <input
-            ref={hrefInputRef}
-            type="text"
-            className="beread-lp-popover-input is-mono"
-            value={href}
-            placeholder="https:// 或相对路径"
-            onChange={(e) => setHref(e.target.value)}
-          />
-        </label>
-
-        <div className="beread-lp-popover-actions">
-          <div className="beread-lp-popover-actions-left">
-            <button
-              type="button"
-              className="beread-lp-popover-icon-btn"
-              title="打开链接"
-              aria-label="打开链接"
-              disabled={!trimmedHref}
-              onClick={() => trimmedHref && onOpen(trimmedHref)}
-            >
-              <ExternalLink size={13} strokeWidth={2} />
-            </button>
-            <button
-              type="button"
-              className="beread-lp-popover-icon-btn"
-              title={copied ? '已复制' : '复制链接'}
-              aria-label="复制链接"
-              disabled={!trimmedHref}
-              onClick={handleCopy}
-            >
-              {copied ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={2} />}
-            </button>
-            <button
-              type="button"
-              className="beread-lp-popover-icon-btn is-danger"
-              title="取消链接"
-              aria-label="取消链接"
-              onClick={onUnlink}
-            >
-              <Unlink size={13} strokeWidth={2} />
-            </button>
-          </div>
-
-          <button type="submit" className="beread-lp-popover-btn is-primary">
-            保存
+      <div className="beread-lp-popover-actions">
+        <div className="beread-lp-popover-actions-left">
+          <button
+            type="button"
+            className="beread-lp-popover-icon-btn"
+            title="打开链接"
+            aria-label="打开链接"
+            disabled={!trimmedHref}
+            onClick={() => trimmedHref && onOpen(trimmedHref)}
+          >
+            <ExternalLink size={13} strokeWidth={2} />
+          </button>
+          <button
+            type="button"
+            className="beread-lp-popover-icon-btn"
+            title={copied ? '已复制' : '复制链接'}
+            aria-label="复制链接"
+            disabled={!trimmedHref}
+            onClick={handleCopy}
+          >
+            {copied ? <Check size={13} strokeWidth={2.2} /> : <Copy size={13} strokeWidth={2} />}
+          </button>
+          <button
+            type="button"
+            className="beread-lp-popover-icon-btn is-danger"
+            title="取消链接"
+            aria-label="取消链接"
+            onClick={onUnlink}
+          >
+            <Unlink size={13} strokeWidth={2} />
           </button>
         </div>
-      </form>
-    </div>
+
+        <button type="submit" className="beread-lp-popover-btn is-primary">
+          保存
+        </button>
+      </div>
+    </OverlayPopoverShell>
   );
 };
 
@@ -1129,13 +1064,11 @@ export const ImagePopover: React.FC<ImagePopoverProps> = ({
   onDelete,
   onClose,
 }) => {
-  const popoverRef = useRef<HTMLDivElement | null>(null);
   const altInputRef = useRef<HTMLInputElement | null>(null);
 
   const [alt, setAlt] = useState(initialAlt);
   const [src, setSrc] = useState(initialSrc);
   const [imgError, setImgError] = useState(false);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
 
   useEffect(() => {
     setAlt(initialAlt);
@@ -1168,51 +1101,6 @@ export const ImagePopover: React.FC<ImagePopoverProps> = ({
     altInputRef.current?.select();
   }, []);
 
-  const recomputePosition = useCallback(() => {
-    const el = popoverRef.current;
-    const width = el?.offsetWidth || 320;
-    const height = el?.offsetHeight || 270;
-    const next = computeAnchoredPosition(anchorRect, width, height, false, 8, 'center');
-    setPos((prev) =>
-      prev.left === next.left && prev.top === next.top
-        ? prev
-        : { left: next.left, top: next.top }
-    );
-  }, [anchorRect]);
-
-  useOverlayReposition(true, popoverRef, recomputePosition);
-
-  useLayoutEffect(() => {
-    recomputePosition();
-  }, [recomputePosition, imgError]);
-
-  useEffect(() => {
-    const handlePointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (popoverRef.current && (!target || !popoverRef.current.contains(target))) {
-        onClose();
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    const handleWindowBlur = () => {
-      onClose();
-    };
-    document.addEventListener('pointerdown', handlePointerDown, true);
-    document.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('blur', handleWindowBlur);
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown, true);
-      document.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('blur', handleWindowBlur);
-    };
-  }, [onClose]);
-
   const handleSubmit = useCallback(
     (e?: React.FormEvent) => {
       e?.preventDefault();
@@ -1222,76 +1110,58 @@ export const ImagePopover: React.FC<ImagePopoverProps> = ({
   );
 
   return (
-    <div
-      ref={popoverRef}
+    <OverlayPopoverShell
+      anchorRect={anchorRect}
       className="beread-lp-popover is-image beread-lp-image-popover"
-      role="dialog"
-      aria-label="编辑图片"
-      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+      title="编辑图片"
+      fallbackWidth={320}
+      fallbackHeight={270}
+      repositionDep={imgError}
+      onClose={onClose}
+      onSubmit={handleSubmit}
     >
-      <div className="beread-lp-popover-header">
-        <span className="beread-lp-popover-title">编辑图片</span>
-        <button
-          type="button"
-          className="beread-lp-popover-close"
-          aria-label="关闭"
-          onClick={onClose}
-        >
-          <X size={13} strokeWidth={2} />
-        </button>
+      <div className="beread-lp-popover-thumb">
+        {previewUrl && !imgError ? (
+          <img
+            src={previewUrl}
+            alt={alt || '图片预览'}
+            onError={() => setImgError(true)}
+          />
+        ) : (
+          <span className="beread-lp-popover-thumb-fallback">无法加载预览</span>
+        )}
       </div>
 
-      <form className="beread-lp-popover-body" onSubmit={handleSubmit}>
-        <div className="beread-lp-popover-thumb">
-          {previewUrl && !imgError ? (
-            <img
-              src={previewUrl}
-              alt={alt || '图片预览'}
-              onError={() => setImgError(true)}
-            />
-          ) : (
-            <span className="beread-lp-popover-thumb-fallback">无法加载预览</span>
-          )}
-        </div>
+      <PopoverField
+        label="替代文本 (Alt)"
+        value={alt}
+        placeholder="图片说明"
+        inputRef={altInputRef}
+        onChange={setAlt}
+      />
 
-        <label className="beread-lp-popover-field">
-          <span className="beread-lp-popover-label">替代文本 (Alt)</span>
-          <input
-            ref={altInputRef}
-            type="text"
-            className="beread-lp-popover-input"
-            value={alt}
-            placeholder="图片说明"
-            onChange={(e) => setAlt(e.target.value)}
-          />
-        </label>
+      <PopoverField
+        label="图片路径"
+        value={src}
+        placeholder="./assets/image.png 或 URL"
+        mono
+        onChange={setSrc}
+      />
 
-        <label className="beread-lp-popover-field">
-          <span className="beread-lp-popover-label">图片路径</span>
-          <input
-            type="text"
-            className="beread-lp-popover-input is-mono"
-            value={src}
-            placeholder="./assets/image.png 或 URL"
-            onChange={(e) => setSrc(e.target.value)}
-          />
-        </label>
+      <div className="beread-lp-popover-actions">
+        <button
+          type="button"
+          className="beread-lp-popover-btn is-danger"
+          onClick={onDelete}
+        >
+          <Trash2 size={12} strokeWidth={2} />
+          <span>删除</span>
+        </button>
 
-        <div className="beread-lp-popover-actions">
-          <button
-            type="button"
-            className="beread-lp-popover-btn is-danger"
-            onClick={onDelete}
-          >
-            <Trash2 size={12} strokeWidth={2} />
-            <span>删除</span>
-          </button>
-
-          <button type="submit" className="beread-lp-popover-btn is-primary">
-            保存
-          </button>
-        </div>
-      </form>
-    </div>
+        <button type="submit" className="beread-lp-popover-btn is-primary">
+          保存
+        </button>
+      </div>
+    </OverlayPopoverShell>
   );
 };

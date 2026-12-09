@@ -11,6 +11,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench": "vitest bench --run src/perf",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build"
@@ -39,7 +40,6 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0",
-    "@testing-library/jest-dom": "^6.6.3",
     "@testing-library/react": "^16.3.3",
     "@types/katex": "^0.16.8",
     "@types/markdown-it": "^14.1.2",

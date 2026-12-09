@@ -6,14 +6,20 @@ import json from 'highlight.js/lib/languages/json';
 import bash from 'highlight.js/lib/languages/bash';
 import markdown from 'highlight.js/lib/languages/markdown';
 
+const EAGER_LANGUAGES: Record<string, LanguageFn> = {
+  javascript,
+  typescript,
+  json,
+  bash,
+  markdown,
+};
+
 // Register the 5 most common grammars eagerly so common code blocks and
 // synchronous unit tests highlight immediately without async churn.
-hljs.registerLanguage('javascript', javascript);
-hljs.registerLanguage('typescript', typescript);
-hljs.registerLanguage('json', json);
-hljs.registerLanguage('bash', bash);
+for (const [name, grammar] of Object.entries(EAGER_LANGUAGES)) {
+  hljs.registerLanguage(name, grammar);
+}
 hljs.registerAliases(['sh', 'shell', 'zsh'], { languageName: 'bash' });
-hljs.registerLanguage('markdown', markdown);
 
 const LANGUAGE_LOADERS: Record<string, () => Promise<{ default: LanguageFn }>> = {
   python: () => import('highlight.js/lib/languages/python'),
@@ -39,7 +45,6 @@ const LANGUAGE_LOADERS: Record<string, () => Promise<{ default: LanguageFn }>> =
   plaintext: () => import('highlight.js/lib/languages/plaintext'),
   objectivec: () => import('highlight.js/lib/languages/objectivec'),
   lua: () => import('highlight.js/lib/languages/lua'),
-  shell: () => import('highlight.js/lib/languages/shell'),
 };
 
 const POST_REGISTER_ALIASES: Record<string, string[]> = {
@@ -57,6 +62,7 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   cts: 'typescript',
   jsonc: 'json',
   sh: 'bash',
+  shell: 'bash',
   zsh: 'bash',
   md: 'markdown',
   mkdown: 'markdown',
@@ -109,41 +115,14 @@ const LANGUAGE_ALIASES: Record<string, string> = {
   'obj-c++': 'objectivec',
   'objective-c++': 'objectivec',
   pluto: 'lua',
-  console: 'shell',
-  shellsession: 'shell',
+  console: 'bash',
+  shellsession: 'bash',
 };
 
 export const SUPPORTED_HLJS_LANGUAGES: readonly string[] = [
-  'bash',
-  'c',
-  'cpp',
-  'csharp',
-  'css',
-  'diff',
-  'dockerfile',
-  'go',
-  'ini',
-  'java',
-  'javascript',
-  'json',
-  'kotlin',
-  'lua',
-  'makefile',
-  'markdown',
-  'objectivec',
-  'php',
-  'plaintext',
-  'python',
-  'ruby',
-  'rust',
-  'scss',
-  'shell',
-  'sql',
-  'swift',
-  'typescript',
-  'xml',
-  'yaml',
-];
+  ...Object.keys(EAGER_LANGUAGES),
+  ...Object.keys(LANGUAGE_LOADERS),
+].sort();
 
 const SUPPORTED_HLJS_LANGUAGE_SET = new Set<string>(SUPPORTED_HLJS_LANGUAGES);
 const inFlightLoads = new Map<string, Promise<boolean>>();
@@ -200,6 +179,56 @@ export function ensureHljsLanguage(lang: string): Promise<boolean> {
 
   inFlightLoads.set(canonical, loadPromise);
   return loadPromise;
+}
+
+const FENCE_INFO_RE =
+  /^[ \t]*(?:>[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)*(`{3,}|~{3,})[ \t]*([^\s`~\r\n][^\r\n]*)/gm;
+const INFO_WHITESPACE_RE = /\s/;
+
+export async function preloadHighlightLanguages(
+  markdown: string
+): Promise<void> {
+  if (
+    typeof markdown !== 'string' ||
+    markdown.length === 0 ||
+    (!markdown.includes('```') && !markdown.includes('~~~'))
+  ) {
+    return;
+  }
+
+  try {
+    const toLoad = new Set<string>();
+    FENCE_INFO_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = FENCE_INFO_RE.exec(markdown)) !== null) {
+      const fence = match[1];
+      const rest = match[2];
+      if (fence[0] === '`' && rest.includes('`')) {
+        continue;
+      }
+      const spaceIdx = rest.search(INFO_WHITESPACE_RE);
+      const rawLang = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx);
+      const canonical = normalizeHljsLanguage(rawLang);
+      if (
+        canonical &&
+        !hljs.getLanguage(canonical) &&
+        LANGUAGE_LOADERS[canonical]
+      ) {
+        toLoad.add(canonical);
+      }
+    }
+    FENCE_INFO_RE.lastIndex = 0;
+
+    if (toLoad.size === 0) {
+      return;
+    }
+
+    await Promise.allSettled(
+      Array.from(toLoad, (lang) => ensureHljsLanguage(lang))
+    );
+  } catch {
+    // Always resolve and never throw.
+  }
 }
 
 export default hljs;

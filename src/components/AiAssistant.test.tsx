@@ -2,7 +2,7 @@ import React from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { renderMarkdownProseSpy } = vi.hoisted(() => {
+const { renderMarkdownProseSpy, preloadHighlightLanguagesSpy } = vi.hoisted(() => {
   const store = new Map<string, string>();
   const memoryStorage = {
     getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
@@ -38,6 +38,7 @@ const { renderMarkdownProseSpy } = vi.hoisted(() => {
   }
   return {
     renderMarkdownProseSpy: vi.fn(),
+    preloadHighlightLanguagesSpy: vi.fn(),
   };
 });
 
@@ -52,10 +53,26 @@ vi.mock('../editor/markdownRenderer', async (importOriginal) => {
   };
 });
 
+vi.mock('../editor/hljs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../editor/hljs')>();
+  preloadHighlightLanguagesSpy.mockImplementation(
+    actual.preloadHighlightLanguages
+  );
+  return {
+    ...actual,
+    preloadHighlightLanguages: preloadHighlightLanguagesSpy,
+  };
+});
+
 import { AiAssistant } from './AiAssistant';
+import { splitStreamingMarkdownBlocks } from './AiAssistantPanel';
 import { ContextMenu } from './ContextMenu';
 import { OutlineToc } from './OutlineToc';
 import { VaultSwitcherPopover } from './VaultSwitcherPopover';
+import {
+  clearAiTypingActivity,
+  notifyAiTypingActivity,
+} from '../utils/aiTypingActivity';
 import {
   AGENT_PREFS_STORAGE_KEY,
   ASSISTANT_SIDEBAR_WIDTH_DEFAULT,
@@ -77,6 +94,7 @@ beforeAll(() => {
 
 function setupBaseStores(options?: {
   assistantOpen?: boolean;
+  defaultAssistantLayout?: AssistantLayoutMode;
   assistantLayout?: AssistantLayoutMode;
   assistantSidebarWidth?: number;
   isStreaming?: boolean;
@@ -99,10 +117,12 @@ function setupBaseStores(options?: {
     vaultName: 'Vault',
     activePath,
     tree: options?.tree ?? [],
+    shortcutOverrides: {},
   });
 
   useAgentStore.setState({
     assistantOpen: options?.assistantOpen ?? true,
+    defaultAssistantLayout: options?.defaultAssistantLayout ?? 'floating',
     assistantLayout: options?.assistantLayout ?? 'floating',
     assistantSidebarWidth:
       options?.assistantSidebarWidth ?? ASSISTANT_SIDEBAR_WIDTH_DEFAULT,
@@ -132,6 +152,35 @@ function setupBaseStores(options?: {
       ? [{ id: `active_doc:${activePath}`, kind: 'active_doc', path: activePath }]
       : [],
   });
+}
+
+function mockAnimationFrames() {
+  const rafCallbacks = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  const rafSpy = vi
+    .spyOn(window, 'requestAnimationFrame')
+    .mockImplementation((cb: FrameRequestCallback) => {
+      const id = nextId++;
+      rafCallbacks.set(id, cb);
+      return id;
+    });
+  const cancelRafSpy = vi
+    .spyOn(window, 'cancelAnimationFrame')
+    .mockImplementation((id: number) => {
+      rafCallbacks.delete(id);
+    });
+  const flushRaf = (time = 16) => {
+    const pending = Array.from(rafCallbacks.values());
+    rafCallbacks.clear();
+    act(() => {
+      for (const cb of pending) cb(time);
+    });
+  };
+  const restore = () => {
+    rafSpy.mockRestore();
+    cancelRafSpy.mockRestore();
+  };
+  return { rafCallbacks, rafSpy, cancelRafSpy, flushRaf, restore };
 }
 
 describe('AiAssistant', () => {
@@ -498,9 +547,13 @@ describe('AiAssistant', () => {
     });
     expect(getBody()?.querySelectorAll('pre code')).toHaveLength(1);
     expect(getBody()?.querySelector('pre code')?.textContent).toContain('const a = 1;');
+    const committedIntroEl = getBody()?.querySelector<HTMLElement>(
+      '.beread-assistant-stream-block'
+    );
+    expect(committedIntroEl).not.toBeNull();
 
     // Chunk 2 extends the open fenced code block (after an internal blank line):
-    // committed intro paragraph must NOT be re-rendered.
+    // committed intro paragraph must NOT be re-rendered or replaced in the DOM.
     renderMarkdownProseSpy.mockClear();
     act(() => {
       useAgentStore.setState({
@@ -519,12 +572,15 @@ describe('AiAssistant', () => {
     const chunk2Inputs = renderMarkdownProseSpy.mock.calls.map((c) => c[0]);
     expect(chunk2Inputs.some((s) => String(s).includes('Intro paragraph.'))).toBe(false);
     expect(chunk2Inputs).toEqual(['```ts\nconst a = 1;\n\nconst b = 2;\n']);
+    expect(getBody()?.querySelector('.beread-assistant-stream-block')).toBe(
+      committedIntroEl
+    );
     expect(getBody()?.querySelectorAll('pre code')).toHaveLength(1);
     expect(getBody()?.querySelector('pre code')?.textContent).toContain('const a = 1;');
     expect(getBody()?.querySelector('pre code')?.textContent).toContain('const b = 2;');
 
     // Chunk 3 closes the fence and starts a trailing paragraph:
-    // intro paragraph still cached; code block commits and trailing paragraph renders.
+    // intro paragraph still cached and untouched; code block commits and trailing paragraph renders.
     renderMarkdownProseSpy.mockClear();
     act(() => {
       useAgentStore.setState({
@@ -546,9 +602,13 @@ describe('AiAssistant', () => {
       '```ts\nconst a = 1;\n\nconst b = 2;\n```',
       'Closing note',
     ]);
+    const chunk3Blocks = getBody()?.querySelectorAll('.beread-assistant-stream-block');
+    expect(chunk3Blocks?.[0]).toBe(committedIntroEl);
+    const committedCodeEl = chunk3Blocks?.[1] ?? null;
+    expect(committedCodeEl).not.toBeNull();
     expect(getBody()?.textContent).toContain('Closing note');
 
-    // Chunk 4 only updates trailing paragraph: neither intro nor committed code block re-renders.
+    // Chunk 4 only updates trailing paragraph: neither intro nor committed code block re-renders or replaces its DOM node.
     renderMarkdownProseSpy.mockClear();
     act(() => {
       useAgentStore.setState({
@@ -574,10 +634,13 @@ describe('AiAssistant', () => {
         }),
       ],
     ]);
+    const chunk4Blocks = getBody()?.querySelectorAll('.beread-assistant-stream-block');
+    expect(chunk4Blocks?.[0]).toBe(committedIntroEl);
+    expect(chunk4Blocks?.[1]).toBe(committedCodeEl);
 
-    // Finalizing stream performs a single full render pass without deferCodeHighlight.
+    // Finalizing stream awaits highlight preload then performs a single full render pass without deferCodeHighlight.
     renderMarkdownProseSpy.mockClear();
-    act(() => {
+    await act(async () => {
       useAgentStore.setState({
         isStreaming: false,
         activeTurnId: null,
@@ -593,15 +656,18 @@ describe('AiAssistant', () => {
       });
     });
 
-    expect(renderMarkdownProseSpy.mock.calls).toEqual([
-      [
-        chunk4,
-        expect.objectContaining({
-          enableAiFileLinks: true,
-          isNoteResolved: expect.any(Function),
-        }),
-      ],
-    ]);
+    await waitFor(() => {
+      expect(renderMarkdownProseSpy.mock.calls).toEqual([
+        [
+          chunk4,
+          expect.objectContaining({
+            enableAiFileLinks: true,
+            isNoteResolved: expect.any(Function),
+          }),
+        ],
+      ]);
+    });
+    expect(getBody()?.querySelector('.beread-assistant-stream-block')).toBeNull();
     expect(getBody()?.textContent).toContain('Intro paragraph.');
     expect(getBody()?.querySelectorAll('pre code')).toHaveLength(1);
     expect(getBody()?.textContent).toContain('Closing note updated.');
@@ -627,6 +693,30 @@ describe('AiAssistant', () => {
     expect(container.querySelector('.beread-assistant-panel')).not.toBeNull();
     expect(panel.classList.contains('is-open')).toBe(false);
     expect(panel.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('updates orb aria-label and kbd badge dynamically from toggleAiAssistant shortcutOverrides', () => {
+    setupBaseStores({ assistantOpen: false });
+    const { container } = render(<AiAssistant />);
+
+    expect(screen.getByRole('button', { name: '问 AI (⌘J)' })).toBeTruthy();
+    expect(container.querySelector('.beread-orb-tooltip kbd')?.textContent).toBe('⌘J');
+
+    act(() => {
+      useVaultStore.setState({
+        shortcutOverrides: { toggleAiAssistant: 'Mod+Shift+KeyK' },
+      });
+    });
+    expect(screen.getByRole('button', { name: '问 AI (⌘⇧K)' })).toBeTruthy();
+    expect(container.querySelector('.beread-orb-tooltip kbd')?.textContent).toBe('⌘⇧K');
+
+    act(() => {
+      useVaultStore.setState({
+        shortcutOverrides: { toggleAiAssistant: null },
+      });
+    });
+    expect(screen.getByRole('button', { name: '问 AI' })).toBeTruthy();
+    expect(container.querySelector('.beread-orb-tooltip kbd')).toBeNull();
   });
 
   it('renders 完全访问 permission capsule by default, opens 访问权限 menu on click, and switches to 仅当前库', async () => {
@@ -1129,9 +1219,10 @@ describe('AiAssistant', () => {
     ).not.toBeNull();
   });
 
-  it('toggles between floating panel and docked right sidebar, persists layout, preserves draft, and reopens into persisted sidebar from orb', async () => {
+  it('toggles between floating panel and docked right sidebar in-session without changing defaultAssistantLayout, preserves draft, and reopens into session sidebar from orb', async () => {
     setupBaseStores({
       assistantOpen: true,
+      defaultAssistantLayout: 'floating',
       assistantLayout: 'floating',
       assistantSidebarWidth: 404,
     });
@@ -1157,14 +1248,9 @@ describe('AiAssistant', () => {
     expect(dockAside.style.width).toBe('404px');
     expect(container.querySelector('.beread-assistant-panel.is-docked')).not.toBeNull();
     expect(useAgentStore.getState().assistantLayout).toBe('sidebar');
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('floating');
     expect(useAgentStore.getState().assistantOpen).toBe(true);
-    expect(
-      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
-    ).toMatchObject({
-      assistantLayout: 'sidebar',
-      assistantOpen: true,
-      assistantSidebarWidth: 404,
-    });
+    expect(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY)).toBeNull();
 
     const dockedTextarea = (await screen.findByPlaceholderText(
       /让 AI 修改或解释/
@@ -1176,7 +1262,7 @@ describe('AiAssistant', () => {
     expect(screen.queryByRole('button', { name: '收起' })).toBeNull();
 
     // Closing while in sidebar mode (via Cmd+J / toggleAssistant) reveals bottom-right orb FAB,
-    // and clicking orb reopens directly into docked sidebar
+    // persists defaultAssistantLayout (still 'floating') and assistantOpen, and clicking orb reopens into session sidebar
     act(() => {
       useAgentStore.getState().toggleAssistant();
     });
@@ -1184,6 +1270,15 @@ describe('AiAssistant', () => {
     expect(useAgentStore.getState().assistantLayout).toBe('sidebar');
     expect(container.querySelector('.beread-assistant-dock')).toBeNull();
     expect(container.querySelector('.beread-assistant-root .beread-orb-btn')).not.toBeNull();
+    const persistedAfterClose = JSON.parse(
+      window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}'
+    );
+    expect(persistedAfterClose).toMatchObject({
+      defaultAssistantLayout: 'floating',
+      assistantOpen: false,
+      assistantSidebarWidth: 404,
+    });
+    expect(persistedAfterClose.assistantLayout).toBeUndefined();
 
     fireEvent.click(screen.getByRole('button', { name: '问 AI (⌘J)' }));
     expect(await screen.findByLabelText('AI 助手侧边栏')).toBeTruthy();
@@ -1191,10 +1286,26 @@ describe('AiAssistant', () => {
     // Switching back to floating preserves open state and clicking outside closes floating panel
     fireEvent.click(screen.getByRole('button', { name: '切换为悬浮窗' }));
     expect(useAgentStore.getState().assistantLayout).toBe('floating');
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('floating');
     expect(useAgentStore.getState().assistantOpen).toBe(true);
     expect(container.querySelector('.beread-assistant-dock')).toBeNull();
     expect(await screen.findByRole('button', { name: '固定到右侧边栏' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '收起' })).toBeNull();
+
+    // Changing defaultAssistantLayout via settings updates live layout immediately and persists defaultAssistantLayout
+    act(() => {
+      useAgentStore.getState().setDefaultAssistantLayout('sidebar');
+    });
+    expect(await screen.findByLabelText('AI 助手侧边栏')).toBeTruthy();
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
+    expect(
+      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
+        .defaultAssistantLayout
+    ).toBe('sidebar');
+
+    fireEvent.click(screen.getByRole('button', { name: '切换为悬浮窗' }));
+    expect(useAgentStore.getState().assistantLayout).toBe('floating');
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
 
     fireEvent.pointerDown(document.body);
     expect(useAgentStore.getState().assistantOpen).toBe(false);
@@ -1265,33 +1376,41 @@ describe('AiAssistant', () => {
         name: '调整 AI 侧边栏宽度',
       });
 
-      fireEvent.pointerDown(resizer, { button: 0, clientX: 1012 });
-      expect(document.body.classList.contains('is-resizing-ai')).toBe(true);
+      const raf = mockAnimationFrames();
+      try {
+        fireEvent.pointerDown(resizer, { button: 0, clientX: 1012 });
+        expect(document.body.classList.contains('is-resizing-ai')).toBe(true);
 
-      fireEvent.pointerMove(window, { clientX: 900 });
-      expect(dockAside.style.width).toBe('500px');
+        fireEvent.pointerMove(window, { clientX: 900 });
+        raf.flushRaf();
+        expect(dockAside.style.width).toBe('500px');
 
-      // Clamps above max (560)
-      fireEvent.pointerMove(window, { clientX: 700 });
-      expect(dockAside.style.width).toBe('560px');
+        // Clamps above max (560)
+        fireEvent.pointerMove(window, { clientX: 700 });
+        raf.flushRaf();
+        expect(dockAside.style.width).toBe('560px');
 
-      // Clamps below min (320)
-      fireEvent.pointerMove(window, { clientX: 1200 });
-      expect(dockAside.style.width).toBe('320px');
+        // Clamps below min (320)
+        fireEvent.pointerMove(window, { clientX: 1200 });
+        raf.flushRaf();
+        expect(dockAside.style.width).toBe('320px');
 
-      fireEvent.pointerMove(window, { clientX: 940 });
-      fireEvent.pointerUp(window);
+        fireEvent.pointerMove(window, { clientX: 940 });
+        fireEvent.pointerUp(window);
 
-      expect(document.body.classList.contains('is-resizing-ai')).toBe(false);
-      expect(useAgentStore.getState().assistantSidebarWidth).toBe(460);
-      expect(
-        JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
-          .assistantSidebarWidth
-      ).toBe(460);
+        expect(document.body.classList.contains('is-resizing-ai')).toBe(false);
+        expect(useAgentStore.getState().assistantSidebarWidth).toBe(460);
+        expect(
+          JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
+            .assistantSidebarWidth
+        ).toBe(460);
 
-      fireEvent.doubleClick(resizer);
-      expect(useAgentStore.getState().assistantSidebarWidth).toBe(388);
-      expect(dockAside.style.width).toBe('388px');
+        fireEvent.doubleClick(resizer);
+        expect(useAgentStore.getState().assistantSidebarWidth).toBe(388);
+        expect(dockAside.style.width).toBe('388px');
+      } finally {
+        raf.restore();
+      }
     } finally {
       Object.defineProperty(window, 'innerWidth', {
         value: originalInnerWidth,
@@ -1396,6 +1515,518 @@ describe('AiAssistant', () => {
       expect(useAgentStore.getState().assistantOpen).toBe(false);
     } finally {
       outsideTarget.remove();
+    }
+  });
+
+  it('keeps multi-line $$ math blocks intact across blank lines during streaming splits', () => {
+    const openMath = 'Before.\n\n$$\na = 1\n\nb = 2\n';
+    expect(splitStreamingMarkdownBlocks(openMath)).toEqual({
+      committedBlocks: ['Before.'],
+      committedEndOffset: 9,
+      trailing: '$$\na = 1\n\nb = 2\n',
+    });
+
+    const closedMath = `${openMath}$$\n\nAfter.`;
+    expect(splitStreamingMarkdownBlocks(closedMath)).toEqual({
+      committedBlocks: ['Before.', '$$\na = 1\n\nb = 2\n$$'],
+      committedEndOffset: 29,
+      trailing: 'After.',
+    });
+
+    const singleLineMath = 'Before.\n\n$$ E = mc^2 $$\n\nAfter.';
+    expect(splitStreamingMarkdownBlocks(singleLineMath)).toEqual({
+      committedBlocks: ['Before.', '$$ E = mc^2 $$'],
+      committedEndOffset: 25,
+      trailing: 'After.',
+    });
+  });
+
+  it('does not re-render finished assistant messages when vaultTree identity changes without note-key changes, and re-renders when notes change', async () => {
+    const initialTree: TreeNode[] = [
+      {
+        name: 'Guide.md',
+        path: '/Users/me/Vault/Guide.md',
+        isDir: false,
+        isMarkdown: true,
+        modifiedMs: 1000,
+      },
+    ];
+
+    setupBaseStores({
+      assistantOpen: true,
+      vaultPath: '/Users/me/Vault',
+      tree: initialTree,
+      messages: [
+        {
+          id: 'ai-wiki',
+          role: 'assistant',
+          turnId: 'turn-wiki',
+          displayContent: 'Check [[Guide]] and [[LaterNote]].',
+          turnStatus: 'complete',
+        },
+      ],
+    });
+
+    const { container } = render(<AiAssistant />);
+    await waitFor(() => {
+      expect(
+        container.querySelector('.beread-assistant-body a.beread-wikilink')
+      ).not.toBeNull();
+    });
+
+    const getUnresolvedTargets = () =>
+      Array.from(
+        container.querySelectorAll<HTMLAnchorElement>(
+          '.beread-assistant-body a.beread-wikilink.is-unresolved'
+        )
+      ).map((a) => a.getAttribute('data-wikilink-target'));
+
+    expect(getUnresolvedTargets()).toEqual(['LaterNote']);
+    renderMarkdownProseSpy.mockClear();
+
+    // New tree reference with identical note paths (only modifiedMs changed): must NOT re-render finished messages
+    act(() => {
+      useVaultStore.setState({
+        tree: [
+          {
+            name: 'Guide.md',
+            path: '/Users/me/Vault/Guide.md',
+            isDir: false,
+            isMarkdown: true,
+            modifiedMs: 2000,
+          },
+        ],
+      });
+    });
+    expect(renderMarkdownProseSpy).not.toHaveBeenCalled();
+    expect(getUnresolvedTargets()).toEqual(['LaterNote']);
+
+    // Adding LaterNote.md changes the note-key signature and re-renders finished messages
+    act(() => {
+      useVaultStore.setState({
+        tree: [
+          {
+            name: 'Guide.md',
+            path: '/Users/me/Vault/Guide.md',
+            isDir: false,
+            isMarkdown: true,
+            modifiedMs: 2000,
+          },
+          {
+            name: 'LaterNote.md',
+            path: '/Users/me/Vault/LaterNote.md',
+            isDir: false,
+            isMarkdown: true,
+            modifiedMs: 2001,
+          },
+        ],
+      });
+    });
+    expect(renderMarkdownProseSpy).toHaveBeenCalledTimes(1);
+    expect(getUnresolvedTargets()).toEqual([]);
+  });
+
+  it('keeps the panel and message DOM mounted with inert while closed and never remounts on floating/sidebar layout switch', async () => {
+    setupBaseStores({
+      assistantOpen: true,
+      assistantLayout: 'floating',
+      messages: [
+        {
+          id: 'ai-persist',
+          role: 'assistant',
+          turnId: 'turn-persist',
+          displayContent: 'Persistent message body.',
+          turnStatus: 'complete',
+        },
+      ],
+    });
+
+    const { container } = render(<AiAssistant />);
+    const panel = await screen.findByLabelText('AI 助手面板');
+    const textarea = (await screen.findByPlaceholderText(
+      /让 AI 修改或解释/
+    )) as HTMLTextAreaElement;
+    const msgBody = container.querySelector('.beread-assistant-body');
+    expect(msgBody).not.toBeNull();
+    expect(panel.hasAttribute('inert')).toBe(false);
+
+    // Switch floating -> sidebar: exact same panel, textarea, and message body DOM nodes (no remount)
+    fireEvent.click(screen.getByRole('button', { name: '固定到右侧边栏' }));
+    expect(container.querySelector('.beread-assistant-panel')).toBe(panel);
+    expect(container.querySelector('.beread-composer-textarea')).toBe(textarea);
+    expect(container.querySelector('.beread-assistant-body')).toBe(msgBody);
+    expect(panel.classList.contains('is-docked')).toBe(true);
+    expect(panel.classList.contains('is-open')).toBe(true);
+
+    // Close while in sidebar mode: panel & message list stay mounted, marked inert + aria-hidden
+    renderMarkdownProseSpy.mockClear();
+    act(() => {
+      useAgentStore.getState().closeAssistant();
+    });
+    expect(container.querySelector('.beread-assistant-panel')).toBe(panel);
+    expect(container.querySelector('.beread-assistant-body')).toBe(msgBody);
+    expect(panel.classList.contains('is-open')).toBe(false);
+    expect(panel.getAttribute('aria-hidden')).toBe('true');
+    expect(panel.hasAttribute('inert')).toBe(true);
+
+    // Reopen instantly without remounting or re-parsing Markdown
+    act(() => {
+      useAgentStore.getState().openAssistant();
+    });
+    expect(container.querySelector('.beread-assistant-panel')).toBe(panel);
+    expect(container.querySelector('.beread-assistant-body')).toBe(msgBody);
+    expect(panel.classList.contains('is-open')).toBe(true);
+    expect(panel.getAttribute('aria-hidden')).toBe('false');
+    expect(panel.hasAttribute('inert')).toBe(false);
+    expect(renderMarkdownProseSpy).not.toHaveBeenCalled();
+  });
+
+  it('batches composer textarea auto-sizing into one rAF measurement with zero synchronous scrollHeight reads per keystroke', async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      });
+    const cancelRafSpy = vi
+      .spyOn(window, 'cancelAnimationFrame')
+      .mockImplementation(() => {});
+
+    try {
+      setupBaseStores({ assistantOpen: true });
+      render(<AiAssistant />);
+
+      const textarea = (await screen.findByPlaceholderText(
+        /让 AI 修改或解释/
+      )) as HTMLTextAreaElement;
+
+      const scrollHeightSpy = vi.fn(() => 92);
+      Object.defineProperty(textarea, 'scrollHeight', {
+        configurable: true,
+        get: scrollHeightSpy,
+      });
+
+      rafCallbacks.length = 0;
+      scrollHeightSpy.mockClear();
+
+      fireEvent.change(textarea, { target: { value: 'Line 1' } });
+      fireEvent.change(textarea, { target: { value: 'Line 1\nLine 2' } });
+      fireEvent.change(textarea, { target: { value: 'Line 1\nLine 2\nLine 3' } });
+
+      expect(scrollHeightSpy).not.toHaveBeenCalled();
+
+      const pending = rafCallbacks.splice(0, rafCallbacks.length);
+      expect(pending.length).toBe(1);
+      act(() => {
+        for (const cb of pending) cb(16);
+      });
+
+      expect(scrollHeightSpy).toHaveBeenCalledTimes(1);
+      expect(textarea.style.height).toBe('92px');
+
+      // Clearing draft resets inline height without reading scrollHeight
+      scrollHeightSpy.mockClear();
+      fireEvent.change(textarea, { target: { value: '' } });
+      expect(scrollHeightSpy).not.toHaveBeenCalled();
+      expect(textarea.style.height).toBe('');
+    } finally {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    }
+  });
+
+  it('avoids repeated DOM queries and layout reads during an active aiTypingActivity burst', () => {
+    vi.useFakeTimers();
+    const layer = document.createElement('div');
+    layer.className = 'beread-assistant-layer';
+    document.body.appendChild(layer);
+    const querySpy = vi.spyOn(document, 'querySelectorAll');
+
+    try {
+      clearAiTypingActivity();
+      querySpy.mockClear();
+
+      notifyAiTypingActivity(500);
+      expect(layer.dataset.aiTyping).toBe('true');
+      expect(querySpy).toHaveBeenCalledTimes(1);
+
+      notifyAiTypingActivity(500);
+      notifyAiTypingActivity(500);
+      notifyAiTypingActivity(500);
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(layer.dataset.aiTyping).toBe('true');
+
+      vi.advanceTimersByTime(500);
+      expect(layer.dataset.aiTyping).toBeUndefined();
+    } finally {
+      clearAiTypingActivity();
+      querySpy.mockRestore();
+      layer.remove();
+      vi.useRealTimers();
+    }
+  });
+
+  it('awaits preloadHighlightLanguages before rendering a finished assistant message so lazily loaded languages highlight', async () => {
+    const prevImpl = preloadHighlightLanguagesSpy.getMockImplementation();
+    let resolvePreload: (() => void) | null = null;
+    let preloadFinished = false;
+    const lazyCodeMarkdown = '```python\ndef greet(name):\n    return f"hi {name}"\n```';
+
+    preloadHighlightLanguagesSpy.mockImplementation(async (md: string) => {
+      if (prevImpl) {
+        await prevImpl(md);
+      }
+      await new Promise<void>((resolve) => {
+        resolvePreload = () => {
+          preloadFinished = true;
+          resolve();
+        };
+      });
+    });
+
+    try {
+      setupBaseStores({
+        assistantOpen: true,
+        isStreaming: false,
+        messages: [
+          {
+            id: 'ai-py',
+            role: 'assistant',
+            turnId: 'turn-py',
+            displayContent: lazyCodeMarkdown,
+            turnStatus: 'complete',
+          },
+        ],
+      });
+
+      const { container } = render(<AiAssistant />);
+      await waitFor(() => {
+        expect(preloadHighlightLanguagesSpy).toHaveBeenCalledWith(lazyCodeMarkdown);
+        expect(resolvePreload).not.toBeNull();
+      });
+      expect(preloadFinished).toBe(false);
+      expect(renderMarkdownProseSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolvePreload?.();
+      });
+
+      await waitFor(() => {
+        expect(renderMarkdownProseSpy).toHaveBeenCalledTimes(1);
+      });
+      const codeEl = container.querySelector(
+        '.beread-assistant-body pre code.language-python'
+      );
+      expect(codeEl).not.toBeNull();
+      expect(codeEl!.querySelector('.hljs-keyword')).not.toBeNull();
+    } finally {
+      if (prevImpl) {
+        preloadHighlightLanguagesSpy.mockImplementation(prevImpl);
+      }
+    }
+  });
+
+  it('writes docked sidebar width once per frame across multiple pointer moves and stores undrawn width on release', async () => {
+    const originalInnerWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', {
+      value: 1400,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      setupBaseStores({
+        assistantOpen: true,
+        assistantLayout: 'sidebar',
+        assistantSidebarWidth: 388,
+      });
+
+      render(<AiAssistant />);
+      const dockAside = await screen.findByLabelText('AI 助手侧边栏');
+      const resizer = screen.getByRole('separator', {
+        name: '调整 AI 侧边栏宽度',
+      });
+
+      const raf = mockAnimationFrames();
+      const widthSetSpy = vi.spyOn(dockAside.style, 'width', 'set');
+      try {
+        fireEvent.pointerDown(resizer, { button: 0, clientX: 1012 });
+
+        fireEvent.pointerMove(window, { clientX: 1000 });
+        fireEvent.pointerMove(window, { clientX: 950 });
+        fireEvent.pointerMove(window, { clientX: 900 });
+        expect(raf.rafSpy).toHaveBeenCalledTimes(1);
+        expect(widthSetSpy).not.toHaveBeenCalled();
+
+        raf.flushRaf();
+        expect(widthSetSpy).toHaveBeenCalledTimes(1);
+        expect(widthSetSpy).toHaveBeenCalledWith('500px');
+        expect(dockAside.style.width).toBe('500px');
+
+        fireEvent.pointerMove(window, { clientX: 960 });
+        fireEvent.pointerMove(window, { clientX: 940 });
+        expect(raf.rafCallbacks.size).toBe(1);
+        const pendingRafId = Array.from(raf.rafCallbacks.keys())[0];
+
+        fireEvent.pointerUp(window);
+        expect(raf.cancelRafSpy).toHaveBeenCalledWith(pendingRafId);
+        expect(raf.rafCallbacks.size).toBe(0);
+        expect(useAgentStore.getState().assistantSidebarWidth).toBe(460);
+        expect(dockAside.style.width).toBe('460px');
+      } finally {
+        widthSetSpy.mockRestore();
+        raf.restore();
+      }
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        value: originalInnerWidth,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('focuses the composer textarea one animation frame after opening the panel', async () => {
+    setupBaseStores({ assistantOpen: true });
+    render(<AiAssistant />);
+
+    const textarea = (await screen.findByPlaceholderText(
+      /让 AI 修改或解释/
+    )) as HTMLTextAreaElement;
+
+    act(() => {
+      useAgentStore.getState().closeAssistant();
+    });
+    expect(document.activeElement).not.toBe(textarea);
+
+    const raf = mockAnimationFrames();
+    const focusSpy = vi.spyOn(textarea, 'focus');
+    try {
+      act(() => {
+        useAgentStore.getState().openAssistant();
+      });
+      expect(document.activeElement).not.toBe(textarea);
+
+      raf.flushRaf();
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+      expect(document.activeElement).toBe(textarea);
+    } finally {
+      focusSpy.mockRestore();
+      raf.restore();
+    }
+  });
+
+  it('stops auto-scrolling during streaming after a 10px upward scroll and resumes when scrolled back to the bottom', async () => {
+    const raf = mockAnimationFrames();
+    try {
+      setupBaseStores({
+        assistantOpen: true,
+        isStreaming: true,
+        activeTurnId: 'turn-stream-scroll',
+        messages: [
+          {
+            id: 'ai-stream-scroll',
+            role: 'assistant',
+            turnId: 'turn-stream-scroll',
+            displayContent: 'Chunk 1',
+            turnStatus: 'streaming',
+          },
+        ],
+      });
+
+      const { container } = render(<AiAssistant />);
+      const messagesEl = await waitFor(() => {
+        const el = container.querySelector<HTMLDivElement>(
+          '.beread-assistant-messages'
+        );
+        expect(el).not.toBeNull();
+        return el!;
+      });
+
+      let scrollHeight = 1000;
+      const clientHeight = 400;
+      let scrollTop = 600;
+      Object.defineProperty(messagesEl, 'scrollHeight', {
+        configurable: true,
+        get: () => scrollHeight,
+      });
+      Object.defineProperty(messagesEl, 'clientHeight', {
+        configurable: true,
+        get: () => clientHeight,
+      });
+      Object.defineProperty(messagesEl, 'scrollTop', {
+        configurable: true,
+        get: () => scrollTop,
+        set: (value: number) => {
+          const max = Math.max(0, scrollHeight - clientHeight);
+          scrollTop = Math.max(0, Math.min(max, value));
+        },
+      });
+
+      raf.flushRaf();
+      expect(messagesEl.scrollTop).toBe(600);
+
+      scrollHeight = 1100;
+      act(() => {
+        useAgentStore.setState({
+          messages: [
+            {
+              id: 'ai-stream-scroll',
+              role: 'assistant',
+              turnId: 'turn-stream-scroll',
+              displayContent: 'Chunk 1\n\nChunk 2',
+              turnStatus: 'streaming',
+            },
+          ],
+        });
+      });
+      raf.flushRaf();
+      expect(messagesEl.scrollTop).toBe(700);
+
+      // A 10px upward scroll stays inside NEAR_BOTTOM_THRESHOLD_PX but must turn following off
+      messagesEl.scrollTop = 690;
+      fireEvent.scroll(messagesEl);
+
+      scrollHeight = 1300;
+      act(() => {
+        useAgentStore.setState({
+          messages: [
+            {
+              id: 'ai-stream-scroll',
+              role: 'assistant',
+              turnId: 'turn-stream-scroll',
+              displayContent: 'Chunk 1\n\nChunk 2\n\nChunk 3',
+              turnStatus: 'streaming',
+            },
+          ],
+        });
+      });
+      raf.flushRaf();
+      expect(messagesEl.scrollTop).toBe(690);
+
+      // Scrolling back to the bottom turns following on again
+      messagesEl.scrollTop = 900;
+      fireEvent.scroll(messagesEl);
+
+      scrollHeight = 1500;
+      act(() => {
+        useAgentStore.setState({
+          messages: [
+            {
+              id: 'ai-stream-scroll',
+              role: 'assistant',
+              turnId: 'turn-stream-scroll',
+              displayContent: 'Chunk 1\n\nChunk 2\n\nChunk 3\n\nChunk 4',
+              turnStatus: 'streaming',
+            },
+          ],
+        });
+      });
+      raf.flushRaf();
+      expect(messagesEl.scrollTop).toBe(1100);
+    } finally {
+      raf.restore();
     }
   });
 });

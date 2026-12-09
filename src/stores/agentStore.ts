@@ -13,6 +13,12 @@ import type {
 } from '../types';
 import * as bridge from '../services/bridge';
 import { DEMO_VAULT_ROOT } from '../services/demoVault';
+import {
+  isPathWithinVault,
+  normalizePosixPath,
+  toVaultAbsolutePath,
+  toVaultRelativePath,
+} from '../utils/vaultPath';
 import { useVaultStore } from './vaultStore';
 
 export type { AgentPermissionMode } from '../types';
@@ -21,6 +27,7 @@ export const AGENT_PREFS_STORAGE_KEY = 'beread.agent.v1';
 export const DEFAULT_AGENT_PERMISSION_MODE: AgentPermissionMode = 'full_access';
 
 export type AssistantLayoutMode = 'floating' | 'sidebar';
+export const DEFAULT_ASSISTANT_LAYOUT: AssistantLayoutMode = 'floating';
 
 export const ASSISTANT_SIDEBAR_WIDTH_MIN = 320;
 export const ASSISTANT_SIDEBAR_WIDTH_MAX = 560;
@@ -114,13 +121,15 @@ interface PersistedAgentPrefs {
   providerId?: AgentProviderId;
   modelByProvider?: Partial<Record<AgentProviderId, string | null>>;
   permissionMode?: AgentPermissionMode;
-  assistantLayout?: AssistantLayoutMode;
+  defaultAssistantLayout?: AssistantLayoutMode;
   assistantOpen?: boolean;
   assistantSidebarWidth?: number;
 }
 
+const ALL_PROVIDER_IDS = ['claude', 'codex', 'opencode', 'tivano'] as const;
+
 function isValidProviderId(val: unknown): val is AgentProviderId {
-  return val === 'claude' || val === 'codex' || val === 'opencode' || val === 'tivano';
+  return typeof val === 'string' && (ALL_PROVIDER_IDS as readonly string[]).includes(val);
 }
 
 function isValidPermissionMode(val: unknown): val is AgentPermissionMode {
@@ -136,74 +145,58 @@ function sanitizeModelForProvider(
   rawModel: unknown,
   providers?: AgentProviderInfo[]
 ): string | null {
-  if (typeof rawModel !== 'string' || !rawModel.trim()) {
-    return null;
-  }
-  if (providerId === 'tivano') {
-    return rawModel;
-  }
-  const allowed = getModelsForProvider(providerId, providers);
-  const match = allowed.find((m) => m.id === rawModel);
-  return match ? match.id : null;
+  if (typeof rawModel !== 'string' || !rawModel.trim()) return null;
+  if (providerId === 'tivano') return rawModel;
+  return getModelsForProvider(providerId, providers).find((m) => m.id === rawModel)?.id ?? null;
 }
+
+let persistedAssistantOpen: boolean | undefined;
 
 function loadAgentPrefs(): {
   activeProvider: AgentProviderId;
   modelByProvider: Partial<Record<AgentProviderId, string | null>>;
   permissionMode: AgentPermissionMode;
+  defaultAssistantLayout: AssistantLayoutMode;
   assistantLayout: AssistantLayoutMode;
   assistantOpen: boolean;
   assistantSidebarWidth: number;
 } {
+  persistedAssistantOpen = undefined;
   const fallback = {
     activeProvider: 'claude' as AgentProviderId,
     modelByProvider: {} as Partial<Record<AgentProviderId, string | null>>,
     permissionMode: DEFAULT_AGENT_PERMISSION_MODE,
-    assistantLayout: 'floating' as AssistantLayoutMode,
+    defaultAssistantLayout: DEFAULT_ASSISTANT_LAYOUT,
+    assistantLayout: DEFAULT_ASSISTANT_LAYOUT,
     assistantOpen: false,
     assistantSidebarWidth: ASSISTANT_SIDEBAR_WIDTH_DEFAULT,
   };
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return fallback;
-  }
+  if (typeof window === 'undefined' || !window.localStorage) return fallback;
   try {
     const raw = window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY);
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as PersistedAgentPrefs;
-    const activeProvider = isValidProviderId(parsed?.providerId)
-      ? parsed.providerId
-      : 'claude';
     const modelByProvider: Partial<Record<AgentProviderId, string | null>> = {};
     if (parsed?.modelByProvider && typeof parsed.modelByProvider === 'object') {
-      for (const pid of ['claude', 'codex', 'opencode', 'tivano'] as AgentProviderId[]) {
+      for (const pid of ALL_PROVIDER_IDS) {
         if (pid in parsed.modelByProvider) {
-          modelByProvider[pid] = sanitizeModelForProvider(
-            pid,
-            parsed.modelByProvider[pid]
-          );
+          modelByProvider[pid] = sanitizeModelForProvider(pid, parsed.modelByProvider[pid]);
         }
       }
     }
-    const permissionMode = isValidPermissionMode(parsed?.permissionMode)
-      ? parsed.permissionMode
-      : DEFAULT_AGENT_PERMISSION_MODE;
-    const assistantLayout = isValidAssistantLayout(parsed?.assistantLayout)
-      ? parsed.assistantLayout
-      : 'floating';
-    const assistantOpen =
-      typeof parsed?.assistantOpen === 'boolean' ? parsed.assistantOpen : false;
-    const assistantSidebarWidth =
-      typeof parsed?.assistantSidebarWidth === 'number' &&
-      Number.isFinite(parsed.assistantSidebarWidth)
-        ? clampAssistantSidebarWidth(parsed.assistantSidebarWidth)
-        : ASSISTANT_SIDEBAR_WIDTH_DEFAULT;
+    const defaultAssistantLayout = isValidAssistantLayout(parsed?.defaultAssistantLayout)
+      ? parsed.defaultAssistantLayout
+      : DEFAULT_ASSISTANT_LAYOUT;
+    const assistantOpen = typeof parsed?.assistantOpen === 'boolean' ? parsed.assistantOpen : false;
+    if (typeof parsed?.assistantOpen === 'boolean') persistedAssistantOpen = parsed.assistantOpen;
     return {
-      activeProvider,
+      activeProvider: isValidProviderId(parsed?.providerId) ? parsed.providerId : 'claude',
       modelByProvider,
-      permissionMode,
-      assistantLayout,
+      permissionMode: isValidPermissionMode(parsed?.permissionMode) ? parsed.permissionMode : DEFAULT_AGENT_PERMISSION_MODE,
+      defaultAssistantLayout,
+      assistantLayout: defaultAssistantLayout,
       assistantOpen,
-      assistantSidebarWidth,
+      assistantSidebarWidth: clampAssistantSidebarWidth(parsed?.assistantSidebarWidth ?? ASSISTANT_SIDEBAR_WIDTH_DEFAULT),
     };
   } catch {
     return fallback;
@@ -214,48 +207,45 @@ interface SaveAgentPrefsInput {
   providerId: AgentProviderId;
   modelByProvider: Partial<Record<AgentProviderId, string | null>>;
   permissionMode: AgentPermissionMode;
-  assistantLayout: AssistantLayoutMode;
+  defaultAssistantLayout: AssistantLayoutMode;
   assistantOpen?: boolean;
   assistantSidebarWidth: number;
-}
-
-function readPersistedAssistantOpen(): boolean | undefined {
-  if (typeof window === 'undefined' || !window.localStorage) return undefined;
-  try {
-    const raw = window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY);
-    if (!raw) return undefined;
-    const parsed = JSON.parse(raw) as PersistedAgentPrefs;
-    return typeof parsed?.assistantOpen === 'boolean'
-      ? parsed.assistantOpen
-      : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function saveAgentPrefs(input: SaveAgentPrefsInput): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    const persistedOpen =
-      typeof input.assistantOpen === 'boolean'
-        ? input.assistantOpen
-        : readPersistedAssistantOpen();
+    const nextPersistedOpen = typeof input.assistantOpen === 'boolean' ? input.assistantOpen : persistedAssistantOpen;
     const payload: PersistedAgentPrefs = {
       providerId: input.providerId,
       modelByProvider: input.modelByProvider,
       permissionMode: input.permissionMode,
-      assistantLayout: input.assistantLayout,
-      ...(typeof persistedOpen === 'boolean'
-        ? { assistantOpen: persistedOpen }
-        : {}),
-      assistantSidebarWidth: clampAssistantSidebarWidth(
-        input.assistantSidebarWidth
-      ),
+      defaultAssistantLayout: input.defaultAssistantLayout,
+      ...(typeof nextPersistedOpen === 'boolean' ? { assistantOpen: nextPersistedOpen } : {}),
+      assistantSidebarWidth: clampAssistantSidebarWidth(input.assistantSidebarWidth),
     };
     window.localStorage.setItem(AGENT_PREFS_STORAGE_KEY, JSON.stringify(payload));
+    if (typeof nextPersistedOpen === 'boolean') persistedAssistantOpen = nextPersistedOpen;
   } catch {
     // Ignore storage quota or private-mode errors.
   }
+}
+
+function savePrefsFromState(
+  state: Pick<
+    AgentState,
+    'activeProvider' | 'modelByProvider' | 'permissionMode' | 'defaultAssistantLayout' | 'assistantSidebarWidth'
+  >,
+  patch?: Partial<SaveAgentPrefsInput>
+): void {
+  saveAgentPrefs({
+    providerId: state.activeProvider,
+    modelByProvider: state.modelByProvider,
+    permissionMode: state.permissionMode,
+    defaultAssistantLayout: state.defaultAssistantLayout,
+    assistantSidebarWidth: state.assistantSidebarWidth,
+    ...patch,
+  });
 }
 
 const initialPrefs = loadAgentPrefs();
@@ -602,7 +592,7 @@ function toPersistedChatSession(conv: ChatConversation): PersistedChatSession {
 }
 
 const PERSIST_DEBOUNCE_MS = 300;
-const DELTA_FLUSH_INTERVAL_MS = 60;
+const DELTA_FLUSH_MIN_INTERVAL_MS = 32;
 const MAX_TURN_DIFFS_PER_SESSION = 30;
 
 interface PendingVaultPersist {
@@ -619,8 +609,83 @@ const pendingVaultPersists: Map<string, PendingVaultPersist> = new Map();
 const unwrittenDirtySessionIds: Map<string, Set<string>> = new Map();
 const unwrittenFullSyncVaults: Set<string> = new Set();
 
-function normalizeVaultQueueKey(vaultPath: string): string {
-  return vaultPath.replace(/\/+$/, '') || vaultPath;
+function isSameVaultAsOrigin(
+  originVaultKey: string,
+  liveLoadedVaultPath: string | null,
+  liveStoreVaultPath: string
+): boolean {
+  if (!originVaultKey) return !liveLoadedVaultPath && !liveStoreVaultPath;
+  if (!liveLoadedVaultPath && !liveStoreVaultPath) return false;
+  if (liveLoadedVaultPath && normalizePosixPath(liveLoadedVaultPath) !== originVaultKey) return false;
+  if (liveStoreVaultPath && normalizePosixPath(liveStoreVaultPath) !== originVaultKey) return false;
+  return true;
+}
+
+function isTerminalSessionError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code.toUpperCase()
+      : '';
+  return code === 'SESSION_NOT_FOUND' || code === 'SESSION_CLOSED';
+}
+
+function omitRecordKey<R extends object>(rec: R, key: keyof R): R {
+  if (!(key in rec)) return rec;
+  const next = { ...rec };
+  delete next[key];
+  return next;
+}
+
+function mapConversationById(
+  conversations: ChatConversation[],
+  convId: string | null,
+  updater: (conv: ChatConversation) => ChatConversation
+): ChatConversation[] {
+  if (!convId) return conversations;
+  let changed = false;
+  const next = conversations.map((c) => {
+    if (c.id !== convId) return c;
+    const updated = updater(c);
+    if (updated !== c) changed = true;
+    return updated;
+  });
+  return changed ? next : conversations;
+}
+
+const keepActiveDocChips = (chips: ContextChip[]): ContextChip[] =>
+  chips.filter((c) => c.kind === 'active_doc');
+
+function removeTurnPermissions(
+  perms: PermissionRequestItem[],
+  turnId: string
+): PermissionRequestItem[] {
+  let removed = false;
+  const next: PermissionRequestItem[] = [];
+  for (const p of perms) {
+    if (p.turnId === turnId) {
+      permissionSessionById.delete(p.requestId);
+      inflightPermissionIds.delete(p.requestId);
+      removed = true;
+    } else {
+      next.push(p);
+    }
+  }
+  return removed ? next : perms;
+}
+
+function finalizeAssistantMessage(
+  msg: AgentMessage,
+  turnStatus: 'cancelled' | 'error',
+  toolSummary: string,
+  onlyIfStreaming = false
+): AgentMessage {
+  if (onlyIfStreaming && msg.turnStatus && msg.turnStatus !== 'streaming') return msg;
+  const finalizedTools = finalizePendingToolCalls(msg.toolCalls, false, toolSummary);
+  return {
+    ...msg,
+    turnStatus,
+    ...(finalizedTools !== msg.toolCalls ? { toolCalls: finalizedTools } : {}),
+  };
 }
 
 function recordDirtyVaultPersist(
@@ -648,7 +713,7 @@ function enqueueVaultPersistTask(
   vaultPath: string,
   task: () => Promise<void>
 ): Promise<void> {
-  const key = normalizeVaultQueueKey(vaultPath);
+  const key = normalizePosixPath(vaultPath);
   const prev = vaultPersistChains.get(key) ?? Promise.resolve();
   const next: Promise<void> = prev
     .catch(() => undefined)
@@ -740,6 +805,11 @@ export function resetPendingVaultPersistsForTests(): void {
   unwrittenFullSyncVaults.clear();
   vaultPersistGenerations.clear();
   vaultPersistChains.clear();
+  activeTurnBatchers.clear();
+  permissionSessionById.clear();
+  inflightPermissionIds.clear();
+  failedCancelTurnId = null;
+  persistedAssistantOpen = undefined;
 }
 
 function flushAllPendingVaultPersists(): void {
@@ -754,14 +824,16 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', flushAllPendingVaultPersists);
   window.addEventListener('beforeunload', flushAllPendingVaultPersists);
   window.addEventListener('blur', flushAllPendingVaultPersists);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushAllPendingVaultPersists();
-  });
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushAllPendingVaultPersists();
+    });
+  }
 }
 
 async function flushPendingVaultPersist(vaultPath: string | null): Promise<void> {
   if (!vaultPath) return;
-  const key = normalizeVaultQueueKey(vaultPath);
+  const key = normalizePosixPath(vaultPath);
   const pending = pendingVaultPersists.get(key);
   if (pending) {
     clearTimeout(pending.timer);
@@ -782,7 +854,7 @@ function persistConversationsToDisk(
   changedSessionId?: string | null
 ): void {
   if (!vaultPath) return;
-  const key = normalizeVaultQueueKey(vaultPath);
+  const key = normalizePosixPath(vaultPath);
   recordDirtyVaultPersist(key, changedSessionId);
   const existing = pendingVaultPersists.get(key);
   if (existing) {
@@ -914,22 +986,8 @@ function isDemoVaultPath(vaultPath: string): boolean {
   );
 }
 
-function normalizePathSeparators(p: string): string {
-  return p.trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '');
-}
-
-function toVaultRelativePath(path: string, vaultRoot?: string | null): string {
-  const normPath = normalizePathSeparators(path);
-  if (!normPath) return '';
-  const normVault = vaultRoot ? normalizePathSeparators(vaultRoot) : '';
-  if (normVault) {
-    if (normPath === normVault) return '';
-    const prefix = `${normVault}/`;
-    if (normPath.startsWith(prefix)) {
-      return normPath.slice(prefix.length);
-    }
-  }
-  return normPath.replace(/^\.\//, '').replace(/^\/+/, '');
+function normalizePath(p: string): string {
+  return normalizePosixPath(p.trim().replace(/\\/g, '/'));
 }
 
 export function matchesFilePath(
@@ -938,16 +996,14 @@ export function matchesFilePath(
   targetPath: string,
   vaultRoot?: string | null
 ): boolean {
-  const normDiffFile = normalizePathSeparators(diffFilePath);
-  const normDiffRel = normalizePathSeparators(diffRelPath)
-    .replace(/^\.\//, '')
-    .replace(/^\/+/, '');
-  const normTarget = normalizePathSeparators(targetPath);
+  const normDiffFile = normalizePath(diffFilePath);
+  const normDiffRel = normalizePath(diffRelPath).replace(/^\/+/, '');
+  const normTarget = normalizePath(targetPath);
   if (!normTarget) return false;
 
   if (normDiffFile && normDiffFile === normTarget) return true;
 
-  let effectiveVaultRoot = vaultRoot ? normalizePathSeparators(vaultRoot) : '';
+  let effectiveVaultRoot = vaultRoot ? normalizePath(vaultRoot) : '';
   if (
     !effectiveVaultRoot &&
     normDiffFile &&
@@ -960,27 +1016,23 @@ export function matchesFilePath(
     );
   }
 
-  if (normTarget.startsWith('/')) {
-    if (effectiveVaultRoot) {
-      const prefix = `${effectiveVaultRoot}/`;
-      if (!normTarget.startsWith(prefix)) {
-        return false;
-      }
-      const targetRel = normTarget.slice(prefix.length);
-      const diffRel =
-        normDiffRel || toVaultRelativePath(normDiffFile, effectiveVaultRoot);
-      return Boolean(diffRel) && diffRel === targetRel;
-    }
-    return false;
-  }
-
-  const cleanTargetRel = normTarget.replace(/^\.\//, '');
-  const diffRel =
+  const resolveDiffRel = () =>
     normDiffRel ||
-    (effectiveVaultRoot
+    (effectiveVaultRoot && isPathWithinVault(normDiffFile, effectiveVaultRoot)
       ? toVaultRelativePath(normDiffFile, effectiveVaultRoot)
       : '');
-  return Boolean(diffRel) && diffRel === cleanTargetRel;
+
+  if (normTarget.startsWith('/')) {
+    if (!effectiveVaultRoot || !isPathWithinVault(normTarget, effectiveVaultRoot)) {
+      return false;
+    }
+    const targetRel = toVaultRelativePath(normTarget, effectiveVaultRoot);
+    const diffRel = resolveDiffRel();
+    return Boolean(diffRel) && diffRel === targetRel;
+  }
+
+  const diffRel = resolveDiffRel();
+  return Boolean(diffRel) && diffRel === normTarget;
 }
 
 function removeBlockDiffFromTurn(
@@ -1021,33 +1073,6 @@ function removeBlockDiffFromTurn(
     nextMap[turnId] = nextFiles;
   }
   return nextMap;
-}
-
-function buildWirePrompt(
-  prompt: string,
-  activePath: string | null,
-  chips: ContextChip[]
-): string {
-  const sections: string[] = [];
-
-  if (activePath) {
-    sections.push(`Active document: ${activePath}`);
-  }
-
-  for (const chip of chips) {
-    const lineRange =
-      chip.startLine !== undefined && chip.endLine !== undefined
-        ? ` (L${chip.startLine}-L${chip.endLine})`
-        : '';
-    const details = chip.excerpt ? `\n\`\`\`\n${chip.excerpt}\n\`\`\`` : '';
-    sections.push(`Context [${chip.kind}] ${chip.path}${lineRange}${details}`);
-  }
-
-  if (sections.length === 0) {
-    return prompt;
-  }
-
-  return `${sections.join('\n')}\n\nUser instruction:\n${prompt}`;
 }
 
 function setTurnDiffsWithCap(
@@ -1110,75 +1135,118 @@ function isTurnScopedEvent(ev: UnifiedAgentEvent): boolean {
   }
 }
 
-function normalizeTurnDiffsInput(rawDiffs: unknown): FileBlockDiffs[] {
-  if (!Array.isArray(rawDiffs)) return [];
-  return rawDiffs
-    .filter((fd): fd is Record<string, unknown> => Boolean(fd && typeof fd === 'object'))
-    .map((fd) => {
-      const relPath = typeof fd.relPath === 'string' ? fd.relPath : '';
-      const path =
-        (typeof fd.path === 'string' && fd.path) ||
-        (typeof fd.filePath === 'string' && fd.filePath) ||
-        relPath;
-      const rawBlocks = Array.isArray(fd.diffs)
-        ? fd.diffs
-        : Array.isArray(fd.blocks)
-          ? fd.blocks
-          : [];
-      return {
-        path,
-        relPath,
-        diffs: rawBlocks.map((b: Record<string, unknown>, idx: number) => ({
-          blockId: typeof b.blockId === 'string' ? b.blockId : undefined,
-          blockIndex: typeof b.blockIndex === 'number' ? b.blockIndex : idx,
-          kind: (b.kind as 'added' | 'removed' | 'modified') ?? 'modified',
-          blockType: (b.blockType as 'markdown' | 'html') ?? 'markdown',
-          oldStartByte: typeof b.oldStartByte === 'number' ? b.oldStartByte : 0,
-          oldEndByte: typeof b.oldEndByte === 'number' ? b.oldEndByte : 0,
-          newStartByte: typeof b.newStartByte === 'number' ? b.newStartByte : 0,
-          newEndByte: typeof b.newEndByte === 'number' ? b.newEndByte : 0,
-          ...(typeof b.newStartLine === 'number'
-            ? { newStartLine: b.newStartLine }
+const IDLE_CONVERSATION_RESET = {
+  activeConversationId: null as string | null,
+  messages: [] as AgentMessage[],
+  sessionIdByProvider: {} as Partial<Record<AgentProviderId, string>>,
+  activeTurnId: null as string | null,
+  capsuleActiveTurnId: null as string | null,
+  isStreaming: false,
+  pendingHandoffReason: null as 'provider_switch' | 'session_expired' | null,
+  turnDiffsByTurnId: {} as Record<string, FileBlockDiffs[]>,
+  pendingPermissions: [] as PermissionRequestItem[],
+  lastError: null as AgentErrorState | null,
+};
+
+function finalizePendingToolCalls(
+  toolCalls: AgentToolCall[] | undefined,
+  ok: boolean,
+  fallbackSummary?: string
+): AgentToolCall[] | undefined {
+  if (!toolCalls || !toolCalls.some((tc) => !tc.done)) {
+    return toolCalls;
+  }
+  return toolCalls.map((tc) =>
+    tc.done
+      ? tc
+      : {
+          ...tc,
+          done: true,
+          ok,
+          ...(tc.summary !== undefined || fallbackSummary !== undefined
+            ? { summary: tc.summary ?? fallbackSummary }
             : {}),
-          ...(typeof b.newEndLine === 'number' ? { newEndLine: b.newEndLine } : {}),
-          oldText: typeof b.oldText === 'string' ? b.oldText : '',
-          newText: typeof b.newText === 'string' ? b.newText : '',
-        })),
-      };
+        }
+  );
+}
+
+function buildOpenSidebarPromotionPatch(
+  state: AgentState,
+  explicitTurnId?: string | null
+): { patch: Partial<AgentState>; convsChanged: boolean } {
+  const targetTurnId = explicitTurnId ?? state.capsuleActiveTurnId;
+  const promoteMessages = (list: AgentMessage[]): AgentMessage[] => {
+    if (!targetTurnId) return list;
+    let changed = false;
+    const next = list.map((m) => {
+      if (m.turnId === targetTurnId && m.surface === 'capsule') {
+        changed = true;
+        return { ...m, surface: 'sidebar' as const };
+      }
+      return m;
     });
+    return changed ? next : list;
+  };
+  const nextMessages = promoteMessages(state.messages);
+  let convsChanged = false;
+  const nextConversations = targetTurnId
+    ? state.conversations.map((conv) => {
+        const promoted = promoteMessages(conv.messages);
+        if (promoted !== conv.messages) {
+          convsChanged = true;
+          return { ...conv, messages: promoted };
+        }
+        return conv;
+      })
+    : state.conversations;
+  const nextLastError =
+    targetTurnId &&
+    state.lastError?.turnId === targetTurnId &&
+    state.lastError.retrySurface === 'capsule'
+      ? { ...state.lastError, retrySurface: 'sidebar' as const }
+      : state.lastError;
+  return {
+    convsChanged,
+    patch: {
+      assistantOpen: true,
+      capsuleOpen: false,
+      capsuleActiveTurnId: null,
+      ...(nextMessages !== state.messages ? { messages: nextMessages } : {}),
+      ...(convsChanged ? { conversations: nextConversations } : {}),
+      ...(nextLastError !== state.lastError ? { lastError: nextLastError } : {}),
+    },
+  };
 }
 
 const activeTurnBatchers = new Map<string, ActiveTurnBatcher>();
 const permissionSessionById = new Map<string, string>();
+const inflightPermissionIds = new Set<string>();
+let failedCancelTurnId: string | null = null;
 let loadVaultSeq = 0;
+let refreshProvidersSeq = 0;
+let switchConvSeq = 0;
 
 async function stopAllLiveSessions(
   activeTurnId: string | null,
-  sessionIdByProvider: Partial<Record<AgentProviderId, string>>
+  sessionIdByProvider: Partial<Record<AgentProviderId, string>>,
+  clearAllPermissions = false
 ): Promise<void> {
   if (activeTurnId) {
     const controller = activeTurnBatchers.get(activeTurnId);
     controller?.markTerminated();
-    controller?.flush({
-      syncConversation: true,
-      touchUpdatedAt: true,
-    });
+    controller?.flush({ syncConversation: true, touchUpdatedAt: true });
     try {
       await bridge.cancelAgentTurn(activeTurnId);
     } catch {
       // Ignore cancellation errors when stopping sessions.
     } finally {
-      activeTurnBatchers.get(activeTurnId)?.flush({
-        syncConversation: true,
-        touchUpdatedAt: true,
-      });
+      activeTurnBatchers.get(activeTurnId)?.flush({ syncConversation: true, touchUpdatedAt: true });
       activeTurnBatchers.delete(activeTurnId);
     }
   }
 
-  const sessionIds = Object.values(sessionIdByProvider).filter(
-    (sid): sid is string => Boolean(sid)
-  );
+  const sessionIds = Object.values(sessionIdByProvider).filter((sid): sid is string => Boolean(sid));
+  const stoppedSet = new Set(sessionIds);
   for (const sid of sessionIds) {
     try {
       await bridge.stopAgentSession(sid);
@@ -1186,7 +1254,17 @@ async function stopAllLiveSessions(
       // Ignore already-stopped session errors.
     }
   }
-  permissionSessionById.clear();
+  if (clearAllPermissions) {
+    permissionSessionById.clear();
+    inflightPermissionIds.clear();
+  } else if (stoppedSet.size > 0) {
+    for (const [reqId, sid] of Array.from(permissionSessionById.entries())) {
+      if (stoppedSet.has(sid)) {
+        permissionSessionById.delete(reqId);
+        inflightPermissionIds.delete(reqId);
+      }
+    }
+  }
 }
 
 function buildConversationSnapshotFromState(
@@ -1241,26 +1319,25 @@ export function initAgentListeners(): () => void {
       if (disposed) return;
       if (payload.vaultRoot) {
         const activeVault = useVaultStore.getState().vaultPath;
-        const normalizeRoot = (p: string) => p.replace(/\/+$/, '') || p;
-        if (activeVault && normalizeRoot(payload.vaultRoot) !== normalizeRoot(activeVault)) {
+        const loadedVault = useAgentStore.getState().loadedVaultPath;
+        const payloadKey = normalizePosixPath(payload.vaultRoot);
+        if (
+          (!activeVault && !loadedVault) ||
+          (activeVault && payloadKey !== normalizePosixPath(activeVault)) ||
+          (loadedVault && payloadKey !== normalizePosixPath(loadedVault))
+        ) {
           return;
         }
       }
       useAgentStore.setState((state) => ({
-        turnDiffsByTurnId: setTurnDiffsWithCap(
-          state.turnDiffsByTurnId,
-          payload.turnId,
-          payload.diffs
-        ),
+        turnDiffsByTurnId: setTurnDiffsWithCap(state.turnDiffsByTurnId, payload.turnId, payload.diffs),
       }));
     })
     .then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlistenFn = fn;
-      }
-    });
+      if (disposed) fn();
+      else unlistenFn = fn;
+    })
+    .catch(() => undefined);
 
   return () => {
     disposed = true;
@@ -1273,6 +1350,7 @@ export function initAgentListeners(): () => void {
 
 export interface AgentState {
   assistantOpen: boolean;
+  defaultAssistantLayout: AssistantLayoutMode;
   assistantLayout: AssistantLayoutMode;
   assistantSidebarWidth: number;
   capsuleOpen: boolean;
@@ -1298,6 +1376,7 @@ export interface AgentState {
   closeAssistant: (opts?: { persist?: boolean }) => void;
   toggleAssistant: () => void;
   setAssistantOpen: (open: boolean, opts?: { persist?: boolean }) => void;
+  setDefaultAssistantLayout: (layout: AssistantLayoutMode) => void;
   setAssistantLayout: (layout: AssistantLayoutMode) => void;
   toggleAssistantLayout: () => void;
   setAssistantSidebarWidth: (width: number) => void;
@@ -1327,7 +1406,6 @@ export interface AgentState {
   respondPermission: (requestId: string, approved: boolean) => Promise<void>;
   retryLastTurn: () => Promise<void>;
   clearError: () => void;
-  resetChat: () => Promise<void>;
   rejectBlock: (
     turnId: string,
     path: string,
@@ -1344,265 +1422,187 @@ export interface AgentState {
   remapDocumentPaths: (fromPath: string, toPath: string) => void;
 }
 
-export const useAgentStore = create<AgentState>((set, get) => ({
+export const useAgentStore = create<AgentState>((set, get) => {
+  const getTargetVaultPath = (state: Pick<AgentState, 'loadedVaultPath'> = get()): string =>
+    state.loadedVaultPath || useVaultStore.getState().vaultPath;
+
+  const ensureVaultConversationsLoaded = () => {
+    const vaultPath = useVaultStore.getState().vaultPath;
+    if (vaultPath && get().loadedVaultPath !== vaultPath) {
+      void get().loadVaultConversations(vaultPath, { preserveLocalIfActive: true });
+    }
+  };
+
+  const createVaultOriginGuard = (explicitVaultPath?: string | null) => {
+    const vaultPath = explicitVaultPath ?? getTargetVaultPath();
+    const vaultKey = vaultPath ? normalizePosixPath(vaultPath) : '';
+    const isSameOrigin = (state: Pick<AgentState, 'loadedVaultPath'> = get()): boolean =>
+      isSameVaultAsOrigin(vaultKey, state.loadedVaultPath, useVaultStore.getState().vaultPath);
+    const setIfSameOrigin = (updater: (state: AgentState) => Partial<AgentState>) => {
+      set((state) => (isSameOrigin(state) ? updater(state) : {}));
+    };
+    const setRecoverableError = (err: unknown, opts?: { prefix?: string; turnId?: string }) => {
+      if (!isSameOrigin()) return;
+      const detail = formatAgentError(err);
+      set({
+        lastError: {
+          message: opts?.prefix ? `${opts.prefix}${detail}` : detail,
+          recoverable: true,
+          ...(opts?.turnId ? { turnId: opts.turnId } : {}),
+        },
+      });
+    };
+    return { vaultPath, vaultKey, isSameOrigin, setIfSameOrigin, setRecoverableError };
+  };
+
+  const savePrefsPreservingOpen = (state: AgentState, patch?: Partial<SaveAgentPrefsInput>) => {
+    savePrefsFromState(state, {
+      assistantOpen: persistedAssistantOpen ?? state.assistantOpen,
+      ...patch,
+    });
+  };
+
+  const stopProviderSession = (
+    providerId: AgentProviderId,
+    state: AgentState,
+    targetVaultPath: string
+  ): Partial<Record<AgentProviderId, string>> => {
+    const oldSessionId = state.sessionIdByProvider[providerId];
+    if (oldSessionId) {
+      void bridge.stopAgentSession(oldSessionId).catch(() => {});
+    }
+    bridge.invalidateCachedAgentSessions({
+      providerId,
+      ...(targetVaultPath ? { vaultPath: targetVaultPath } : {}),
+      ...(state.activeConversationId ? { conversationKey: state.activeConversationId } : {}),
+    });
+    return omitRecordKey(state.sessionIdByProvider, providerId);
+  };
+
+  const resolveBlockDiffTarget = (
+    state: AgentState,
+    turnId: string,
+    path: string,
+    blockIndex: number,
+    vaultRoot: string,
+    explicitBlockId?: string
+  ) => {
+    const fileDiff = state.turnDiffsByTurnId[turnId]?.find((d) =>
+      matchesFilePath(d.path, d.relPath, path, vaultRoot)
+    );
+    const matchedBlock =
+      (explicitBlockId ? fileDiff?.diffs.find((b) => b.blockId === explicitBlockId) : undefined) ??
+      fileDiff?.diffs[blockIndex];
+    const resolvedBlockIndex =
+      matchedBlock && fileDiff ? fileDiff.diffs.indexOf(matchedBlock) : blockIndex;
+    const resolvedBlockId = matchedBlock?.blockId ?? explicitBlockId;
+    return { fileDiff, matchedBlock, resolvedBlockId, resolvedBlockIndex };
+  };
+
+  const findTabExpectedSha256 = (
+    targetPath: string,
+    targetRelPath: string,
+    vaultRoot: string
+  ): string | undefined => {
+    const vaultState = useVaultStore.getState();
+    if (vaultState.activePath && matchesFilePath(targetPath, targetRelPath, vaultState.activePath, vaultRoot)) {
+      return vaultState.sha256 || undefined;
+    }
+    for (const [tabPath, tab] of Object.entries(vaultState.tabDocs)) {
+      if (tab.loaded && matchesFilePath(targetPath, targetRelPath, tabPath, vaultRoot)) {
+        return tab.sha256 || undefined;
+      }
+    }
+    return undefined;
+  };
+
+  return {
+  ...IDLE_CONVERSATION_RESET,
   assistantOpen: initialPrefs.assistantOpen,
+  defaultAssistantLayout: initialPrefs.defaultAssistantLayout,
   assistantLayout: initialPrefs.assistantLayout,
   assistantSidebarWidth: initialPrefs.assistantSidebarWidth,
   capsuleOpen: false,
-  capsuleActiveTurnId: null,
   providers: [],
   activeProvider: initialPrefs.activeProvider,
   modelByProvider: initialPrefs.modelByProvider,
   permissionMode: initialPrefs.permissionMode,
-  sessionIdByProvider: {},
-  activeConversationId: null,
   conversations: [],
   loadedVaultPath: null,
-  pendingHandoffReason: null,
-  messages: [],
-  activeTurnId: null,
-  isStreaming: false,
   contextChips: [],
-  turnDiffsByTurnId: {},
-  pendingPermissions: [],
-  lastError: null,
 
   openAssistant: (opts?: { persist?: boolean }) => {
-    set((state) => {
-      const targetTurnId = state.capsuleActiveTurnId;
-      const promoteMessages = (list: AgentMessage[]): AgentMessage[] => {
-        if (!targetTurnId) return list;
-        let changed = false;
-        const next = list.map((m) => {
-          if (m.turnId === targetTurnId && m.surface === 'capsule') {
-            changed = true;
-            return { ...m, surface: 'sidebar' as const };
-          }
-          return m;
-        });
-        return changed ? next : list;
-      };
-      const nextMessages = promoteMessages(state.messages);
-      let convsChanged = false;
-      const nextConversations = targetTurnId
-        ? state.conversations.map((conv) => {
-            const promoted = promoteMessages(conv.messages);
-            if (promoted !== conv.messages) {
-              convsChanged = true;
-              return { ...conv, messages: promoted };
-            }
-            return conv;
-          })
-        : state.conversations;
-      const nextLastError =
-        targetTurnId &&
-        state.lastError?.turnId === targetTurnId &&
-        state.lastError.retrySurface === 'capsule'
-          ? { ...state.lastError, retrySurface: 'sidebar' as const }
-          : state.lastError;
-      return {
-        assistantOpen: true,
-        capsuleOpen: false,
-        capsuleActiveTurnId: null,
-        ...(nextMessages !== state.messages ? { messages: nextMessages } : {}),
-        ...(convsChanged ? { conversations: nextConversations } : {}),
-        ...(nextLastError !== state.lastError ? { lastError: nextLastError } : {}),
-      };
-    });
-    if (opts?.persist !== false) {
-      const state = get();
-      saveAgentPrefs({
-        providerId: state.activeProvider,
-        modelByProvider: state.modelByProvider,
-        permissionMode: state.permissionMode,
-        assistantLayout: state.assistantLayout,
-        assistantOpen: true,
-        assistantSidebarWidth: state.assistantSidebarWidth,
-      });
-    }
-    const vaultPath = useVaultStore.getState().vaultPath;
-    if (vaultPath && get().loadedVaultPath !== vaultPath) {
-      void get().loadVaultConversations(vaultPath, {
-        preserveLocalIfActive: true,
-      });
-    }
+    set((state) => buildOpenSidebarPromotionPatch(state).patch);
+    if (opts?.persist !== false) savePrefsFromState(get(), { assistantOpen: true });
+    ensureVaultConversationsLoaded();
   },
   closeAssistant: (opts?: { persist?: boolean }) => {
     set({ assistantOpen: false });
-    if (opts?.persist !== false) {
-      const state = get();
-      saveAgentPrefs({
-        providerId: state.activeProvider,
-        modelByProvider: state.modelByProvider,
-        permissionMode: state.permissionMode,
-        assistantLayout: state.assistantLayout,
-        assistantOpen: false,
-        assistantSidebarWidth: state.assistantSidebarWidth,
-      });
-    }
+    if (opts?.persist !== false) savePrefsFromState(get(), { assistantOpen: false });
   },
-  toggleAssistant: () => {
-    const willOpen = !get().assistantOpen;
-    if (!willOpen) {
-      get().closeAssistant();
-      return;
-    }
-    get().openAssistant();
-  },
-  setAssistantOpen: (open: boolean, opts?: { persist?: boolean }) => {
-    if (!open) {
-      get().closeAssistant(opts);
-      return;
-    }
-    get().openAssistant(opts);
+  toggleAssistant: () => (get().assistantOpen ? get().closeAssistant() : get().openAssistant()),
+  setAssistantOpen: (open: boolean, opts?: { persist?: boolean }) =>
+    open ? get().openAssistant(opts) : get().closeAssistant(opts),
+  setDefaultAssistantLayout: (layout: AssistantLayoutMode) => {
+    if (!isValidAssistantLayout(layout)) return;
+    set({ defaultAssistantLayout: layout, assistantLayout: layout });
+    savePrefsFromState(get());
   },
   setAssistantLayout: (layout: AssistantLayoutMode) => {
     if (!isValidAssistantLayout(layout)) return;
     set({ assistantLayout: layout });
-    const state = get();
-    saveAgentPrefs({
-      providerId: state.activeProvider,
-      modelByProvider: state.modelByProvider,
-      permissionMode: state.permissionMode,
-      assistantLayout: layout,
-      assistantOpen: readPersistedAssistantOpen() ?? state.assistantOpen,
-      assistantSidebarWidth: state.assistantSidebarWidth,
-    });
   },
   toggleAssistantLayout: () => {
     const prev = get();
-    const nextLayout: AssistantLayoutMode =
-      prev.assistantLayout === 'sidebar' ? 'floating' : 'sidebar';
-    set({
-      assistantLayout: nextLayout,
-      ...(prev.assistantOpen ? { assistantOpen: true } : {}),
-    });
-    const state = get();
-    saveAgentPrefs({
-      providerId: state.activeProvider,
-      modelByProvider: state.modelByProvider,
-      permissionMode: state.permissionMode,
-      assistantLayout: nextLayout,
-      assistantOpen: prev.assistantOpen
-        ? true
-        : (readPersistedAssistantOpen() ?? false),
-      assistantSidebarWidth: state.assistantSidebarWidth,
-    });
+    const nextLayout: AssistantLayoutMode = prev.assistantLayout === 'sidebar' ? 'floating' : 'sidebar';
+    set({ assistantLayout: nextLayout, ...(prev.assistantOpen ? { assistantOpen: true } : {}) });
   },
   setAssistantSidebarWidth: (width: number) => {
-    const clamped = clampAssistantSidebarWidth(width);
-    set({ assistantSidebarWidth: clamped });
-    const state = get();
-    saveAgentPrefs({
-      providerId: state.activeProvider,
-      modelByProvider: state.modelByProvider,
-      permissionMode: state.permissionMode,
-      assistantLayout: state.assistantLayout,
-      assistantOpen: readPersistedAssistantOpen() ?? state.assistantOpen,
-      assistantSidebarWidth: clamped,
-    });
+    set({ assistantSidebarWidth: clampAssistantSidebarWidth(width) });
+    savePrefsPreservingOpen(get());
   },
   setCapsuleOpen: (open: boolean) => {
-    set(
-      open
-        ? { capsuleOpen: true, assistantOpen: false }
-        : { capsuleOpen: false, capsuleActiveTurnId: null }
-    );
-    if (open) {
-      const vaultPath = useVaultStore.getState().vaultPath;
-      if (vaultPath && get().loadedVaultPath !== vaultPath) {
-        void get().loadVaultConversations(vaultPath, {
-          preserveLocalIfActive: true,
-        });
-      }
-    }
+    set(open ? { capsuleOpen: true, assistantOpen: false } : { capsuleOpen: false, capsuleActiveTurnId: null });
+    if (open) ensureVaultConversationsLoaded();
   },
   promoteCapsuleTurnToSidebar: (turnId: string | null) => {
     let convsUpdated = false;
     set((state) => {
-      const targetTurnId = turnId ?? state.capsuleActiveTurnId;
-      const promoteMessages = (list: AgentMessage[]): AgentMessage[] => {
-        if (!targetTurnId) return list;
-        let changed = false;
-        const next = list.map((m) => {
-          if (m.turnId === targetTurnId && m.surface === 'capsule') {
-            changed = true;
-            return { ...m, surface: 'sidebar' as const };
-          }
-          return m;
-        });
-        return changed ? next : list;
-      };
-      const nextMessages = promoteMessages(state.messages);
-      const nextConversations = targetTurnId
-        ? state.conversations.map((conv) => {
-            const promoted = promoteMessages(conv.messages);
-            if (promoted !== conv.messages) {
-              convsUpdated = true;
-              return { ...conv, messages: promoted };
-            }
-            return conv;
-          })
-        : state.conversations;
-      const nextLastError =
-        targetTurnId &&
-        state.lastError?.turnId === targetTurnId &&
-        state.lastError.retrySurface === 'capsule'
-          ? { ...state.lastError, retrySurface: 'sidebar' as const }
-          : state.lastError;
-      return {
-        assistantOpen: true,
-        capsuleOpen: false,
-        capsuleActiveTurnId: null,
-        ...(nextMessages !== state.messages ? { messages: nextMessages } : {}),
-        ...(convsUpdated ? { conversations: nextConversations } : {}),
-        ...(nextLastError !== state.lastError ? { lastError: nextLastError } : {}),
-      };
+      const res = buildOpenSidebarPromotionPatch(state, turnId);
+      convsUpdated = res.convsChanged;
+      return res.patch;
     });
     const state = get();
-    const targetVaultPath = state.loadedVaultPath ?? useVaultStore.getState().vaultPath;
+    const targetVaultPath = getTargetVaultPath(state);
     if (convsUpdated && targetVaultPath && state.activeConversationId) {
-      persistConversationsToDisk(
-        targetVaultPath,
-        state.activeConversationId,
-        state.conversations,
-        state.activeConversationId
-      );
+      persistConversationsToDisk(targetVaultPath, state.activeConversationId, state.conversations, state.activeConversationId);
     }
-    const vaultPath = useVaultStore.getState().vaultPath;
-    if (vaultPath && get().loadedVaultPath !== vaultPath) {
-      void get().loadVaultConversations(vaultPath, {
-        preserveLocalIfActive: true,
-      });
-    }
+    ensureVaultConversationsLoaded();
   },
 
   refreshProviders: async (options?: { persistPrefs?: boolean }) => {
-    const providers = await bridge.detectAgents();
+    const seq = ++refreshProvidersSeq;
+    let providers: AgentProviderInfo[];
+    try {
+      providers = await bridge.detectAgents();
+    } catch {
+      return;
+    }
+    if (seq !== refreshProvidersSeq) return;
     set((state) => {
-      const current = providers.find((p) => p.id === state.activeProvider);
       let nextProvider = state.activeProvider;
-      if (!current || !current.available) {
-        const firstAvailable = providers.find((p) => p.available);
-        if (firstAvailable) {
-          nextProvider = firstAvailable.id;
-        } else if (!current && providers[0]) {
-          nextProvider = providers[0].id;
+      if (!state.isStreaming) {
+        const current = providers.find((p) => p.id === state.activeProvider);
+        if (!current || !current.available) {
+          const firstAvailable = providers.find((p) => p.available);
+          if (firstAvailable) nextProvider = firstAvailable.id;
+          else if (!current && providers[0]) nextProvider = providers[0].id;
         }
       }
       if (options?.persistPrefs === true && nextProvider !== state.activeProvider) {
-        saveAgentPrefs({
-          providerId: nextProvider,
-          modelByProvider: state.modelByProvider,
-          permissionMode: state.permissionMode,
-          assistantLayout: state.assistantLayout,
-          assistantSidebarWidth: state.assistantSidebarWidth,
-        });
+        savePrefsFromState(state, { providerId: nextProvider });
       }
-      return {
-        providers,
-        activeProvider: nextProvider,
-      };
+      return { providers, activeProvider: nextProvider };
     });
   },
 
@@ -1612,6 +1612,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
   ) => {
     if (!vaultPath) return;
     const seq = ++loadVaultSeq;
+    const normVaultPath = normalizePosixPath(vaultPath);
     const {
       loadedVaultPath: prevLoadedVaultPath,
       activeTurnId,
@@ -1620,32 +1621,37 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       messages: initialMessages,
       isStreaming: initialStreaming,
     } = get();
+    const normPrevVaultPath = prevLoadedVaultPath ? normalizePosixPath(prevLoadedVaultPath) : null;
 
     const preserveLocal = Boolean(
-      options?.preserveLocalIfActive &&
-        (prevLoadedVaultPath === null || prevLoadedVaultPath === vaultPath)
+      options?.preserveLocalIfActive && (normPrevVaultPath === null || normPrevVaultPath === normVaultPath)
     );
     const hasInitialLocalActivity =
       preserveLocal &&
-      (initialConversations.length > 0 ||
-        initialMessages.length > 0 ||
-        activeTurnId !== null ||
-        initialStreaming);
+      (initialConversations.length > 0 || initialMessages.length > 0 || activeTurnId !== null || initialStreaming);
 
     if (!hasInitialLocalActivity) {
-      await stopAllLiveSessions(activeTurnId, sessionIdByProvider);
+      const switchingVault = normPrevVaultPath !== null && normPrevVaultPath !== normVaultPath;
+      await stopAllLiveSessions(activeTurnId, sessionIdByProvider, switchingVault);
       if (seq !== loadVaultSeq) return;
 
       if (prevLoadedVaultPath) {
+        if (switchingVault) {
+          bridge.invalidateCachedAgentSessions({ vaultPath: prevLoadedVaultPath });
+        }
         if (activeTurnId) {
           const current = get();
           if (current.activeConversationId) {
-            persistConversationsToDisk(
-              prevLoadedVaultPath,
-              current.activeConversationId,
-              current.conversations,
-              current.activeConversationId
-            );
+            const finalizedConvs = mapConversationById(current.conversations, current.activeConversationId, (c) => ({
+              ...c,
+              updatedAt: Date.now(),
+              messages: c.messages.map((m) =>
+                m.turnId === activeTurnId && m.role === 'assistant'
+                  ? finalizeAssistantMessage(m, 'cancelled', '已停止', true)
+                  : m
+              ),
+            }));
+            persistConversationsToDisk(prevLoadedVaultPath, current.activeConversationId, finalizedConvs, current.activeConversationId);
           }
         }
         await flushPendingVaultPersist(prevLoadedVaultPath);
@@ -1653,33 +1659,24 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       }
     }
 
-    void bridge.pruneVaultSnapshots(vaultPath).catch(() => {
-      // Snapshot pruning is non-blocking maintenance.
-    });
+    void bridge.pruneVaultSnapshots(vaultPath).catch(() => {});
 
     let storeData;
     try {
       storeData = await bridge.loadVaultChatSessions(vaultPath);
     } catch {
-      storeData = {
-        version: 1,
-        vaultPath,
-        activeSessionId: null,
-        sessions: [],
-      };
+      storeData = { version: 1, vaultPath, activeSessionId: null, sessions: [] };
     }
     if (seq !== loadVaultSeq) return;
 
     const liveState = get();
-    const { providers, modelByProvider, permissionMode, contextChips } = liveState;
-    const diskConversations = (storeData.sessions ?? []).map((s) =>
-      toChatConversation(s, providers)
-    );
+    const { providers, modelByProvider, contextChips } = liveState;
+    const diskConversations = (storeData.sessions ?? []).map((s) => toChatConversation(s, providers));
 
+    const liveLoadedNorm = liveState.loadedVaultPath ? normalizePosixPath(liveState.loadedVaultPath) : null;
     const hasLiveLocalActivity =
       preserveLocal &&
-      (liveState.loadedVaultPath === null ||
-        liveState.loadedVaultPath === vaultPath) &&
+      (liveLoadedNorm === null || liveLoadedNorm === normVaultPath) &&
       (liveState.conversations.length > 0 ||
         liveState.messages.length > 0 ||
         liveState.activeTurnId !== null ||
@@ -1687,139 +1684,81 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
     if (hasLiveLocalActivity) {
       const localIds = new Set(liveState.conversations.map((c) => c.id));
-      const mergedConversations = [
-        ...liveState.conversations,
-        ...diskConversations.filter((c) => !localIds.has(c.id)),
-      ];
       set({
         loadedVaultPath: vaultPath,
-        conversations: mergedConversations,
+        conversations: [...liveState.conversations, ...diskConversations.filter((c) => !localIds.has(c.id))],
       });
       return;
     }
 
     const conversations = diskConversations;
     const activeConv = storeData.activeSessionId
-      ? (conversations.find((c) => c.id === storeData.activeSessionId) ??
-        conversations[0] ??
-        null)
+      ? (conversations.find((c) => c.id === storeData.activeSessionId) ?? conversations[0] ?? null)
       : null;
 
     const vaultState = useVaultStore.getState();
     const targetActivePath =
-      vaultState.vaultPath === vaultPath ? vaultState.activePath : null;
-    const dropTransient =
-      prevLoadedVaultPath !== null && prevLoadedVaultPath !== vaultPath;
-    const nextContextChips = syncActiveDocContextChips(
-      contextChips,
-      targetActivePath,
-      dropTransient
-    );
+      vaultState.vaultPath && normalizePosixPath(vaultState.vaultPath) === normVaultPath
+        ? vaultState.activePath
+        : null;
+    const dropTransient = normPrevVaultPath !== null && normPrevVaultPath !== normVaultPath;
+    const nextContextChips = syncActiveDocContextChips(contextChips, targetActivePath, dropTransient);
 
     if (activeConv) {
-      const convProviderInfo = providers.find(
-        (p) => p.id === activeConv.providerId
-      );
       const isConvProviderAvailable =
-        providers.length === 0 || Boolean(convProviderInfo?.available);
+        providers.length === 0 || Boolean(providers.find((p) => p.id === activeConv.providerId)?.available);
       const resolvedProvider: AgentProviderId = isConvProviderAvailable
         ? activeConv.providerId
-        : (() => {
-            const currentInfo = providers.find(
-              (p) => p.id === liveState.activeProvider
-            );
-            if (currentInfo?.available) return liveState.activeProvider;
-            const firstAvailable = providers.find((p) => p.available);
-            return firstAvailable?.id ?? liveState.activeProvider;
-          })();
+        : (providers.find((p) => p.id === liveState.activeProvider)?.available
+            ? liveState.activeProvider
+            : (providers.find((p) => p.available)?.id ?? liveState.activeProvider));
       const nextModelByProvider: Partial<Record<AgentProviderId, string | null>> = {
         ...modelByProvider,
         [activeConv.providerId]: activeConv.model,
       };
       if (isConvProviderAvailable) {
-        saveAgentPrefs({
-          providerId: resolvedProvider,
-          modelByProvider: nextModelByProvider,
-          permissionMode,
-          assistantLayout: liveState.assistantLayout,
-          assistantSidebarWidth: liveState.assistantSidebarWidth,
-        });
+        savePrefsFromState(liveState, { providerId: resolvedProvider, modelByProvider: nextModelByProvider });
       }
       set({
+        ...IDLE_CONVERSATION_RESET,
         loadedVaultPath: vaultPath,
         conversations,
         activeConversationId: activeConv.id,
         messages: [...activeConv.messages],
         activeProvider: resolvedProvider,
         modelByProvider: nextModelByProvider,
-        sessionIdByProvider: {},
-        activeTurnId: null,
-        capsuleActiveTurnId: null,
-        isStreaming: false,
         pendingHandoffReason:
-          resolvedProvider !== activeConv.providerId &&
-          activeConv.messages.length > 0
+          resolvedProvider !== activeConv.providerId && activeConv.messages.length > 0
             ? 'provider_switch'
             : null,
-        turnDiffsByTurnId: {},
-        pendingPermissions: [],
-        lastError: null,
         contextChips: nextContextChips,
       });
     } else {
       set({
+        ...IDLE_CONVERSATION_RESET,
         loadedVaultPath: vaultPath,
         conversations,
-        activeConversationId: null,
-        messages: [],
-        sessionIdByProvider: {},
-        activeTurnId: null,
-        capsuleActiveTurnId: null,
-        isStreaming: false,
-        pendingHandoffReason: null,
-        turnDiffsByTurnId: {},
-        pendingPermissions: [],
-        lastError: null,
         contextChips: nextContextChips,
       });
     }
   },
 
   startNewConversation: async () => {
-    if (get().isStreaming) return;
-    const initialTurnId = get().activeTurnId;
-    if (initialTurnId) {
-      activeTurnBatchers.get(initialTurnId)?.flush({
-        syncConversation: true,
-        touchUpdatedAt: true,
-      });
+    const initial = get();
+    if (initial.isStreaming) return;
+    if (initial.activeTurnId) {
+      activeTurnBatchers.get(initial.activeTurnId)?.flush({ syncConversation: true, touchUpdatedAt: true });
     }
 
-    const {
-      activeTurnId,
-      sessionIdByProvider,
-      activeConversationId: initialConvId,
-      loadedVaultPath: initialVaultPath,
-    } = get();
-    const originVaultPath = initialVaultPath ?? useVaultStore.getState().vaultPath;
-
-    await stopAllLiveSessions(activeTurnId, sessionIdByProvider);
+    const origin = createVaultOriginGuard();
+    await stopAllLiveSessions(initial.activeTurnId, initial.sessionIdByProvider);
 
     const live = get();
-    if (live.isStreaming) return;
-    if (
-      originVaultPath &&
-      live.loadedVaultPath &&
-      normalizeVaultQueueKey(live.loadedVaultPath) !==
-        normalizeVaultQueueKey(originVaultPath)
-    ) {
-      return;
-    }
-    if (live.activeConversationId !== initialConvId) {
+    if (live.isStreaming || !origin.isSameOrigin(live) || live.activeConversationId !== initial.activeConversationId) {
       return;
     }
 
-    const targetVaultPath = live.loadedVaultPath ?? useVaultStore.getState().vaultPath;
+    const targetVaultPath = getTargetVaultPath(live);
     if (live.activeConversationId) {
       bridge.invalidateCachedAgentSessions({
         conversationKey: live.activeConversationId,
@@ -1844,56 +1783,30 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           : state.conversations;
       persistedConversations = nextConversations;
       changedSessionId =
-        state.messages.length > 0
-          ? (state.activeConversationId ?? nextConversations[0]?.id ?? null)
-          : null;
+        state.messages.length > 0 ? (state.activeConversationId ?? nextConversations[0]?.id ?? null) : null;
       return {
+        ...IDLE_CONVERSATION_RESET,
         conversations: nextConversations,
-        activeConversationId: null,
-        sessionIdByProvider: {},
-        messages: [],
-        activeTurnId: null,
-        capsuleActiveTurnId: null,
-        isStreaming: false,
-        pendingHandoffReason: null,
-        turnDiffsByTurnId: {},
-        pendingPermissions: [],
-        lastError: null,
-        contextChips: state.contextChips.filter((c) => c.kind === 'active_doc'),
+        contextChips: keepActiveDocChips(state.contextChips),
       };
     });
 
     if (targetVaultPath) {
-      persistConversationsToDisk(
-        targetVaultPath,
-        null,
-        persistedConversations,
-        changedSessionId
-      );
+      persistConversationsToDisk(targetVaultPath, null, persistedConversations, changedSessionId);
     }
   },
 
   switchConversation: async (conversationId: string) => {
     const initial = get();
-    if (initial.isStreaming) return;
-    if (conversationId === initial.activeConversationId) return;
+    if (initial.isStreaming || conversationId === initial.activeConversationId) return;
     if (!initial.conversations.some((c) => c.id === conversationId)) return;
 
-    const originVaultPath =
-      initial.loadedVaultPath ?? useVaultStore.getState().vaultPath;
-
+    const seq = ++switchConvSeq;
+    const origin = createVaultOriginGuard();
     await stopAllLiveSessions(initial.activeTurnId, initial.sessionIdByProvider);
 
     const live = get();
-    if (live.isStreaming) return;
-    if (
-      originVaultPath &&
-      live.loadedVaultPath &&
-      normalizeVaultQueueKey(live.loadedVaultPath) !==
-        normalizeVaultQueueKey(originVaultPath)
-    ) {
-      return;
-    }
+    if (seq !== switchConvSeq || live.isStreaming || !origin.isSameOrigin(live)) return;
     const target = live.conversations.find((c) => c.id === conversationId);
     if (!target) return;
 
@@ -1901,74 +1814,42 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...live.modelByProvider,
       [target.providerId]: target.model ?? null,
     };
-    saveAgentPrefs({
-      providerId: target.providerId,
-      modelByProvider: nextModelByProvider,
-      permissionMode: live.permissionMode,
-      assistantLayout: live.assistantLayout,
-      assistantSidebarWidth: live.assistantSidebarWidth,
-    });
+    savePrefsFromState(live, { providerId: target.providerId, modelByProvider: nextModelByProvider });
 
-    const targetVaultPath = live.loadedVaultPath ?? useVaultStore.getState().vaultPath;
+    const targetVaultPath = getTargetVaultPath(live);
     if (targetVaultPath) {
-      persistConversationsToDisk(
-        targetVaultPath,
-        target.id,
-        live.conversations,
-        target.id
-      );
+      persistConversationsToDisk(targetVaultPath, target.id, live.conversations, target.id);
     }
 
     set((state) => {
       const liveTarget = state.conversations.find((c) => c.id === conversationId);
       if (!liveTarget) return {};
       return {
+        ...IDLE_CONVERSATION_RESET,
         activeConversationId: liveTarget.id,
         messages: [...liveTarget.messages],
         activeProvider: liveTarget.providerId,
-        modelByProvider: {
-          ...state.modelByProvider,
-          [liveTarget.providerId]: liveTarget.model ?? null,
-        },
-        sessionIdByProvider: {},
-        activeTurnId: null,
-        capsuleActiveTurnId: null,
-        isStreaming: false,
-        pendingHandoffReason: null,
-        turnDiffsByTurnId: {},
-        pendingPermissions: [],
-        lastError: null,
-        contextChips: state.contextChips.filter((c) => c.kind === 'active_doc'),
+        modelByProvider: { ...state.modelByProvider, [liveTarget.providerId]: liveTarget.model ?? null },
+        contextChips: keepActiveDocChips(state.contextChips),
       };
     });
   },
 
   deleteConversation: async (conversationId: string) => {
-    if (get().isStreaming) return;
     const initial = get();
-    if (!initial.conversations.some((c) => c.id === conversationId)) return;
+    if (initial.isStreaming || !initial.conversations.some((c) => c.id === conversationId)) return;
 
-    const originVaultPath =
-      initial.loadedVaultPath ?? useVaultStore.getState().vaultPath;
-    const wasDeletingActive = initial.activeConversationId === conversationId;
-    if (wasDeletingActive) {
+    const origin = createVaultOriginGuard();
+    if (initial.activeConversationId === conversationId) {
       await stopAllLiveSessions(initial.activeTurnId, initial.sessionIdByProvider);
     }
 
     const live = get();
-    if (live.isStreaming) return;
-    if (
-      originVaultPath &&
-      live.loadedVaultPath &&
-      normalizeVaultQueueKey(live.loadedVaultPath) !==
-        normalizeVaultQueueKey(originVaultPath)
-    ) {
+    if (live.isStreaming || !origin.isSameOrigin(live) || !live.conversations.some((c) => c.id === conversationId)) {
       return;
     }
-    if (!live.conversations.some((c) => c.id === conversationId)) return;
 
-    const targetVaultPath = live.loadedVaultPath ?? useVaultStore.getState().vaultPath;
-
+    const targetVaultPath = getTargetVaultPath(live);
     bridge.invalidateCachedAgentSessions({
       conversationKey: conversationId,
       ...(targetVaultPath ? { vaultPath: targetVaultPath } : {}),
@@ -1978,414 +1859,178 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     let persistedActiveId: string | null = live.activeConversationId;
 
     set((state) => {
-      const nextConversations = state.conversations.filter(
-        (c) => c.id !== conversationId
-      );
+      const nextConversations = state.conversations.filter((c) => c.id !== conversationId);
       const isDeletingActive = state.activeConversationId === conversationId;
       persistedConversations = nextConversations;
       persistedActiveId = isDeletingActive ? null : state.activeConversationId;
-
-      if (isDeletingActive) {
-        return {
-          conversations: nextConversations,
-          activeConversationId: null,
-          sessionIdByProvider: {},
-          messages: [],
-          activeTurnId: null,
-          capsuleActiveTurnId: null,
-          isStreaming: false,
-          pendingHandoffReason: null,
-          turnDiffsByTurnId: {},
-          pendingPermissions: [],
-          lastError: null,
-          contextChips: state.contextChips.filter((c) => c.kind === 'active_doc'),
-        };
-      }
-      return {
-        conversations: nextConversations,
-      };
+      return isDeletingActive
+        ? { ...IDLE_CONVERSATION_RESET, conversations: nextConversations, contextChips: keepActiveDocChips(state.contextChips) }
+        : { conversations: nextConversations };
     });
 
     if (targetVaultPath) {
-      persistConversationsToDisk(
-        targetVaultPath,
-        persistedActiveId,
-        persistedConversations
-      );
+      persistConversationsToDisk(targetVaultPath, persistedActiveId, persistedConversations);
     }
   },
 
   clearAllVaultConversations: async (vaultPath?: string) => {
     const { loadedVaultPath, activeTurnId, sessionIdByProvider } = get();
-    const targetVaultPath =
-      vaultPath ?? loadedVaultPath ?? useVaultStore.getState().vaultPath;
+    const targetVaultPath = vaultPath ?? getTargetVaultPath();
     const affectsLoadedVault =
-      !targetVaultPath ||
-      !loadedVaultPath ||
-      normalizeVaultQueueKey(targetVaultPath) ===
-        normalizeVaultQueueKey(loadedVaultPath);
+      !targetVaultPath || !loadedVaultPath || normalizePosixPath(targetVaultPath) === normalizePosixPath(loadedVaultPath);
 
     if (affectsLoadedVault) {
-      await stopAllLiveSessions(activeTurnId, sessionIdByProvider);
-      bridge.invalidateCachedAgentSessions(
-        targetVaultPath ? { vaultPath: targetVaultPath } : undefined
-      );
+      loadVaultSeq += 1;
+      await stopAllLiveSessions(activeTurnId, sessionIdByProvider, true);
+      bridge.invalidateCachedAgentSessions(targetVaultPath ? { vaultPath: targetVaultPath } : undefined);
     }
 
     let usage!: StorageUsageInfo;
     if (targetVaultPath) {
-      const key = normalizeVaultQueueKey(targetVaultPath);
+      const key = normalizePosixPath(targetVaultPath);
       cancelPendingVaultPersist(key);
       vaultPersistGenerations.set(key, (vaultPersistGenerations.get(key) ?? 0) + 1);
       await enqueueVaultPersistTask(targetVaultPath, async () => {
         usage = await bridge.clearChatHistoryStorage(targetVaultPath);
       });
     } else {
-      for (const key of Array.from(pendingVaultPersists.keys())) {
-        cancelPendingVaultPersist(key);
-      }
-      for (const [key, gen] of vaultPersistGenerations.entries()) {
-        vaultPersistGenerations.set(key, gen + 1);
-      }
+      for (const key of Array.from(pendingVaultPersists.keys())) cancelPendingVaultPersist(key);
+      for (const [key, gen] of vaultPersistGenerations.entries()) vaultPersistGenerations.set(key, gen + 1);
       await Promise.allSettled(Array.from(vaultPersistChains.values()));
       usage = await bridge.clearChatHistoryStorage(null);
     }
 
     const liveLoadedVault = get().loadedVaultPath;
-    if (
-      !targetVaultPath ||
-      !liveLoadedVault ||
-      normalizeVaultQueueKey(targetVaultPath) ===
-        normalizeVaultQueueKey(liveLoadedVault)
-    ) {
-      set({
-        conversations: [],
-        activeConversationId: null,
-        sessionIdByProvider: {},
-        messages: [],
-        activeTurnId: null,
-        capsuleActiveTurnId: null,
-        isStreaming: false,
-        pendingHandoffReason: null,
-        turnDiffsByTurnId: {},
-        pendingPermissions: [],
-        lastError: null,
-      });
+    if (!targetVaultPath || !liveLoadedVault || normalizePosixPath(targetVaultPath) === normalizePosixPath(liveLoadedVault)) {
+      set({ ...IDLE_CONVERSATION_RESET, conversations: [] });
     }
-
     return usage;
   },
 
   setActiveProvider: (id: AgentProviderId) => {
-    if (get().isStreaming) return;
-    const prevProvider = get().activeProvider;
-    if (id === prevProvider) return;
-    const activeTurnId = get().activeTurnId;
-    if (activeTurnId) {
-      activeTurnBatchers.get(activeTurnId)?.flush();
-    }
-    const {
-      providers,
-      modelByProvider,
-      permissionMode,
-      sessionIdByProvider,
-      messages,
-      activeConversationId,
-      conversations,
-      loadedVaultPath,
-    } = get();
+    const pre = get();
+    if (pre.isStreaming || id === pre.activeProvider) return;
+    if (pre.activeTurnId) activeTurnBatchers.get(pre.activeTurnId)?.flush();
+    const state = get();
+    const targetVaultPath = getTargetVaultPath(state);
+    const nextSessions = stopProviderSession(state.activeProvider, state, targetVaultPath);
 
-    const targetVaultPath = loadedVaultPath ?? useVaultStore.getState().vaultPath;
-    const oldSessionId = sessionIdByProvider[prevProvider];
-    const nextSessions = { ...sessionIdByProvider };
-    delete nextSessions[prevProvider];
-    if (oldSessionId) {
-      void bridge.stopAgentSession(oldSessionId).catch(() => {
-        // Ignore already-stopped session errors when switching providers.
-      });
-    }
-    bridge.invalidateCachedAgentSessions({
-      providerId: prevProvider,
-      ...(targetVaultPath ? { vaultPath: targetVaultPath } : {}),
-      ...(activeConversationId ? { conversationKey: activeConversationId } : {}),
-    });
-
-    saveAgentPrefs({
+    savePrefsFromState(state, { providerId: id });
+    const nextProviderModel = state.modelByProvider[id] ?? null;
+    const hasMessages = state.messages.length > 0;
+    const nextMessages = hasMessages
+      ? [
+          ...state.messages,
+          createSystemNoticeMessage(
+            'provider_switch',
+            `已切换至 ${getProviderDisplayLabel(id, state.providers)} · 已携带前文上下文续聊`
+          ),
+        ]
+      : state.messages;
+    const nextConversations = mapConversationById(state.conversations, state.activeConversationId, (conv) => ({
+      ...conv,
       providerId: id,
-      modelByProvider,
-      permissionMode,
-      assistantLayout: get().assistantLayout,
-      assistantSidebarWidth: get().assistantSidebarWidth,
-    });
-    const nextProviderModel = modelByProvider[id] ?? null;
-
-    if (messages.length === 0) {
-      const nextConversations = activeConversationId
-        ? conversations.map((conv) =>
-            conv.id === activeConversationId
-              ? {
-                  ...conv,
-                  providerId: id,
-                  model: nextProviderModel,
-                  updatedAt: Date.now(),
-                }
-              : conv
-          )
-        : conversations;
-      set({
-        activeProvider: id,
-        sessionIdByProvider: nextSessions,
-        conversations: nextConversations,
-      });
-      return;
-    }
-
-    const providerLabel = getProviderDisplayLabel(id, providers);
-    const noticeMsg = createSystemNoticeMessage(
-      'provider_switch',
-      `已切换至 ${providerLabel} · 已携带前文上下文续聊`
-    );
-    const nextMessages = [...messages, noticeMsg];
-    const nextConversations = activeConversationId
-      ? conversations.map((conv) =>
-          conv.id === activeConversationId
-            ? {
-                ...conv,
-                providerId: id,
-                model: nextProviderModel,
-                updatedAt: Date.now(),
-                messages: nextMessages,
-              }
-            : conv
-        )
-      : conversations;
+      model: nextProviderModel,
+      updatedAt: Date.now(),
+      ...(hasMessages ? { messages: nextMessages } : {}),
+    }));
 
     set({
       activeProvider: id,
       sessionIdByProvider: nextSessions,
-      messages: nextMessages,
       conversations: nextConversations,
-      pendingHandoffReason: 'provider_switch',
+      ...(hasMessages ? { messages: nextMessages, pendingHandoffReason: 'provider_switch' as const } : {}),
     });
 
-    if (targetVaultPath && activeConversationId) {
-      persistConversationsToDisk(
-        targetVaultPath,
-        activeConversationId,
-        nextConversations,
-        activeConversationId
-      );
+    if (hasMessages && targetVaultPath && state.activeConversationId) {
+      persistConversationsToDisk(targetVaultPath, state.activeConversationId, nextConversations, state.activeConversationId);
     }
   },
 
   setActiveModel: (model: string | null) => {
     const pre = get();
     if (pre.isStreaming) return;
-    const sanitized = sanitizeModelForProvider(
-      pre.activeProvider,
-      model,
-      pre.providers
-    );
-    const prevModel = pre.modelByProvider[pre.activeProvider] ?? null;
-    if (prevModel === sanitized) return;
-    if (pre.activeTurnId) {
-      activeTurnBatchers.get(pre.activeTurnId)?.flush();
-    }
-    const {
-      activeProvider,
-      providers,
-      modelByProvider,
-      permissionMode,
-      sessionIdByProvider,
-      messages,
-      activeConversationId,
-      conversations,
-      loadedVaultPath,
-    } = get();
+    const sanitized = sanitizeModelForProvider(pre.activeProvider, model, pre.providers);
+    if ((pre.modelByProvider[pre.activeProvider] ?? null) === sanitized) return;
+    if (pre.activeTurnId) activeTurnBatchers.get(pre.activeTurnId)?.flush();
+    const state = get();
+    const { activeProvider, providers, messages, activeConversationId } = state;
 
-    const targetVaultPath = loadedVaultPath ?? useVaultStore.getState().vaultPath;
+    const targetVaultPath = getTargetVaultPath(state);
     const nextModelMap: Partial<Record<AgentProviderId, string | null>> = {
-      ...modelByProvider,
+      ...state.modelByProvider,
       [activeProvider]: sanitized,
     };
-    saveAgentPrefs({
-      providerId: activeProvider,
-      modelByProvider: nextModelMap,
-      permissionMode,
-      assistantLayout: get().assistantLayout,
-      assistantSidebarWidth: get().assistantSidebarWidth,
-    });
+    savePrefsFromState(state, { modelByProvider: nextModelMap });
 
     // Always stop/invalidate old live session + tauriSessions cache on model change
     // so the next turn launches cleanly with the newly selected model.
-    const oldSessionId = sessionIdByProvider[activeProvider];
-    const nextSessions = { ...sessionIdByProvider };
-    delete nextSessions[activeProvider];
-    if (oldSessionId) {
-      void bridge.stopAgentSession(oldSessionId).catch(() => {
-        // Ignore already-stopped session errors when switching models.
-      });
-    }
-    bridge.invalidateCachedAgentSessions({
-      providerId: activeProvider,
-      ...(targetVaultPath ? { vaultPath: targetVaultPath } : {}),
-      ...(activeConversationId ? { conversationKey: activeConversationId } : {}),
-    });
+    const nextSessions = stopProviderSession(activeProvider, state, targetVaultPath);
 
-    if (messages.length === 0) {
-      const nextConversations = activeConversationId
-        ? conversations.map((conv) => {
-            if (conv.id !== activeConversationId) return conv;
-            const nextExt = { ...conv.externalSessionIds };
-            delete nextExt[activeProvider];
-            return {
-              ...conv,
-              model: sanitized,
-              externalSessionIds: nextExt,
-              updatedAt: Date.now(),
-            };
-          })
-        : conversations;
-      set({
-        modelByProvider: nextModelMap,
-        sessionIdByProvider: nextSessions,
-        conversations: nextConversations,
-      });
-      return;
-    }
-
+    const hasMessages = messages.length > 0;
+    const supportsSwitch = hasMessages && supportsInPlaceModelSwitch(activeProvider, providers);
+    // Tivano binds external sessions to the launched model (docs/TIVANO_BRIDGE.md); clear it on model change.
+    const dropExternalSession = !hasMessages || !supportsSwitch || activeProvider === 'tivano';
     const modelLabel = getModelDisplayLabel(activeProvider, sanitized, providers);
-    const supportsSwitch = supportsInPlaceModelSwitch(activeProvider, providers);
+    const nextMessages = hasMessages
+      ? [
+          ...messages,
+          createSystemNoticeMessage(
+            'model_switch',
+            !dropExternalSession
+              ? `已切换为 ${modelLabel}，继续当前对话`
+              : `已切换为 ${modelLabel} · 下轮将携带前文上下文续聊`
+          ),
+        ]
+      : messages;
 
-    if (supportsSwitch) {
-      const noticeMsg = createSystemNoticeMessage(
-        'model_switch',
-        `已切换为 ${modelLabel}，继续当前对话`
-      );
-      const nextMessages = [...messages, noticeMsg];
-      const nextConversations = activeConversationId
-        ? conversations.map((conv) =>
-            conv.id === activeConversationId
-              ? {
-                  ...conv,
-                  model: sanitized,
-                  updatedAt: Date.now(),
-                  messages: nextMessages,
-                }
-              : conv
-          )
-        : conversations;
-
-      set({
-        modelByProvider: nextModelMap,
-        sessionIdByProvider: nextSessions,
-        messages: nextMessages,
-        conversations: nextConversations,
-      });
-
-      if (targetVaultPath && activeConversationId) {
-        persistConversationsToDisk(
-          targetVaultPath,
-          activeConversationId,
-          nextConversations,
-          activeConversationId
-        );
-      }
-      return;
-    }
-
-    const noticeMsg = createSystemNoticeMessage(
-      'model_switch',
-      `已切换为 ${modelLabel} · 下轮将携带前文上下文续聊`
-    );
-    const nextMessages = [...messages, noticeMsg];
-    const nextConversations = activeConversationId
-      ? conversations.map((conv) => {
-          if (conv.id !== activeConversationId) return conv;
-          const nextExt = { ...conv.externalSessionIds };
-          delete nextExt[activeProvider];
-          return {
-            ...conv,
-            model: sanitized,
-            updatedAt: Date.now(),
-            externalSessionIds: nextExt,
-            messages: nextMessages,
-          };
-        })
-      : conversations;
+    const nextConversations = mapConversationById(state.conversations, activeConversationId, (conv) => ({
+      ...conv,
+      model: sanitized,
+      updatedAt: Date.now(),
+      ...(dropExternalSession ? { externalSessionIds: omitRecordKey(conv.externalSessionIds, activeProvider) } : {}),
+      ...(hasMessages ? { messages: nextMessages } : {}),
+    }));
 
     set({
       modelByProvider: nextModelMap,
       sessionIdByProvider: nextSessions,
-      messages: nextMessages,
       conversations: nextConversations,
-      pendingHandoffReason: 'provider_switch',
+      ...(hasMessages ? { messages: nextMessages } : {}),
+      ...(hasMessages && dropExternalSession ? { pendingHandoffReason: 'provider_switch' as const } : {}),
     });
 
-    if (targetVaultPath && activeConversationId) {
-      persistConversationsToDisk(
-        targetVaultPath,
-        activeConversationId,
-        nextConversations,
-        activeConversationId
-      );
+    if (hasMessages && targetVaultPath && activeConversationId) {
+      persistConversationsToDisk(targetVaultPath, activeConversationId, nextConversations, activeConversationId);
     }
   },
 
   setPermissionMode: (mode: AgentPermissionMode) => {
     const pre = get();
-    if (pre.isStreaming) return;
-    if (!isValidPermissionMode(mode) || mode === pre.permissionMode) return;
-    if (pre.activeTurnId) {
-      activeTurnBatchers.get(pre.activeTurnId)?.flush();
+    if (pre.isStreaming || !isValidPermissionMode(mode) || mode === pre.permissionMode) return;
+    if (pre.activeTurnId) activeTurnBatchers.get(pre.activeTurnId)?.flush();
+
+    const state = get();
+    const { activeProvider, providers, sessionIdByProvider, messages, activeConversationId, conversations } = state;
+    const targetVaultPath = getTargetVaultPath(state);
+    savePrefsFromState(state, { permissionMode: mode });
+
+    for (const sid of Object.values(sessionIdByProvider)) {
+      if (sid) void bridge.stopAgentSession(sid).catch(() => {});
     }
-
-    const {
-      activeProvider,
-      providers,
-      modelByProvider,
-      sessionIdByProvider,
-      messages,
-      activeConversationId,
-      conversations,
-      loadedVaultPath,
-    } = get();
-
-    const targetVaultPath = loadedVaultPath ?? useVaultStore.getState().vaultPath;
-    saveAgentPrefs({
-      providerId: activeProvider,
-      modelByProvider,
-      permissionMode: mode,
-      assistantLayout: get().assistantLayout,
-      assistantSidebarWidth: get().assistantSidebarWidth,
-    });
-
-    const liveSessionIds = Object.values(sessionIdByProvider).filter(
-      (sid): sid is string => Boolean(sid)
-    );
-    for (const sid of liveSessionIds) {
-      void bridge.stopAgentSession(sid).catch(() => {
-        // Ignore already-stopped session errors when switching permission mode.
-      });
-    }
-    bridge.invalidateCachedAgentSessions(
-      targetVaultPath ? { vaultPath: targetVaultPath } : undefined
-    );
+    bridge.invalidateCachedAgentSessions(targetVaultPath ? { vaultPath: targetVaultPath } : undefined);
 
     const changedConvIds: string[] = [];
     const nextConversations = conversations.map((conv) => {
       let extChanged = false;
       const nextExt = { ...conv.externalSessionIds };
-      for (const pid of ['claude', 'codex', 'opencode', 'tivano'] as AgentProviderId[]) {
+      for (const pid of ALL_PROVIDER_IDS) {
         if (pid in nextExt && !canProviderSwitchPermissionInPlace(pid, providers)) {
           delete nextExt[pid];
           extChanged = true;
         }
       }
-      const modeChanged = conv.permissionMode !== mode;
-      if (!extChanged && !modeChanged) {
-        return conv;
-      }
+      if (!extChanged && conv.permissionMode === mode) return conv;
       changedConvIds.push(conv.id);
       return {
         ...conv,
@@ -2395,9 +2040,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       };
     });
 
-    const needsHandoff =
-      messages.length > 0 && !canProviderSwitchPermissionInPlace(activeProvider, providers);
-
+    const needsHandoff = messages.length > 0 && !canProviderSwitchPermissionInPlace(activeProvider, providers);
     set({
       permissionMode: mode,
       sessionIdByProvider: {},
@@ -2417,24 +2060,20 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   addContextChip: (chip: ContextChip) =>
     set((state) => {
-      const existingIdx = state.contextChips.findIndex((c) => c.id === chip.id);
-      if (existingIdx >= 0) {
+      const idx = state.contextChips.findIndex((c) => c.id === chip.id);
+      if (idx >= 0) {
         const next = [...state.contextChips];
-        next[existingIdx] = chip;
+        next[idx] = chip;
         return { contextChips: next };
       }
       return { contextChips: [...state.contextChips, chip] };
     }),
 
   removeContextChip: (id: string) =>
-    set((state) => ({
-      contextChips: state.contextChips.filter((c) => c.id !== id),
-    })),
+    set((state) => ({ contextChips: state.contextChips.filter((c) => c.id !== id) })),
 
   clearTransientChips: () =>
-    set((state) => ({
-      contextChips: state.contextChips.filter((c) => c.kind === 'active_doc'),
-    })),
+    set((state) => ({ contextChips: keepActiveDocChips(state.contextChips) })),
 
   sendPrompt: async (
     rawText: string,
@@ -2443,9 +2082,50 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const trimmed = rawText.trim();
     if (!trimmed || get().isStreaming) return null;
 
-    const surface: AgentSurface =
-      options?.surface === 'capsule' ? 'capsule' : 'sidebar';
+    const surface: AgentSurface = options?.surface === 'capsule' ? 'capsule' : 'sidebar';
     const turnId = generateId('turn');
+    const hasOverrideChips = options?.overrideChips !== undefined;
+
+    // Capture origin vault path and session identity up front so late async
+    // results are dropped if either changes mid-flight.
+    const initialAgentState = get();
+    const origin = createVaultOriginGuard();
+    const originVaultPath = origin.vaultPath;
+    const originProvider = initialAgentState.activeProvider;
+    const originConversationId = initialAgentState.activeConversationId;
+    let expectedSessionId: string | undefined = initialAgentState.sessionIdByProvider[originProvider];
+
+    const isSamePreCommitContext = (): boolean => {
+      const live = get();
+      return (
+        live.activeTurnId === turnId &&
+        origin.isSameOrigin(live) &&
+        live.activeProvider === originProvider &&
+        live.activeConversationId === originConversationId &&
+        live.sessionIdByProvider[originProvider] === expectedSessionId
+      );
+    };
+
+    const buildRetryError = (message: string, recoverable: boolean): AgentErrorState => ({
+      message,
+      recoverable,
+      turnId,
+      retryPrompt: trimmed,
+      ...(hasOverrideChips ? { retryChips: [...(options?.overrideChips ?? [])] } : {}),
+      retrySurface: surface,
+    });
+
+    const settlePreHandoffTurn = () => {
+      set((state) => {
+        const patch: Partial<AgentState> = {};
+        if (state.activeTurnId === turnId) {
+          patch.activeTurnId = null;
+          patch.isStreaming = false;
+        }
+        if (state.capsuleActiveTurnId === turnId) patch.capsuleActiveTurnId = null;
+        return patch;
+      });
+    };
 
     // Synchronously lock streaming state and bind/clear capsuleActiveTurnId on mint.
     set({
@@ -2455,1125 +2135,941 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       capsuleActiveTurnId: surface === 'capsule' ? turnId : null,
     });
 
-    // Flush mounted editor buffers and dirty open tabs to disk before snapshotting/sending.
+    let turnHandedOff = false;
     try {
-      await useVaultStore.getState().flushDirtyBeforeAiTurn();
-    } catch (err) {
-      if (get().activeTurnId !== turnId) {
+      // Flush mounted editor buffers and dirty open tabs to disk before snapshotting/sending.
+      try {
+        await useVaultStore.getState().flushDirtyBeforeAiTurn();
+      } catch (err) {
+        if (!isSamePreCommitContext()) return null;
+        set({
+          lastError: buildRetryError(formatAgentError(err) || '保存未保存的文档更改失败，已取消发送', true),
+        });
         return null;
       }
-      const errorMessage = formatAgentError(err);
-      set((state) => ({
-        isStreaming: state.activeTurnId === turnId ? false : state.isStreaming,
-        activeTurnId: state.activeTurnId === turnId ? null : state.activeTurnId,
-        capsuleActiveTurnId:
-          state.capsuleActiveTurnId === turnId ? null : state.capsuleActiveTurnId,
-        lastError: {
-          message: errorMessage || '保存未保存的文档更改失败，已取消发送',
-          recoverable: true,
-          turnId,
-          retryPrompt: trimmed,
-          ...(options?.overrideChips !== undefined
-            ? { retryChips: [...options.overrideChips] }
-            : {}),
-          retrySurface: surface,
-        },
-      }));
-      return null;
-    }
 
-    if (get().activeTurnId !== turnId) {
-      return null;
-    }
+      if (!isSamePreCommitContext()) return null;
 
-    const vaultState = useVaultStore.getState();
-    const { vaultPath, activePath } = vaultState;
-    const {
-      activeProvider,
-      providers,
-      modelByProvider,
-      permissionMode: rawPermissionMode,
-      sessionIdByProvider,
-      contextChips,
-      activeConversationId,
-      conversations,
-      messages: priorMessages,
-      loadedVaultPath,
-      pendingHandoffReason,
-    } = get();
-    const activePermissionMode: AgentPermissionMode = supportsProviderFullAccess(
-      activeProvider,
-      providers
-    )
-      ? rawPermissionMode
-      : 'vault_only';
-    const targetVaultPath = loadedVaultPath || vaultPath;
-    const activeModel = modelByProvider[activeProvider] ?? null;
+      const { activePath } = useVaultStore.getState();
+      const {
+        activeProvider,
+        providers,
+        modelByProvider,
+        permissionMode: rawPermissionMode,
+        sessionIdByProvider,
+        contextChips,
+        activeConversationId,
+        conversations,
+        messages: priorMessages,
+        loadedVaultPath,
+        pendingHandoffReason,
+      } = get();
+      const activePermissionMode: AgentPermissionMode = supportsProviderFullAccess(activeProvider, providers)
+        ? rawPermissionMode
+        : 'vault_only';
+      const targetVaultPath = originVaultPath;
+      const activeModel = modelByProvider[activeProvider] ?? null;
 
-    const hasOverrideChips = options?.overrideChips !== undefined;
-    const effectiveChips: ContextChip[] = hasOverrideChips
-      ? (() => {
-          const override = options.overrideChips ?? [];
-          const activeDocChip = contextChips.find((c) => c.kind === 'active_doc');
-          const includeActiveDoc =
-            activeDocChip !== undefined &&
-            !override.some((c) => c.kind === 'active_doc' || c.id === activeDocChip.id);
-          return includeActiveDoc ? [activeDocChip, ...override] : [...override];
-        })()
-      : contextChips;
+      const effectiveChips: ContextChip[] = hasOverrideChips
+        ? (() => {
+            const override = options?.overrideChips ?? [];
+            const activeDocChip = contextChips.find((c) => c.kind === 'active_doc');
+            const includeActiveDoc =
+              activeDocChip !== undefined &&
+              !override.some((c) => c.kind === 'active_doc' || c.id === activeDocChip.id);
+            return includeActiveDoc ? [activeDocChip, ...override] : [...override];
+          })()
+        : contextChips;
 
-    const hasActiveDocChip = effectiveChips.some((c) => c.kind === 'active_doc');
-    const effectiveActivePath = hasActiveDocChip ? activePath : null;
+      const effectiveActivePath = effectiveChips.some((c) => c.kind === 'active_doc') ? activePath : null;
 
-    if (!bridge.isTauriRuntime() || isDemoVaultPath(vaultPath)) {
-      const snapshotPaths = new Set<string>();
-      if (activePath) snapshotPaths.add(activePath);
-      for (const chip of effectiveChips) {
-        if (chip.path) snapshotPaths.add(chip.path);
+      if (!bridge.isTauriRuntime() || isDemoVaultPath(targetVaultPath)) {
+        const snapshotPaths = new Set<string>();
+        if (activePath) snapshotPaths.add(activePath);
+        for (const chip of effectiveChips) {
+          if (chip.path) snapshotPaths.add(chip.path);
+        }
+        try {
+          await bridge.captureTurnSnapshot(turnId, Array.from(snapshotPaths));
+        } catch (err) {
+          if (isSamePreCommitContext()) {
+            set({ lastError: buildRetryError(formatAgentError(err) || '创建快照失败，已取消发送', true) });
+          }
+          return null;
+        }
+        if (!isSamePreCommitContext()) return null;
       }
-      await bridge.captureTurnSnapshot(turnId, Array.from(snapshotPaths));
-      if (get().activeTurnId !== turnId) {
-        return null;
-      }
-    }
 
-    const existingConv = activeConversationId
-      ? conversations.find((c) => c.id === activeConversationId)
-      : undefined;
-    const convId = existingConv?.id ?? activeConversationId ?? generateId('conv');
-    const nextAssociatedDocs = mergeAssociatedDocs(
-      existingConv?.associatedDocs ?? [],
-      effectiveActivePath,
-      effectiveChips
-    );
+      const existingConv = activeConversationId
+        ? conversations.find((c) => c.id === activeConversationId)
+        : undefined;
+      const convId = existingConv?.id ?? activeConversationId ?? generateId('conv');
+      const nextAssociatedDocs = mergeAssociatedDocs(
+        existingConv?.associatedDocs ?? [],
+        effectiveActivePath,
+        effectiveChips
+      );
 
-    let currentTurnSessionId = sessionIdByProvider[activeProvider];
-    const hasStalePermissionSession =
-      existingConv !== undefined &&
-      existingConv.permissionMode !== undefined &&
-      existingConv.permissionMode !== activePermissionMode &&
-      !canProviderSwitchPermissionInPlace(activeProvider, providers);
-    const resumeSessionId = hasStalePermissionSession
-      ? null
-      : (existingConv?.externalSessionIds[activeProvider] ?? null);
-    const shouldBuildHandoff =
-      pendingHandoffReason !== null ||
-      (!currentTurnSessionId && priorMessages.length > 0 && !resumeSessionId);
-    const handoff = shouldBuildHandoff
-      ? buildConversationHandoff(priorMessages, nextAssociatedDocs)
-      : null;
-    const fallbackHandoff =
-      !handoff && priorMessages.length > 0
+      let currentTurnSessionId = sessionIdByProvider[activeProvider];
+      const hasStalePermissionSession =
+        existingConv !== undefined &&
+        existingConv.permissionMode !== undefined &&
+        existingConv.permissionMode !== activePermissionMode &&
+        !canProviderSwitchPermissionInPlace(activeProvider, providers);
+      const resumeSessionId = hasStalePermissionSession
+        ? null
+        : (existingConv?.externalSessionIds[activeProvider] ?? null);
+      const shouldBuildHandoff =
+        pendingHandoffReason !== null ||
+        (!currentTurnSessionId && priorMessages.length > 0 && !resumeSessionId);
+      const handoff = shouldBuildHandoff
         ? buildConversationHandoff(priorMessages, nextAssociatedDocs)
         : null;
-
-    const wirePrompt = buildWirePrompt(trimmed, effectiveActivePath, effectiveChips);
-    const userMessageId = `msg-u-${turnId}`;
-    const assistantMessageId = `msg-a-${turnId}`;
-
-    const userMessage: AgentMessage = {
-      id: userMessageId,
-      role: 'user',
-      displayContent: trimmed,
-      contextChips: effectiveChips.length > 0 ? [...effectiveChips] : undefined,
-      turnId,
-      surface,
-    };
-
-    const assistantMessage: AgentMessage = {
-      id: assistantMessageId,
-      role: 'assistant',
-      displayContent: '',
-      thinking: '',
-      toolCalls: [],
-      turnId,
-      canRevert: false,
-      reverted: false,
-      turnStatus: 'streaming',
-      surface,
-    };
-
-    const nextMessages = [...priorMessages, userMessage, assistantMessage];
-    const now = Date.now();
-    const nextConversations: ChatConversation[] = existingConv
-      ? conversations.map((c) => {
-          if (c.id !== convId) return c;
-          const nextExt = hasStalePermissionSession
-            ? (() => {
-                const copy = { ...c.externalSessionIds };
-                delete copy[activeProvider];
-                return copy;
-              })()
-            : c.externalSessionIds;
-          return {
-            ...c,
-            title:
-              c.title && c.title !== '新对话'
-                ? c.title
-                : deriveConversationTitle(nextMessages),
-            updatedAt: now,
-            providerId: activeProvider,
-            model: activeModel,
-            externalSessionIds: nextExt,
-            permissionMode: activePermissionMode,
-            associatedDocs: nextAssociatedDocs,
-            messages: nextMessages,
-          };
-        })
-      : [
-          {
-            id: convId,
-            title: deriveConversationTitle([userMessage]),
-            createdAt: now,
-            updatedAt: now,
-            providerId: activeProvider,
-            model: activeModel,
-            externalSessionIds: {},
-            permissionMode: activePermissionMode,
-            associatedDocs: nextAssociatedDocs,
-            messages: nextMessages,
-          },
-          ...conversations,
-        ];
-
-    set({
-      conversations: nextConversations,
-      activeConversationId: convId,
-      loadedVaultPath: targetVaultPath || loadedVaultPath,
-      messages: nextMessages,
-      activeTurnId: turnId,
-      isStreaming: true,
-      pendingHandoffReason: null,
-      lastError: null,
-    });
-
-    if (targetVaultPath) {
-      persistConversationsToDisk(targetVaultPath, convId, nextConversations, convId);
-    }
-
-    if (!hasOverrideChips) {
-      get().clearTransientChips();
-    }
-
-    const touchedPaths = new Set<string>();
-    let turnTerminated = false;
-
-    const clearTurnPermissions = (state: AgentState): PermissionRequestItem[] => {
-      const removed = state.pendingPermissions.filter((p) => p.turnId === turnId);
-      if (removed.length === 0) return state.pendingPermissions;
-      for (const item of removed) {
-        permissionSessionById.delete(item.requestId);
-      }
-      return state.pendingPermissions.filter((p) => p.turnId !== turnId);
-    };
-
-    const persistIfSameVault = () => {
-      if (!targetVaultPath) return;
-      const state = get();
-      if (state.loadedVaultPath && state.loadedVaultPath !== targetVaultPath) {
-        return;
-      }
-      persistConversationsToDisk(
-        targetVaultPath,
-        state.activeConversationId,
-        state.conversations,
-        convId
-      );
-    };
-
-    const updateAssistantMessage = (
-      updater: ((msg: AgentMessage) => AgentMessage) | null,
-      opts?: { touchUpdatedAt?: boolean; syncConversation?: boolean }
-    ) => {
-      const touchUpdatedAt = opts?.touchUpdatedAt ?? false;
-      const syncConversation = opts?.syncConversation ?? false;
-      set((state) => {
-        if (state.loadedVaultPath && targetVaultPath && state.loadedVaultPath !== targetVaultPath) {
-          return {};
-        }
-        const isCurrentActive = state.activeConversationId === convId;
-        const nextActiveMessages = isCurrentActive
-          ? updater
-            ? replaceMessageById(state.messages, assistantMessageId, updater) ??
-              state.messages
-            : state.messages
+      const fallbackHandoff =
+        !handoff && priorMessages.length > 0
+          ? buildConversationHandoff(priorMessages, nextAssociatedDocs)
           : null;
 
-        const shouldUpdateConversations = syncConversation || !isCurrentActive;
-        if (!shouldUpdateConversations) {
-          if (!nextActiveMessages || nextActiveMessages === state.messages) {
-            return {};
-          }
-          return { messages: nextActiveMessages };
-        }
+      const userMessageId = `msg-u-${turnId}`;
+      const assistantMessageId = `msg-a-${turnId}`;
 
-        let convChanged = false;
-        const nextConversations = state.conversations.map((conv) => {
-          if (conv.id !== convId) return conv;
-          const nextConvMessages = isCurrentActive
-            ? (nextActiveMessages ?? state.messages)
-            : updater
-              ? replaceMessageById(conv.messages, assistantMessageId, updater) ??
-                conv.messages
-              : conv.messages;
-          if (!touchUpdatedAt && nextConvMessages === conv.messages) {
-            return conv;
-          }
-          convChanged = true;
-          return {
-            ...conv,
-            ...(touchUpdatedAt ? { updatedAt: Date.now() } : {}),
-            messages: nextConvMessages,
-          };
-        });
+      const userMessage: AgentMessage = {
+        id: userMessageId,
+        role: 'user',
+        displayContent: trimmed,
+        contextChips: effectiveChips.length > 0 ? [...effectiveChips] : undefined,
+        turnId,
+        surface,
+      };
+      const assistantMessage: AgentMessage = {
+        id: assistantMessageId,
+        role: 'assistant',
+        displayContent: '',
+        thinking: '',
+        toolCalls: [],
+        turnId,
+        canRevert: false,
+        reverted: false,
+        turnStatus: 'streaming',
+        surface,
+      };
 
-        const patch: Partial<AgentState> = {};
-        if (convChanged) {
-          patch.conversations = nextConversations;
-        }
-        if (
-          isCurrentActive &&
-          nextActiveMessages &&
-          nextActiveMessages !== state.messages
-        ) {
-          patch.messages = nextActiveMessages;
-        }
-        return patch;
+      const nextMessages = [...priorMessages, userMessage, assistantMessage];
+      const now = Date.now();
+      const nextConversations: ChatConversation[] = existingConv
+        ? mapConversationById(conversations, convId, (c) => ({
+            ...c,
+            title: c.title && c.title !== '新对话' ? c.title : deriveConversationTitle(nextMessages),
+            updatedAt: now,
+            providerId: activeProvider,
+            model: activeModel,
+            externalSessionIds: hasStalePermissionSession
+              ? omitRecordKey(c.externalSessionIds, activeProvider)
+              : c.externalSessionIds,
+            permissionMode: activePermissionMode,
+            associatedDocs: nextAssociatedDocs,
+            messages: nextMessages,
+          }))
+        : [
+            {
+              id: convId,
+              title: deriveConversationTitle([userMessage]),
+              createdAt: now,
+              updatedAt: now,
+              providerId: activeProvider,
+              model: activeModel,
+              externalSessionIds: {},
+              permissionMode: activePermissionMode,
+              associatedDocs: nextAssociatedDocs,
+              messages: nextMessages,
+            },
+            ...conversations,
+          ];
+
+      set({
+        conversations: nextConversations,
+        activeConversationId: convId,
+        loadedVaultPath: targetVaultPath || loadedVaultPath,
+        messages: nextMessages,
+        activeTurnId: turnId,
+        isStreaming: true,
+        pendingHandoffReason: null,
+        lastError: null,
       });
-    };
 
-    let pendingTextDelta = '';
-    let pendingThinkingDelta = '';
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+      if (targetVaultPath) {
+        persistConversationsToDisk(targetVaultPath, convId, nextConversations, convId);
+      }
+      if (!hasOverrideChips) get().clearTransientChips();
 
-    const clearScheduledFlush = () => {
-      if (flushTimer === null) return;
-      clearTimeout(flushTimer);
-      flushTimer = null;
-    };
+      const touchedPaths = new Set<string>();
+      let turnTerminated = false;
+      let autoRetryPendingRebind = false;
 
-    const flushPendingDeltas = (opts?: {
-      syncConversation?: boolean;
-      touchUpdatedAt?: boolean;
-    }) => {
-      clearScheduledFlush();
-      const textDelta = pendingTextDelta;
-      const thinkingDelta = pendingThinkingDelta;
-      pendingTextDelta = '';
-      pendingThinkingDelta = '';
-
-      if (textDelta || thinkingDelta) {
-        updateAssistantMessage(
-          (msg) => ({
-            ...msg,
-            ...(thinkingDelta
-              ? { thinking: (msg.thinking ?? '') + thinkingDelta }
-              : {}),
-            ...(textDelta
-              ? { displayContent: msg.displayContent + textDelta }
-              : {}),
-          }),
-          opts
+      const isSameOriginContext = (): boolean => {
+        const live = get();
+        return (
+          origin.isSameOrigin(live) &&
+          live.activeConversationId === convId &&
+          live.sessionIdByProvider[activeProvider] === expectedSessionId
         );
-      } else if (opts?.syncConversation) {
-        updateAssistantMessage(null, opts);
-      }
-    };
+      };
 
-    const scheduleDeltaFlush = () => {
-      if (flushTimer !== null) return;
-      flushTimer = setTimeout(() => {
-        flushTimer = null;
-        flushPendingDeltas();
-      }, DELTA_FLUSH_INTERVAL_MS);
-    };
+      const releaseStaleTurnLock = () => {
+        set((state) => {
+          const nextPermissions = removeTurnPermissions(state.pendingPermissions, turnId);
+          const patch: Partial<AgentState> = {};
+          if (nextPermissions !== state.pendingPermissions) patch.pendingPermissions = nextPermissions;
+          if (state.activeTurnId === turnId) {
+            patch.activeTurnId = null;
+            patch.isStreaming = false;
+          }
+          if (state.capsuleActiveTurnId === turnId) patch.capsuleActiveTurnId = null;
+          return patch;
+        });
+      };
 
-    activeTurnBatchers.set(turnId, {
-      flush: flushPendingDeltas,
-      markTerminated: () => {
-        turnTerminated = true;
+      const persistIfSameVault = () => {
+        if (!targetVaultPath || !origin.isSameOrigin()) return;
+        const state = get();
+        persistConversationsToDisk(targetVaultPath, state.activeConversationId, state.conversations, convId);
+      };
+
+      const updateAssistantMessage = (
+        updater: ((msg: AgentMessage) => AgentMessage) | null,
+        opts?: { touchUpdatedAt?: boolean; syncConversation?: boolean }
+      ) => {
+        const touchUpdatedAt = opts?.touchUpdatedAt ?? false;
+        const syncConversation = opts?.syncConversation ?? false;
+        origin.setIfSameOrigin((state) => {
+          const isCurrentActive = state.activeConversationId === convId;
+          const nextActiveMessages = isCurrentActive
+            ? updater
+              ? replaceMessageById(state.messages, assistantMessageId, updater) ?? state.messages
+              : state.messages
+            : null;
+
+          if (!syncConversation && isCurrentActive) {
+            return nextActiveMessages && nextActiveMessages !== state.messages
+              ? { messages: nextActiveMessages }
+              : {};
+          }
+
+          let convChanged = false;
+          const nextConversations = mapConversationById(state.conversations, convId, (conv) => {
+            const nextConvMessages = isCurrentActive
+              ? (nextActiveMessages ?? state.messages)
+              : updater
+                ? replaceMessageById(conv.messages, assistantMessageId, updater) ?? conv.messages
+                : conv.messages;
+            if (!touchUpdatedAt && nextConvMessages === conv.messages) return conv;
+            convChanged = true;
+            return {
+              ...conv,
+              ...(touchUpdatedAt ? { updatedAt: Date.now() } : {}),
+              messages: nextConvMessages,
+            };
+          });
+
+          const patch: Partial<AgentState> = {};
+          if (convChanged) patch.conversations = nextConversations;
+          if (isCurrentActive && nextActiveMessages && nextActiveMessages !== state.messages) {
+            patch.messages = nextActiveMessages;
+          }
+          return patch;
+        });
+      };
+
+      let pendingTextDelta = '';
+      let pendingThinkingDelta = '';
+      let flushTimer: ReturnType<typeof setTimeout> | null = null;
+      let flushRafId: number | null = null;
+      let hasFlushedFirstDelta = false;
+      let lastDeltaFlushAt = 0;
+
+      const clearScheduledFlush = () => {
+        if (flushTimer !== null) {
+          clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (flushRafId !== null) {
+          if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(flushRafId);
+          flushRafId = null;
+        }
+      };
+
+      const flushPendingDeltas = (opts?: { syncConversation?: boolean; touchUpdatedAt?: boolean }) => {
         clearScheduledFlush();
-      },
-    });
+        const textDelta = pendingTextDelta;
+        const thinkingDelta = pendingThinkingDelta;
+        pendingTextDelta = '';
+        pendingThinkingDelta = '';
 
-    const request: bridge.SendAgentTurnRequest = {
-      turnId,
-      providerId: activeProvider,
-      vaultPath,
-      prompt: wirePrompt,
-      sessionId: currentTurnSessionId,
-      activePath: effectiveActivePath ?? undefined,
-      contextChips: [...effectiveChips],
-      model: activeModel,
-      conversationId: convId,
-      resumeSessionId,
-      handoff,
-      fallbackHandoff,
-      surface,
-      permissionMode: activePermissionMode,
-    };
+        if (textDelta || thinkingDelta) {
+          hasFlushedFirstDelta = true;
+          lastDeltaFlushAt = Date.now();
+          updateAssistantMessage(
+            (msg) => ({
+              ...msg,
+              ...(thinkingDelta ? { thinking: (msg.thinking ?? '') + thinkingDelta } : {}),
+              ...(textDelta ? { displayContent: msg.displayContent + textDelta } : {}),
+            }),
+            opts
+          );
+        } else if (opts?.syncConversation) {
+          updateAssistantMessage(null, opts);
+        }
+      };
 
-    const handleEvent = (ev: UnifiedAgentEvent) => {
-      if (turnTerminated) {
-        return;
-      }
-      if (isTurnScopedEvent(ev)) {
-        if (!('turnId' in ev) || ev.turnId !== turnId) {
+      const runIfActiveContext = (fn: () => void) => {
+        if (turnTerminated || !isSameOriginContext()) {
+          clearScheduledFlush();
           return;
         }
-      }
+        fn();
+      };
 
-      if (ev.type === 'thinking_delta') {
-        if (ev.text) {
-          pendingThinkingDelta += ev.text;
-          scheduleDeltaFlush();
+      const scheduleRafFlush = () => {
+        if (flushRafId !== null || turnTerminated) return;
+        if (typeof requestAnimationFrame === 'function') {
+          flushRafId = requestAnimationFrame(() => {
+            flushRafId = null;
+            runIfActiveContext(flushPendingDeltas);
+          });
+        } else {
+          runIfActiveContext(flushPendingDeltas);
         }
-        return;
-      }
-      if (ev.type === 'text_delta') {
-        if (ev.text) {
-          pendingTextDelta += ev.text;
-          scheduleDeltaFlush();
-        }
-        return;
-      }
+      };
 
-      flushPendingDeltas();
+      const scheduleDeltaFlush = () => {
+        if (!hasFlushedFirstDelta) {
+          flushPendingDeltas();
+          return;
+        }
+        if (flushTimer !== null || flushRafId !== null) return;
+        const remaining = DELTA_FLUSH_MIN_INTERVAL_MS - Math.max(0, Date.now() - lastDeltaFlushAt);
+        if (remaining > 0) {
+          flushTimer = setTimeout(() => {
+            flushTimer = null;
+            runIfActiveContext(scheduleRafFlush);
+          }, remaining);
+        } else if (typeof requestAnimationFrame === 'function') {
+          scheduleRafFlush();
+        } else {
+          flushTimer = setTimeout(() => {
+            flushTimer = null;
+            runIfActiveContext(flushPendingDeltas);
+          }, 16);
+        }
+      };
 
-      switch (ev.type) {
-        case 'session_ready': {
-          const canonicalId = toCanonicalProviderId(ev.providerId);
-          currentTurnSessionId = ev.sessionId;
-          set((state) => {
-            if (state.activeConversationId !== convId) {
-              return {};
-            }
-            if ((state.modelByProvider[canonicalId] ?? null) !== activeModel) {
-              return {};
-            }
-            const currentEffectiveMode: AgentPermissionMode =
-              supportsProviderFullAccess(canonicalId, state.providers)
-                ? state.permissionMode
-                : 'vault_only';
-            if (currentEffectiveMode !== activePermissionMode) {
-              return {};
-            }
-            return {
-              sessionIdByProvider: {
-                ...state.sessionIdByProvider,
-                [canonicalId]: ev.sessionId,
-              },
-            };
-          });
-          break;
-        }
-        case 'external_session_bound': {
-          const canonicalId = toCanonicalProviderId(ev.providerId);
-          if (!ev.externalSessionId) break;
-          set((state) => {
-            if (state.loadedVaultPath && targetVaultPath && state.loadedVaultPath !== targetVaultPath) {
-              return {};
-            }
-            const isCurrentActive = state.activeConversationId === convId;
-            return {
-              conversations: state.conversations.map((conv) =>
-                conv.id === convId
-                  ? {
-                      ...conv,
-                      updatedAt: Date.now(),
-                      externalSessionIds: {
-                        ...conv.externalSessionIds,
-                        [canonicalId]: ev.externalSessionId,
-                      },
-                      messages: isCurrentActive ? state.messages : conv.messages,
-                    }
-                  : conv
-              ),
-            };
-          });
-          persistIfSameVault();
-          break;
-        }
-        case 'external_session_cleared': {
-          const canonicalId = toCanonicalProviderId(ev.providerId);
-          const autoRecovered = Boolean(
-            ev.reason &&
-              (ev.reason.includes('retrying') ||
-                ev.reason.startsWith('session/load failed'))
-          );
-          const noticeMsg = createSystemNoticeMessage(
-            'session_expired',
-            autoRecovered
-              ? '原 Agent 会话已过期，已自动携带前文摘要续聊'
-              : '原 Agent 会话已过期，下次提问将携带前文摘要续聊'
-          );
-          const insertNotice = (list: AgentMessage[]) => {
-            const idx = list.findIndex((m) => m.id === assistantMessageId);
-            if (idx >= 0) {
-              return [...list.slice(0, idx), noticeMsg, ...list.slice(idx)];
-            }
-            return [...list, noticeMsg];
-          };
-          set((state) => {
-            if (state.loadedVaultPath && targetVaultPath && state.loadedVaultPath !== targetVaultPath) {
-              return {};
-            }
-            const isCurrentActive = state.activeConversationId === convId;
-            const nextActiveMessages = isCurrentActive
-              ? insertNotice(state.messages)
-              : state.messages;
-            const nextConversations = state.conversations.map((conv) => {
-              if (conv.id !== convId) return conv;
-              const nextExt = { ...conv.externalSessionIds };
-              delete nextExt[canonicalId];
-              return {
-                ...conv,
-                updatedAt: Date.now(),
-                externalSessionIds: nextExt,
-                messages: isCurrentActive
-                  ? nextActiveMessages
-                  : insertNotice(conv.messages),
-              };
-            });
-            const nextSessions = { ...state.sessionIdByProvider };
-            if (!autoRecovered && isCurrentActive && nextSessions[canonicalId] === ev.sessionId) {
-              delete nextSessions[canonicalId];
-            }
-            return {
-              conversations: nextConversations,
-              ...(isCurrentActive
-                ? {
-                    messages: nextActiveMessages,
-                    ...(autoRecovered
-                      ? {}
-                      : {
-                          pendingHandoffReason: 'session_expired' as const,
-                          sessionIdByProvider: nextSessions,
-                        }),
-                  }
-                : {}),
-            };
-          });
-          persistIfSameVault();
-          break;
-        }
-        case 'tool_call_start': {
-          updateAssistantMessage((msg) => ({
-            ...msg,
-            toolCalls: [
-              ...(msg.toolCalls ?? []),
-              {
-                callId: ev.callId,
-                toolName: ev.toolName,
-                inputPreview: ev.inputPreview,
-                done: false,
-                ok: true,
-              },
-            ],
-          }));
-          break;
-        }
-        case 'tool_call_end': {
-          const summary =
-            typeof ev.summary === 'string' && ev.summary.trim().length > 0
-              ? ev.summary
-              : undefined;
-          updateAssistantMessage((msg) => ({
-            ...msg,
-            toolCalls: (msg.toolCalls ?? []).map((tc) =>
-              tc.callId === ev.callId
-                ? {
-                    ...tc,
-                    done: true,
-                    ok: ev.ok,
-                    ...(summary !== undefined ? { summary } : {}),
-                  }
-                : tc
-            ),
-          }));
-          break;
-        }
-        case 'permission_request': {
-          const sid =
-            currentTurnSessionId ??
-            get().sessionIdByProvider[activeProvider] ??
-            '';
-          if (sid) {
-            permissionSessionById.set(ev.requestId, sid);
-          }
-          const item: PermissionRequestItem = {
-            turnId: ev.turnId,
-            requestId: ev.requestId,
-            action: ev.action,
-            target: ev.target,
-            detail: ev.detail,
-            sessionId: sid,
-            status: 'pending',
-          };
-          updateAssistantMessage((msg) =>
-            msg.surface === 'capsule' ? { ...msg, surface: 'sidebar' } : msg
-          );
-          set((state) => ({
-            assistantOpen: true,
-            capsuleOpen: false,
-            capsuleActiveTurnId: null,
-            pendingPermissions: [
-              ...state.pendingPermissions.filter(
-                (p) => p.requestId !== ev.requestId
-              ),
-              item,
-            ],
-          }));
-          break;
-        }
-        case 'file_touched': {
-          const touched = ev.path.trim();
-          if (touched) {
-            set((state) => {
-              if (
-                state.loadedVaultPath &&
-                targetVaultPath &&
-                state.loadedVaultPath !== targetVaultPath
-              ) {
-                return {};
-              }
-              let changed = false;
-              const nextConversations = state.conversations.map((conv) => {
-                if (conv.id !== convId) return conv;
-                if (conv.associatedDocs.includes(touched)) return conv;
-                changed = true;
-                return {
-                  ...conv,
-                  associatedDocs: [...conv.associatedDocs, touched],
-                };
-              });
-              return changed ? { conversations: nextConversations } : {};
-            });
-          }
-          if (ev.kind !== 'read') {
-            touchedPaths.add(ev.path);
-            updateAssistantMessage((msg) => ({
-              ...msg,
-              canRevert: true,
-            }));
-          }
-          break;
-        }
-        case 'turn_diffs': {
-          const activeVault = targetVaultPath || useVaultStore.getState().vaultPath;
-          const normalizeRoot = (p: string) => p.replace(/\/+$/, '') || p;
+      activeTurnBatchers.set(turnId, {
+        flush: flushPendingDeltas,
+        markTerminated: () => {
+          turnTerminated = true;
+          clearScheduledFlush();
+        },
+      });
+
+      const request: bridge.SendAgentTurnRequest = {
+        turnId,
+        providerId: activeProvider,
+        vaultPath: targetVaultPath,
+        prompt: trimmed,
+        sessionId: currentTurnSessionId,
+        activePath: effectiveActivePath ?? undefined,
+        contextChips: [...effectiveChips],
+        model: activeModel,
+        conversationId: convId,
+        resumeSessionId,
+        handoff,
+        fallbackHandoff,
+        surface,
+        permissionMode: activePermissionMode,
+      };
+
+      const bindLiveSession = (canonicalId: AgentProviderId, sessionId: string) => {
+        let boundForActiveProvider = false;
+        origin.setIfSameOrigin((state) => {
           if (
-            ev.vaultRoot &&
-            activeVault &&
-            normalizeRoot(ev.vaultRoot) !== normalizeRoot(activeVault)
+            state.activeConversationId !== convId ||
+            state.sessionIdByProvider[activeProvider] !== expectedSessionId ||
+            (state.modelByProvider[canonicalId] ?? null) !== activeModel
           ) {
+            return {};
+          }
+          const currentEffectiveMode: AgentPermissionMode = supportsProviderFullAccess(canonicalId, state.providers)
+            ? state.permissionMode
+            : 'vault_only';
+          if (currentEffectiveMode !== activePermissionMode) return {};
+          if (canonicalId === activeProvider) boundForActiveProvider = true;
+          return {
+            sessionIdByProvider: { ...state.sessionIdByProvider, [canonicalId]: sessionId },
+          };
+        });
+        if (boundForActiveProvider) {
+          currentTurnSessionId = sessionId;
+          expectedSessionId = sessionId;
+        }
+      };
+
+      const abortStaleTurn = () => {
+        if (turnTerminated) return;
+        turnTerminated = true;
+        clearScheduledFlush();
+        activeTurnBatchers.delete(turnId);
+        releaseStaleTurnLock();
+      };
+
+      const settleTurnState = (opts?: {
+        error?: AgentErrorState;
+        clearActiveProviderSession?: boolean;
+        clearExternalSession?: boolean;
+        setPendingHandoff?: 'provider_switch' | 'session_expired';
+      }) => {
+        activeTurnBatchers.delete(turnId);
+        if (failedCancelTurnId === turnId) failedCancelTurnId = null;
+        set((state) => {
+          const nextPermissions = removeTurnPermissions(state.pendingPermissions, turnId);
+          const patch: Partial<AgentState> = {};
+          if (nextPermissions !== state.pendingPermissions) patch.pendingPermissions = nextPermissions;
+          if (
+            opts?.clearActiveProviderSession &&
+            state.activeConversationId === convId &&
+            activeProvider in state.sessionIdByProvider
+          ) {
+            patch.sessionIdByProvider = omitRecordKey(state.sessionIdByProvider, activeProvider);
+          }
+          if (opts?.clearExternalSession) {
+            const nextConvs = mapConversationById(state.conversations, convId, (c) =>
+              activeProvider in c.externalSessionIds
+                ? { ...c, updatedAt: Date.now(), externalSessionIds: omitRecordKey(c.externalSessionIds, activeProvider) }
+                : c
+            );
+            if (nextConvs !== state.conversations) patch.conversations = nextConvs;
+          }
+          if (opts?.setPendingHandoff && state.activeConversationId === convId) {
+            patch.pendingHandoffReason = opts.setPendingHandoff;
+          }
+          if (state.activeTurnId === turnId) {
+            patch.activeTurnId = null;
+            patch.isStreaming = false;
+            if (opts?.error) patch.lastError = opts.error;
+          }
+          return patch;
+        });
+        persistIfSameVault();
+      };
+
+      const finalizeTurnFailure = (
+        turnStatus: 'cancelled' | 'error',
+        toolSummary: string,
+        settleOpts?: Parameters<typeof settleTurnState>[0]
+      ) => {
+        updateAssistantMessage(
+          (msg) => finalizeAssistantMessage(msg, turnStatus, toolSummary),
+          { touchUpdatedAt: true, syncConversation: true }
+        );
+        settleTurnState(settleOpts);
+      };
+
+      const handleEvent = (ev: UnifiedAgentEvent) => {
+        if (turnTerminated) return;
+        if (!isSameOriginContext()) {
+          abortStaleTurn();
+          return;
+        }
+        if (isTurnScopedEvent(ev) && (!('turnId' in ev) || ev.turnId !== turnId)) return;
+
+        if (ev.type === 'thinking_delta') {
+          if (ev.text) {
+            pendingThinkingDelta += ev.text;
+            scheduleDeltaFlush();
+          }
+          return;
+        }
+        if (ev.type === 'text_delta') {
+          if (ev.text) {
+            pendingTextDelta += ev.text;
+            scheduleDeltaFlush();
+          }
+          return;
+        }
+
+        flushPendingDeltas();
+
+        switch (ev.type) {
+          case 'session_ready': {
+            bindLiveSession(toCanonicalProviderId(ev.providerId), ev.sessionId);
             break;
           }
-          const normalizedDiffs = normalizeTurnDiffsInput(ev.diffs);
-          set((state) => ({
-            turnDiffsByTurnId: setTurnDiffsWithCap(
-              state.turnDiffsByTurnId,
-              turnId,
-              normalizedDiffs
-            ),
-          }));
-          if (normalizedDiffs.some((fd) => fd.diffs.length > 0)) {
+          case 'external_session_bound': {
+            const canonicalId = toCanonicalProviderId(ev.providerId);
+            if (!ev.externalSessionId) break;
+            if (canonicalId === activeProvider) autoRetryPendingRebind = false;
+            origin.setIfSameOrigin((state) => {
+              const isCurrentActive = state.activeConversationId === convId;
+              return {
+                conversations: mapConversationById(state.conversations, convId, (conv) => ({
+                  ...conv,
+                  updatedAt: Date.now(),
+                  externalSessionIds: { ...conv.externalSessionIds, [canonicalId]: ev.externalSessionId },
+                  messages: isCurrentActive ? state.messages : conv.messages,
+                })),
+              };
+            });
+            persistIfSameVault();
+            break;
+          }
+          case 'external_session_cleared': {
+            const canonicalId = toCanonicalProviderId(ev.providerId);
+            const autoRecovered = Boolean(
+              ev.reason &&
+                (ev.reason.includes('retrying') || ev.reason.startsWith('session/load failed'))
+            );
+            if (autoRecovered && canonicalId === activeProvider) {
+              autoRetryPendingRebind = true;
+            }
+            const noticeMsg = createSystemNoticeMessage(
+              'session_expired',
+              autoRecovered
+                ? '原 Agent 会话已过期，已自动携带前文摘要续聊'
+                : '原 Agent 会话已过期，下次提问将携带前文摘要续聊'
+            );
+            const insertNotice = (list: AgentMessage[]) => {
+              const idx = list.findIndex((m) => m.id === assistantMessageId);
+              return idx >= 0
+                ? [...list.slice(0, idx), noticeMsg, ...list.slice(idx)]
+                : [...list, noticeMsg];
+            };
+            let clearedActiveSession = false;
+            origin.setIfSameOrigin((state) => {
+              const isCurrentActive = state.activeConversationId === convId;
+              const nextActiveMessages = isCurrentActive ? insertNotice(state.messages) : state.messages;
+              const nextConversations = mapConversationById(state.conversations, convId, (conv) => ({
+                ...conv,
+                updatedAt: Date.now(),
+                externalSessionIds: omitRecordKey(conv.externalSessionIds, canonicalId),
+                messages: isCurrentActive ? nextActiveMessages : insertNotice(conv.messages),
+              }));
+              let nextSessions = state.sessionIdByProvider;
+              if (!autoRecovered && isCurrentActive && nextSessions[canonicalId] === ev.sessionId) {
+                nextSessions = omitRecordKey(nextSessions, canonicalId);
+                if (canonicalId === activeProvider) clearedActiveSession = true;
+              }
+              return {
+                conversations: nextConversations,
+                ...(isCurrentActive
+                  ? {
+                      messages: nextActiveMessages,
+                      ...(autoRecovered
+                        ? {}
+                        : { pendingHandoffReason: 'session_expired' as const, sessionIdByProvider: nextSessions }),
+                    }
+                  : {}),
+              };
+            });
+            if (clearedActiveSession) {
+              expectedSessionId = undefined;
+              currentTurnSessionId = undefined;
+            }
+            persistIfSameVault();
+            break;
+          }
+          case 'tool_call_start': {
             updateAssistantMessage((msg) => ({
               ...msg,
-              canRevert: true,
+              toolCalls: [
+                ...(msg.toolCalls ?? []),
+                {
+                  callId: ev.callId,
+                  toolName: ev.toolName,
+                  inputPreview: ev.inputPreview,
+                  done: false,
+                  ok: true,
+                },
+              ],
             }));
+            break;
           }
-          break;
-        }
-        case 'turn_complete': {
-          turnTerminated = true;
-          const turnDiffs = get().turnDiffsByTurnId[turnId] ?? [];
-          const hasDiffs = turnDiffs.some((fd) => fd.diffs.length > 0);
-          const modified = touchedPaths.size > 0 || hasDiffs;
-          updateAssistantMessage(
-            (msg) => {
-              const hasContent = msg.displayContent.trim().length > 0;
-              const isEmpty = !hasContent && !modified;
-              const hasPendingTools = Boolean(msg.toolCalls?.some((tc) => !tc.done));
-              const finalizedTools = hasPendingTools
-                ? (msg.toolCalls ?? []).map((tc) =>
-                    tc.done ? tc : { ...tc, done: true, ok: true }
-                  )
-                : msg.toolCalls;
-              return {
-                ...msg,
-                ...(hasPendingTools ? { toolCalls: finalizedTools } : {}),
-                canRevert: modified || msg.canRevert,
-                turnStatus: isEmpty ? 'empty' : 'complete',
-              };
-            },
-            { touchUpdatedAt: true, syncConversation: true }
-          );
-          activeTurnBatchers.delete(turnId);
-          set((state) => {
-            const nextPermissions = clearTurnPermissions(state);
-            const patch: Partial<AgentState> = {};
-            if (nextPermissions !== state.pendingPermissions) {
-              patch.pendingPermissions = nextPermissions;
-            }
-            if (state.activeTurnId === turnId) {
-              patch.activeTurnId = null;
-              patch.isStreaming = false;
-            }
-            return patch;
-          });
-          persistIfSameVault();
-
-          if (touchedPaths.size > 0 || turnDiffs.length > 0) {
-            const refreshSet = new Set<string>(touchedPaths);
-            for (const fd of turnDiffs) {
-              if (fd.path) refreshSet.add(fd.path);
-            }
-            if (activePath) {
-              refreshSet.add(activePath);
-            }
-            const refreshPaths = Array.from(refreshSet);
-            if (refreshPaths.length > 0) {
-              void useVaultStore
-                .getState()
-                .handleExternalFileChange(refreshPaths);
-            }
+          case 'tool_call_end': {
+            const summary = typeof ev.summary === 'string' && ev.summary.trim().length > 0 ? ev.summary : undefined;
+            updateAssistantMessage((msg) => ({
+              ...msg,
+              toolCalls: (msg.toolCalls ?? []).map((tc) =>
+                tc.callId === ev.callId
+                  ? { ...tc, done: true, ok: ev.ok, ...(summary !== undefined ? { summary } : {}) }
+                  : tc
+              ),
+            }));
+            break;
           }
-          break;
-        }
-        case 'turn_error': {
-          turnTerminated = true;
-          const isCancelled = ev.code === 'CANCELLED';
-          if (isCancelled) {
-            updateAssistantMessage(
-              (msg) => ({
-                ...msg,
-                turnStatus: 'cancelled',
-                toolCalls: (msg.toolCalls ?? []).map((tc) =>
-                  tc.done
-                    ? tc
-                    : {
-                        ...tc,
-                        done: true,
-                        ok: false,
-                        summary: tc.summary ?? '已停止',
-                      }
-                ),
-              }),
-              { touchUpdatedAt: true, syncConversation: true }
-            );
-          } else {
+          case 'permission_request': {
+            const sid = currentTurnSessionId ?? get().sessionIdByProvider[activeProvider] ?? '';
+            if (sid) permissionSessionById.set(ev.requestId, sid);
+            const item: PermissionRequestItem = {
+              turnId: ev.turnId,
+              requestId: ev.requestId,
+              action: ev.action,
+              target: ev.target,
+              detail: ev.detail,
+              sessionId: sid,
+              status: 'pending',
+            };
+            origin.setIfSameOrigin((state) => ({
+              ...buildOpenSidebarPromotionPatch(state, ev.turnId).patch,
+              pendingPermissions: [...state.pendingPermissions.filter((p) => p.requestId !== ev.requestId), item],
+            }));
+            break;
+          }
+          case 'file_touched': {
+            const touched = ev.path.trim();
+            if (touched) {
+              origin.setIfSameOrigin((state) => {
+                const nextConversations = mapConversationById(state.conversations, convId, (conv) =>
+                  conv.associatedDocs.includes(touched)
+                    ? conv
+                    : { ...conv, associatedDocs: [...conv.associatedDocs, touched] }
+                );
+                return nextConversations !== state.conversations ? { conversations: nextConversations } : {};
+              });
+            }
+            if (ev.kind !== 'read') {
+              touchedPaths.add(ev.path);
+              updateAssistantMessage((msg) => ({ ...msg, canRevert: true }));
+            }
+            break;
+          }
+          case 'turn_diffs': {
+            const activeVault = getTargetVaultPath();
+            if (ev.vaultRoot && activeVault && normalizePosixPath(ev.vaultRoot) !== normalizePosixPath(activeVault)) {
+              break;
+            }
+            const normalizedDiffs = Array.isArray(ev.diffs) ? ev.diffs : [];
+            origin.setIfSameOrigin((state) => ({
+              turnDiffsByTurnId: setTurnDiffsWithCap(state.turnDiffsByTurnId, turnId, normalizedDiffs),
+            }));
+            if (normalizedDiffs.some((fd) => fd.diffs.length > 0)) {
+              updateAssistantMessage((msg) => ({ ...msg, canRevert: true }));
+            }
+            break;
+          }
+          case 'turn_complete': {
+            turnTerminated = true;
+            const turnDiffs = get().turnDiffsByTurnId[turnId] ?? [];
+            const modified = touchedPaths.size > 0 || turnDiffs.some((fd) => fd.diffs.length > 0);
             updateAssistantMessage(
               (msg) => {
-                const hasPendingTools = Boolean(
-                  msg.toolCalls?.some((tc) => !tc.done)
-                );
-                const finalizedTools = hasPendingTools
-                  ? (msg.toolCalls ?? []).map((tc) =>
-                      tc.done
-                        ? tc
-                        : {
-                            ...tc,
-                            done: true,
-                            ok: false,
-                            summary: tc.summary ?? '执行中断',
-                          }
-                    )
-                  : msg.toolCalls;
+                const isEmpty = msg.displayContent.trim().length === 0 && !modified;
+                const finalizedTools = finalizePendingToolCalls(msg.toolCalls, true);
                 return {
                   ...msg,
-                  turnStatus: 'error',
-                  ...(hasPendingTools ? { toolCalls: finalizedTools } : {}),
+                  ...(finalizedTools !== msg.toolCalls ? { toolCalls: finalizedTools } : {}),
+                  canRevert: modified || msg.canRevert,
+                  turnStatus: isEmpty ? 'empty' : 'complete',
                 };
               },
               { touchUpdatedAt: true, syncConversation: true }
             );
-          }
-          activeTurnBatchers.delete(turnId);
-          set((state) => {
-            const nextPermissions = clearTurnPermissions(state);
-            const patch: Partial<AgentState> = {};
-            if (nextPermissions !== state.pendingPermissions) {
-              patch.pendingPermissions = nextPermissions;
-            }
-            if (state.activeTurnId === turnId) {
-              patch.activeTurnId = null;
-              patch.isStreaming = false;
-              if (!isCancelled) {
-                patch.lastError = {
-                  message: ev.message,
-                  recoverable: ev.recoverable,
-                  turnId,
-                  retryPrompt: trimmed,
-                  ...(hasOverrideChips
-                    ? { retryChips: [...(options?.overrideChips ?? [])] }
-                    : {}),
-                  retrySurface: surface,
-                };
+            settleTurnState();
+
+            if (origin.isSameOrigin() && (touchedPaths.size > 0 || turnDiffs.length > 0)) {
+              const refreshSet = new Set<string>(touchedPaths);
+              for (const fd of turnDiffs) {
+                if (fd.path) refreshSet.add(fd.path);
+              }
+              if (activePath) refreshSet.add(activePath);
+              if (refreshSet.size > 0) {
+                void useVaultStore.getState().handleExternalFileChange(Array.from(refreshSet));
               }
             }
-            return patch;
-          });
-          persistIfSameVault();
-          break;
+            break;
+          }
+          case 'turn_error': {
+            turnTerminated = true;
+            const isCancelled = ev.code === 'CANCELLED';
+            const isSessionExpiredCode =
+              ev.code === 'TIVANO_SESSION_EXPIRED' ||
+              ev.code === 'TIVANO_SESSION_NOT_FOUND' ||
+              ev.code === 'TIVANO_INVALID_SESSION';
+            const needsExpiredHandoff = isSessionExpiredCode || autoRetryPendingRebind;
+            finalizeTurnFailure(
+              isCancelled ? 'cancelled' : 'error',
+              isCancelled ? '已停止' : '执行中断',
+              {
+                ...(!isCancelled ? { error: buildRetryError(ev.message, ev.recoverable) } : {}),
+                ...(needsExpiredHandoff
+                  ? {
+                      clearActiveProviderSession: true,
+                      clearExternalSession: isSessionExpiredCode,
+                      setPendingHandoff: 'session_expired' as const,
+                    }
+                  : {}),
+              }
+            );
+            break;
+          }
+          default:
+            break;
         }
-        default:
-          break;
-      }
-    };
+      };
 
-    try {
-      const sessionId = await bridge.sendAgentTurn(request, handleEvent);
-      if (sessionId && !turnTerminated) {
-        currentTurnSessionId = sessionId;
-        set((state) => {
-          if (state.activeConversationId !== convId) {
-            return {};
-          }
-          if ((state.modelByProvider[activeProvider] ?? null) !== activeModel) {
-            return {};
-          }
-          const currentEffectiveMode: AgentPermissionMode =
-            supportsProviderFullAccess(activeProvider, state.providers)
-              ? state.permissionMode
-              : 'vault_only';
-          if (currentEffectiveMode !== activePermissionMode) {
-            return {};
-          }
-          return {
-            sessionIdByProvider: {
-              ...state.sessionIdByProvider,
-              [activeProvider]: sessionId,
-            },
-          };
-        });
-      }
-    } catch (err) {
-      if (turnTerminated) return turnId;
-      const errorMessage = formatAgentError(err);
-      turnTerminated = true;
-      flushPendingDeltas();
-      bridge.invalidateCachedAgentSessions({
-        providerId: activeProvider,
-        ...(targetVaultPath ? { vaultPath: targetVaultPath } : {}),
-        conversationKey: convId,
-      });
-      if (currentTurnSessionId) {
+      turnHandedOff = true;
+      try {
+        const sessionId = await bridge.sendAgentTurn(request, handleEvent);
+        if (!isSameOriginContext()) {
+          abortStaleTurn();
+          return turnId;
+        }
+        if (sessionId && !turnTerminated) {
+          bindLiveSession(activeProvider, sessionId);
+        }
+      } catch (err) {
+        if (turnTerminated) return turnId;
+        turnTerminated = true;
+        clearScheduledFlush();
+        activeTurnBatchers.delete(turnId);
+        if (!isSameOriginContext()) {
+          releaseStaleTurnLock();
+          return turnId;
+        }
+        const errorMessage = formatAgentError(err);
+        flushPendingDeltas();
         bridge.invalidateCachedAgentSessions({
-          sessionId: currentTurnSessionId,
+          providerId: activeProvider,
+          ...(targetVaultPath ? { vaultPath: targetVaultPath } : {}),
+          conversationKey: convId,
+        });
+        if (currentTurnSessionId) {
+          bridge.invalidateCachedAgentSessions({ sessionId: currentTurnSessionId });
+        }
+        finalizeTurnFailure('error', '已停止', {
+          error: buildRetryError(errorMessage, true),
+          clearActiveProviderSession: true,
         });
       }
-      updateAssistantMessage(
-        (msg) => ({
-          ...msg,
-          turnStatus: 'error',
-          toolCalls: (msg.toolCalls ?? []).map((tc) =>
-            tc.done
-              ? tc
-              : {
-                  ...tc,
-                  done: true,
-                  ok: false,
-                  summary: tc.summary ?? '已停止',
-                }
-          ),
-        }),
-        { touchUpdatedAt: true, syncConversation: true }
-      );
-      activeTurnBatchers.delete(turnId);
-      set((state) => {
-        const nextPermissions = clearTurnPermissions(state);
-        const patch: Partial<AgentState> = {};
-        if (nextPermissions !== state.pendingPermissions) {
-          patch.pendingPermissions = nextPermissions;
-        }
-        if (
-          state.activeConversationId === convId &&
-          activeProvider in state.sessionIdByProvider
-        ) {
-          const nextSessions = { ...state.sessionIdByProvider };
-          delete nextSessions[activeProvider];
-          patch.sessionIdByProvider = nextSessions;
-        }
-        if (state.activeTurnId === turnId) {
-          patch.activeTurnId = null;
-          patch.isStreaming = false;
-          patch.lastError = {
-            message: errorMessage,
-            recoverable: true,
-            turnId,
-            retryPrompt: trimmed,
-            ...(hasOverrideChips
-              ? { retryChips: [...(options?.overrideChips ?? [])] }
-              : {}),
-            retrySurface: surface,
-          };
-        }
-        return patch;
-      });
-      persistIfSameVault();
-    }
 
-    return turnId;
+      return turnId;
+    } finally {
+      if (!turnHandedOff) settlePreHandoffTurn();
+    }
   },
 
   cancelActiveTurn: async () => {
-    const { activeTurnId } = get();
+    const pre = get();
+    const { activeTurnId } = pre;
     if (!activeTurnId) return;
+    const origin = createVaultOriginGuard();
+    const originConversationId = pre.activeConversationId;
 
-    activeTurnBatchers.get(activeTurnId)?.flush({
-      syncConversation: true,
-      touchUpdatedAt: true,
-    });
+    activeTurnBatchers.get(activeTurnId)?.flush({ syncConversation: true, touchUpdatedAt: true });
+    let cancelError: AgentErrorState | null = null;
     try {
       await bridge.cancelAgentTurn(activeTurnId);
+      if (failedCancelTurnId === activeTurnId) failedCancelTurnId = null;
     } catch (err) {
-      activeTurnBatchers.get(activeTurnId)?.flush({
-        syncConversation: true,
-        touchUpdatedAt: true,
-      });
-      if (get().activeTurnId === activeTurnId) {
-        const detail = formatAgentError(err);
-        set({
-          lastError: {
-            message: detail ? `取消失败：${detail}` : '取消失败，请重试停止',
-            recoverable: true,
-          },
-        });
+      if (!origin.isSameOrigin()) return;
+      activeTurnBatchers.get(activeTurnId)?.flush({ syncConversation: true, touchUpdatedAt: true });
+      const detail = formatAgentError(err);
+      const errState: AgentErrorState = {
+        message: detail ? `取消失败：${detail}` : '取消失败，请重试停止',
+        recoverable: true,
+      };
+      // If session is already gone or cancel failed a second time for the same turn,
+      // force-release the local lock so the UI never deadlocks permanently.
+      const forceRelease = isTerminalSessionError(err) || failedCancelTurnId === activeTurnId;
+      if (!forceRelease) {
+        failedCancelTurnId = activeTurnId;
+        if (get().activeTurnId === activeTurnId) set({ lastError: errState });
+        return;
       }
-      return;
+      failedCancelTurnId = null;
+      cancelError = errState;
     }
 
     const controller = activeTurnBatchers.get(activeTurnId);
     controller?.markTerminated();
-    controller?.flush({
-      syncConversation: true,
-      touchUpdatedAt: true,
-    });
+    if (!origin.isSameOrigin()) {
+      activeTurnBatchers.delete(activeTurnId);
+      return;
+    }
+    controller?.flush({ syncConversation: true, touchUpdatedAt: true });
     activeTurnBatchers.delete(activeTurnId);
 
-    set((state) => {
-      const removedPerms = state.pendingPermissions.filter(
-        (p) => p.turnId === activeTurnId
-      );
-      for (const p of removedPerms) {
-        permissionSessionById.delete(p.requestId);
-      }
-      const nextPermissions =
-        removedPerms.length > 0
-          ? state.pendingPermissions.filter((p) => p.turnId !== activeTurnId)
-          : state.pendingPermissions;
+    const finalizeCancelledMsg = (msg: AgentMessage): AgentMessage =>
+      msg.turnId === activeTurnId && msg.role === 'assistant'
+        ? finalizeAssistantMessage(msg, 'cancelled', '已停止', true)
+        : msg;
 
-      const finalizeCancelledMsg = (msg: AgentMessage): AgentMessage => {
-        if (msg.turnId !== activeTurnId || msg.role !== 'assistant') return msg;
-        return {
-          ...msg,
-          turnStatus: 'cancelled',
-          toolCalls: (msg.toolCalls ?? []).map((tc) =>
-            tc.done
-              ? tc
-              : {
-                  ...tc,
-                  done: true,
-                  ok: false,
-                  summary: tc.summary ?? '已停止',
-                }
-          ),
-        };
-      };
-
-      const nextMessages = state.messages.map(finalizeCancelledMsg);
-      const nextConversations = state.activeConversationId
-        ? state.conversations.map((conv) =>
-            conv.id === state.activeConversationId
-              ? {
-                  ...conv,
-                  updatedAt: Date.now(),
-                  messages: conv.messages.map(finalizeCancelledMsg),
-                }
-              : conv
-          )
-        : state.conversations;
-
+    origin.setIfSameOrigin((state) => {
+      const nextPermissions = removeTurnPermissions(state.pendingPermissions, activeTurnId);
+      const targetConvId = originConversationId ?? state.activeConversationId;
+      const nextConversations = mapConversationById(state.conversations, targetConvId, (conv) => ({
+        ...conv,
+        updatedAt: Date.now(),
+        messages: conv.messages.map(finalizeCancelledMsg),
+      }));
+      const clearCapsule =
+        state.capsuleActiveTurnId === activeTurnId && !state.messages.some((m) => m.turnId === activeTurnId);
       return {
-        messages: nextMessages,
+        messages: state.messages.map(finalizeCancelledMsg),
         conversations: nextConversations,
         pendingPermissions: nextPermissions,
+        ...(clearCapsule ? { capsuleActiveTurnId: null } : {}),
         ...(state.activeTurnId === activeTurnId
-          ? { activeTurnId: null, isStreaming: false, lastError: null }
+          ? { activeTurnId: null, isStreaming: false, lastError: cancelError }
           : {}),
       };
     });
 
-    const { loadedVaultPath, activeConversationId, conversations } = get();
-    const targetVaultPath = loadedVaultPath ?? useVaultStore.getState().vaultPath;
-    if (targetVaultPath && activeConversationId) {
-      persistConversationsToDisk(
-        targetVaultPath,
-        activeConversationId,
-        conversations,
-        activeConversationId
-      );
+    if (!origin.isSameOrigin()) return;
+    const live = get();
+    const targetConvId = originConversationId ?? live.activeConversationId;
+    const targetVaultPath = getTargetVaultPath(live);
+    if (targetVaultPath && targetConvId) {
+      persistConversationsToDisk(targetVaultPath, live.activeConversationId, live.conversations, targetConvId);
     }
   },
 
   revertTurn: async (turnId: string) => {
     const preState = get();
-    const vaultRoot =
-      preState.loadedVaultPath || useVaultStore.getState().vaultPath;
-    const knownDiffPaths = (preState.turnDiffsByTurnId[turnId] ?? []).map(
-      (d) => d.path
-    );
+    const origin = createVaultOriginGuard();
+    const vaultRoot = origin.vaultPath;
+    const originConversationId = preState.activeConversationId;
+    const knownDiffPaths = (preState.turnDiffsByTurnId[turnId] ?? []).map((d) => d.path);
 
     let revertResult: bridge.RevertTurnResult;
     try {
       revertResult = await bridge.revertTurnSnapshot(turnId);
     } catch (err) {
-      set({
-        lastError: {
-          message: formatAgentError(err),
-          recoverable: true,
-        },
-      });
+      origin.setRecoverableError(err);
       return;
     }
 
-    set((state) => {
-      const nextDiffs = { ...state.turnDiffsByTurnId };
-      delete nextDiffs[turnId];
-      const markReverted = (msg: AgentMessage) =>
-        msg.turnId === turnId && msg.role === 'assistant'
-          ? { ...msg, reverted: true, canRevert: false }
-          : msg;
-      const nextConversations = state.activeConversationId
-        ? state.conversations.map((conv) =>
-            conv.id === state.activeConversationId
-              ? {
-                  ...conv,
-                  updatedAt: Date.now(),
-                  messages: conv.messages.map(markReverted),
-                }
-              : conv
-          )
-        : state.conversations;
+    if (!origin.isSameOrigin()) return;
+
+    const markReverted = (msg: AgentMessage) =>
+      msg.turnId === turnId && msg.role === 'assistant'
+        ? { ...msg, reverted: true, canRevert: false }
+        : msg;
+
+    origin.setIfSameOrigin((state) => {
+      const targetConvId = originConversationId ?? state.activeConversationId;
       return {
-        turnDiffsByTurnId: nextDiffs,
+        turnDiffsByTurnId: omitRecordKey(state.turnDiffsByTurnId, turnId),
         messages: state.messages.map(markReverted),
-        conversations: nextConversations,
+        conversations: mapConversationById(state.conversations, targetConvId, (conv) => ({
+          ...conv,
+          updatedAt: Date.now(),
+          messages: conv.messages.map(markReverted),
+        })),
       };
     });
 
-    const { loadedVaultPath, activeConversationId, conversations } = get();
-    const targetVaultPath = loadedVaultPath ?? useVaultStore.getState().vaultPath;
-    if (targetVaultPath && activeConversationId) {
-      persistConversationsToDisk(
-        targetVaultPath,
-        activeConversationId,
-        conversations,
-        activeConversationId
-      );
+    if (!origin.isSameOrigin()) return;
+    const live = get();
+    const targetConvId = originConversationId ?? live.activeConversationId;
+    const targetVaultPath = getTargetVaultPath(live);
+    if (targetVaultPath && targetConvId) {
+      persistConversationsToDisk(targetVaultPath, live.activeConversationId, live.conversations, targetConvId);
     }
 
-    const normRoot = vaultRoot ? normalizePathSeparators(vaultRoot) : '';
+    const normRoot = vaultRoot ? normalizePath(vaultRoot) : '';
     const affectedPaths = new Set<string>();
     for (const p of [...(revertResult?.revertedPaths ?? []), ...knownDiffPaths]) {
       const trimmed = p.trim();
-      if (!trimmed) continue;
-      if (trimmed.startsWith('/') || !normRoot) {
-        affectedPaths.add(trimmed);
-      } else {
-        affectedPaths.add(
-          `${normRoot}/${trimmed.replace(/^\.\//, '').replace(/^\/+/, '')}`
-        );
-      }
+      if (trimmed) affectedPaths.add(toVaultAbsolutePath(trimmed, normRoot));
     }
 
     try {
-      const vaultState = useVaultStore.getState();
-      const { activePath, openTabs } = vaultState;
+      if (!origin.isSameOrigin()) return;
+      const { activePath, openTabs } = useVaultStore.getState();
       const affectedList = Array.from(affectedPaths);
-
       const activeAffected =
         Boolean(activePath) &&
-        (affectedList.length === 0 ||
-          affectedList.some((ap) =>
-            matchesFilePath(
-              ap,
-              toVaultRelativePath(ap, normRoot),
-              activePath!,
-              normRoot
-            )
-          ));
+        (affectedList.length === 0 || affectedList.some((ap) => matchesFilePath(ap, '', activePath!, normRoot)));
 
       if (activePath && activeAffected) {
-        await useVaultStore
-          .getState()
-          .handleExternalFileChange([{ path: activePath, kind: 'modified' }]);
+        await useVaultStore.getState().handleExternalFileChange([{ path: activePath, kind: 'modified' }]);
       }
+      if (!origin.isSameOrigin()) return;
 
       const otherAffectedPaths = new Set<string>();
       for (const tabPath of openTabs) {
-        if (tabPath === activePath) continue;
-        if (
-          affectedList.some((ap) =>
-            matchesFilePath(
-              ap,
-              toVaultRelativePath(ap, normRoot),
-              tabPath,
-              normRoot
-            )
-          )
-        ) {
+        if (tabPath !== activePath && affectedList.some((ap) => matchesFilePath(ap, '', tabPath, normRoot))) {
           otherAffectedPaths.add(tabPath);
         }
       }
       for (const ap of affectedList) {
-        if (
-          activePath &&
-          matchesFilePath(ap, toVaultRelativePath(ap, normRoot), activePath, normRoot)
-        ) {
-          continue;
+        if (!activePath || !matchesFilePath(ap, '', activePath, normRoot)) {
+          otherAffectedPaths.add(ap);
         }
-        otherAffectedPaths.add(ap);
       }
-
       if (otherAffectedPaths.size > 0) {
-        await useVaultStore
-          .getState()
-          .handleExternalFileChange(Array.from(otherAffectedPaths));
+        await useVaultStore.getState().handleExternalFileChange(Array.from(otherAffectedPaths));
       }
     } catch (err) {
-      set({
-        lastError: {
-          message: formatAgentError(err),
-          recoverable: true,
-        },
-      });
+      origin.setRecoverableError(err);
     }
   },
 
   respondPermission: async (requestId: string, approved: boolean) => {
-    const pending = get().pendingPermissions.find(
-      (p) => p.requestId === requestId
-    );
+    if (inflightPermissionIds.has(requestId)) return;
+    const pre = get();
+    const origin = createVaultOriginGuard();
+    const pending = pre.pendingPermissions.find((p) => p.requestId === requestId);
     const sessionId =
       permissionSessionById.get(requestId) ??
-      (pending as { sessionId?: string } | undefined)?.sessionId ??
-      get().sessionIdByProvider[get().activeProvider] ??
+      pending?.sessionId ??
+      pre.sessionIdByProvider[pre.activeProvider] ??
       '';
 
-    try {
-      if (sessionId) {
-        await bridge.respondAgentPermission(sessionId, requestId, approved);
-      }
-    } finally {
+    if (!sessionId) {
       permissionSessionById.delete(requestId);
       set((state) => ({
-        pendingPermissions: state.pendingPermissions.filter(
-          (p) => p.requestId !== requestId
-        ),
+        pendingPermissions: state.pendingPermissions.filter((p) => p.requestId !== requestId),
       }));
+      return;
     }
+
+    inflightPermissionIds.add(requestId);
+    try {
+      await bridge.respondAgentPermission(sessionId, requestId, approved);
+    } catch (err) {
+      const detail = formatAgentError(err);
+      const terminal = isTerminalSessionError(err);
+      if (terminal) permissionSessionById.delete(requestId);
+      origin.setIfSameOrigin((state) => {
+        if (!state.pendingPermissions.some((p) => p.requestId === requestId)) return {};
+        return {
+          ...(terminal
+            ? { pendingPermissions: state.pendingPermissions.filter((p) => p.requestId !== requestId) }
+            : {}),
+          lastError: {
+            message: detail ? `权限响应失败：${detail}` : '权限响应失败，请重试',
+            recoverable: true,
+            ...(pending?.turnId ? { turnId: pending.turnId } : {}),
+          },
+        };
+      });
+      return;
+    } finally {
+      inflightPermissionIds.delete(requestId);
+    }
+
+    permissionSessionById.delete(requestId);
+    origin.setIfSameOrigin((state) => {
+      const nextPermissions = state.pendingPermissions.filter((p) => p.requestId !== requestId);
+      const shouldClearError =
+        Boolean(state.lastError) &&
+        !state.lastError?.retryPrompt &&
+        Boolean(pending?.turnId) &&
+        state.lastError?.turnId === pending?.turnId;
+      return {
+        pendingPermissions: nextPermissions,
+        ...(shouldClearError ? { lastError: null } : {}),
+      };
+    });
   },
 
   retryLastTurn: async () => {
@@ -3583,12 +3079,8 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     const retryOptions: SendPromptOptions | undefined =
       lastError.retryChips !== undefined || lastError.retrySurface !== undefined
         ? {
-            ...(lastError.retryChips !== undefined
-              ? { overrideChips: [...lastError.retryChips] }
-              : {}),
-            ...(lastError.retrySurface !== undefined
-              ? { surface: lastError.retrySurface }
-              : {}),
+            ...(lastError.retryChips !== undefined ? { overrideChips: [...lastError.retryChips] } : {}),
+            ...(lastError.retrySurface !== undefined ? { surface: lastError.retrySurface } : {}),
           }
         : undefined;
     set({ lastError: null });
@@ -3597,10 +3089,6 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   clearError: () => set({ lastError: null }),
 
-  resetChat: async () => {
-    await get().startNewConversation();
-  },
-
   rejectBlock: async (
     turnId: string,
     path: string,
@@ -3608,114 +3096,64 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     explicitBlockId?: string
   ) => {
     const state = get();
-    const vaultRoot = state.loadedVaultPath || useVaultStore.getState().vaultPath;
-    const fileDiff = state.turnDiffsByTurnId[turnId]?.find((d) =>
-      matchesFilePath(d.path, d.relPath, path, vaultRoot)
+    const origin = createVaultOriginGuard();
+    const vaultRoot = origin.vaultPath;
+    const { fileDiff, resolvedBlockId, resolvedBlockIndex } = resolveBlockDiffTarget(
+      state,
+      turnId,
+      path,
+      blockIndex,
+      vaultRoot,
+      explicitBlockId
     );
-    const matchedBlock =
-      (explicitBlockId
-        ? fileDiff?.diffs.find((b) => b.blockId === explicitBlockId)
-        : undefined) ?? fileDiff?.diffs[blockIndex];
-    const resolvedBlockId = matchedBlock?.blockId ?? explicitBlockId;
-    const resolvedBlockIndex =
-      matchedBlock && fileDiff
-        ? fileDiff.diffs.indexOf(matchedBlock)
-        : blockIndex;
-
-    const vaultState = useVaultStore.getState();
-    let expectedSha256: string | undefined;
-    if (
-      vaultState.activePath &&
-      matchesFilePath(
-        fileDiff?.path ?? path,
-        fileDiff?.relPath ?? '',
-        vaultState.activePath,
-        vaultRoot
-      )
-    ) {
-      expectedSha256 = vaultState.sha256 || undefined;
-    } else {
-      for (const [tabPath, tab] of Object.entries(vaultState.tabDocs)) {
-        if (
-          tab.loaded &&
-          matchesFilePath(
-            fileDiff?.path ?? path,
-            fileDiff?.relPath ?? '',
-            tabPath,
-            vaultRoot
-          )
-        ) {
-          expectedSha256 = tab.sha256 || undefined;
-          break;
-        }
-      }
-    }
+    const targetPath = fileDiff?.path ?? path;
+    const targetRelPath = fileDiff?.relPath ?? '';
+    const expectedSha256 = findTabExpectedSha256(targetPath, targetRelPath, vaultRoot);
+    const effectiveIndex = resolvedBlockIndex >= 0 ? resolvedBlockIndex : blockIndex;
 
     try {
-      await bridge.rejectBlockDiff(
-        turnId,
-        path,
-        resolvedBlockIndex >= 0 ? resolvedBlockIndex : blockIndex,
-        resolvedBlockId,
-        expectedSha256
-      );
+      await bridge.rejectBlockDiff(turnId, path, effectiveIndex, resolvedBlockId, expectedSha256);
     } catch (err) {
-      set({
-        lastError: {
-          message: formatAgentError(err),
-          recoverable: true,
-        },
-      });
+      origin.setRecoverableError(err);
       return;
     }
 
+    if (!origin.isSameOrigin()) return;
+
     const { activePath } = useVaultStore.getState();
-    if (
-      activePath &&
-      matchesFilePath(
-        fileDiff?.path ?? path,
-        fileDiff?.relPath ?? '',
-        activePath,
-        vaultRoot
-      )
-    ) {
-      await useVaultStore
-        .getState()
-        .handleExternalFileChange([{ path: activePath, kind: 'modified' }]);
-    } else {
-      await useVaultStore
-        .getState()
-        .handleExternalFileChange([fileDiff?.path ?? path]);
-    }
+    const refreshArgs =
+      activePath && matchesFilePath(targetPath, targetRelPath, activePath, vaultRoot)
+        ? [{ path: activePath, kind: 'modified' as const }]
+        : [targetPath];
+    await useVaultStore.getState().handleExternalFileChange(refreshArgs);
+    if (!origin.isSameOrigin()) return;
 
     let refreshedDiffs: FileBlockDiffs[] | null = null;
     if (typeof bridge.computeTurnDiffs === 'function') {
       try {
         const computed = await bridge.computeTurnDiffs(turnId);
-        if (Array.isArray(computed)) {
-          refreshedDiffs = computed.filter((fd) => fd.diffs.length > 0);
-        }
+        if (Array.isArray(computed)) refreshedDiffs = computed.filter((fd) => fd.diffs.length > 0);
       } catch {
         // Fall back to local block removal if live diff recomputation fails.
       }
     }
+    if (!origin.isSameOrigin()) return;
 
-    set((current) => {
+    origin.setIfSameOrigin((current) => {
       if (refreshedDiffs !== null) {
-        const nextMap = { ...current.turnDiffsByTurnId };
-        if (refreshedDiffs.length === 0) {
-          delete nextMap[turnId];
-        } else {
-          nextMap[turnId] = refreshedDiffs;
-        }
-        return { turnDiffsByTurnId: nextMap };
+        return {
+          turnDiffsByTurnId:
+            refreshedDiffs.length === 0
+              ? omitRecordKey(current.turnDiffsByTurnId, turnId)
+              : { ...current.turnDiffsByTurnId, [turnId]: refreshedDiffs },
+        };
       }
       return {
         turnDiffsByTurnId: removeBlockDiffFromTurn(
           current.turnDiffsByTurnId,
           turnId,
           path,
-          resolvedBlockIndex >= 0 ? resolvedBlockIndex : blockIndex,
+          effectiveIndex,
           vaultRoot,
           resolvedBlockId
         ),
@@ -3730,35 +3168,27 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     explicitBlockId?: string
   ) => {
     const state = get();
-    const vaultRoot = state.loadedVaultPath || useVaultStore.getState().vaultPath;
-    const fileDiff = state.turnDiffsByTurnId[turnId]?.find((d) =>
-      matchesFilePath(d.path, d.relPath, path, vaultRoot)
+    const origin = createVaultOriginGuard();
+    const vaultRoot = origin.vaultPath;
+    const { fileDiff, resolvedBlockId, resolvedBlockIndex } = resolveBlockDiffTarget(
+      state,
+      turnId,
+      path,
+      blockIndex,
+      vaultRoot,
+      explicitBlockId
     );
-    const matchedBlock =
-      (explicitBlockId
-        ? fileDiff?.diffs.find((b) => b.blockId === explicitBlockId)
-        : undefined) ?? fileDiff?.diffs[blockIndex];
-    const resolvedBlockIndex =
-      matchedBlock && fileDiff
-        ? fileDiff.diffs.indexOf(matchedBlock)
-        : blockIndex;
-    const blockId =
-      matchedBlock?.blockId ?? explicitBlockId ?? `blk-${blockIndex}`;
+    const blockId = resolvedBlockId ?? `blk-${blockIndex}`;
     const targetFilePath = fileDiff?.path || path;
 
     try {
       await bridge.acceptBlockDiff(vaultRoot, turnId, targetFilePath, blockId);
     } catch (err) {
-      set({
-        lastError: {
-          message: formatAgentError(err),
-          recoverable: true,
-        },
-      });
+      origin.setRecoverableError(err);
       return;
     }
 
-    set((current) => ({
+    origin.setIfSameOrigin((current) => ({
       turnDiffsByTurnId: removeBlockDiffFromTurn(
         current.turnDiffsByTurnId,
         turnId,
@@ -3772,81 +3202,57 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   acceptAllDiffs: async (turnId: string) => {
     const state = get();
-    const vaultRoot = state.loadedVaultPath || useVaultStore.getState().vaultPath;
+    const origin = createVaultOriginGuard();
+    const vaultRoot = origin.vaultPath;
     const fileDiffs = state.turnDiffsByTurnId[turnId] ?? [];
     if (fileDiffs.length > 0) {
       try {
         if (typeof bridge.acceptAllBlockDiffs === 'function') {
           await bridge.acceptAllBlockDiffs(turnId, vaultRoot || null);
         } else {
-          const calls: Promise<void>[] = [];
-          for (const fd of fileDiffs) {
-            fd.diffs.forEach((b, idx) => {
-              const blockId = b.blockId ?? `blk-${idx}`;
-              calls.push(
+          await Promise.all(
+            fileDiffs.flatMap((fd) =>
+              fd.diffs.map((b, idx) =>
                 Promise.resolve().then(() =>
-                  bridge.acceptBlockDiff(vaultRoot, turnId, fd.path, blockId)
+                  bridge.acceptBlockDiff(vaultRoot, turnId, fd.path, b.blockId ?? `blk-${idx}`)
                 )
-              );
-            });
-          }
-          await Promise.all(calls);
+              )
+            )
+          );
         }
       } catch (err) {
-        const msg = formatAgentError(err);
-        set({
-          lastError: {
-            message: `全部接受失败：${msg}`,
-            recoverable: true,
-          },
-        });
+        origin.setRecoverableError(err, { prefix: '全部接受失败：' });
         return;
       }
     }
-    set((current) => {
-      const nextDiffs = { ...current.turnDiffsByTurnId };
-      delete nextDiffs[turnId];
-      return { turnDiffsByTurnId: nextDiffs };
-    });
+    origin.setIfSameOrigin((current) => ({
+      turnDiffsByTurnId: omitRecordKey(current.turnDiffsByTurnId, turnId),
+    }));
   },
 
   remapDocumentPaths: (fromPath: string, toPath: string) => {
-    const normalizedFrom = fromPath.trim().replace(/\/+$/, '');
-    const normalizedTo = toPath.trim().replace(/\/+$/, '');
-    if (!normalizedFrom || !normalizedTo || normalizedFrom === normalizedTo) {
-      return;
-    }
+    const normalizedFrom = normalizePosixPath(fromPath.trim());
+    const normalizedTo = normalizePosixPath(toPath.trim());
+    if (!normalizedFrom || !normalizedTo || normalizedFrom === normalizedTo) return;
 
     const state = get();
-    const targetVaultPath =
-      state.loadedVaultPath ?? useVaultStore.getState().vaultPath;
-    const normalizedVault = targetVaultPath
-      ? targetVaultPath.replace(/\/+$/, '')
-      : '';
+    const targetVaultPath = getTargetVaultPath(state);
+    const normalizedVault = targetVaultPath ? normalizePosixPath(targetVaultPath) : '';
     const vaultPrefix = normalizedVault ? `${normalizedVault}/` : '';
-    const relFrom =
-      vaultPrefix && normalizedFrom.startsWith(vaultPrefix)
-        ? normalizedFrom.slice(vaultPrefix.length)
-        : '';
-    const relTo =
-      vaultPrefix && normalizedTo.startsWith(vaultPrefix)
-        ? normalizedTo.slice(vaultPrefix.length)
-        : '';
+    const toRel = (p: string) =>
+      normalizedVault && isPathWithinVault(p, normalizedVault) ? toVaultRelativePath(p, normalizedVault) : '';
+    const relFrom = toRel(normalizedFrom);
+    const relTo = toRel(normalizedTo);
 
-    const remapPath = (target: string): string => {
-      if (target === normalizedFrom) return normalizedTo;
-      if (target.startsWith(`${normalizedFrom}/`)) {
-        return `${normalizedTo}${target.slice(normalizedFrom.length)}`;
-      }
-      if (relFrom && relTo && !target.startsWith('/')) {
-        if (target === relFrom) return relTo;
-        if (target.startsWith(`${relFrom}/`)) {
-          return `${relTo}${target.slice(relFrom.length)}`;
-        }
-      }
-      return target;
+    const remapPrefix = (target: string, from: string, to: string): string | null => {
+      if (target === from) return to;
+      if (target.startsWith(`${from}/`)) return `${to}${target.slice(from.length)}`;
+      return null;
     };
-
+    const remapPath = (target: string): string =>
+      remapPrefix(target, normalizedFrom, normalizedTo) ??
+      (relFrom && relTo && !target.startsWith('/') ? remapPrefix(target, relFrom, relTo) : null) ??
+      target;
     const extractBasename = (p: string): string => {
       const idx = p.lastIndexOf('/');
       return idx >= 0 ? p.slice(idx + 1) : p;
@@ -3860,9 +3266,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       const nextDocs: string[] = [];
       for (const doc of conv.associatedDocs) {
         const mapped = remapPath(doc);
-        if (mapped !== doc) {
-          docsChanged = true;
-        }
+        if (mapped !== doc) docsChanged = true;
         if (!seen.has(mapped)) {
           seen.add(mapped);
           nextDocs.push(mapped);
@@ -3870,15 +3274,10 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           docsChanged = true;
         }
       }
-      if (!docsChanged) {
-        return conv;
-      }
+      if (!docsChanged) return conv;
       conversationsChanged = true;
       changedConversationIds.push(conv.id);
-      return {
-        ...conv,
-        associatedDocs: nextDocs,
-      };
+      return { ...conv, associatedDocs: nextDocs };
     });
 
     let chipsChanged = false;
@@ -3889,24 +3288,11 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       let nextChip = chip;
       if (mappedPath !== chip.path) {
         chipsChanged = true;
-        const nextId =
-          chip.id === `${chip.kind}:${chip.path}`
-            ? `${chip.kind}:${mappedPath}`
-            : chip.id;
+        const nextId = chip.id === `${chip.kind}:${chip.path}` ? `${chip.kind}:${mappedPath}` : chip.id;
         let nextLabel = chip.label;
-        if (chip.label) {
-          if (chip.label === chip.path) {
-            nextLabel = mappedPath;
-          } else if (chip.label === extractBasename(chip.path)) {
-            nextLabel = extractBasename(mappedPath);
-          }
-        }
-        nextChip = {
-          ...chip,
-          id: nextId,
-          path: mappedPath,
-          ...(nextLabel !== undefined ? { label: nextLabel } : {}),
-        };
+        if (chip.label === chip.path) nextLabel = mappedPath;
+        else if (chip.label === extractBasename(chip.path)) nextLabel = extractBasename(mappedPath);
+        nextChip = { ...chip, id: nextId, path: mappedPath, ...(nextLabel !== undefined ? { label: nextLabel } : {}) };
       }
       if (!seenChipIds.has(nextChip.id)) {
         seenChipIds.add(nextChip.id);
@@ -3928,25 +3314,15 @@ export const useAgentStore = create<AgentState>((set, get) => ({
             : remapPath(fd.relPath);
         if (nextPath !== fd.path || nextRelPath !== fd.relPath) {
           entryChanged = true;
-          return {
-            ...fd,
-            path: nextPath,
-            relPath: nextRelPath,
-          };
+          return { ...fd, path: nextPath, relPath: nextRelPath };
         }
         return fd;
       });
-      if (entryChanged) {
-        turnDiffsChanged = true;
-        nextTurnDiffsByTurnId[turnId] = mappedDiffs;
-      } else {
-        nextTurnDiffsByTurnId[turnId] = fileDiffs;
-      }
+      if (entryChanged) turnDiffsChanged = true;
+      nextTurnDiffsByTurnId[turnId] = entryChanged ? mappedDiffs : fileDiffs;
     }
 
-    if (!conversationsChanged && !chipsChanged && !turnDiffsChanged) {
-      return;
-    }
+    if (!conversationsChanged && !chipsChanged && !turnDiffsChanged) return;
 
     set({
       ...(conversationsChanged ? { conversations: nextConversations } : {}),
@@ -3963,4 +3339,5 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       );
     }
   },
-}));
+  };
+});

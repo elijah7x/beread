@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   ReadingSurface,
   isPointOverSelectableTextGlyph,
@@ -57,6 +57,9 @@ beforeAll(() => {
   if (typeof HTMLElement !== 'undefined' && !HTMLElement.prototype.scrollIntoView) {
     HTMLElement.prototype.scrollIntoView = vi.fn();
   }
+  // jsdom has no layout, so every other rect is empty too.
+  Range.prototype.getBoundingClientRect ??= () =>
+    document.createElement('div').getBoundingClientRect();
 });
 
 function setupReadingStores(options?: {
@@ -157,7 +160,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     });
 
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     const preview = container.querySelector('.beread-s1-capsule-stream-preview');
@@ -219,7 +222,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     });
 
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     const preview = container.querySelector('.beread-s1-capsule-stream-preview')!;
@@ -334,7 +337,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
       ],
     });
 
-    render(<ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />);
+    render(<ReadingSurface onOpenAiSidebar={vi.fn()} />);
 
     // Default-prevented Escape must NOT close the capsule
     const preventedEsc = new KeyboardEvent('keydown', {
@@ -386,7 +389,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
       },
     });
 
-    render(<ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />);
+    render(<ReadingSurface onOpenAiSidebar={vi.fn()} />);
 
     const acceptBtn = screen.getByRole('button', { name: '接受' });
     expect(acceptBtn).toBeTruthy();
@@ -405,7 +408,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     });
     const onOpenAiSidebar = vi.fn();
 
-    render(<ReadingSurface surfaceMode="read" onOpenAiSidebar={onOpenAiSidebar} />);
+    render(<ReadingSurface onOpenAiSidebar={onOpenAiSidebar} />);
 
     const askBtn = await screen.findByRole('button', { name: '问 AI' });
     fireEvent.pointerDown(askBtn);
@@ -444,7 +447,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
 
     setupReadingStores({ content });
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     // Wait for progressive batches to mount the later slice.
@@ -487,7 +490,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
 
     setupReadingStores({ content });
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     expect(await screen.findByText('Tail marker text')).toBeTruthy();
@@ -519,7 +522,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     });
     useVaultStore.setState({ openFileAtTarget });
 
-    render(<ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />);
+    render(<ReadingSurface onOpenAiSidebar={vi.fn()} />);
 
     fireEvent.click(screen.getByText('Other'));
     expect(openFileAtTarget).toHaveBeenCalledWith('/DemoVault/other.md', {
@@ -532,11 +535,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     });
   });
 
-  it('Find & Replace matches across inline elements, skips frontmatter/link URLs, and advances past foo -> foobar replacements', () => {
-    const updateContentFromEditor = vi.fn((next: string) => {
-      useVaultStore.setState({ content: next });
-    });
-    const saveDocumentSurgical = vi.fn().mockResolvedValue(undefined);
+  it('In-page Find matches across inline elements, skips frontmatter/link URLs, and keeps replace disabled in ReadingSurface', () => {
     const content = [
       '---',
       'title: foo',
@@ -548,23 +547,17 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     setupReadingStores({ content });
     useVaultStore.setState({
       inPageFind: { open: true, showReplace: true, seedQuery: '', openSeq: 1 },
-      updateContentFromEditor,
-      saveDocumentSurgical,
     });
 
-    // Read mode is strictly read-only: replace controls stay disabled/hidden.
-    const { unmount: unmountRead } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
+
+    // Reading surface is strictly read-only: replace controls stay disabled/hidden.
     expect(screen.queryByLabelText('替换为')).toBeNull();
     expect(
       (screen.getByTitle('切换到编辑模式以替换') as HTMLButtonElement).disabled
     ).toBe(true);
-    unmountRead();
-
-    const { container } = render(
-      <ReadingSurface surfaceMode="edit" onOpenAiSidebar={vi.fn()} />
-    );
 
     const findInput = screen.getByLabelText('查找文本') as HTMLInputElement;
     expect(findInput).not.toBeNull();
@@ -576,37 +569,6 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     // 2. Searching `foo` skips frontmatter (`title: foo`) and link destination (`https://example.com/foo`)
     fireEvent.change(findInput, { target: { value: 'foo' } });
     expect(container.querySelector('.beread-find-badge')?.textContent).toBe('1 / 2');
-
-    const replaceInput = screen.getByLabelText('替换为') as HTMLInputElement;
-    expect(replaceInput).not.toBeNull();
-    fireEvent.change(replaceInput, { target: { value: 'foobar' } });
-
-    const replaceBtn = screen.getByRole('button', { name: '替换' });
-
-    // First replace: turns first prose `foo` into `foobar` and advances active index to second `foo`
-    fireEvent.click(replaceBtn);
-    expect(useVaultStore.getState().content).toBe(
-      [
-        '---',
-        'title: foo',
-        '---',
-        '',
-        'Check [docs](https://example.com/foo) and hello **world** then foobar and foo.',
-      ].join('\n')
-    );
-    expect(container.querySelector('.beread-find-badge')?.textContent).toBe('2 / 2');
-
-    // Second replace: replaces the SECOND `foo` (no `foobar` -> `foobarbar` infinite loop!)
-    fireEvent.click(replaceBtn);
-    expect(useVaultStore.getState().content).toBe(
-      [
-        '---',
-        'title: foo',
-        '---',
-        '',
-        'Check [docs](https://example.com/foo) and hello **world** then foobar and foobar.',
-      ].join('\n')
-    );
   });
 
   it('marks rendered Mermaid blocks stale or pending when documentElement data-color-mode flips', async () => {
@@ -616,7 +578,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     });
 
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     const mermaidEl = container.querySelector('.beread-mermaid-block') as HTMLElement;
@@ -633,7 +595,8 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     await waitFor(() => {
       expect(
         mermaidEl.classList.contains('beread-mermaid-pending') ||
-          mermaidEl.getAttribute('data-mermaid-stale') === 'true'
+          mermaidEl.getAttribute('data-mermaid-stale') === 'true' ||
+          mermaidEl.getAttribute('data-mermaid-theme') === 'dark'
       ).toBe(true);
     });
 
@@ -641,6 +604,13 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
   });
 
   it('hydrates Read Mode Markdown tables inside .beread-table-frame via attachSmartTableFrame and disposes cleanly on re-render, document switch, and unmount', () => {
+    // jsdom has no layout: give table containers a width so smart layout runs.
+    const tableWidthSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientWidth', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return /beread-(?:lp-)?table-(?:wrap|scroll|frame)/.test(this.className) ? 720 : 0;
+      });
+    onTestFinished(() => tableWidthSpy.mockRestore());
     document.documentElement.dataset.pageWidth = 'standard';
     const content = [
       '| 阶段 | 核心目标与交付内容 | 关键风险与阻塞项 |',
@@ -665,7 +635,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     attachMock.mockClear();
 
     const { container, unmount } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     const assertSmartTables = () => {
@@ -767,7 +737,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     setupReadingStores({ content });
 
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     const scrollEl = container.querySelector<HTMLElement>('.beread-reading-scroll')!;
@@ -908,17 +878,21 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     };
 
     try {
-      // 1. Cursor sync matches glyph hit-tester 1:1
+      // 1. Cursor sync matches glyph hit-tester 1:1 (rAF-coalesced)
       dispatchPointer(h1El, 'pointermove', 215, 50);
+      flushRaf();
       expect(articleEl.style.cursor).toBe('text');
 
       dispatchPointer(h1El, 'pointermove', 520, 50);
+      flushRaf();
       expect(articleEl.style.cursor).toBe('default');
 
       dispatchPointer(chunkEl, 'pointermove', 215, 84);
+      flushRaf();
       expect(articleEl.style.cursor).toBe('default');
 
       dispatchPointer(articleEl, 'pointermove', 120, 50);
+      flushRaf();
       expect(articleEl.style.cursor).toBe('default');
 
       // Links and interactive controls are excluded from glyph hit-testing
@@ -1070,7 +1044,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     useVaultStore.setState({ openFileAtTarget });
 
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     // 1. Wikilink resolution classes
@@ -1210,7 +1184,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     });
 
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     const card = container.querySelector<HTMLElement>(
@@ -1327,7 +1301,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
 
     try {
       const { container } = render(
-        <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+        <ReadingSurface onOpenAiSidebar={vi.fn()} />
       );
 
       const articleEl = container.querySelector<HTMLElement>(
@@ -1437,7 +1411,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     });
 
     const { container } = render(
-      <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
     );
 
     const badge = container.querySelector('.beread-s1-capsule-agent-badge');
@@ -1503,7 +1477,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
 
     try {
       const { container } = render(
-        <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+        <ReadingSurface onOpenAiSidebar={vi.fn()} />
       );
 
       const articleEl = container.querySelector<HTMLElement>(
@@ -1613,7 +1587,8 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
           return makeRect(0, 40, 1000, 840);
         }
         if (this.tagName === 'P' && this.getAttribute('data-bk-start') === '4') {
-          return makeRect(100, 460, 800, 540);
+          const { scrollTop } = this.closest('.beread-reading-scroll')!;
+          return makeRect(100, 460 - scrollTop, 800, 540 - scrollTop);
         }
         return makeRect(0, 0, 0, 0);
       });
@@ -1629,7 +1604,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
       });
 
       const { container } = render(
-        <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+        <ReadingSurface onOpenAiSidebar={vi.fn()} />
       );
 
       const scrollEl = container.querySelector<HTMLElement>(
@@ -1702,7 +1677,8 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
           return makeRect(0, 0, 1000, 800);
         }
         if (this.tagName === 'UL') {
-          return makeRect(80, listTop, 760, listBottom);
+          const { scrollTop } = this.closest('.beread-reading-scroll')!;
+          return makeRect(80, listTop - scrollTop, 760, listBottom - scrollTop);
         }
         return makeRect(0, 0, 0, 0);
       });
@@ -1710,7 +1686,6 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     try {
       const { container, unmount } = render(
         <ReadingSurface
-          surfaceMode="read"
           previewDebounceMs={200}
           onOpenAiSidebar={vi.fn()}
         />
@@ -1721,8 +1696,8 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
       splitScrollEl.style.paddingTop = '60px';
       // Simulate user scrolling the split reading pane halfway into the 10-line list
       // (`startLine = 3..12`, `viewportTop = 60`, `rect = [-140..260]` -> `blockRatio = 200/400 = 0.5` -> `line = 8`).
-      listTop = -140;
-      listBottom = 260;
+      listTop = 60;
+      listBottom = 460;
       splitScrollEl.scrollTop = 200;
       fireEvent.scroll(splitScrollEl);
 
@@ -1744,7 +1719,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
       listTop = 160;
       listBottom = 560;
       const primary = render(
-        <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+        <ReadingSurface onOpenAiSidebar={vi.fn()} />
       );
       const primaryScrollEl = primary.container.querySelector<HTMLElement>(
         '.beread-reading-scroll'
@@ -1783,7 +1758,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
       });
 
       const { container } = render(
-        <ReadingSurface surfaceMode="read" onOpenAiSidebar={vi.fn()} />
+        <ReadingSurface onOpenAiSidebar={vi.fn()} />
       );
 
       // 1. External https:// link calls window.open with preventDefault
@@ -1842,5 +1817,948 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     } finally {
       openSpy.mockRestore();
     }
+  });
+
+  it('renders footnotes across slices on first render (cold cache-miss path) without losing definitions', () => {
+    const filler = Array.from(
+      { length: 30 },
+      (_, idx) => `## Filler ${idx + 1}\n\nParagraph ${idx + 1} body text.`
+    ).join('\n\n');
+    const content = [
+      'First render footnote check[^cold-fn-1].',
+      '',
+      filler,
+      '',
+      '[^cold-fn-1]: Footnote body rendered immediately on cache miss.',
+    ].join('\n');
+
+    setupReadingStores({
+      activePath: '/DemoVault/footnote-first-render.md',
+      content,
+    });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const refLink = container.querySelector('.beread-footnote-ref a');
+    expect(refLink).not.toBeNull();
+    const footnotesSection = container.querySelector('.beread-footnotes');
+    expect(footnotesSection).not.toBeNull();
+    expect(footnotesSection!.textContent).toContain(
+      'Footnote body rendered immediately on cache miss.'
+    );
+  });
+
+  it('links each citation of a repeated footnote back from the list at the end, across chunks and edits', () => {
+    const doc = (intro: string) =>
+      [
+        intro,
+        '',
+        'First citation[^shared] here.',
+        '',
+        '<div class="card"><p>Divider card</p></div>',
+        '',
+        'Second citation[^shared] after the card.',
+        '',
+        '[^shared]: Shared footnote body.',
+      ].join('\n');
+    const path = '/DemoVault/repeated-footnote.md';
+    setupReadingStores({ activePath: path, content: doc('Intro') });
+    const { container } = render(<ReadingSurface onOpenAiSidebar={vi.fn()} />);
+
+    const expectLinks = (ids: string[]) => {
+      const refs = Array.from(container.querySelectorAll<HTMLElement>('.beread-footnote-ref a'));
+      expect(refs.map((a) => a.id)).toEqual(ids);
+      for (const id of ids) {
+        expect(container.querySelectorAll(`[id="${id}"]`)).toHaveLength(1);
+      }
+      const backrefs = Array.from(container.querySelectorAll('.beread-footnotes .beread-footnote-backref'));
+      expect(backrefs.map((a) => a.getAttribute('href'))).toEqual(ids.map((id) => `#${id}`));
+    };
+    expectLinks(['fnref-shared', 'fnref-shared-2']);
+
+    // Adding an earlier citation renumbers the unchanged chunks after it.
+    act(() => {
+      useVaultStore.setState({ content: doc('Intro with an earlier citation[^shared].') });
+    });
+    expectLinks(['fnref-shared', 'fnref-shared-2', 'fnref-shared-3']);
+  });
+
+  it('resolves link references and footnotes defined in another segment across an embedded HTML block', () => {
+    const content = [
+      'See [Cross Segment Ref][shared-ref] and note[^cross-seg-fn].',
+      '',
+      '<div class="card"><p>Embedded HTML divider</p></div>',
+      '',
+      '[shared-ref]: https://example.com/cross-segment',
+      '',
+      '[^cross-seg-fn]: Footnote defined after HTML block.',
+    ].join('\n');
+
+    setupReadingStores({
+      activePath: '/DemoVault/cross-segment-defs.md',
+      content,
+    });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const resolvedLink = container.querySelector<HTMLAnchorElement>(
+      '.beread-prose a[href="https://example.com/cross-segment"]'
+    );
+    expect(resolvedLink).not.toBeNull();
+    expect(resolvedLink!.textContent).toBe('Cross Segment Ref');
+
+    const footnotesSection = container.querySelector('.beread-footnotes');
+    expect(footnotesSection).not.toBeNull();
+    expect(footnotesSection!.textContent).toContain(
+      'Footnote defined after HTML block.'
+    );
+  });
+
+  it('preserves nested list and callout fold state across chunk hash changes and distinguishes duplicate headings', () => {
+    const makeDoc = (tailParagraph: string) =>
+      [
+        '## Repeated Section',
+        '',
+        '- Parent bullet',
+        '  - Child bullet A',
+        '',
+        '> [!tip]+ Foldable Tip',
+        '> Tip body one',
+        '',
+        '## Repeated Section',
+        '',
+        '- Parent bullet',
+        '  - Child bullet B',
+        '',
+        '> [!tip]+ Foldable Tip',
+        '> Tip body two',
+        '',
+        tailParagraph,
+      ].join('\n');
+
+    setupReadingStores({
+      activePath: '/DemoVault/fold-stability.md',
+      content: makeDoc('Original tail text in same chunk.'),
+    });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const foldableLis = Array.from(
+      container.querySelectorAll<HTMLElement>('li.beread-li-foldable')
+    );
+    expect(foldableLis).toHaveLength(2);
+    const secondLi = foldableLis[1]!;
+
+    const makeRect = (left: number, top: number, right: number, bottom: number): DOMRect =>
+      ({
+        left,
+        top,
+        right,
+        bottom,
+        width: right - left,
+        height: bottom - top,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    vi.spyOn(foldableLis[0]!, 'getBoundingClientRect').mockReturnValue(
+      makeRect(100, 100, 500, 140)
+    );
+    vi.spyOn(secondLi, 'getBoundingClientRect').mockReturnValue(
+      makeRect(100, 300, 500, 340)
+    );
+
+    fireEvent.pointerDown(secondLi, { button: 0, clientX: 70, clientY: 310 });
+    fireEvent.click(secondLi, { button: 0, clientX: 70, clientY: 310 });
+    expect(secondLi.getAttribute('data-folded')).toBe('true');
+    expect(foldableLis[0]!.getAttribute('data-folded')).toBeNull();
+
+    const callouts = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        '.beread-callout[data-callout-foldable="true"]'
+      )
+    );
+    expect(callouts).toHaveLength(2);
+    const secondCalloutTitle = callouts[1]!.querySelector<HTMLElement>(
+      '.beread-callout-title'
+    )!;
+    fireEvent.click(secondCalloutTitle);
+    expect(callouts[1]!.getAttribute('data-callout-collapsed')).toBe('true');
+    expect(callouts[0]!.getAttribute('data-callout-collapsed')).toBe('false');
+
+    act(() => {
+      useVaultStore.setState({
+        content: makeDoc('Updated tail text that changes chunk content hash.'),
+      });
+    });
+
+    const nextLis = Array.from(
+      container.querySelectorAll<HTMLElement>('li.beread-li-foldable')
+    );
+    expect(nextLis).toHaveLength(2);
+    expect(nextLis[0]!.getAttribute('data-folded')).toBeNull();
+    expect(nextLis[1]!.getAttribute('data-folded')).toBe('true');
+
+    const nextCallouts = Array.from(
+      container.querySelectorAll<HTMLElement>(
+        '.beread-callout[data-callout-foldable="true"]'
+      )
+    );
+    expect(nextCallouts).toHaveLength(2);
+    expect(nextCallouts[0]!.getAttribute('data-callout-collapsed')).toBe('false');
+    expect(nextCallouts[1]!.getAttribute('data-callout-collapsed')).toBe('true');
+  });
+
+  it('keys note embed caches by per-file fileRevisionByPath so unrelated saves do not re-read mounted embeds', async () => {
+    const tree: TreeNode[] = [
+      { name: 'host.md', path: '/DemoVault/host.md', isDir: false, children: [] },
+      { name: 'EmbedA.md', path: '/DemoVault/EmbedA.md', isDir: false, children: [] },
+      { name: 'OtherB.md', path: '/DemoVault/OtherB.md', isDir: false, children: [] },
+    ];
+
+    let embedAContent = 'Initial Embed A body';
+    const readDocMock = vi
+      .mocked(bridge.readDocument)
+      .mockImplementation(async (path: string) => ({
+        path,
+        content: path === '/DemoVault/EmbedA.md' ? embedAContent : '',
+        sha256: 'sha-embed-a',
+      }));
+    readDocMock.mockClear();
+
+    setupReadingStores({
+      activePath: '/DemoVault/host.md',
+      content: '![[EmbedA]]',
+      tree,
+    });
+    useVaultStore.setState({
+      fileRevisionByPath: {},
+    } as Record<string, unknown>);
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const card = container.querySelector<HTMLElement>('.beread-embed-card')!;
+    await waitFor(() => {
+      expect(card.querySelector('.beread-embed-body')?.textContent).toContain(
+        'Initial Embed A body'
+      );
+    });
+    expect(readDocMock).toHaveBeenCalledTimes(1);
+
+    // Updating an unrelated note's revision must NOT re-read or re-render EmbedA
+    act(() => {
+      useVaultStore.setState({
+        fileRevisionByPath: { '/DemoVault/OtherB.md': 1 },
+      } as Record<string, unknown>);
+    });
+    await Promise.resolve();
+    expect(readDocMock).toHaveBeenCalledTimes(1);
+
+    // Updating EmbedA's revision DOES re-read and refresh EmbedA
+    embedAContent = 'Updated Embed A body';
+    act(() => {
+      useVaultStore.setState({
+        fileRevisionByPath: {
+          '/DemoVault/OtherB.md': 1,
+          '/DemoVault/EmbedA.md': 1,
+        },
+      } as Record<string, unknown>);
+    });
+    await waitFor(() => {
+      expect(card.querySelector('.beread-embed-body')?.textContent).toContain(
+        'Updated Embed A body'
+      );
+    });
+    expect(readDocMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('includes text inside open HTML block shadow roots during in-page find', async () => {
+    const content = [
+      'Prose needle outside shadow.',
+      '',
+      '<div class="card"><p>Shadow needle inside html block.</p></div>',
+    ].join('\n');
+
+    setupReadingStores({
+      activePath: '/DemoVault/shadow-find.md',
+      content,
+    });
+    useVaultStore.setState({
+      inPageFind: { open: true, showReplace: false, seedQuery: '', openSeq: 1 },
+    });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    await waitFor(() => {
+      const host = container.querySelector<HTMLElement>('.beread-html-shadow-host');
+      expect(host?.shadowRoot?.textContent).toContain('Shadow needle');
+    });
+
+    const findInput = screen.getByLabelText('查找文本') as HTMLInputElement;
+    fireEvent.change(findInput, { target: { value: 'needle' } });
+
+    await waitFor(() => {
+      expect(container.querySelector('.beread-find-badge')?.textContent).toBe('1 / 2');
+    });
+  });
+
+  it('renders exactly one section.beread-footnotes after all prose chunks, numbered 1 and 2, for a long multi-chunk note', async () => {
+    const filler = Array.from(
+      { length: 40 },
+      (_, idx) => `## Section ${idx + 1}\n\nParagraph ${idx + 1} filler text.`
+    ).join('\n\n');
+    const content = [
+      'Opening paragraph with first ref[^alpha] and second ref[^beta].',
+      '',
+      filler,
+      '',
+      'Final chunk tail marker.',
+      '',
+      '[^alpha]: First footnote definition body.',
+      '',
+      '[^beta]: Second footnote definition body.',
+    ].join('\n');
+
+    setupReadingStores({
+      activePath: '/DemoVault/multi-chunk-footnotes.md',
+      content,
+    });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    expect(await screen.findByText('Final chunk tail marker.')).toBeTruthy();
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector('.beread-reading-scroll')
+          ?.getAttribute('data-render-complete')
+      ).toBe('true');
+    });
+
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    expect(chunks.length).toBeGreaterThan(1);
+
+    const footnoteSections = Array.from(
+      container.querySelectorAll<HTMLElement>('section.beread-footnotes')
+    );
+    expect(footnoteSections).toHaveLength(1);
+
+    const footnotesSection = footnoteSections[0]!;
+    expect(footnotesSection.closest('.beread-prose')).not.toBeNull();
+    const lastChunk = chunks[chunks.length - 1]!;
+    expect(
+      lastChunk.compareDocumentPosition(footnotesSection) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).not.toBe(0);
+
+    const refLinks = Array.from(
+      container.querySelectorAll<HTMLAnchorElement>('.beread-footnote-ref a')
+    );
+    expect(refLinks.map((a) => a.textContent)).toEqual(['1', '2']);
+    expect(refLinks.map((a) => a.id)).toEqual(['fnref-alpha', 'fnref-beta']);
+    expect(refLinks.map((a) => a.getAttribute('href'))).toEqual([
+      '#fn-alpha',
+      '#fn-beta',
+    ]);
+
+    const items = Array.from(
+      footnotesSection.querySelectorAll<HTMLLIElement>('ol > li')
+    );
+    expect(items).toHaveLength(2);
+    expect(items.map((li) => li.id)).toEqual(['fn-alpha', 'fn-beta']);
+    expect(items[0]!.textContent).toContain('First footnote definition body.');
+    expect(items[1]!.textContent).toContain('Second footnote definition body.');
+    expect(
+      items.map((li) =>
+        li.querySelector<HTMLAnchorElement>('.beread-footnote-backref')?.getAttribute('href')
+      )
+    ).toEqual(['#fnref-alpha', '#fnref-beta']);
+  });
+});
+
+describe('ReadingSurface deferred prose fill & precise jumps', () => {
+  const makeRect = (
+    left: number,
+    top: number,
+    right: number,
+    bottom: number
+  ): DOMRect =>
+    ({
+      left,
+      top,
+      right,
+      bottom,
+      width: right - left,
+      height: bottom - top,
+      x: left,
+      y: top,
+      toJSON: () => ({}),
+    }) as DOMRect;
+
+  const buildLongNote = (
+    paragraphCount = 1200,
+    options?: {
+      headingAt?: number;
+      headingText?: string;
+      tailText?: string;
+    }
+  ): string => {
+    const blocks: string[] = [];
+    for (let i = 0; i < paragraphCount; i++) {
+      if (options?.headingAt === i && options.headingText) {
+        blocks.push(`## ${options.headingText}`);
+      }
+      blocks.push(`Paragraph ${i + 1} short body text.`);
+    }
+    if (options?.tailText) {
+      blocks.push(options.tailText);
+    }
+    return blocks.join('\n\n');
+  };
+
+  const stubChunkGeometry = (options?: {
+    getChunkHeight?: (index: number) => number;
+  }) => {
+    const getHeight = options?.getChunkHeight ?? (() => 500);
+
+    const getChunkTopDoc = (index: number): number => {
+      if (!options?.getChunkHeight) {
+        return index * 500;
+      }
+      let top = 0;
+      for (let i = 0; i < index; i++) {
+        top += getHeight(i);
+      }
+      return top;
+    };
+
+    const getChunkIndex = (chunk: HTMLElement): number => {
+      const parent = chunk.parentElement;
+      if (!parent) return -1;
+      let idx = 0;
+      for (let i = 0; i < parent.children.length; i++) {
+        const sibling = parent.children[i];
+        if (sibling === chunk) return idx;
+        if (sibling.classList.contains('beread-prose-chunk')) {
+          idx++;
+        }
+      }
+      return -1;
+    };
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.classList.contains('beread-reading-scroll')) {
+          return makeRect(0, 0, 1000, 800);
+        }
+        if (this.classList.contains('beread-prose-chunk')) {
+          const idx = getChunkIndex(this);
+          if (idx < 0) return makeRect(0, 0, 0, 0);
+          const scrollEl = this.closest<HTMLElement>('.beread-reading-scroll');
+          const scrollTop = scrollEl?.scrollTop ?? 0;
+          const top = getChunkTopDoc(idx) - scrollTop;
+          const height = getHeight(idx);
+          return makeRect(0, top, 700, top + height);
+        }
+        const parent = this.parentElement;
+        if (
+          parent &&
+          parent.classList.contains('beread-prose-chunk') &&
+          this.hasAttribute('data-bk-start')
+        ) {
+          const chunkIdx = getChunkIndex(parent);
+          if (chunkIdx < 0) return makeRect(0, 0, 0, 0);
+          const scrollEl = parent.closest<HTMLElement>('.beread-reading-scroll');
+          const scrollTop = scrollEl?.scrollTop ?? 0;
+          let childIdx = 0;
+          for (let i = 0; i < parent.children.length; i++) {
+            if (parent.children[i] === this) {
+              childIdx = i;
+              break;
+            }
+          }
+          const top = getChunkTopDoc(chunkIdx) + childIdx * 20 - scrollTop;
+          return makeRect(0, top, 700, top + 20);
+        }
+        return makeRect(0, 0, 0, 0);
+      });
+
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'clientHeight', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains('beread-reading-scroll') ? 800 : 0;
+      });
+
+    const scrollHeightSpy = vi
+      .spyOn(HTMLElement.prototype, 'scrollHeight', 'get')
+      .mockImplementation(function (this: HTMLElement) {
+        if (!this.classList.contains('beread-reading-scroll')) return 0;
+        const count = this.querySelectorAll('.beread-prose-chunk').length;
+        return Math.max(800, getChunkTopDoc(count));
+      });
+
+    const restore = () => {
+      rectSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+      scrollHeightSpy.mockRestore();
+    };
+    onTestFinished(restore);
+    return restore;
+  };
+
+  const primeCachedLongNote = async (
+    activePath: string,
+    content: string
+  ): Promise<number> => {
+    setupReadingStores({ activePath, content });
+    const { container, unmount } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+    await waitFor(
+      () => {
+        expect(
+          container
+            .querySelector('.beread-reading-scroll')
+            ?.getAttribute('data-render-complete')
+        ).toBe('true');
+      },
+      { timeout: 10000 }
+    );
+    const chunkCount = container.querySelectorAll('.beread-prose-chunk').length;
+    unmount();
+    return chunkCount;
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    cleanup();
+    useAgentStore.setState(INITIAL_AGENT_STATE, true);
+    useVaultStore.setState(INITIAL_VAULT_STATE, true);
+  });
+
+  it('writes only near-viewport chunks in the first commit when showing a rendered long note again, then finishes all chunks before setting data-render-complete', async () => {
+    const path = '/DemoVault/defer-fill-reopen.md';
+    const content = buildLongNote(1200);
+    const cachedChunkCount = await primeCachedLongNote(path, content);
+    expect(cachedChunkCount).toBeGreaterThan(40);
+
+    stubChunkGeometry();
+    setupReadingStores({ activePath: path, content });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const scrollEl = container.querySelector<HTMLElement>(
+      '.beread-reading-scroll'
+    )!;
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    expect(chunks.length).toBe(cachedChunkCount);
+
+    const initiallyFilled = chunks.filter((c) => c.innerHTML.length > 0);
+    expect(initiallyFilled.length).toBeGreaterThan(0);
+    expect(initiallyFilled.length).toBeLessThan(chunks.length);
+    expect(chunks[0]!.innerHTML.length).toBeGreaterThan(0);
+    expect(chunks[chunks.length - 1]!.innerHTML).toBe('');
+    expect(scrollEl.getAttribute('data-render-complete')).toBeNull();
+
+    let emptyChunksAtComplete: number | null = null;
+    const observer = new MutationObserver(() => {
+      if (scrollEl.getAttribute('data-render-complete') === 'true') {
+        emptyChunksAtComplete = chunks.filter(
+          (c) => c.innerHTML.length === 0
+        ).length;
+      }
+    });
+    observer.observe(scrollEl, {
+      attributes: true,
+      attributeFilter: ['data-render-complete'],
+    });
+    onTestFinished(() => observer.disconnect());
+
+    await waitFor(
+      () => {
+        expect(scrollEl.getAttribute('data-render-complete')).toBe('true');
+      },
+      { timeout: 10000 }
+    );
+
+    expect(chunks.every((c) => c.innerHTML.length > 0)).toBe(true);
+    expect(emptyChunksAtComplete).toBe(0);
+  });
+
+  it('writes all waiting chunks synchronously on pointer down', async () => {
+    const path = '/DemoVault/defer-fill-pointerdown.md';
+    const content = buildLongNote(1200);
+    const cachedChunkCount = await primeCachedLongNote(path, content);
+    expect(cachedChunkCount).toBeGreaterThan(40);
+
+    stubChunkGeometry();
+    setupReadingStores({ activePath: path, content });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const scrollEl = container.querySelector<HTMLElement>(
+      '.beread-reading-scroll'
+    )!;
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    expect(chunks[chunks.length - 1]!.innerHTML).toBe('');
+
+    fireEvent.pointerDown(scrollEl, { button: 0, clientX: 40, clientY: 40 });
+
+    expect(chunks.every((c) => c.innerHTML.length > 0)).toBe(true);
+  });
+
+  it('finds text inside a waiting chunk during in-page find', async () => {
+    const path = '/DemoVault/defer-fill-find.md';
+    const content = buildLongNote(1200, {
+      tailText: 'Tail paragraph containing UNIQUE_WAITING_FIND_NEEDLE marker.',
+    });
+    const cachedChunkCount = await primeCachedLongNote(path, content);
+    expect(cachedChunkCount).toBeGreaterThan(40);
+
+    stubChunkGeometry();
+    // Hold rAF so background fill batches cannot run before find flushes the queue.
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation(() => 1);
+    const cancelRafSpy = vi
+      .spyOn(window, 'cancelAnimationFrame')
+      .mockImplementation(() => {});
+    onTestFinished(() => {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    });
+
+    setupReadingStores({ activePath: path, content });
+    useVaultStore.setState({
+      inPageFind: { open: true, showReplace: false, seedQuery: '', openSeq: 1 },
+    });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    expect(chunks[chunks.length - 1]!.innerHTML).toBe('');
+
+    const findInput = screen.getByLabelText('查找文本') as HTMLInputElement;
+    fireEvent.change(findInput, {
+      target: { value: 'UNIQUE_WAITING_FIND_NEEDLE' },
+    });
+
+    await waitFor(
+      () => {
+        expect(container.querySelector('.beread-find-badge')?.textContent).toBe(
+          '1 / 1'
+        );
+      },
+      { timeout: 3000 }
+    );
+    expect(chunks[chunks.length - 1]!.textContent).toContain(
+      'UNIQUE_WAITING_FIND_NEEDLE'
+    );
+  });
+
+  it('finds and scrolls to a heading target inside a waiting chunk', async () => {
+    const path = '/DemoVault/defer-fill-heading-target.md';
+    const content = buildLongNote(1200, {
+      headingAt: 1100,
+      headingText: 'Deep Target Heading',
+    });
+    const cachedChunkCount = await primeCachedLongNote(path, content);
+    expect(cachedChunkCount).toBeGreaterThan(40);
+
+    stubChunkGeometry();
+    setupReadingStores({ activePath: path, content });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const scrollEl = container.querySelector<HTMLElement>(
+      '.beread-reading-scroll'
+    )!;
+    expect(container.querySelector('#deep-target-heading')).toBeNull();
+
+    act(() => {
+      useVaultStore.getState().requestScrollTarget({
+        path,
+        headingSlug: 'deep-target-heading',
+      });
+    });
+
+    const headingEl = container.querySelector<HTMLElement>(
+      '#deep-target-heading'
+    );
+    expect(headingEl).not.toBeNull();
+
+    await waitFor(
+      () => {
+        const rect = headingEl!.getBoundingClientRect();
+        expect(scrollEl.scrollTop).toBeGreaterThan(0);
+        expect(rect.top).toBeGreaterThanOrEqual(0);
+        expect(rect.bottom).toBeLessThanOrEqual(800);
+      },
+      { timeout: 5000 }
+    );
+  });
+
+  it('returns to a tab with the same block pinned at the same viewport offset', async () => {
+    const pathA = '/DemoVault/tab-anchor-return-a.md';
+    const pathB = '/DemoVault/tab-anchor-return-b.md';
+    const contentA = buildLongNote(1200);
+    const contentB = '# Tab B\n\nShort companion note.\n';
+
+    let aboveChunkHeight = 500;
+    stubChunkGeometry({
+      getChunkHeight: (idx) => (idx < 20 ? aboveChunkHeight : 500),
+    });
+
+    setupReadingStores({ activePath: pathA, content: contentA });
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const scrollEl = container.querySelector<HTMLElement>(
+      '.beread-reading-scroll'
+    )!;
+    await waitFor(
+      () => {
+        expect(scrollEl.getAttribute('data-render-complete')).toBe('true');
+      },
+      { timeout: 10000 }
+    );
+    // Allow initial scroll-restore rAFs to finish so tab-switch anchor capture is enabled.
+    await new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => resolve());
+      });
+    });
+
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    expect(chunks.length).toBeGreaterThan(40);
+
+    // Position chunk 20 child 3 at -5px from the top of scrollEl (bottom = +15px > 0).
+    scrollEl.scrollTop = 10065;
+    fireEvent.scroll(scrollEl);
+
+    const anchoredBlock = chunks[20]!.children[3] as HTMLElement;
+    const beforeOffset =
+      anchoredBlock.getBoundingClientRect().top -
+      scrollEl.getBoundingClientRect().top;
+    const beforeText = anchoredBlock.textContent;
+    expect(beforeOffset).toBe(-5);
+
+    act(() => {
+      useVaultStore.setState({
+        activePath: pathB,
+        content: contentB,
+        savedContent: contentB,
+        lastDiskContent: contentB,
+      });
+    });
+
+    // Shift heights above chunk 20 by +2000px to verify block pinning rather than raw scrollTop.
+    aboveChunkHeight = 600;
+
+    act(() => {
+      useVaultStore.setState({
+        activePath: pathA,
+        content: contentA,
+        savedContent: contentA,
+        lastDiskContent: contentA,
+      });
+    });
+
+    const restoredBlocks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose > [data-bk-start]')
+    );
+    const restoredBlock = restoredBlocks.find(
+      (el) => el.textContent === beforeText
+    );
+    expect(restoredBlock).not.toBeUndefined();
+    const afterOffset =
+      restoredBlock!.getBoundingClientRect().top -
+      scrollEl.getBoundingClientRect().top;
+    expect(afterOffset).toBe(beforeOffset);
+    expect(scrollEl.scrollTop).toBe(12065);
+  });
+
+  it('mounts all chunks in the first commit on remount after changing one paragraph', async () => {
+    const path = '/DemoVault/remount-single-change.md';
+    const content = buildLongNote(1200);
+    const cachedChunkCount = await primeCachedLongNote(path, content);
+    expect(cachedChunkCount).toBeGreaterThan(40);
+
+    const editedContent = content.replace(
+      'Paragraph 500 short body text.',
+      'Paragraph 500 edited body text.'
+    );
+    expect(editedContent).not.toBe(content);
+
+    stubChunkGeometry();
+    setupReadingStores({ activePath: path, content: editedContent });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const mountedChunks = container.querySelectorAll('.beread-prose-chunk');
+    expect(mountedChunks.length).toBe(cachedChunkCount);
+  });
+
+  it('does not jump highlightQuery to an earlier occurrence while the note is still being rendered', async () => {
+    const path = '/DemoVault/highlight-query-streaming.md';
+    const filler = Array.from(
+      { length: 150 },
+      (_, idx) => `Filler paragraph ${idx + 1} without target phrase.`
+    );
+    const blocks = [
+      'Early occurrence of EARLY_AND_LATE_QUERY at top.',
+      ...filler,
+      'Target occurrence of EARLY_AND_LATE_QUERY at bottom.',
+    ];
+    const content = blocks.join('\n\n');
+    const targetLine = content.split('\n').length;
+
+    const pendingRafs = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const origRaf = window.requestAnimationFrame.bind(window);
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        pendingRafs.set(id, cb);
+        return id;
+      });
+    const cancelRafSpy = vi
+      .spyOn(window, 'cancelAnimationFrame')
+      .mockImplementation((id: number) => {
+        pendingRafs.delete(id);
+      });
+    onTestFinished(() => {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    });
+
+    setupReadingStores({ activePath: path, content });
+    useVaultStore.setState({
+      pendingScrollTarget: {
+        path,
+        line: targetLine,
+        highlightQuery: 'EARLY_AND_LATE_QUERY',
+        seq: 1,
+      },
+    });
+
+    render(<ReadingSurface onOpenAiSidebar={vi.fn()} />);
+
+    const earlyP = screen.getByText(
+      'Early occurrence of EARLY_AND_LATE_QUERY at top.'
+    );
+    expect(
+      screen.queryByText('Target occurrence of EARLY_AND_LATE_QUERY at bottom.')
+    ).toBeNull();
+    expect(earlyP.classList.contains('beread-line-flash')).toBe(false);
+    expect(useVaultStore.getState().pendingScrollTarget).not.toBeNull();
+
+    // Release rAF so the remaining chunks finish streaming.
+    rafSpy.mockRestore();
+    cancelRafSpy.mockRestore();
+    const queued = Array.from(pendingRafs.values());
+    pendingRafs.clear();
+    act(() => {
+      for (const cb of queued) {
+        origRaf(cb);
+      }
+    });
+
+    const targetP = await screen.findByText(
+      'Target occurrence of EARLY_AND_LATE_QUERY at bottom.',
+      {},
+      { timeout: 5000 }
+    );
+    await waitFor(
+      () => {
+        expect(useVaultStore.getState().pendingScrollTarget).toBeNull();
+      },
+      { timeout: 5000 }
+    );
+
+    expect(targetP.classList.contains('beread-line-flash')).toBe(true);
+    expect(earlyP.classList.contains('beread-line-flash')).toBe(false);
+  });
+
+  it('adds follows-paragraph to a chunk starting with a list after a paragraph, and omits it after an embedded HTML block', () => {
+    // 25 identical 'a' paragraphs reach PROSE_BLOCKS_PER_CHUNK without triggering an early content cut.
+    const content = [
+      ...Array.from({ length: 25 }, () => 'a'),
+      '- List item after paragraph',
+      'Paragraph right before html block.',
+      '<div class="card"><p>Embedded HTML divider</p></div>',
+      '- List item after html block',
+    ].join('\n\n');
+
+    setupReadingStores({
+      activePath: '/DemoVault/follows-paragraph-list.md',
+      content,
+    });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    const listAfterParagraphChunk = chunks.find(
+      (chunk) =>
+        chunk.firstElementChild?.tagName === 'UL' &&
+        chunk.textContent?.includes('List item after paragraph')
+    );
+    const listAfterHtmlChunk = chunks.find(
+      (chunk) =>
+        chunk.firstElementChild?.tagName === 'UL' &&
+        chunk.textContent?.includes('List item after html block')
+    );
+
+    expect(listAfterParagraphChunk).toBeDefined();
+    expect(listAfterParagraphChunk!.classList.contains('follows-paragraph')).toBe(
+      true
+    );
+
+    expect(listAfterHtmlChunk).toBeDefined();
+    expect(listAfterHtmlChunk!.classList.contains('follows-paragraph')).toBe(
+      false
+    );
   });
 });

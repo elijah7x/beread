@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useShallow } from 'zustand/react/shallow';
 import {
   SIDEBAR_COLLAPSE_THRESHOLD,
   SIDEBAR_WIDTH_DEFAULT,
@@ -8,14 +9,22 @@ import {
   registerEntryPathChangedHook,
   useVaultStore,
 } from '../stores/vaultStore';
-import type { ExternalFileEntry, TreeNode, TreeSortOrder } from '../types';
+import type {
+  ExternalFileEntry,
+  S3VaultRuntimeState,
+  TreeNode,
+  TreeSortOrder,
+} from '../types';
 import { displayFileName } from '../utils/fileName';
+import { lazyComponent } from '../utils/lazyComponent';
+import { isComposingKeyboardEvent } from '../utils/overlayUtils';
+import { formatShortcutTooltip, resolveShortcut } from '../utils/shortcuts';
 import {
   normalizePosixPath,
   toLogicalIcloudPath,
   toVaultRelativePath,
+  type CopyPathMode,
 } from '../utils/vaultPath';
-import { AssetManagerModal } from './AssetManagerModal';
 import {
   ChevronDownIcon,
   CloseIcon,
@@ -41,7 +50,8 @@ import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import { MoveToModal } from './MoveToModal';
 import { OverlayScrollbar } from './OverlayScrollbar';
 import { VaultSwitcherPopover } from './VaultSwitcherPopover';
-import '../styles/vaultWorkspace.css';
+
+const AssetManagerModal = lazyComponent(() => import('./AssetManagerModal').then((m) => m.AssetManagerModal));
 
 const EXPANDED_DIRS_STORAGE_PREFIX = 'beread.expandedDirs.v1:';
 const EXPANDED_DIRS_WRITE_DEBOUNCE_MS = 250;
@@ -56,67 +66,13 @@ const VIRTUAL_OVERSCAN = 12;
 const EMPTY_STRING_LIST: string[] = [];
 const MARKDOWN_EXT_RE = /\.(md|markdown|mdx)$/i;
 
-function condenseHomePath(path: string): string {
-  return path.replace(/^\/Users\/[^/]+(?=\/|$)/, '~');
-}
-
-function splitMarkdownName(name: string, isDir: boolean): { stem: string; ext: string } {
-  if (isDir) {
-    return { stem: name, ext: '' };
-  }
-  const match = name.match(MARKDOWN_EXT_RE);
-  if (!match || match.index === undefined || match.index === 0) {
-    return { stem: name, ext: '' };
-  }
-  return {
-    stem: name.slice(0, match.index),
-    ext: match[0],
-  };
-}
-
-function resolveRenameFinalName(
-  draft: string,
-  originalExt: string
-): { finalName: string; stem: string } {
-  const trimmed = draft.trim();
-  if (!trimmed) {
-    return { finalName: '', stem: '' };
-  }
-  if (!originalExt) {
-    return { finalName: trimmed, stem: trimmed };
-  }
-  if (trimmed.toLowerCase().endsWith(originalExt.toLowerCase())) {
-    const stem = trimmed.slice(0, trimmed.length - originalExt.length).trim();
-    if (!stem) {
-      return { finalName: '', stem: '' };
-    }
-    return { finalName: `${stem}${originalExt}`, stem };
-  }
-  return { finalName: `${trimmed}${originalExt}`, stem: trimmed };
-}
-
-function isImeComposingReactEvent(e: React.KeyboardEvent): boolean {
-  return Boolean(
-    e.nativeEvent.isComposing || e.keyCode === 229 || e.nativeEvent.keyCode === 229
-  );
-}
-
-const NAME_COLLATOR = new Intl.Collator(undefined, {
-  numeric: true,
-  sensitivity: 'base',
-});
-
-function loadExpandedDirs(key: string | null): Record<string, boolean> {
-  if (!key) return {};
-  try {
-    const raw = localStorage.getItem(key);
-    const list: unknown = raw ? JSON.parse(raw) : [];
-    if (!Array.isArray(list)) return {};
-    return Object.fromEntries(list.filter((p): p is string => typeof p === 'string').map((p) => [p, true]));
-  } catch {
-    return {};
-  }
-}
+const SORT_ORDER_LABELS: Record<TreeSortOrder, string> = {
+  'name-asc': '按名称 (A → Z)',
+  'name-desc': '按名称 (Z → A)',
+  'modified-desc': '按修改时间 (最新优先)',
+};
+const SORT_ORDER_OPTIONS: TreeSortOrder[] = ['name-asc', 'name-desc', 'modified-desc'];
+const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 interface VaultSidebarProps {
   open: boolean;
@@ -129,14 +85,6 @@ type ContextMenuState =
   | { kind: 'header'; x: number; y: number }
   | { kind: 'scratch'; path: string; x: number; y: number };
 
-const SORT_ORDER_LABELS: Record<TreeSortOrder, string> = {
-  'name-asc': '按名称 (A → Z)',
-  'name-desc': '按名称 (Z → A)',
-  'modified-desc': '按修改时间 (最新优先)',
-};
-
-const SORT_ORDER_OPTIONS: TreeSortOrder[] = ['name-asc', 'name-desc', 'modified-desc'];
-
 type CreatingState = { mode: 'note' | 'folder'; parentDirPath: string } | null;
 
 interface DragVisualState {
@@ -147,10 +95,7 @@ interface DragVisualState {
   initialY: number;
 }
 
-type DropTargetState =
-  | { kind: 'folder'; dirPath: string }
-  | { kind: 'root'; dirPath: string }
-  | null;
+type DropTargetState = { kind: 'folder' | 'root'; dirPath: string } | null;
 
 interface VisibleTreeItem {
   node: TreeNode;
@@ -161,6 +106,32 @@ interface VisibleTreeItem {
   collapsedCount: number;
   guideStartLevel: number;
   guideEndFromLevel: number;
+}
+
+const condenseHomePath = (path: string): string => path.replace(/^\/Users\/[^/]+(?=\/|$)/, '~');
+
+function getS3RuntimeForVault(
+  s3Statuses: Record<string, S3VaultRuntimeState> | undefined,
+  vaultPath: string | null | undefined
+): S3VaultRuntimeState | null {
+  if (!s3Statuses || !vaultPath) return null;
+  const trimmed = vaultPath.trim();
+  const norm = trimmed.replace(/\/+$/, '') || trimmed;
+  return s3Statuses[norm] ?? s3Statuses[trimmed] ?? null;
+}
+
+function formatSidebarRelativeSyncTime(timestampMs: number | null | undefined): string {
+  if (!timestampMs || !Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return '';
+  }
+  const diffMs = Math.max(0, Date.now() - timestampMs);
+  if (diffMs < 60_000) return '刚刚同步';
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 60) return `${minutes} 分钟前同步`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时前同步`;
+  const days = Math.floor(hours / 24);
+  return `${days} 天前同步`;
 }
 
 function getParentDir(path: string): string {
@@ -178,9 +149,177 @@ function isMarkdownFileNode(node: TreeNode): boolean {
 }
 
 function hasMarkdownDescendant(node: TreeNode): boolean {
-  if (isMarkdownFileNode(node)) return true;
-  if (!node.children || node.children.length === 0) return false;
-  return node.children.some(hasMarkdownDescendant);
+  return isMarkdownFileNode(node) || Boolean(node.children?.some(hasMarkdownDescendant));
+}
+
+function splitMarkdownName(name: string, isDir: boolean): { stem: string; ext: string } {
+  if (isDir) return { stem: name, ext: '' };
+  const match = name.match(MARKDOWN_EXT_RE);
+  if (!match || match.index === undefined || match.index === 0) return { stem: name, ext: '' };
+  return { stem: name.slice(0, match.index), ext: match[0] };
+}
+
+function resolveRenameFinalName(draft: string, originalExt: string): { finalName: string; stem: string } {
+  const trimmed = draft.trim();
+  if (!trimmed) return { finalName: '', stem: '' };
+  if (!originalExt) return { finalName: trimmed, stem: trimmed };
+  if (trimmed.toLowerCase().endsWith(originalExt.toLowerCase())) {
+    const stem = trimmed.slice(0, trimmed.length - originalExt.length).trim();
+    return stem ? { finalName: `${stem}${originalExt}`, stem } : { finalName: '', stem: '' };
+  }
+  return { finalName: `${trimmed}${originalExt}`, stem: trimmed };
+}
+
+function loadExpandedDirs(key: string | null): Record<string, boolean> {
+  if (!key) return {};
+  try {
+    const raw = localStorage.getItem(key);
+    const list: unknown = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) return {};
+    return Object.fromEntries(list.filter((p): p is string => typeof p === 'string').map((p) => [p, true]));
+  } catch {
+    return {};
+  }
+}
+
+function collectVaultAncestorDirs(startDir: string, normalizedVault: string): string[] {
+  const dirs: string[] = [];
+  let curr = normalizePosixPath(startDir);
+  while (curr && curr !== normalizedVault) {
+    if (normalizedVault && !curr.startsWith(`${normalizedVault}/`)) break;
+    dirs.push(curr);
+    if (!normalizedVault) break;
+    curr = getParentDir(curr);
+  }
+  return dirs;
+}
+
+function findRenderedTreeRow(container: HTMLElement | null, targetPath: string): HTMLElement | null {
+  if (!container) return null;
+  for (const row of container.querySelectorAll<HTMLElement>('.beread-tree-row')) {
+    if (row.getAttribute('data-node-path') === targetPath) return row;
+  }
+  return null;
+}
+
+function useInlineInputGuard() {
+  const composingRef = useRef(false);
+  const escapedRef = useRef(false);
+  const committedRef = useRef(false);
+
+  const reset = useCallback(() => {
+    composingRef.current = false;
+    escapedRef.current = false;
+    committedRef.current = false;
+  }, []);
+
+  const onCompositionStart = useCallback(() => {
+    composingRef.current = true;
+  }, []);
+
+  const onCompositionEnd = useCallback(() => {
+    composingRef.current = false;
+  }, []);
+
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>, onCommit: () => void, onCancel: () => void) => {
+      e.stopPropagation();
+      if (isComposingKeyboardEvent(e) || composingRef.current || e.key === 'Process') return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        committedRef.current = true;
+        onCommit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        escapedRef.current = true;
+        onCancel();
+      }
+    },
+    []
+  );
+
+  const handleBlur = useCallback(
+    (isSubmitting: boolean, shouldCommit: () => boolean, onCommit: () => void, onCancel: () => void) => {
+      if (escapedRef.current) {
+        escapedRef.current = false;
+        return;
+      }
+      if (committedRef.current || isSubmitting) return;
+      if (composingRef.current) {
+        composingRef.current = false;
+        onCancel();
+        return;
+      }
+      if (shouldCommit()) {
+        committedRef.current = true;
+        onCommit();
+      } else {
+        onCancel();
+      }
+    },
+    []
+  );
+
+  const markEdited = useCallback(() => {
+    committedRef.current = false;
+  }, []);
+
+  return useMemo(
+    () => ({ reset, markEdited, onCompositionStart, onCompositionEnd, handleKeyDown, handleBlur }),
+    [reset, markEdited, onCompositionStart, onCompositionEnd, handleKeyDown, handleBlur]
+  );
+}
+
+function useRefocusOnSubmitError(
+  active: boolean,
+  isSubmitting: boolean,
+  error: string | null,
+  inputRef: React.RefObject<HTMLInputElement | null>,
+  onBeforeRefocus: () => void
+): void {
+  const prevSubmittingRef = useRef(isSubmitting);
+  const onBeforeRefocusRef = useRef(onBeforeRefocus);
+  onBeforeRefocusRef.current = onBeforeRefocus;
+
+  useEffect(() => {
+    const wasSubmitting = prevSubmittingRef.current;
+    prevSubmittingRef.current = isSubmitting;
+    if (!active || isSubmitting || !wasSubmitting || !error) return;
+    onBeforeRefocusRef.current();
+    const refocus = () => {
+      const input = inputRef.current;
+      if (input && !input.disabled) input.focus();
+    };
+    refocus();
+    queueMicrotask(refocus);
+    const rafId = typeof window.requestAnimationFrame === 'function' ? window.requestAnimationFrame(refocus) : null;
+    return () => {
+      if (rafId !== null && typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(rafId);
+    };
+  }, [active, isSubmitting, error, inputRef]);
+}
+
+function computeAutoScrollDelta(treeEl: HTMLElement, pos: { x: number; y: number }): number {
+  const rect = treeEl.getBoundingClientRect();
+  if (
+    rect.width <= 0 ||
+    rect.height <= 0 ||
+    pos.x < rect.left ||
+    pos.x > rect.right ||
+    pos.y < rect.top ||
+    pos.y > rect.bottom
+  ) {
+    return 0;
+  }
+  const distTop = pos.y - rect.top;
+  if (distTop < DRAG_AUTO_SCROLL_EDGE_PX && treeEl.scrollTop > 0) {
+    return -Math.ceil((1 - Math.max(0, distTop) / DRAG_AUTO_SCROLL_EDGE_PX) * DRAG_AUTO_SCROLL_MAX_SPEED_PX);
+  }
+  const distBottom = rect.bottom - pos.y;
+  if (distBottom < DRAG_AUTO_SCROLL_EDGE_PX && treeEl.scrollTop + treeEl.clientHeight < treeEl.scrollHeight) {
+    return Math.ceil((1 - Math.max(0, distBottom) / DRAG_AUTO_SCROLL_EDGE_PX) * DRAG_AUTO_SCROLL_MAX_SPEED_PX);
+  }
+  return 0;
 }
 
 export function filterVisibleSidebarTree(nodes: TreeNode[]): TreeNode[] {
@@ -188,15 +327,11 @@ export function filterVisibleSidebarTree(nodes: TreeNode[]): TreeNode[] {
   let changed = false;
   const result: TreeNode[] = [];
   for (const node of nodes) {
-    if (
-      isDirNode(node) &&
-      node.name.toLowerCase() === 'assets' &&
-      !hasMarkdownDescendant(node)
-    ) {
+    if (isDirNode(node) && node.name.toLowerCase() === 'assets' && !hasMarkdownDescendant(node)) {
       changed = true;
       continue;
     }
-    if (node.children && node.children.length > 0) {
+    if (node.children?.length) {
       const nextChildren = filterVisibleSidebarTree(node.children);
       if (nextChildren !== node.children) {
         changed = true;
@@ -211,58 +346,37 @@ export function filterVisibleSidebarTree(nodes: TreeNode[]): TreeNode[] {
   return changed ? result : nodes;
 }
 
-function compareNameAsc(a: TreeNode, b: TreeNode): number {
-  return NAME_COLLATOR.compare(a.name, b.name);
-}
+const compareNameAsc = (a: TreeNode, b: TreeNode): number => NAME_COLLATOR.compare(a.name, b.name);
 
 function getEffectiveModifiedMs(node: TreeNode, cache: WeakMap<TreeNode, number>): number {
   const cached = cache.get(node);
   if (cached !== undefined) return cached;
   let maxMtime = node.modifiedMs ?? 0;
-  if (node.children && node.children.length > 0) {
+  if (node.children?.length) {
     for (const child of node.children) {
       const childMtime = getEffectiveModifiedMs(child, cache);
-      if (childMtime > maxMtime) {
-        maxMtime = childMtime;
-      }
+      if (childMtime > maxMtime) maxMtime = childMtime;
     }
   }
   cache.set(node, maxMtime);
   return maxMtime;
 }
 
-export function sortTreeNodes(
-  nodes: TreeNode[],
-  sortOrder: TreeSortOrder,
-  isRoot = true
-): TreeNode[] {
+export function sortTreeNodes(nodes: TreeNode[], sortOrder: TreeSortOrder, isRoot = true): TreeNode[] {
   if (nodes.length === 0) return nodes;
   const mtimeCache = new WeakMap<TreeNode, number>();
   const sortLevel = (levelNodes: TreeNode[], rootLevel: boolean): TreeNode[] => {
-    const mapped = levelNodes.map((node) => {
-      if (!node.children || node.children.length === 0) {
-        return node;
-      }
-      return {
-        ...node,
-        children: sortLevel(node.children, false),
-      };
-    });
-
+    const mapped = levelNodes.map((node) =>
+      node.children?.length ? { ...node, children: sortLevel(node.children, false) } : node
+    );
     mapped.sort((a, b) => {
       const aDir = isDirNode(a);
       const bDir = isDirNode(b);
       if (aDir !== bDir) return aDir ? -1 : 1;
-
-      if (sortOrder === 'name-desc') {
-        return compareNameAsc(b, a);
-      }
+      if (sortOrder === 'name-desc') return compareNameAsc(b, a);
       if (sortOrder === 'modified-desc') {
-        const aMtime = getEffectiveModifiedMs(a, mtimeCache);
-        const bMtime = getEffectiveModifiedMs(b, mtimeCache);
-        return bMtime - aMtime || compareNameAsc(a, b);
+        return getEffectiveModifiedMs(b, mtimeCache) - getEffectiveModifiedMs(a, mtimeCache) || compareNameAsc(a, b);
       }
-
       if (
         rootLevel &&
         !aDir &&
@@ -276,10 +390,8 @@ export function sortTreeNodes(
       }
       return compareNameAsc(a, b);
     });
-
     return mapped;
   };
-
   return sortLevel(nodes, isRoot);
 }
 
@@ -287,12 +399,9 @@ function findDirInTree(nodes: TreeNode[], targetPath: string): boolean {
   const normTarget = normalizePosixPath(targetPath);
   if (!normTarget) return false;
   for (const node of nodes) {
-    if (isDirNode(node)) {
-      if (normalizePosixPath(node.path) === normTarget) return true;
-      if (node.children && node.children.length > 0 && findDirInTree(node.children, normTarget)) {
-        return true;
-      }
-    }
+    if (!isDirNode(node)) continue;
+    if (normalizePosixPath(node.path) === normTarget) return true;
+    if (node.children?.length && findDirInTree(node.children, normTarget)) return true;
   }
   return false;
 }
@@ -300,47 +409,24 @@ function findDirInTree(nodes: TreeNode[], targetPath: string): boolean {
 function getParentFolderInsideVault(filePath: string, vaultPath: string): string {
   const normalizedVault = normalizePosixPath(vaultPath);
   const parent = getParentDir(filePath);
-  if (!parent || !normalizedVault || parent === normalizedVault) {
-    return '';
-  }
-  if (parent.startsWith(`${normalizedVault}/`)) {
-    return parent;
-  }
-  return '';
+  if (!parent || !normalizedVault || parent === normalizedVault) return '';
+  return parent.startsWith(`${normalizedVault}/`) ? parent : '';
 }
 
-function isValidDropTarget(
-  sourcePath: string,
-  sourceIsDir: boolean,
-  targetDirPath: string
-): boolean {
+function isValidDropTarget(sourcePath: string, sourceIsDir: boolean, targetDirPath: string): boolean {
   const normSrc = normalizePosixPath(sourcePath);
   const normDest = normalizePosixPath(targetDirPath);
-  if (!normSrc || !normDest) return false;
-  const srcParent = getParentDir(normSrc);
-  if (normDest === srcParent) return false;
-  if (sourceIsDir && (normDest === normSrc || normDest.startsWith(`${normSrc}/`))) {
-    return false;
-  }
-  return true;
+  if (!normSrc || !normDest || normDest === getParentDir(normSrc)) return false;
+  return !(sourceIsDir && (normDest === normSrc || normDest.startsWith(`${normSrc}/`)));
 }
 
-function countDescendantFilesCached(
-  node: TreeNode,
-  cache: WeakMap<TreeNode, number>
-): number {
+function countDescendantFilesCached(node: TreeNode, cache: WeakMap<TreeNode, number>): number {
   const cached = cache.get(node);
   if (cached !== undefined) return cached;
-  if (!node.children || node.children.length === 0) {
-    cache.set(node, 0);
-    return 0;
-  }
   let count = 0;
-  for (const child of node.children) {
-    if (isDirNode(child)) {
-      count += countDescendantFilesCached(child, cache);
-    } else {
-      count += 1;
+  if (node.children?.length) {
+    for (const child of node.children) {
+      count += isDirNode(child) ? countDescendantFilesCached(child, cache) : 1;
     }
   }
   cache.set(node, count);
@@ -357,103 +443,229 @@ function computeGuideBoundsForIndex(
   creatingParentDirPath: string
 ): { guideStartLevel: number; guideEndFromLevel: number } {
   const item = items[idx];
-  if (item.depth <= 0) {
-    return { guideStartLevel: -1, guideEndFromLevel: 0 };
-  }
-
+  if (item.depth <= 0) return { guideStartLevel: -1, guideEndFromLevel: 0 };
   const prev = idx > 0 ? items[idx - 1] : null;
   const next = idx + 1 < items.length ? items[idx + 1] : null;
-  const prevHasInlineCreate =
-    Boolean(creatingParentDirPath) &&
-    prev !== null &&
-    creatingParentDirPath === prev.node.path;
-  const selfHasInlineCreate =
-    Boolean(creatingParentDirPath) && creatingParentDirPath === item.node.path;
-
-  const guideStartLevel =
-    prev !== null && prev.depth < item.depth && !prevHasInlineCreate ? prev.depth : -1;
-  const guideEndFromLevel = selfHasInlineCreate
-    ? item.depth
-    : next === null
-      ? 0
-      : next.depth;
-
-  return { guideStartLevel, guideEndFromLevel };
+  const prevHasInlineCreate = Boolean(creatingParentDirPath) && prev !== null && creatingParentDirPath === prev.node.path;
+  const selfHasInlineCreate = Boolean(creatingParentDirPath) && creatingParentDirPath === item.node.path;
+  return {
+    guideStartLevel: prev !== null && prev.depth < item.depth && !prevHasInlineCreate ? prev.depth : -1,
+    guideEndFromLevel: selfHasInlineCreate ? item.depth : next === null ? 0 : next.depth,
+  };
 }
 
-function flattenVisibleTree(
+const treeCountCaches = new WeakMap<TreeNode[], WeakMap<TreeNode, number>>();
+function getTreeCountCache(nodes: TreeNode[]): WeakMap<TreeNode, number> {
+  let cache = treeCountCaches.get(nodes);
+  if (!cache) {
+    cache = new WeakMap<TreeNode, number>();
+    treeCountCaches.set(nodes, cache);
+  }
+  return cache;
+}
+
+export function flattenVisibleTree(
   nodes: TreeNode[],
   expandedDirs: Record<string, boolean>,
-  creatingParentDirPath = ''
+  creatingParentDirPath = '',
+  countCache: WeakMap<TreeNode, number> = getTreeCountCache(nodes)
 ): VisibleTreeItem[] {
   const acc: VisibleTreeItem[] = [];
-  const countCache = new WeakMap<TreeNode, number>();
-
   const walk = (levelNodes: TreeNode[], depth: number) => {
     for (const node of levelNodes) {
       const isDir = isDirNode(node);
       const isEmptyDir = isDir && (!node.children || node.children.length === 0);
       const isExpanded = isDir && !isEmptyDir ? Boolean(expandedDirs[node.path]) : false;
-      const collapsedCount =
-        isDir && !isEmptyDir ? countDescendantFilesCached(node, countCache) : 0;
-      acc.push({
-        node,
-        depth,
-        isDir,
-        isEmptyDir,
-        isExpanded,
-        collapsedCount,
-        guideStartLevel: -1,
-        guideEndFromLevel: depth,
-      });
-      if (isDir && isExpanded && node.children && node.children.length > 0) {
-        walk(node.children, depth + 1);
-      }
+      const collapsedCount = isDir && !isEmptyDir ? countDescendantFilesCached(node, countCache) : 0;
+      acc.push({ node, depth, isDir, isEmptyDir, isExpanded, collapsedCount, guideStartLevel: -1, guideEndFromLevel: depth });
+      if (isDir && isExpanded && node.children?.length) walk(node.children, depth + 1);
     }
   };
-
   walk(nodes, 0);
-
   for (let idx = 0; idx < acc.length; idx++) {
-    const { guideStartLevel, guideEndFromLevel } = computeGuideBoundsForIndex(
-      acc,
-      idx,
-      creatingParentDirPath
-    );
-    acc[idx].guideStartLevel = guideStartLevel;
-    acc[idx].guideEndFromLevel = guideEndFromLevel;
+    const bounds = computeGuideBoundsForIndex(acc, idx, creatingParentDirPath);
+    acc[idx].guideStartLevel = bounds.guideStartLevel;
+    acc[idx].guideEndFromLevel = bounds.guideEndFromLevel;
   }
-
   return acc;
 }
 
 function itemHasRootGap(items: VisibleTreeItem[], idx: number): boolean {
   const item = items[idx];
-  return (
-    item.depth === 0 &&
-    idx > 0 &&
-    (item.isDir || items[idx - 1].isDir || items[idx - 1].depth > 0)
-  );
+  return item.depth === 0 && idx > 0 && (item.isDir || items[idx - 1].isDir || items[idx - 1].depth > 0);
 }
 
-function findVirtualIndexForOffset(
-  offsets: Float64Array,
-  count: number,
-  y: number
-): number {
+function findVirtualIndexForOffset(offsets: Float64Array, count: number, y: number): number {
   if (count <= 0 || y <= 0) return 0;
   let lo = 0;
   let hi = count - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (offsets[mid] <= y) {
-      lo = mid;
-    } else {
-      hi = mid - 1;
-    }
+    if (offsets[mid] <= y) lo = mid;
+    else hi = mid - 1;
   }
   return lo;
 }
+
+interface SidebarContextMenuContext {
+  isScratchMode: boolean;
+  scratchCount: number;
+  treeSortOrder: TreeSortOrder;
+  hasExpandedDirs: boolean;
+  showGitControls: boolean;
+  isSyncingGit: boolean;
+  showS3Controls: boolean;
+  isSyncingS3: boolean;
+  onCreateInHeader: (mode: 'note' | 'folder') => void;
+  onCreateInParent: (mode: 'note' | 'folder', parentDirPath: string) => void;
+  onOpenExternal: () => void;
+  onClearScratch: () => void;
+  onOpenAssetManager: () => void;
+  onSetSortOrder: (order: TreeSortOrder) => void;
+  onCollapseAll: () => void;
+  onSyncGit: () => void;
+  onSyncS3: () => void;
+  onOpenNewTab: (path: string) => void;
+  onRevealInFinder: (path: string) => void;
+  onCopyPath: (path: string, mode: CopyPathMode) => void;
+  onRemoveScratch: (path: string) => void;
+  onStartRename: (node: TreeNode) => void;
+  onDuplicateEntry: (path: string) => void;
+  onStartMove: (node: TreeNode) => void;
+  onDeleteEntry: (path: string) => void;
+}
+
+function buildSidebarContextMenu(
+  menu: ContextMenuState,
+  ctx: SidebarContextMenuContext
+): { items: ContextMenuItem[]; ariaLabel: string } {
+  const div = (id: string): ContextMenuItem => ({ type: 'divider', id });
+  const makeCreateItems = (
+    noteId: string,
+    folderId: string,
+    folderLabel: string,
+    onCreate: (mode: 'note' | 'folder') => void
+  ): ContextMenuItem[] => [
+    { id: noteId, label: '新建笔记', icon: <NewNoteIcon size={14} />, onSelect: () => onCreate('note') },
+    { id: folderId, label: folderLabel, icon: <NewFolderIcon size={14} />, onSelect: () => onCreate('folder') },
+  ];
+  const makeGitSyncItem = (id: string, idleLabel: string): ContextMenuItem => ({
+    id,
+    label: ctx.isSyncingGit ? '同步中…' : idleLabel,
+    icon: <SyncIcon size={14} />,
+    disabled: ctx.isSyncingGit,
+    onSelect: ctx.onSyncGit,
+  });
+
+  if (menu.kind === 'header') {
+    if (ctx.isScratchMode) {
+      const items: ContextMenuItem[] = [
+        { id: 'scratch-header-open-external', label: '打开外部文档…', icon: <OpenFolderIcon size={14} />, onSelect: ctx.onOpenExternal },
+      ];
+      if (ctx.scratchCount > 0) {
+        items.push(
+          div('scratch-header-div-clear'),
+          { id: 'scratch-header-clear', label: '清空临时工作区', icon: <TrashIcon size={14} />, danger: true, onSelect: ctx.onClearScratch }
+        );
+      }
+      return { items, ariaLabel: '临时工作区操作菜单' };
+    }
+    const items: ContextMenuItem[] = [
+      ...makeCreateItems('header-new-note', 'header-new-folder', '新建文件夹', ctx.onCreateInHeader),
+      div('header-div-external'),
+      { id: 'header-open-external', label: '打开外部文档…', icon: <OpenFolderIcon size={14} />, onSelect: ctx.onOpenExternal },
+      { id: 'header-manage-assets', label: '管理附件资源…', icon: <DatabaseIcon size={14} />, onSelect: ctx.onOpenAssetManager },
+      div('header-div-sort'),
+      { type: 'header', id: 'header-sec-sort', label: '排序方式' },
+      ...SORT_ORDER_OPTIONS.map((order) => ({
+        id: `sort-${order}`,
+        label: SORT_ORDER_LABELS[order],
+        icon: <SortOrderIcon size={14} />,
+        checked: ctx.treeSortOrder === order,
+        onSelect: () => ctx.onSetSortOrder(order),
+      })),
+      div('header-div-collapse'),
+      { id: 'header-collapse-all', label: '折叠全部文件夹', icon: <CollapseAllIcon size={14} />, disabled: !ctx.hasExpandedDirs, onSelect: ctx.onCollapseAll },
+    ];
+    if (ctx.showGitControls) items.push(div('header-div-git'), makeGitSyncItem('header-sync-git', '同步 Git 仓库'));
+    if (ctx.showS3Controls) {
+      items.push(div('header-div-s3'), {
+        id: 'header-sync-s3',
+        label: ctx.isSyncingS3 ? 'S3 同步中…' : '立即同步 S3',
+        icon: <SyncIcon size={14} />,
+        disabled: ctx.isSyncingS3,
+        onSelect: ctx.onSyncS3,
+      });
+    }
+    return { items, ariaLabel: '文档树操作菜单' };
+  }
+
+  if (menu.kind === 'scratch') {
+    const p = menu.path;
+    return {
+      ariaLabel: '临时工作区文件菜单',
+      items: [
+        { id: 'scratch-open-tab', label: '在标签页中打开', icon: <FileDocIcon size={14} />, onSelect: () => ctx.onOpenNewTab(p) },
+        { id: 'scratch-reveal', label: '在访达中显示', icon: <OpenFolderIcon size={14} />, onSelect: () => ctx.onRevealInFinder(p) },
+        { id: 'scratch-copy-abs', label: '复制绝对路径', icon: <CopyIcon size={14} />, onSelect: () => ctx.onCopyPath(p, 'absolute') },
+        div('scratch-div-remove'),
+        { id: 'scratch-remove', label: '从临时工作区移除', icon: <CloseIcon size={14} />, onSelect: () => ctx.onRemoveScratch(p) },
+      ],
+    };
+  }
+
+  if (menu.kind === 'root') {
+    return {
+      ariaLabel: '仓库根目录操作菜单',
+      items: makeCreateItems('root-new-note', 'root-new-folder', '新建文件夹', (mode) => ctx.onCreateInParent(mode, '')),
+    };
+  }
+
+  const { node } = menu;
+  const nodeIsDir = isDirNode(node);
+  const copyTargetPath = node.isIcloudPlaceholder ? toLogicalIcloudPath(node.path) : node.path;
+  const items: ContextMenuItem[] = [];
+
+  if (nodeIsDir) {
+    items.push(...makeCreateItems('new-note-in-folder', 'new-subfolder', '新建子文件夹', (mode) => ctx.onCreateInParent(mode, node.path)), div('divider-create'));
+  } else if (isMarkdownFileNode(node)) {
+    items.push({ id: 'open-in-new-tab', label: '在新标签页打开', icon: <FileDocIcon size={14} />, onSelect: () => ctx.onOpenNewTab(node.path) }, div('divider-open-tab'));
+  }
+
+  items.push({ id: 'rename', label: '重命名', icon: <EditPenIcon size={14} />, onSelect: () => ctx.onStartRename(node) });
+  if (!nodeIsDir) {
+    items.push({ id: 'duplicate-entry', label: '创建副本', icon: <CopyIcon size={14} />, disabled: Boolean(node.isIcloudPlaceholder), onSelect: () => ctx.onDuplicateEntry(node.path) });
+  }
+  items.push(
+    { id: 'move-to', label: '移动到…', icon: <MoveToFolderIcon size={14} />, onSelect: () => ctx.onStartMove(node) },
+    div('divider-1'),
+    { id: 'copy-relative-path', label: '复制相对路径', icon: <CopyIcon size={14} />, onSelect: () => ctx.onCopyPath(copyTargetPath, 'relative') },
+    { id: 'copy-absolute-path', label: '复制绝对路径', icon: <CopyIcon size={14} />, onSelect: () => ctx.onCopyPath(copyTargetPath, 'absolute') },
+    { id: 'reveal-in-finder', label: '在 Finder 中显示', icon: <OpenFolderIcon size={14} />, onSelect: () => ctx.onRevealInFinder(node.path) }
+  );
+  if (ctx.showGitControls) items.push(makeGitSyncItem('sync-git', '同步'));
+  items.push(div('divider-2'), { id: 'delete-entry', label: '移到废纸篓', icon: <TrashIcon size={14} />, danger: true, onSelect: () => ctx.onDeleteEntry(node.path) });
+  return { items, ariaLabel: `${node.name} 操作菜单` };
+}
+
+const TreeGuides: React.FC<{ depth: number; startLevel: number; endFromLevel: number }> = ({
+  depth,
+  startLevel,
+  endFromLevel,
+}) =>
+  depth > 0 ? (
+    <span className="beread-tree-guides" aria-hidden="true">
+      {Array.from({ length: depth }, (_, level) => (
+        <span
+          key={level}
+          className="beread-tree-guide-line"
+          data-guide-start={level === startLevel ? 'true' : undefined}
+          data-guide-end={level >= endFromLevel ? 'true' : undefined}
+          style={{ '--guide-level': level } as React.CSSProperties}
+        />
+      ))}
+    </span>
+  ) : null;
 
 interface RowActionButtonProps {
   title: string;
@@ -492,9 +704,22 @@ const RowActionButton: React.FC<RowActionButtonProps> = ({
   </button>
 );
 
+let treeRowRenderObserverForTest: ((path: string) => void) | null = null;
+export function setTreeRowRenderObserverForTest(observer: ((path: string) => void) | null): void {
+  treeRowRenderObserverForTest = observer;
+}
+
 interface TreeRowProps {
-  item: VisibleTreeItem;
-  rowIndex: number;
+  path: string;
+  name: string;
+  depth: number;
+  isDir: boolean;
+  isEmptyDir: boolean;
+  isExpanded: boolean;
+  collapsedCount: number;
+  guideStartLevel: number;
+  guideEndFromLevel: number;
+  isIcloudPlaceholder: boolean;
   sidebarOpen: boolean;
   isSelected: boolean;
   isFolderSelected: boolean;
@@ -513,25 +738,26 @@ interface TreeRowProps {
   onToggleDir: (path: string) => void;
   onSelectEmptyDir: (path: string) => void;
   onSelectFile: (path: string, options?: { newTab?: boolean }) => void;
-  onStartRename: (node: TreeNode) => void;
+  onStartRename: (path: string) => void;
   onChangeRenameDraft: (value: string) => void;
   onCommitRename: () => void;
   onCancelRename: () => void;
-  onOpenContextMenu: (node: TreeNode, x: number, y: number, toggle?: boolean) => void;
-  onTreeKeyNavigate: (
-    rowIndex: number,
-    key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight'
-  ) => void;
-  onRowPointerDown: (
-    e: React.PointerEvent<HTMLDivElement>,
-    node: TreeNode,
-    isDir: boolean
-  ) => void;
+  onOpenContextMenu: (path: string, x: number, y: number, toggle?: boolean) => void;
+  onTreeKeyNavigate: (path: string, key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight') => void;
+  onRowPointerDown: (e: React.PointerEvent<HTMLDivElement>, path: string, name: string, isDir: boolean) => void;
 }
 
 const TreeRow: React.FC<TreeRowProps> = React.memo(({
-  item,
-  rowIndex,
+  path,
+  name,
+  depth,
+  isDir,
+  isEmptyDir,
+  isExpanded,
+  collapsedCount,
+  guideStartLevel,
+  guideEndFromLevel,
+  isIcloudPlaceholder,
   sidebarOpen,
   isSelected,
   isFolderSelected,
@@ -558,81 +784,34 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
   onTreeKeyNavigate,
   onRowPointerDown,
 }) => {
-  const {
-    node,
-    depth,
-    isDir,
-    isEmptyDir,
-    isExpanded,
-    collapsedCount,
-    guideStartLevel,
-    guideEndFromLevel,
-  } = item;
+  treeRowRenderObserverForTest?.(path);
   const effectivelyEmpty = isDir && isEmptyDir && !isCreatingInside;
-  const displayName = isDir ? node.name : displayFileName(node.name);
+  const displayName = isDir ? name : displayFileName(name);
   const renameInputRef = useRef<HTMLInputElement>(null);
-  const renameEscapedRef = useRef(false);
-  const renameCommittedRef = useRef(false);
-  const prevRenamingSubmittingRef = useRef(isRenamingSubmitting);
+  const inputGuard = useInlineInputGuard();
 
   useEffect(() => {
     if (!isRenaming) return;
-    renameEscapedRef.current = false;
-    renameCommittedRef.current = false;
+    inputGuard.reset();
     const input = renameInputRef.current;
     if (!input) return;
     input.focus();
-    if (isDir || renameOriginalExt) {
-      input.select();
-    } else {
-      const dotIdx = node.name.lastIndexOf('.');
-      if (dotIdx > 0) {
-        input.setSelectionRange(0, dotIdx);
-      } else {
-        input.select();
-      }
-    }
-  }, [isRenaming, isDir, node.name, renameOriginalExt]);
+    const dotIdx = !isDir && !renameOriginalExt ? name.lastIndexOf('.') : -1;
+    if (dotIdx > 0) input.setSelectionRange(0, dotIdx);
+    else input.select();
+  }, [isRenaming, isDir, name, renameOriginalExt, inputGuard]);
 
-  useEffect(() => {
-    const wasSubmitting = prevRenamingSubmittingRef.current;
-    prevRenamingSubmittingRef.current = isRenamingSubmitting;
-    if (!isRenaming || isRenamingSubmitting) return;
-    if (wasSubmitting && renameError) {
-      renameCommittedRef.current = false;
-      renameEscapedRef.current = false;
-      const refocus = () => {
-        const input = renameInputRef.current;
-        if (input && !input.disabled) {
-          input.focus();
-        }
-      };
-      refocus();
-      queueMicrotask(refocus);
-      const rafId =
-        typeof window.requestAnimationFrame === 'function'
-          ? window.requestAnimationFrame(refocus)
-          : null;
-      return () => {
-        if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
-          window.cancelAnimationFrame(rafId);
-        }
-      };
-    }
-  }, [isRenaming, isRenamingSubmitting, renameError]);
+  useRefocusOnSubmitError(isRenaming, isRenamingSubmitting, renameError, renameInputRef, inputGuard.reset);
 
   const handleRowActivate = (newTab = false) => {
     if (isRenaming) return;
     if (isDir) {
-      if (isEmptyDir) {
-        onSelectEmptyDir(node.path);
-      } else {
-        onToggleDir(node.path);
-      }
+      if (isEmptyDir) onSelectEmptyDir(path);
+      else onToggleDir(path);
     } else if (newTab) {
-      onSelectFile(node.path, { newTab: true });
+      onSelectFile(path, { newTab: true });
     } else {
-      onSelectFile(node.path);
+      onSelectFile(path);
     }
   };
 
@@ -648,28 +827,15 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
     isRenaming ? 'is-renaming' : '',
     isDragSource ? 'is-drag-source' : '',
     isDropTarget ? 'is-drop-target' : '',
-    node.isIcloudPlaceholder ? 'is-icloud-placeholder' : '',
+    isIcloudPlaceholder ? 'is-icloud-placeholder' : '',
   ]
     .filter(Boolean)
     .join(' ');
-
   const depthStyle = { '--depth': depth } as React.CSSProperties;
 
   return (
     <div className={`beread-tree-item-wrap${hasRootGap ? ' has-root-gap' : ''}`}>
-      {depth > 0 && (
-        <span className="beread-tree-guides" aria-hidden="true">
-          {Array.from({ length: depth }, (_, level) => (
-            <span
-              key={level}
-              className="beread-tree-guide-line"
-              data-guide-start={level === guideStartLevel ? 'true' : undefined}
-              data-guide-end={level >= guideEndFromLevel ? 'true' : undefined}
-              style={{ '--guide-level': level } as React.CSSProperties}
-            />
-          ))}
-        </span>
-      )}
+      <TreeGuides depth={depth} startLevel={guideStartLevel} endFromLevel={guideEndFromLevel} />
       <div
         role="treeitem"
         tabIndex={sidebarOpen ? 0 : -1}
@@ -677,51 +843,39 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
         aria-selected={isSelected}
         aria-expanded={isDir ? (effectivelyEmpty ? undefined : isExpanded) : undefined}
         data-depth={depth}
-        data-node-path={node.path}
+        data-node-path={path}
         data-node-dir={isDir ? 'true' : 'false'}
         data-empty={isDir ? (effectivelyEmpty ? 'true' : 'false') : undefined}
         className={rowClassName}
         style={depthStyle}
-        onPointerDown={(e) => {
-          if (isRenaming) return;
-          onRowPointerDown(e, node, isDir);
-        }}
-        onMouseDown={(e) => {
-          if (isRenaming || isDir || e.button !== 1) return;
-          e.preventDefault();
-        }}
+        onPointerDown={(e) => { if (!isRenaming) onRowPointerDown(e, path, name, isDir); }}
+        onMouseDown={(e) => { if (!isRenaming && !isDir && e.button === 1) e.preventDefault(); }}
         onAuxClick={(e) => {
           if (isRenaming || isDir || e.button !== 1) return;
-          const targetEl = e.target as HTMLElement | null;
-          if (targetEl?.closest('button, input, textarea, select')) return;
+          if ((e.target as HTMLElement | null)?.closest('button, input, textarea, select')) return;
           e.preventDefault();
-          onSelectFile(node.path, { newTab: true });
+          onSelectFile(path, { newTab: true });
         }}
         onClick={(e) => handleRowActivate(e.metaKey || e.ctrlKey)}
         onKeyDown={(e) => {
-          if (isRenaming || isImeComposingReactEvent(e)) return;
+          if (isRenaming || isComposingKeyboardEvent(e) || e.key === 'Process') return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             handleRowActivate(e.metaKey || e.ctrlKey);
           } else if (e.key === 'F2') {
             e.preventDefault();
-            onStartRename(node);
-          } else if (
-            e.key === 'ArrowDown' ||
-            e.key === 'ArrowUp' ||
-            e.key === 'ArrowLeft' ||
-            e.key === 'ArrowRight'
-          ) {
+            onStartRename(path);
+          } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
             e.preventDefault();
-            onTreeKeyNavigate(rowIndex, e.key);
+            onTreeKeyNavigate(path, e.key);
           }
         }}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          onOpenContextMenu(node, e.clientX, e.clientY);
+          onOpenContextMenu(path, e.clientX, e.clientY);
         }}
-        title={node.path}
+        title={path}
       >
         {isRenaming ? (
           <input
@@ -730,75 +884,50 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
             className="beread-tree-inline-input"
             value={renameDraft}
             disabled={isRenamingSubmitting}
-            aria-label={`重命名 ${node.name}`}
+            aria-label={`重命名 ${name}`}
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
+            onCompositionStart={inputGuard.onCompositionStart}
+            onCompositionEnd={inputGuard.onCompositionEnd}
             onChange={(e) => {
-              renameCommittedRef.current = false;
+              inputGuard.markEdited();
               onChangeRenameDraft(e.target.value);
             }}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (isImeComposingReactEvent(e)) return;
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                renameCommittedRef.current = true;
-                onCommitRename();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                renameEscapedRef.current = true;
-                onCancelRename();
-              }
-            }}
-            onBlur={() => {
-              if (renameEscapedRef.current) {
-                renameEscapedRef.current = false;
-                return;
-              }
-              if (renameCommittedRef.current || isRenamingSubmitting) {
-                renameCommittedRef.current = false;
-                return;
-              }
-              const originalStem = splitMarkdownName(node.name, isDir).stem;
-              const resolved = resolveRenameFinalName(renameDraft, renameOriginalExt);
-              if (resolved.stem && resolved.stem !== originalStem) {
-                renameCommittedRef.current = true;
-                onCommitRename();
-              } else {
-                onCancelRename();
-              }
-            }}
+            onKeyDown={(e) => inputGuard.handleKeyDown(e, onCommitRename, onCancelRename)}
+            onBlur={() =>
+              inputGuard.handleBlur(
+                isRenamingSubmitting,
+                () => {
+                  const originalStem = splitMarkdownName(name, isDir).stem;
+                  const resolved = resolveRenameFinalName(renameDraft, renameOriginalExt);
+                  return Boolean(resolved.stem && resolved.stem !== originalStem);
+                },
+                onCommitRename,
+                onCancelRename
+              )
+            }
           />
         ) : (
           <>
             <span className="beread-tree-label">{displayName}</span>
-
-            {node.isIcloudPlaceholder && (
-              <span
-                className="beread-tree-cloud-icon"
-                title="存储在 iCloud 中 — 点击下载"
-                aria-label="iCloud 占位文件"
-              >
+            {isIcloudPlaceholder && (
+              <span className="beread-tree-cloud-icon" title="存储在 iCloud 中 — 点击下载" aria-label="iCloud 占位文件">
                 <CloudBadgeIcon size={12} />
               </span>
             )}
-
             <span className="beread-tree-trail">
               {isDir && !effectivelyEmpty && !isExpanded && collapsedCount > 0 && (
-                <span className="beread-tree-count" aria-hidden="true">
-                  {collapsedCount}
-                </span>
+                <span className="beread-tree-count" aria-hidden="true">{collapsedCount}</span>
               )}
-
               <span className={`beread-tree-row-actions${hasContextMenu ? ' is-visible' : ''}`}>
                 <RowActionButton
                   title="更多操作"
-                  ariaLabel={`${node.name} 更多操作`}
+                  ariaLabel={`${name} 更多操作`}
                   ariaExpanded={hasContextMenu}
                   tabIndex={sidebarOpen ? 0 : -1}
                   onClick={(e) => {
                     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                    onOpenContextMenu(node, rect.left, rect.bottom + 4, true);
+                    onOpenContextMenu(path, rect.left, rect.bottom + 4, true);
                   }}
                 >
                   <MoreHorizontalIcon size={13} />
@@ -810,91 +939,136 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
       </div>
 
       {isRenaming && renameError && (
-        <div className="beread-tree-inline-error" style={depthStyle}>
-          {renameError}
-        </div>
+        <div className="beread-tree-inline-error" style={depthStyle}>{renameError}</div>
       )}
     </div>
   );
 });
 
-export const VaultSidebar: React.FC<VaultSidebarProps> = ({
-  open,
-  onResizingChange,
-}) => {
-  const vaultPath = useVaultStore((s) => s.vaultPath);
-  const storeVaultName = useVaultStore((s) => s.vaultName);
-  const isIcloudDrive = useVaultStore((s) => s.isIcloudDrive);
-  const gitStatus = useVaultStore((s) => s.gitStatus);
-  const tree = useVaultStore((s) => s.tree);
-  const treeSortOrder = useVaultStore((s) => s.treeSortOrder ?? 'name-asc');
-  const setTreeSortOrder = useVaultStore((s) => s.setTreeSortOrder);
-  const activeFilePath = useVaultStore((s) => s.activePath);
-  const openTabs = useVaultStore((s) => s.openTabs);
-  const sidebarWidth = useVaultStore((s) => s.sidebarWidth);
-  const openFile = useVaultStore((s) => s.selectFile);
-  const isVaultSwitcherOpen = useVaultStore((s) => s.isVaultSwitcherOpen);
-  const toggleVaultSwitcher = useVaultStore((s) => s.toggleVaultSwitcher);
-  const createNote = useVaultStore((s) => s.createNote);
-  const createFolder = useVaultStore((s) => s.createFolder);
-  const renameEntry = useVaultStore((s) => s.renameEntry);
-  const duplicateEntry = useVaultStore((s) => s.duplicateEntry);
-  const moveEntry = useVaultStore((s) => s.moveEntry);
-  const deleteEntry = useVaultStore((s) => s.deleteEntry);
-  const revealInFinder = useVaultStore((s) => s.revealInFinder);
-  const syncGit = useVaultStore((s) => s.syncGit);
-  const syncVaultGit = useVaultStore((s) => s.syncVaultGit);
-  const vaultSyncConfigs = useVaultStore((s) => s.vaultSyncConfigs);
-  const getVaultSyncConfig = useVaultStore((s) => s.getVaultSyncConfig);
-  const rawScratchFiles = useVaultStore((s) => s.scratchFiles);
-  const scratchFileEntries = useVaultStore((s) => s.scratchFileEntries);
-  const sidebarWorkspaceMode = useVaultStore((s) => s.sidebarWorkspaceMode ?? 'vault');
-  const openScratchFilesFromPicker = useVaultStore((s) => s.openScratchFilesFromPicker);
-  const removeScratchFile = useVaultStore((s) => s.removeScratchFile);
-  const clearScratchFiles = useVaultStore((s) => s.clearScratchFiles);
-  const copyPath = useVaultStore((s) => s.copyPath);
-  const toggleLeftSidebar = useVaultStore((s) => s.toggleLeftSidebar);
-  const setLeftSidebarOpen = useVaultStore((s) => s.setLeftSidebarOpen);
-  const setSidebarWidth = useVaultStore((s) => s.setSidebarWidth);
+export const VaultSidebar: React.FC<VaultSidebarProps> = ({ open, onResizingChange }) => {
+  const {
+    vaultPath,
+    storeVaultName,
+    isIcloudDrive,
+    gitStatus,
+    s3Statuses,
+    tree,
+    treeSortOrder,
+    activeFilePath,
+    openTabs,
+    sidebarWidth,
+    isVaultSwitcherOpen,
+    vaultSyncConfigs,
+    rawScratchFiles,
+    scratchFileEntries,
+    sidebarWorkspaceMode,
+    shortcutOverrides,
+  } = useVaultStore(
+    useShallow((s) => ({
+      vaultPath: s.vaultPath,
+      storeVaultName: s.vaultName,
+      isIcloudDrive: s.isIcloudDrive,
+      gitStatus: s.gitStatus,
+      s3Statuses: s.s3Statuses,
+      tree: s.tree,
+      treeSortOrder: s.treeSortOrder ?? ('name-asc' as TreeSortOrder),
+      activeFilePath: s.activePath,
+      openTabs: s.openTabs,
+      sidebarWidth: s.sidebarWidth,
+      isVaultSwitcherOpen: s.isVaultSwitcherOpen,
+      vaultSyncConfigs: s.vaultSyncConfigs,
+      rawScratchFiles: s.scratchFiles,
+      scratchFileEntries: s.scratchFileEntries,
+      sidebarWorkspaceMode: s.sidebarWorkspaceMode ?? 'vault',
+      shortcutOverrides: s.shortcutOverrides,
+    }))
+  );
+
+  const {
+    setTreeSortOrder,
+    selectFile: openFile,
+    toggleVaultSwitcher,
+    createNote,
+    createFolder,
+    renameEntry,
+    duplicateEntry,
+    moveEntry,
+    deleteEntry,
+    revealInFinder,
+    syncGit,
+    syncVaultGit,
+    syncVaultS3,
+    getVaultSyncConfig,
+    openScratchFilesFromPicker,
+    removeScratchFile,
+    clearScratchFiles,
+    copyPath,
+    toggleLeftSidebar,
+    setLeftSidebarOpen,
+    setSidebarWidth,
+  } = useVaultStore(
+    useShallow((s) => ({
+      setTreeSortOrder: s.setTreeSortOrder,
+      selectFile: s.selectFile,
+      toggleVaultSwitcher: s.toggleVaultSwitcher,
+      createNote: s.createNote,
+      createFolder: s.createFolder,
+      renameEntry: s.renameEntry,
+      duplicateEntry: s.duplicateEntry,
+      moveEntry: s.moveEntry,
+      deleteEntry: s.deleteEntry,
+      revealInFinder: s.revealInFinder,
+      syncGit: s.syncGit,
+      syncVaultGit: s.syncVaultGit,
+      syncVaultS3: s.syncVaultS3,
+      getVaultSyncConfig: s.getVaultSyncConfig,
+      openScratchFilesFromPicker: s.openScratchFilesFromPicker,
+      removeScratchFile: s.removeScratchFile,
+      clearScratchFiles: s.clearScratchFiles,
+      copyPath: s.copyPath,
+      toggleLeftSidebar: s.toggleLeftSidebar,
+      setLeftSidebarOpen: s.setLeftSidebarOpen,
+      setSidebarWidth: s.setSidebarWidth,
+    }))
+  );
 
   const scratchFiles = rawScratchFiles ?? EMPTY_STRING_LIST;
   const isScratchMode = sidebarWorkspaceMode === 'scratch';
-  const activeVaultSyncMode = useMemo(() => {
-    if (typeof getVaultSyncConfig === 'function') {
-      return getVaultSyncConfig(vaultPath)?.mode ?? 'local';
-    }
-    return vaultSyncConfigs?.[vaultPath]?.mode ?? 'local';
-  }, [getVaultSyncConfig, vaultSyncConfigs, vaultPath]);
-  const showGitControls = Boolean(gitStatus?.isRepo && activeVaultSyncMode === 'git');
-
-  const vaultName =
-    storeVaultName ||
-    (vaultPath ? vaultPath.split('/').filter(Boolean).pop() ?? vaultPath : 'BeRead Vault');
-
-  // Folders start collapsed (as in Obsidian); open/closed state is remembered per vault.
-  const expandedKey = vaultPath ? `${EXPANDED_DIRS_STORAGE_PREFIX}${vaultPath}` : null;
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>(() =>
-    loadExpandedDirs(expandedKey)
+  const activeVaultSyncMode = useMemo(
+    () => (typeof getVaultSyncConfig === 'function' ? getVaultSyncConfig(vaultPath)?.mode : vaultSyncConfigs?.[vaultPath]?.mode) ?? 'local',
+    [getVaultSyncConfig, vaultSyncConfigs, vaultPath]
   );
+  const showGitControls = Boolean(gitStatus?.isRepo && activeVaultSyncMode === 'git');
+  const showS3Controls = activeVaultSyncMode === 's3';
+  const activeS3Status = useMemo(
+    () => getS3RuntimeForVault(s3Statuses, vaultPath),
+    [s3Statuses, vaultPath]
+  );
+  const vaultName = storeVaultName || (vaultPath ? vaultPath.split('/').filter(Boolean).pop() ?? vaultPath : 'BeRead Vault');
+
+  const expandedKey = vaultPath ? `${EXPANDED_DIRS_STORAGE_PREFIX}${vaultPath}` : null;
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>(() => loadExpandedDirs(expandedKey));
   const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
-  // Inline creation state (New Note / New Folder)
   const [creatingState, setCreatingState] = useState<CreatingState>(null);
   const [createDraft, setCreateDraft] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
   const [isCreatingSubmitting, setIsCreatingSubmitting] = useState(false);
   const createInputRef = useRef<HTMLInputElement>(null);
-  const createEscapedRef = useRef(false);
+  const createInputGuard = useInlineInputGuard();
   const isCreatingSubmittingRef = useRef(false);
-  // MoveToModal & AssetManagerModal state
   const [movingNode, setMovingNode] = useState<TreeNode | null>(null);
   const [assetManagerOpen, setAssetManagerOpen] = useState(false);
+  const [renamingNode, setRenamingNode] = useState<TreeNode | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameOriginalExt, setRenameOriginalExt] = useState('');
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [isRenamingSubmitting, setIsRenamingSubmitting] = useState(false);
+  const isRenamingSubmittingRef = useRef(false);
+  const renameSessionSeqRef = useRef(0);
 
   const loadedExpandedKeyRef = useRef(expandedKey);
   const expandedWriteTimerRef = useRef<number | null>(null);
-  const pendingExpandedWriteRef = useRef<{
-    key: string;
-    dirs: Record<string, boolean>;
-  } | null>(null);
+  const pendingExpandedWriteRef = useRef<{ key: string; dirs: Record<string, boolean> } | null>(null);
 
   const flushExpandedDirsWrite = useCallback(() => {
     if (expandedWriteTimerRef.current !== null) {
@@ -905,11 +1079,26 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     if (!pending) return;
     pendingExpandedWriteRef.current = null;
     try {
-      const openDirs = Object.keys(pending.dirs).filter((k) => pending.dirs[k]);
-      localStorage.setItem(pending.key, JSON.stringify(openDirs));
+      localStorage.setItem(pending.key, JSON.stringify(Object.keys(pending.dirs).filter((k) => pending.dirs[k])));
     } catch {
-      /* storage unavailable: state just isn't remembered */
+      /* storage unavailable */
     }
+  }, []);
+
+  const createSessionSeqRef = useRef(0);
+  const cancelCreate = useCallback(() => {
+    createSessionSeqRef.current += 1;
+    setCreatingState(null);
+    setCreateDraft('');
+    setCreateError(null);
+  }, []);
+
+  const cancelRename = useCallback(() => {
+    renameSessionSeqRef.current += 1;
+    setRenamingNode(null);
+    setRenameDraft('');
+    setRenameOriginalExt('');
+    setRenameError(null);
   }, []);
 
   useEffect(() => {
@@ -918,29 +1107,19 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     loadedExpandedKeyRef.current = expandedKey;
     setExpandedDirs(loadExpandedDirs(expandedKey));
     setSelectedFolderPath(null);
-    setCreatingState(null);
-    setCreateDraft('');
-    setCreateError(null);
+    cancelCreate();
+    cancelRename();
     setMovingNode(null);
-  }, [expandedKey, flushExpandedDirsWrite]);
+  }, [expandedKey, flushExpandedDirsWrite, cancelCreate, cancelRename]);
 
   useEffect(() => {
     if (!expandedKey || loadedExpandedKeyRef.current !== expandedKey) return;
     pendingExpandedWriteRef.current = { key: expandedKey, dirs: expandedDirs };
-    if (expandedWriteTimerRef.current !== null) {
-      window.clearTimeout(expandedWriteTimerRef.current);
-    }
-    expandedWriteTimerRef.current = window.setTimeout(
-      flushExpandedDirsWrite,
-      EXPANDED_DIRS_WRITE_DEBOUNCE_MS
-    );
+    if (expandedWriteTimerRef.current !== null) window.clearTimeout(expandedWriteTimerRef.current);
+    expandedWriteTimerRef.current = window.setTimeout(flushExpandedDirsWrite, EXPANDED_DIRS_WRITE_DEBOUNCE_MS);
   }, [expandedKey, expandedDirs, flushExpandedDirsWrite]);
 
-  useEffect(() => {
-    return () => {
-      flushExpandedDirsWrite();
-    };
-  }, [flushExpandedDirsWrite]);
+  useEffect(() => () => flushExpandedDirsWrite(), [flushExpandedDirsWrite]);
 
   const vaultPathRef = useRef(vaultPath);
   vaultPathRef.current = vaultPath;
@@ -949,78 +1128,53 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   const moveEntryRef = useRef(moveEntry);
   moveEntryRef.current = moveEntry;
 
-  // Remap expandedDirs keys on rename/move and auto-expand the destination folder after a move.
   useEffect(() => {
-    const unregister: unknown = registerEntryPathChangedHook(
-      (fromPath: string, toPath: string) => {
-        const normFrom = normalizePosixPath(fromPath);
-        const normTo = normalizePosixPath(toPath);
-        const fromParent = getParentDir(normFrom);
-        const toParent = getParentDir(normTo);
-        const normalizedVault = normalizePosixPath(vaultPathRef.current);
+    const unregister: unknown = registerEntryPathChangedHook((fromPath: string, toPath: string) => {
+      const normFrom = normalizePosixPath(fromPath);
+      const normTo = normalizePosixPath(toPath);
+      const fromParent = getParentDir(normFrom);
+      const toParent = getParentDir(normTo);
+      const normalizedVault = normalizePosixPath(vaultPathRef.current);
+      const remapIfMatched = (p: string): string => {
+        const normP = normalizePosixPath(p);
+        if (normP === normFrom) return normTo;
+        return normP.startsWith(`${normFrom}/`) ? `${normTo}${normP.slice(normFrom.length)}` : p;
+      };
 
-        const remapIfMatched = (p: string): string => {
-          const normP = normalizePosixPath(p);
-          if (normP === normFrom) return normTo;
-          if (normP.startsWith(`${normFrom}/`)) {
-            return `${normTo}${normP.slice(normFrom.length)}`;
-          }
-          return p;
-        };
-
-        setExpandedDirs((prev) => {
-          let changed = false;
-          const next: Record<string, boolean> = {};
-          for (const [key, val] of Object.entries(prev)) {
-            if (!val) continue;
-            const remapped = remapIfMatched(key);
-            if (remapped !== key) changed = true;
-            next[remapped] = true;
-          }
-
-          if (toParent && toParent !== fromParent) {
-            let curr = toParent;
-            while (curr && curr !== normalizedVault) {
-              if (normalizedVault && !curr.startsWith(`${normalizedVault}/`)) {
-                break;
-              }
-              if (!next[curr]) {
-                next[curr] = true;
-                changed = true;
-              }
-              if (!normalizedVault) break;
-              curr = getParentDir(curr);
+      setExpandedDirs((prev) => {
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [key, val] of Object.entries(prev)) {
+          if (!val) continue;
+          const remapped = remapIfMatched(key);
+          if (remapped !== key) changed = true;
+          next[remapped] = true;
+        }
+        if (toParent && toParent !== fromParent) {
+          for (const dir of collectVaultAncestorDirs(toParent, normalizedVault)) {
+            if (!next[dir]) {
+              next[dir] = true;
+              changed = true;
             }
           }
+        }
+        return changed ? next : prev;
+      });
 
-          return changed ? next : prev;
-        });
-
-        setSelectedFolderPath((prev) => {
-          if (!prev) return prev;
-          const remapped = remapIfMatched(prev);
-          return remapped !== prev ? remapped : prev;
-        });
-      }
-    );
-
+      setSelectedFolderPath((prev) => {
+        if (!prev) return prev;
+        const remapped = remapIfMatched(prev);
+        return remapped !== prev ? remapped : prev;
+      });
+    });
     return () => {
-      if (typeof unregister === 'function') {
-        (unregister as () => void)();
-      }
+      if (typeof unregister === 'function') (unregister as () => void)();
     };
   }, []);
-  const visibleSidebarTree = useMemo(
-    () => filterVisibleSidebarTree(tree),
-    [tree]
-  );
-  const sortedTree = useMemo(
-    () => sortTreeNodes(visibleSidebarTree, treeSortOrder, true),
-    [visibleSidebarTree, treeSortOrder]
-  );
 
-  // Reveal the open note: expand its parent folders once per note change. Later tree
-  // refreshes (external edits, new notes) never reopen folders the user collapsed.
+  const visibleSidebarTree = useMemo(() => filterVisibleSidebarTree(tree), [tree]);
+  const sortedTree = useMemo(() => sortTreeNodes(visibleSidebarTree, treeSortOrder, true), [visibleSidebarTree, treeSortOrder]);
+
   const revealedPathRef = useRef<string | null>(null);
   useEffect(() => {
     if (!activeFilePath || revealedPathRef.current === activeFilePath) return;
@@ -1036,7 +1190,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
       }
     };
     collect(sortedTree);
-    if (!found) return; // tree not loaded yet; try again when it arrives
+    if (!found) return;
     revealedPathRef.current = activeFilePath;
     if (parents.length === 0) return;
     setExpandedDirs((prev) =>
@@ -1046,17 +1200,11 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
 
   const openTabSet = useMemo(() => new Set(openTabs), [openTabs]);
 
-  // Drag-resize state
   const [dragCollapseHint, setDragCollapseHint] = useState(false);
   const resizerRafRef = useRef<number | null>(null);
   const resizerPendingXRef = useRef<number | null>(null);
-  const dragStateRef = useRef<{
-    dragging: boolean;
-    startX: number;
-    startWidth: number;
-    rawWidth: number;
-    lastValidWidth: number;
-  }>({
+  const resizerBlurCleanupRef = useRef<(() => void) | null>(null);
+  const dragStateRef = useRef({
     dragging: false,
     startX: 0,
     startWidth: SIDEBAR_WIDTH_DEFAULT,
@@ -1064,83 +1212,65 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     lastValidWidth: SIDEBAR_WIDTH_DEFAULT,
   });
 
-  // Pointer drag-and-drop state
   const [dragVisual, setDragVisual] = useState<DragVisualState | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTargetState>(null);
+  const slotRef = useRef<HTMLDivElement>(null);
   const asideRef = useRef<HTMLElement>(null);
   const fileTreeRef = useRef<HTMLDivElement>(null);
   const dragGhostRef = useRef<HTMLDivElement>(null);
   const dropTargetRef = useRef<DropTargetState>(null);
   const suppressNextClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const autoExpandTimerRef = useRef<number | null>(null);
   const autoExpandPathRef = useRef<string | null>(null);
 
-  // Virtualized tree scroll window state (only active when visibleItems.length > VIRTUALIZE_THRESHOLD)
   const [treeScrollTop, setTreeScrollTop] = useState(0);
   const [treeViewportHeight, setTreeViewportHeight] = useState(600);
   const lastVirtualScrollRowRef = useRef(-1);
   const scrolledToActivePathRef = useRef<string | null>(null);
-  const createSessionSeqRef = useRef(0);
   const focusedCreateSessionRef = useRef(0);
   const pendingFocusPathRef = useRef<string | null>(null);
-  const prevCreatingSubmittingRef = useRef(isCreatingSubmitting);
 
-  // Inline rename state
-  const [renamingNode, setRenamingNode] = useState<TreeNode | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-  const [renameOriginalExt, setRenameOriginalExt] = useState('');
-  const [renameError, setRenameError] = useState<string | null>(null);
-  const [isRenamingSubmitting, setIsRenamingSubmitting] = useState(false);
-
-  // Context menu state
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const vaultTriggerRef = useRef<HTMLButtonElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
 
-  // Git sync state
+  // Git & S3 sync state
   const [isSyncingGit, setIsSyncingGit] = useState(false);
   const [gitError, setGitError] = useState<string | null>(null);
+  const [isTriggeringS3, setIsTriggeringS3] = useState(false);
+
+  const clearTransientEditing = useCallback(() => {
+    cancelRename();
+    cancelCreate();
+    setContextMenu(null);
+    dragCleanupRef.current?.();
+  }, [cancelCreate, cancelRename]);
 
   useEffect(() => {
     const aside = asideRef.current;
     if (aside) {
-      if (open) {
-        aside.removeAttribute('inert');
-      } else {
-        aside.setAttribute('inert', '');
-      }
+      if (open) aside.removeAttribute('inert');
+      else aside.setAttribute('inert', '');
     }
-    if (!open) {
-      setRenamingNode(null);
-      setRenameDraft('');
-      setRenameOriginalExt('');
-      setRenameError(null);
-      setContextMenu(null);
-      setCreatingState(null);
-      setCreateDraft('');
-      setCreateError(null);
-      dragCleanupRef.current?.();
-    }
-  }, [open]);
+    if (!open) clearTransientEditing();
+  }, [open, clearTransientEditing]);
 
   useEffect(() => {
     if (!isScratchMode) return;
-    setRenamingNode(null);
-    setRenameDraft('');
-    setRenameOriginalExt('');
-    setRenameError(null);
-    setContextMenu(null);
-    setCreatingState(null);
-    setCreateDraft('');
-    setCreateError(null);
+    clearTransientEditing();
     setSelectedFolderPath(null);
-    dragCleanupRef.current?.();
-  }, [isScratchMode]);
+  }, [isScratchMode, clearTransientEditing]);
 
   useEffect(() => {
     return () => {
       dragCleanupRef.current?.();
+      resizerBlurCleanupRef.current?.();
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
       if (resizerRafRef.current !== null && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(resizerRafRef.current);
         resizerRafRef.current = null;
@@ -1150,28 +1280,27 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   }, []);
 
   const creatingParentDirPath = creatingState?.parentDirPath ?? '';
+  const treeCountCache = useMemo(() => getTreeCountCache(sortedTree), [sortedTree]);
   const baseVisibleItems = useMemo(
-    () => flattenVisibleTree(sortedTree, expandedDirs),
-    [sortedTree, expandedDirs]
+    () => flattenVisibleTree(sortedTree, expandedDirs, '', treeCountCache),
+    [sortedTree, expandedDirs, treeCountCache]
   );
 
   const visibleItems = useMemo(() => {
     if (!creatingParentDirPath) return baseVisibleItems;
     return baseVisibleItems.map((item, idx) => {
-      const { guideStartLevel, guideEndFromLevel } = computeGuideBoundsForIndex(
-        baseVisibleItems,
-        idx,
-        creatingParentDirPath
-      );
-      if (
-        guideStartLevel === item.guideStartLevel &&
-        guideEndFromLevel === item.guideEndFromLevel
-      ) {
-        return item;
-      }
-      return { ...item, guideStartLevel, guideEndFromLevel };
+      const { guideStartLevel, guideEndFromLevel } = computeGuideBoundsForIndex(baseVisibleItems, idx, creatingParentDirPath);
+      return guideStartLevel === item.guideStartLevel && guideEndFromLevel === item.guideEndFromLevel
+        ? item
+        : { ...item, guideStartLevel, guideEndFromLevel };
     });
   }, [baseVisibleItems, creatingParentDirPath]);
+
+  const visibleItemIndexByPath = useMemo(() => {
+    const index = new Map<string, number>();
+    for (let i = 0; i < visibleItems.length; i++) index.set(visibleItems[i].node.path, i);
+    return index;
+  }, [visibleItems]);
 
   const virtualLayout = useMemo(() => {
     const count = visibleItems.length;
@@ -1191,34 +1320,70 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   const isVirtualized = visibleItems.length > VIRTUALIZE_THRESHOLD;
   const visibleItemsRef = useRef(visibleItems);
   visibleItemsRef.current = visibleItems;
+  const visibleItemIndexByPathRef = useRef(visibleItemIndexByPath);
+  visibleItemIndexByPathRef.current = visibleItemIndexByPath;
   const virtualLayoutRef = useRef(virtualLayout);
   virtualLayoutRef.current = virtualLayout;
   const isVirtualizedRef = useRef(isVirtualized);
   isVirtualizedRef.current = isVirtualized;
   const treeViewportHeightRef = useRef(treeViewportHeight);
   treeViewportHeightRef.current = treeViewportHeight;
+  const treeScrollTopRef = useRef(treeScrollTop);
+  treeScrollTopRef.current = treeScrollTop;
+
+  const scrollTreeIndexIntoView = useCallback(
+    (
+      idx: number,
+      options: { align: 'center' | 'nearest'; forceCenter?: boolean; requireClientHeight?: boolean; virtualOnly?: boolean }
+    ): number | null => {
+      const items = visibleItemsRef.current;
+      if (idx < 0 || idx >= items.length) return null;
+      const container = fileTreeRef.current;
+      if (!isVirtualizedRef.current) {
+        if (!options.virtualOnly) {
+          findRenderedTreeRow(container, items[idx].node.path)?.scrollIntoView?.({ block: 'nearest' });
+        }
+        return null;
+      }
+      const layout = virtualLayoutRef.current;
+      const clientH = container?.clientHeight ?? 0;
+      if (options.requireClientHeight && clientH <= 0) return null;
+      const viewportH = clientH > 0 ? clientH : treeViewportHeightRef.current > 0 ? treeViewportHeightRef.current : 600;
+      const rowTop = layout.offsets[idx];
+      const rowBottom = layout.offsets[idx + 1];
+      const viewTop = container ? container.scrollTop : treeScrollTopRef.current;
+      const viewBottom = viewTop + viewportH;
+
+      let nextTop: number | null = null;
+      if (options.align === 'center') {
+        if (options.forceCenter || rowTop < viewTop || rowBottom > viewBottom) {
+          nextTop = Math.max(0, rowTop - Math.max(0, (viewportH - (rowBottom - rowTop)) / 2));
+        }
+      } else if (rowTop < viewTop) {
+        nextTop = rowTop;
+      } else if (rowBottom > viewBottom) {
+        nextTop = Math.max(0, rowBottom - viewportH);
+      }
+
+      if (nextTop === null) return null;
+      if (container) container.scrollTop = nextTop;
+      lastVirtualScrollRowRef.current = findVirtualIndexForOffset(layout.offsets, items.length, nextTop);
+      setTreeScrollTop(nextTop);
+      return nextTop;
+    },
+    []
+  );
 
   useEffect(() => {
-    if (!renamingNode) return;
-    const stillVisible = visibleItems.some(
-      (item) => item.node.path === renamingNode.path
-    );
-    if (!stillVisible) {
-      setRenamingNode(null);
-      setRenameDraft('');
-      setRenameOriginalExt('');
-      setRenameError(null);
-    }
-  }, [renamingNode, visibleItems]);
+    if (renamingNode && !visibleItemIndexByPath.has(renamingNode.path)) cancelRename();
+  }, [renamingNode, visibleItemIndexByPath, cancelRename]);
 
   useEffect(() => {
     const el = fileTreeRef.current;
     if (!el || !isVirtualized || isScratchMode) return;
     const syncHeight = () => {
       const h = el.clientHeight;
-      if (h > 0) {
-        setTreeViewportHeight((prev) => (prev === h ? prev : h));
-      }
+      if (h > 0) setTreeViewportHeight((prev) => (prev === h ? prev : h));
     };
     syncHeight();
     if (typeof ResizeObserver === 'undefined') return;
@@ -1232,44 +1397,15 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   }, [vaultPath]);
 
   useEffect(() => {
-    if (isScratchMode || !activeFilePath || scrolledToActivePathRef.current === activeFilePath) {
-      return;
-    }
+    if (isScratchMode || !activeFilePath || scrolledToActivePathRef.current === activeFilePath) return;
     const container = fileTreeRef.current;
     if (!container) return;
-    const activeIdx = visibleItems.findIndex(
-      (item) => !item.isDir && item.node.path === activeFilePath
-    );
-    if (activeIdx === -1) return;
+    const activeIdx = visibleItemIndexByPath.get(activeFilePath);
+    if (activeIdx === undefined || visibleItems[activeIdx]?.isDir) return;
     scrolledToActivePathRef.current = activeFilePath;
-
-    const viewportH = container.clientHeight;
-    if (viewportH <= 0) return;
-
-    if (visibleItems.length > VIRTUALIZE_THRESHOLD) {
-      const rowTop = virtualLayout.offsets[activeIdx];
-      const rowBottom = virtualLayout.offsets[activeIdx + 1];
-      const rowHeight = rowBottom - rowTop;
-      const viewTop = container.scrollTop;
-      const viewBottom = viewTop + viewportH;
-      if (rowTop < viewTop || rowBottom > viewBottom) {
-        const nextTop = Math.max(
-          0,
-          rowTop - Math.max(0, (viewportH - rowHeight) / 2)
-        );
-        container.scrollTop = nextTop;
-        lastVirtualScrollRowRef.current = findVirtualIndexForOffset(
-          virtualLayout.offsets,
-          visibleItems.length,
-          nextTop
-        );
-        setTreeScrollTop(nextTop);
-      }
-    } else {
-      const rows = container.querySelectorAll<HTMLElement>('.beread-tree-row');
-      rows[activeIdx]?.scrollIntoView?.({ block: 'nearest' });
-    }
-  }, [activeFilePath, visibleItems, virtualLayout, isScratchMode]);
+    if (container.clientHeight <= 0) return;
+    scrollTreeIndexIntoView(activeIdx, { align: 'center', requireClientHeight: true });
+  }, [activeFilePath, visibleItems, visibleItemIndexByPath, virtualLayout, isScratchMode, scrollTreeIndexIntoView]);
 
   const activeAncestorPaths = useMemo(() => {
     const ancestors = new Set<string>();
@@ -1284,38 +1420,22 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
 
   const effectiveViewportHeight = treeViewportHeight > 0 ? treeViewportHeight : 600;
   const virtualStart = isVirtualized
-    ? Math.max(
-        0,
-        findVirtualIndexForOffset(
-          virtualLayout.offsets,
-          visibleItems.length,
-          treeScrollTop
-        ) - VIRTUAL_OVERSCAN
-      )
+    ? Math.max(0, findVirtualIndexForOffset(virtualLayout.offsets, visibleItems.length, treeScrollTop) - VIRTUAL_OVERSCAN)
     : 0;
   const virtualEnd = isVirtualized
     ? Math.min(
         visibleItems.length,
-        findVirtualIndexForOffset(
-          virtualLayout.offsets,
-          visibleItems.length,
-          treeScrollTop + effectiveViewportHeight
-        ) +
+        findVirtualIndexForOffset(virtualLayout.offsets, visibleItems.length, treeScrollTop + effectiveViewportHeight) +
           1 +
           VIRTUAL_OVERSCAN
       )
     : visibleItems.length;
   const topSpacerHeight = isVirtualized ? virtualLayout.offsets[virtualStart] : 0;
-  const bottomSpacerHeight = isVirtualized
-    ? Math.max(0, virtualLayout.totalHeight - virtualLayout.offsets[virtualEnd])
-    : 0;
-  const renderedSlice = isVirtualized
-    ? visibleItems.slice(virtualStart, virtualEnd)
-    : visibleItems;
+  const bottomSpacerHeight = isVirtualized ? Math.max(0, virtualLayout.totalHeight - virtualLayout.offsets[virtualEnd]) : 0;
+  const renderedSlice = isVirtualized ? visibleItems.slice(virtualStart, virtualEnd) : visibleItems;
 
   const hasNestedCreateAnchor = Boolean(
-    creatingState?.parentDirPath &&
-      renderedSlice.some((item) => item.node.path === creatingState.parentDirPath)
+    creatingState?.parentDirPath && renderedSlice.some((item) => item.node.path === creatingState.parentDirPath)
   );
 
   useEffect(() => {
@@ -1325,49 +1445,14 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     }
     const sessionSeq = createSessionSeqRef.current;
     if (focusedCreateSessionRef.current === sessionSeq) return;
-
     if (creatingState.parentDirPath) {
-      const parentIdx = visibleItems.findIndex(
-        (item) => item.node.path === creatingState.parentDirPath
-      );
-      if (parentIdx !== -1) {
-        const container = fileTreeRef.current;
-        if (isVirtualized) {
-          const viewportH =
-            container && container.clientHeight > 0
-              ? container.clientHeight
-              : effectiveViewportHeight;
-          const rowTop = virtualLayout.offsets[parentIdx];
-          const rowBottom = virtualLayout.offsets[parentIdx + 1];
-          const rowHeight = rowBottom - rowTop;
-          const viewTop = container ? container.scrollTop : treeScrollTop;
-          const viewBottom = viewTop + viewportH;
-          if (!hasNestedCreateAnchor || rowTop < viewTop || rowBottom > viewBottom) {
-            const nextTop = Math.max(
-              0,
-              rowTop - Math.max(0, (viewportH - rowHeight) / 2)
-            );
-            if (container) {
-              container.scrollTop = nextTop;
-            }
-            lastVirtualScrollRowRef.current = findVirtualIndexForOffset(
-              virtualLayout.offsets,
-              visibleItems.length,
-              nextTop
-            );
-            if (treeScrollTop !== nextTop) {
-              setTreeScrollTop(nextTop);
-              return;
-            }
-          }
-        } else if (container) {
-          const rows = container.querySelectorAll<HTMLElement>('.beread-tree-row');
-          rows[parentIdx]?.scrollIntoView?.({ block: 'nearest' });
-        }
+      const parentIdx = visibleItemIndexByPath.get(creatingState.parentDirPath);
+      if (parentIdx !== undefined) {
+        const nextTop = scrollTreeIndexIntoView(parentIdx, { align: 'center', forceCenter: !hasNestedCreateAnchor });
+        if (nextTop !== null && nextTop !== treeScrollTop) return;
       }
     }
-
-    createEscapedRef.current = false;
+    createInputGuard.reset();
     isCreatingSubmittingRef.current = false;
     const input = createInputRef.current;
     if (input) {
@@ -1382,67 +1467,30 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     treeScrollTop,
     virtualLayout,
     visibleItems,
+    visibleItemIndexByPath,
+    scrollTreeIndexIntoView,
+    createInputGuard,
   ]);
 
-  useEffect(() => {
-    const wasSubmitting = prevCreatingSubmittingRef.current;
-    prevCreatingSubmittingRef.current = isCreatingSubmitting;
-    if (!creatingState || isCreatingSubmitting) return;
-    if (wasSubmitting && createError) {
-      createEscapedRef.current = false;
-      const refocus = () => {
-        const input = createInputRef.current;
-        if (input && !input.disabled) {
-          input.focus();
-        }
-      };
-      refocus();
-      queueMicrotask(refocus);
-      const rafId =
-        typeof window.requestAnimationFrame === 'function'
-          ? window.requestAnimationFrame(refocus)
-          : null;
-      return () => {
-        if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
-          window.cancelAnimationFrame(rafId);
-        }
-      };
-    }
-  }, [creatingState, isCreatingSubmitting, createError]);
+  useRefocusOnSubmitError(Boolean(creatingState), isCreatingSubmitting, createError, createInputRef, createInputGuard.reset);
 
   useEffect(() => {
     const targetPath = pendingFocusPathRef.current;
-    if (!targetPath || !fileTreeRef.current) return;
-    const rows = fileTreeRef.current.querySelectorAll<HTMLElement>('.beread-tree-row');
-    for (const row of rows) {
-      if (row.getAttribute('data-node-path') === targetPath) {
-        pendingFocusPathRef.current = null;
-        row.focus();
-        break;
-      }
+    if (!targetPath) return;
+    const row = findRenderedTreeRow(fileTreeRef.current, targetPath);
+    if (row) {
+      pendingFocusPathRef.current = null;
+      row.focus();
     }
   }, [virtualStart, virtualEnd, visibleItems]);
 
   const expandDirWithAncestors = useCallback((dirPath: string) => {
-    if (!dirPath) return;
-    const normalizedVault = normalizePosixPath(vaultPathRef.current);
-    const dirsToExpand: string[] = [];
-    let curr = normalizePosixPath(dirPath);
-    while (curr && curr !== normalizedVault) {
-      if (normalizedVault && !curr.startsWith(`${normalizedVault}/`)) {
-        break;
-      }
-      dirsToExpand.push(curr);
-      if (!normalizedVault) break;
-      curr = getParentDir(curr);
-    }
+    const dirsToExpand = collectVaultAncestorDirs(dirPath, normalizePosixPath(vaultPathRef.current));
     if (dirsToExpand.length === 0) return;
     setExpandedDirs((prev) => {
       if (dirsToExpand.every((d) => prev[d])) return prev;
       const next = { ...prev };
-      for (const d of dirsToExpand) {
-        next[d] = true;
-      }
+      for (const d of dirsToExpand) next[d] = true;
       return next;
     });
   }, []);
@@ -1450,136 +1498,70 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   const toggleDir = useCallback((path: string) => {
     if (suppressNextClickRef.current) return;
     setSelectedFolderPath(path);
-    setExpandedDirs((prev) => ({
-      ...prev,
-      [path]: !(prev[path] ?? false),
-    }));
+    setExpandedDirs((prev) => ({ ...prev, [path]: !(prev[path] ?? false) }));
   }, []);
 
   const handleSelectEmptyDir = useCallback((path: string) => {
-    if (suppressNextClickRef.current) return;
-    setSelectedFolderPath(path);
+    if (!suppressNextClickRef.current) setSelectedFolderPath(path);
   }, []);
 
   const handleSelectFile = useCallback(
     (path: string, options?: { newTab?: boolean }) => {
       if (suppressNextClickRef.current) return;
       setSelectedFolderPath(null);
-      if (options?.newTab) {
-        void openFile(path, { newTab: true });
-      } else {
-        void openFile(path);
-      }
+      void (options?.newTab ? openFile(path, { newTab: true }) : openFile(path));
     },
     [openFile]
   );
 
-  const cancelCreate = useCallback(() => {
-    setCreatingState(null);
-    setCreateDraft('');
-    setCreateError(null);
-  }, []);
-
-  const focusTreeRowAtIndex = useCallback((targetIdx: number) => {
-    const items = visibleItemsRef.current;
-    if (targetIdx < 0 || targetIdx >= items.length) return;
-    const targetPath = items[targetIdx].node.path;
-    const container = fileTreeRef.current;
-    if (!container) return;
-
-    if (isVirtualizedRef.current) {
-      const layout = virtualLayoutRef.current;
-      const viewportH =
-        container.clientHeight > 0
-          ? container.clientHeight
-          : treeViewportHeightRef.current > 0
-            ? treeViewportHeightRef.current
-            : 600;
-      const rowTop = layout.offsets[targetIdx];
-      const rowBottom = layout.offsets[targetIdx + 1];
-      const viewTop = container.scrollTop;
-      const viewBottom = viewTop + viewportH;
-      if (rowTop < viewTop) {
-        container.scrollTop = rowTop;
-        lastVirtualScrollRowRef.current = findVirtualIndexForOffset(
-          layout.offsets,
-          items.length,
-          rowTop
-        );
-        setTreeScrollTop(rowTop);
-      } else if (rowBottom > viewBottom) {
-        const nextTop = Math.max(0, rowBottom - viewportH);
-        container.scrollTop = nextTop;
-        lastVirtualScrollRowRef.current = findVirtualIndexForOffset(
-          layout.offsets,
-          items.length,
-          nextTop
-        );
-        setTreeScrollTop(nextTop);
-      }
-    }
-
-    const rows = container.querySelectorAll<HTMLElement>('.beread-tree-row');
-    for (const row of rows) {
-      if (row.getAttribute('data-node-path') === targetPath) {
+  const focusTreeRowAtIndex = useCallback(
+    (targetIdx: number) => {
+      const items = visibleItemsRef.current;
+      if (targetIdx < 0 || targetIdx >= items.length || !fileTreeRef.current) return;
+      const targetPath = items[targetIdx].node.path;
+      scrollTreeIndexIntoView(targetIdx, { align: 'nearest', virtualOnly: true });
+      const row = findRenderedTreeRow(fileTreeRef.current, targetPath);
+      if (row) {
         pendingFocusPathRef.current = null;
         row.focus();
-        if (!isVirtualizedRef.current) {
-          row.scrollIntoView?.({ block: 'nearest' });
-        }
+        if (!isVirtualizedRef.current) row.scrollIntoView?.({ block: 'nearest' });
         return;
       }
-    }
-    pendingFocusPathRef.current = targetPath;
-  }, []);
+      pendingFocusPathRef.current = targetPath;
+    },
+    [scrollTreeIndexIntoView]
+  );
 
   const handleTreeKeyNavigate = useCallback(
-    (
-      rowIndex: number,
-      key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight'
-    ) => {
+    (path: string, key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight') => {
       const items = visibleItemsRef.current;
+      const rowIndex = visibleItemIndexByPathRef.current.get(path);
+      if (rowIndex === undefined) return;
       const item = items[rowIndex];
       if (!item) return;
 
-      if (key === 'ArrowDown') {
-        if (rowIndex + 1 < items.length) {
-          focusTreeRowAtIndex(rowIndex + 1);
-        }
-        return;
-      }
-      if (key === 'ArrowUp') {
-        if (rowIndex - 1 >= 0) {
-          focusTreeRowAtIndex(rowIndex - 1);
-        }
+      if (key === 'ArrowDown' || key === 'ArrowUp') {
+        const nextIdx = rowIndex + (key === 'ArrowDown' ? 1 : -1);
+        if (nextIdx >= 0 && nextIdx < items.length) focusTreeRowAtIndex(nextIdx);
         return;
       }
       if (key === 'ArrowRight') {
         if (item.isDir && !item.isExpanded) {
           setSelectedFolderPath(item.node.path);
-          if (!item.isEmptyDir) {
-            setExpandedDirs((prev) => ({ ...prev, [item.node.path]: true }));
-          }
-        } else if (
-          item.isDir &&
-          item.isExpanded &&
-          rowIndex + 1 < items.length &&
-          items[rowIndex + 1].depth > item.depth
-        ) {
+          if (!item.isEmptyDir) setExpandedDirs((prev) => ({ ...prev, [item.node.path]: true }));
+        } else if (item.isDir && item.isExpanded && rowIndex + 1 < items.length && items[rowIndex + 1].depth > item.depth) {
           focusTreeRowAtIndex(rowIndex + 1);
         }
         return;
       }
-      if (key === 'ArrowLeft') {
-        if (item.isDir && item.isExpanded) {
-          setSelectedFolderPath(item.node.path);
-          setExpandedDirs((prev) => ({ ...prev, [item.node.path]: false }));
-        } else if (item.depth > 0) {
-          for (let j = rowIndex - 1; j >= 0; j--) {
-            if (items[j].depth < item.depth) {
-              focusTreeRowAtIndex(j);
-              break;
-            }
+      if (item.isDir && item.isExpanded) {
+        setSelectedFolderPath(item.node.path);
+        setExpandedDirs((prev) => ({ ...prev, [item.node.path]: false }));
+      } else if (item.depth > 0) {
+        for (let j = rowIndex - 1; j >= 0; j--) {
+          if (items[j].depth < item.depth) {
+            focusTreeRowAtIndex(j);
+            break;
           }
         }
       }
@@ -1590,57 +1572,22 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   const openCreateInParent = useCallback(
     (mode: 'note' | 'folder', parentDirPath: string, allowToggle = false) => {
       setContextMenu(null);
-      setRenamingNode(null);
+      cancelRename();
       createSessionSeqRef.current += 1;
       focusedCreateSessionRef.current = 0;
-      setCreatingState((prev) => {
-        if (allowToggle && prev && prev.mode === mode && prev.parentDirPath === parentDirPath) {
-          return null;
-        }
-        return { mode, parentDirPath };
-      });
+      setCreatingState((prev) =>
+        allowToggle && prev && prev.mode === mode && prev.parentDirPath === parentDirPath ? null : { mode, parentDirPath }
+      );
       if (parentDirPath) {
         expandDirWithAncestors(parentDirPath);
         setSelectedFolderPath(parentDirPath);
-        if (isVirtualizedRef.current) {
-          const items = visibleItemsRef.current;
-          const parentIdx = items.findIndex((item) => item.node.path === parentDirPath);
-          if (parentIdx !== -1) {
-            const layout = virtualLayoutRef.current;
-            const container = fileTreeRef.current;
-            const viewportH =
-              container && container.clientHeight > 0
-                ? container.clientHeight
-                : treeViewportHeightRef.current > 0
-                  ? treeViewportHeightRef.current
-                  : 600;
-            const rowTop = layout.offsets[parentIdx];
-            const rowBottom = layout.offsets[parentIdx + 1];
-            const rowHeight = rowBottom - rowTop;
-            const viewTop = container ? container.scrollTop : 0;
-            const viewBottom = viewTop + viewportH;
-            if (rowTop < viewTop || rowBottom > viewBottom) {
-              const nextTop = Math.max(
-                0,
-                rowTop - Math.max(0, (viewportH - rowHeight) / 2)
-              );
-              if (container) {
-                container.scrollTop = nextTop;
-              }
-              lastVirtualScrollRowRef.current = findVirtualIndexForOffset(
-                layout.offsets,
-                items.length,
-                nextTop
-              );
-              setTreeScrollTop(nextTop);
-            }
-          }
-        }
+        const parentIdx = visibleItemIndexByPathRef.current.get(parentDirPath);
+        if (parentIdx !== undefined) scrollTreeIndexIntoView(parentIdx, { align: 'center', virtualOnly: true });
       }
       setCreateDraft('');
       setCreateError(null);
     },
-    [expandDirWithAncestors]
+    [cancelRename, expandDirWithAncestors, scrollTreeIndexIntoView]
   );
 
   const handleHeaderCreateClick = (mode: 'note' | 'folder') => {
@@ -1660,25 +1607,24 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
       return;
     }
     if (!creatingState || isCreatingSubmitting || isCreatingSubmittingRef.current) return;
-
-    const parentRel = creatingState.parentDirPath
-      ? toVaultRelativePath(creatingState.parentDirPath, vaultPath)
-      : '';
+    const sessionSeq = createSessionSeqRef.current;
+    const parentRel = creatingState.parentDirPath ? toVaultRelativePath(creatingState.parentDirPath, vaultPath) : '';
     const relTarget = parentRel ? `${parentRel}/${trimmed}` : trimmed;
 
     isCreatingSubmittingRef.current = true;
     setIsCreatingSubmitting(true);
     setCreateError(null);
     try {
-      if (creatingState.mode === 'note') {
-        await createNote(relTarget);
-      } else {
-        await createFolder(relTarget);
+      if (creatingState.mode === 'note') await createNote(relTarget);
+      else await createFolder(relTarget);
+      if (createSessionSeqRef.current === sessionSeq) {
+        setCreatingState(null);
+        setCreateDraft('');
       }
-      setCreatingState(null);
-      setCreateDraft('');
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : String(err));
+      if (createSessionSeqRef.current === sessionSeq) {
+        setCreateError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       isCreatingSubmittingRef.current = false;
       setIsCreatingSubmitting(false);
@@ -1686,10 +1632,8 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   };
 
   const handleRowPointerDown = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>, node: TreeNode, isDir: boolean) => {
-      if (e.button !== 0) return;
-      const targetEl = e.target as HTMLElement | null;
-      if (targetEl?.closest('button, input, textarea, select')) return;
+    (e: React.PointerEvent<HTMLDivElement>, sourcePath: string, rawName: string, isDir: boolean) => {
+      if (e.button !== 0 || (e.target as HTMLElement | null)?.closest('button, input, textarea, select')) return;
 
       dragCleanupRef.current?.();
 
@@ -1719,77 +1663,41 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
 
       const updateDropTarget = (next: DropTargetState) => {
         const prev = dropTargetRef.current;
-        if (prev?.kind === next?.kind && prev?.dirPath === next?.dirPath) {
-          return;
-        }
+        if (prev?.kind === next?.kind && prev?.dirPath === next?.dirPath) return;
         dropTargetRef.current = next;
         setDropTarget(next);
       };
 
+      const resolveVaultRootTarget = (): DropTargetState => {
+        const normalizedVault = normalizePosixPath(vaultPathRef.current);
+        return normalizedVault && isValidDropTarget(sourcePath, isDir, normalizedVault)
+          ? { kind: 'root', dirPath: normalizedVault }
+          : null;
+      };
+
       const stepAutoScroll = () => {
         autoScrollRafId = null;
-        if (!active || !latestPointerPos || !fileTreeRef.current) return;
         const treeEl = fileTreeRef.current;
-        const rect = treeEl.getBoundingClientRect();
-        const { x, y } = latestPointerPos;
-        if (
-          rect.width <= 0 ||
-          rect.height <= 0 ||
-          x < rect.left ||
-          x > rect.right ||
-          y < rect.top ||
-          y > rect.bottom
-        ) {
+        if (!active || !latestPointerPos || !treeEl) return;
+        const delta = computeAutoScrollDelta(treeEl, latestPointerPos);
+        if (delta === 0) return;
+        const prevScrollTop = treeEl.scrollTop;
+        treeEl.scrollTop += delta;
+        if (treeEl.scrollTop === prevScrollTop) {
+          stopAutoScroll();
           return;
         }
-        let delta = 0;
-        const distTop = y - rect.top;
-        const distBottom = rect.bottom - y;
-        if (distTop < DRAG_AUTO_SCROLL_EDGE_PX && treeEl.scrollTop > 0) {
-          const ratio = 1 - Math.max(0, distTop) / DRAG_AUTO_SCROLL_EDGE_PX;
-          delta = -Math.ceil(ratio * DRAG_AUTO_SCROLL_MAX_SPEED_PX);
-        } else if (
-          distBottom < DRAG_AUTO_SCROLL_EDGE_PX &&
-          treeEl.scrollTop + treeEl.clientHeight < treeEl.scrollHeight
-        ) {
-          const ratio = 1 - Math.max(0, distBottom) / DRAG_AUTO_SCROLL_EDGE_PX;
-          delta = Math.ceil(ratio * DRAG_AUTO_SCROLL_MAX_SPEED_PX);
-        }
-        if (delta !== 0) {
-          treeEl.scrollTop += delta;
-          pendingMovePos = { x, y };
-          processPendingMove();
-        }
+        pendingMovePos = { ...latestPointerPos };
+        processPendingMove();
       };
 
       const ensureAutoScroll = (pos: { x: number; y: number }) => {
-        const treeEl = fileTreeRef.current;
-        if (!treeEl || !active) {
+        if (!fileTreeRef.current || !active || computeAutoScrollDelta(fileTreeRef.current, pos) === 0) {
           stopAutoScroll();
           return;
         }
-        const rect = treeEl.getBoundingClientRect();
-        if (
-          rect.width <= 0 ||
-          rect.height <= 0 ||
-          pos.x < rect.left ||
-          pos.x > rect.right ||
-          pos.y < rect.top ||
-          pos.y > rect.bottom
-        ) {
-          stopAutoScroll();
-          return;
-        }
-        const nearTop = pos.y - rect.top < DRAG_AUTO_SCROLL_EDGE_PX && treeEl.scrollTop > 0;
-        const nearBottom =
-          rect.bottom - pos.y < DRAG_AUTO_SCROLL_EDGE_PX &&
-          treeEl.scrollTop + treeEl.clientHeight < treeEl.scrollHeight;
-        if (nearTop || nearBottom) {
-          if (autoScrollRafId === null && typeof window.requestAnimationFrame === 'function') {
-            autoScrollRafId = window.requestAnimationFrame(stepAutoScroll);
-          }
-        } else {
-          stopAutoScroll();
+        if (autoScrollRafId === null && typeof window.requestAnimationFrame === 'function') {
+          autoScrollRafId = window.requestAnimationFrame(stepAutoScroll);
         }
       };
 
@@ -1799,71 +1707,46 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
         pendingMovePos = null;
         if (!pos || !active) return;
 
-        // Read hit-test BEFORE writing style.transform to avoid forced reflow
-        const hitEl =
-          typeof document.elementFromPoint === 'function'
-            ? document.elementFromPoint(pos.x, pos.y)
-            : null;
-        if (dragGhostRef.current) {
-          dragGhostRef.current.style.transform = `translate3d(${pos.x + 12}px, ${pos.y + 12}px, 0)`;
-        }
-
+        const hitEl = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(pos.x, pos.y) : null;
         const rowEl = hitEl?.closest('.beread-tree-row') as HTMLElement | null;
-        const rootDropZoneEl = hitEl?.closest(
-          '.beread-tree-root-drop-zone'
-        ) as HTMLElement | null;
+        const rootDropZoneEl = hitEl?.closest('.beread-tree-root-drop-zone') as HTMLElement | null;
 
         let nextTarget: DropTargetState = null;
         if (rowEl) {
           const targetPath = rowEl.getAttribute('data-node-path');
-          const targetIsDir = rowEl.getAttribute('data-node-dir') === 'true';
-          if (targetIsDir && targetPath && isValidDropTarget(node.path, isDir, targetPath)) {
+          if (rowEl.getAttribute('data-node-dir') === 'true' && targetPath && isValidDropTarget(sourcePath, isDir, targetPath)) {
             nextTarget = { kind: 'folder', dirPath: targetPath };
           }
         } else if (rootDropZoneEl) {
-          const normalizedVault = normalizePosixPath(vaultPathRef.current);
-          if (normalizedVault && isValidDropTarget(node.path, isDir, normalizedVault)) {
-            nextTarget = { kind: 'root', dirPath: normalizedVault };
-          }
+          nextTarget = resolveVaultRootTarget();
         } else if (fileTreeRef.current && hitEl && fileTreeRef.current.contains(hitEl)) {
-          // Only allow root drop on empty space below all tree items, never in the 8px .has-root-gap margin between rows
-          const hasBottomSpacer =
-            fileTreeRef.current.querySelector('[data-virtual-spacer="bottom"]') !== null;
-          const itemWraps =
-            fileTreeRef.current.querySelectorAll<HTMLElement>('.beread-tree-item-wrap');
-          const isBelowAllItems =
-            !hasBottomSpacer &&
-            (itemWraps.length === 0 ||
-              pos.y > itemWraps[itemWraps.length - 1].getBoundingClientRect().bottom);
-          if (isBelowAllItems) {
-            const normalizedVault = normalizePosixPath(vaultPathRef.current);
-            if (normalizedVault && isValidDropTarget(node.path, isDir, normalizedVault)) {
-              nextTarget = { kind: 'root', dirPath: normalizedVault };
-            }
+          const hasBottomSpacer = fileTreeRef.current.querySelector('[data-virtual-spacer="bottom"]') !== null;
+          const itemWraps = fileTreeRef.current.querySelectorAll<HTMLElement>('.beread-tree-item-wrap');
+          if (!hasBottomSpacer && (itemWraps.length === 0 || pos.y > itemWraps[itemWraps.length - 1].getBoundingClientRect().bottom)) {
+            nextTarget = resolveVaultRootTarget();
           }
         }
 
         updateDropTarget(nextTarget);
         ensureAutoScroll(pos);
 
+        // Write style.transform after all layout reads to avoid forced reflow
+        if (dragGhostRef.current) {
+          dragGhostRef.current.style.transform = `translate3d(${pos.x + 12}px, ${pos.y + 12}px, 0)`;
+        }
+
         if (nextTarget?.kind === 'folder') {
           const targetDirPath = nextTarget.dirPath;
-          const targetItem = visibleItemsRef.current.find(
-            (item) => item.node.path === targetDirPath
-          );
+          const targetIdx = visibleItemIndexByPathRef.current.get(targetDirPath);
+          const targetItem = targetIdx !== undefined ? visibleItemsRef.current[targetIdx] : undefined;
           if (autoExpandPathRef.current !== targetDirPath) {
             clearAutoExpandTimer();
             if (!targetItem?.isEmptyDir && !expandedDirsRef.current[targetDirPath]) {
               autoExpandPathRef.current = targetDirPath;
               autoExpandTimerRef.current = window.setTimeout(() => {
                 autoExpandTimerRef.current = null;
-                if (
-                  dropTargetRef.current?.kind === 'folder' &&
-                  dropTargetRef.current.dirPath === targetDirPath
-                ) {
-                  setExpandedDirs((prev) =>
-                    prev[targetDirPath] ? prev : { ...prev, [targetDirPath]: true }
-                  );
+                if (dropTargetRef.current?.kind === 'folder' && dropTargetRef.current.dirPath === targetDirPath) {
+                  setExpandedDirs((prev) => (prev[targetDirPath] ? prev : { ...prev, [targetDirPath]: true }));
                 }
               }, DRAG_AUTO_EXPAND_MS);
             }
@@ -1887,6 +1770,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
         window.removeEventListener('pointercancel', onPointerCancel);
         window.removeEventListener('keydown', onKeyDown, true);
         window.removeEventListener('blur', onWindowBlur);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
         clearAutoExpandTimer();
         dragCleanupRef.current = null;
         dropTargetRef.current = null;
@@ -1894,7 +1778,9 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
         setDropTarget(null);
         if (suppressClick) {
           suppressNextClickRef.current = true;
-          window.setTimeout(() => {
+          if (suppressClickTimerRef.current !== null) window.clearTimeout(suppressClickTimerRef.current);
+          suppressClickTimerRef.current = window.setTimeout(() => {
+            suppressClickTimerRef.current = null;
             suppressNextClickRef.current = false;
           }, 0);
         }
@@ -1903,33 +1789,28 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
       const onPointerMove = (ev: PointerEvent) => {
         if (ev.pointerId !== pointerId) return;
         if (!active) {
-          const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
-          if (dist < DRAG_THRESHOLD_PX) return;
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < DRAG_THRESHOLD_PX) return;
           active = true;
           setContextMenu(null);
           window.getSelection?.()?.removeAllRanges();
           setDragVisual({
-            sourcePath: node.path,
-            sourceName: isDir ? node.name : displayFileName(node.name),
+            sourcePath,
+            sourceName: isDir ? rawName : displayFileName(rawName),
             sourceIsDir: isDir,
             initialX: ev.clientX,
             initialY: ev.clientY,
           });
         }
-
         latestPointerPos = { x: ev.clientX, y: ev.clientY };
         pendingMovePos = latestPointerPos;
         if (moveRafId === null) {
-          if (typeof window.requestAnimationFrame === 'function') {
-            moveRafId = window.requestAnimationFrame(processPendingMove);
-          } else {
-            processPendingMove();
-          }
+          if (typeof window.requestAnimationFrame === 'function') moveRafId = window.requestAnimationFrame(processPendingMove);
+          else processPendingMove();
         }
       };
 
       const onKeyDown = (ev: KeyboardEvent) => {
-        if (ev.isComposing || ev.keyCode === 229) return;
+        if (isComposingKeyboardEvent(ev)) return;
         if (active && ev.key === 'Escape') {
           ev.preventDefault();
           ev.stopPropagation();
@@ -1938,30 +1819,27 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
         }
       };
 
-      const onWindowBlur = () => {
-        teardown(false);
+      const onWindowBlur = () => teardown(false);
+      const onVisibilityChange = () => {
+        if (document.hidden) teardown(false);
       };
 
       const onPointerUp = (ev: PointerEvent) => {
         if (ev.pointerId !== pointerId) return;
         if (moveRafId !== null) {
-          if (typeof window.cancelAnimationFrame === 'function') {
-            window.cancelAnimationFrame(moveRafId);
-          }
+          if (typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(moveRafId);
           processPendingMove();
         }
         const finalTarget = active ? dropTargetRef.current : null;
         const wasActive = active;
         teardown(wasActive);
         if (wasActive && finalTarget) {
-          void Promise.resolve(
-            moveEntryRef.current(node.path, finalTarget.dirPath)
-          ).catch(() => undefined);
+          void Promise.resolve(moveEntryRef.current(sourcePath, finalTarget.dirPath)).catch(() => undefined);
         }
       };
 
       const onPointerCancel = (ev: PointerEvent) => {
-        if (ev.pointerId !== pointerId) return;
+        if (ev.pointerId !== undefined && ev.pointerId !== 0 && pointerId !== 0 && ev.pointerId !== pointerId) return;
         teardown(active);
       };
 
@@ -1970,6 +1848,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
       window.addEventListener('pointercancel', onPointerCancel);
       window.addEventListener('keydown', onKeyDown, true);
       window.addEventListener('blur', onWindowBlur);
+      document.addEventListener('visibilitychange', onVisibilityChange);
       dragCleanupRef.current = () => teardown(false);
     },
     []
@@ -1979,6 +1858,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     (node: TreeNode) => {
       setContextMenu(null);
       cancelCreate();
+      renameSessionSeqRef.current += 1;
       const { stem, ext } = splitMarkdownName(node.name, isDirNode(node));
       setRenamingNode(node);
       setRenameOriginalExt(ext);
@@ -1988,39 +1868,31 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     [cancelCreate]
   );
 
-  const cancelRename = useCallback(() => {
-    setRenamingNode(null);
-    setRenameDraft('');
-    setRenameOriginalExt('');
-    setRenameError(null);
-  }, []);
+  const lookupVisibleNode = (path: string): TreeNode | undefined => {
+    const rowIndex = visibleItemIndexByPathRef.current.get(path);
+    return rowIndex !== undefined ? visibleItemsRef.current[rowIndex]?.node : undefined;
+  };
+
+  const handleStartRenameByPath = useCallback(
+    (path: string) => {
+      const node = lookupVisibleNode(path);
+      if (node) startRename(node);
+    },
+    [startRename]
+  );
 
   const handleChangeRenameDraft = useCallback((val: string) => {
     setRenameDraft(val);
     setRenameError((prev) => (prev ? null : prev));
   }, []);
 
-  const renameStateRef = useRef({
-    renamingNode,
-    renameDraft,
-    renameOriginalExt,
-    isRenamingSubmitting,
-  });
-  renameStateRef.current = {
-    renamingNode,
-    renameDraft,
-    renameOriginalExt,
-    isRenamingSubmitting,
-  };
+  const renameStateRef = useRef({ renamingNode, renameDraft, renameOriginalExt, isRenamingSubmitting });
+  renameStateRef.current = { renamingNode, renameDraft, renameOriginalExt, isRenamingSubmitting };
 
   const commitRename = useCallback(async () => {
-    const {
-      renamingNode: currentNode,
-      renameDraft: currentDraft,
-      renameOriginalExt: currentExt,
-      isRenamingSubmitting: submitting,
-    } = renameStateRef.current;
-    if (!currentNode || submitting) return;
+    const { renamingNode: currentNode, renameDraft: currentDraft, renameOriginalExt: currentExt, isRenamingSubmitting: submitting } =
+      renameStateRef.current;
+    if (!currentNode || submitting || isRenamingSubmittingRef.current) return;
     const originalStem = splitMarkdownName(currentNode.name, isDirNode(currentNode)).stem;
     const resolved = resolveRenameFinalName(currentDraft, currentExt);
     if (!resolved.stem || resolved.stem === originalStem || !resolved.finalName) {
@@ -2029,48 +1901,43 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     }
     const parent = getParentDir(currentNode.path);
     const toPath = parent ? `${parent}/${resolved.finalName}` : resolved.finalName;
+    const sessionSeq = renameSessionSeqRef.current;
 
+    isRenamingSubmittingRef.current = true;
     setIsRenamingSubmitting(true);
     setRenameError(null);
     try {
       await renameEntry(currentNode.path, toPath);
-      setRenamingNode(null);
-      setRenameDraft('');
-      setRenameOriginalExt('');
+      if (renameSessionSeqRef.current === sessionSeq) cancelRename();
     } catch (err) {
-      setRenameError(err instanceof Error ? err.message : String(err));
+      if (renameSessionSeqRef.current === sessionSeq) {
+        setRenameError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
+      isRenamingSubmittingRef.current = false;
       setIsRenamingSubmitting(false);
     }
   }, [cancelRename, renameEntry]);
 
-  const handleCommitRename = useCallback(() => {
-    void commitRename();
-  }, [commitRename]);
+  const handleCommitRename = useCallback(() => { void commitRename(); }, [commitRename]);
 
-  const handleDeleteEntry = useCallback(
-    async (path: string) => {
-      setContextMenu(null);
-      try {
-        await deleteEntry(path);
-      } catch {
-        // Errors surface via store/bridge if any
-      }
-    },
-    [deleteEntry]
-  );
+  const handleDeleteEntry = useCallback(async (path: string) => {
+    setContextMenu(null);
+    try {
+      await deleteEntry(path);
+    } catch {
+      // Errors surface via store/bridge if any
+    }
+  }, [deleteEntry]);
 
-  const handleRevealInFinder = useCallback(
-    async (path: string) => {
-      setContextMenu(null);
-      try {
-        await revealInFinder(path);
-      } catch {
-        // Ignore platform errors outside macOS
-      }
-    },
-    [revealInFinder]
-  );
+  const handleRevealInFinder = useCallback(async (path: string) => {
+    setContextMenu(null);
+    try {
+      await revealInFinder(path);
+    } catch {
+      // Ignore platform errors outside macOS
+    }
+  }, [revealInFinder]);
 
   const handleSyncGit = async () => {
     setContextMenu(null);
@@ -2078,11 +1945,8 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     setIsSyncingGit(true);
     setGitError(null);
     try {
-      if (typeof syncVaultGit === 'function') {
-        await syncVaultGit(vaultPath);
-      } else {
-        await syncGit();
-      }
+      if (typeof syncVaultGit === 'function') await syncVaultGit(vaultPath);
+      else await syncGit();
     } catch (err) {
       setGitError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -2090,16 +1954,68 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     }
   };
 
-  const handleOpenContextMenu = useCallback(
-    (node: TreeNode, x: number, y: number, toggle = false) => {
-      setContextMenu((prev) =>
-        toggle && prev?.kind === 'tree' && prev.node.path === node.path
-          ? null
-          : { kind: 'tree', node, x, y }
-      );
-    },
+  const isSyncingS3 = Boolean(isTriggeringS3 || activeS3Status?.phase === 'syncing');
+  const isS3LockedE2ee = Boolean(
+    activeS3Status?.encryptionMode === 'e2ee' && activeS3Status?.e2eeUnlocked === false
+  );
+  const isS3Error = activeS3Status?.phase === 'error';
+
+  const handleSyncS3 = async () => {
+    setContextMenu(null);
+    if (isSyncingS3) return;
+    setIsTriggeringS3(true);
+    try {
+      await syncVaultS3?.();
+    } catch {
+      // Store surfaces S3 sync errors via runtime state & status toast
+    } finally {
+      setIsTriggeringS3(false);
+    }
+  };
+
+  const handleOpenContextMenu = useCallback((path: string, x: number, y: number, toggle = false) => {
+    const node = lookupVisibleNode(path);
+    if (!node) return;
+    setContextMenu((prev) =>
+      toggle && prev?.kind === 'tree' && prev.node.path === node.path ? null : { kind: 'tree', node, x, y }
+    );
+  }, []);
+
+  const getSidebarScrollElement = useCallback(
+    () => asideRef.current?.querySelector<HTMLElement>('.beread-file-tree') ?? null,
     []
   );
+  const handleCloseContextMenu = useCallback(() => setContextMenu(null), []);
+  const handleCloseMoveToModal = useCallback(() => setMovingNode(null), []);
+  const handleCloseAssetManager = useCallback(() => setAssetManagerOpen(false), []);
+
+  const endResizerDrag = useCallback((el?: HTMLDivElement, pointerId?: number) => {
+    const drag = dragStateRef.current;
+    if (!drag.dragging) return;
+    resizerBlurCleanupRef.current?.();
+    if (resizerRafRef.current !== null && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(resizerRafRef.current);
+      resizerRafRef.current = null;
+    }
+    if (resizerPendingXRef.current !== null) {
+      drag.rawWidth = drag.startWidth + (resizerPendingXRef.current - drag.startX);
+      if (drag.rawWidth >= SIDEBAR_COLLAPSE_THRESHOLD) drag.lastValidWidth = clampSidebarWidth(drag.rawWidth);
+      resizerPendingXRef.current = null;
+    }
+    drag.dragging = false;
+    onResizingChange?.(false);
+    setDragCollapseHint(false);
+    if (el && pointerId !== undefined && el.hasPointerCapture?.(pointerId)) {
+      el.releasePointerCapture(pointerId);
+    }
+    if (drag.rawWidth < SIDEBAR_COLLAPSE_THRESHOLD) {
+      slotRef.current?.style.setProperty('--sidebar-w', `${drag.startWidth}px`);
+      setLeftSidebarOpen(false);
+    } else {
+      slotRef.current?.style.setProperty('--sidebar-w', `${drag.lastValidWidth}px`);
+      setSidebarWidth(drag.lastValidWidth);
+    }
+  }, [onResizingChange, setLeftSidebarOpen, setSidebarWidth]);
 
   const handleResizerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!open) return;
@@ -2113,6 +2029,13 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     };
     onResizingChange?.(true);
     e.currentTarget.setPointerCapture(e.pointerId);
+    resizerBlurCleanupRef.current?.();
+    const onBlur = () => endResizerDrag();
+    window.addEventListener('blur', onBlur);
+    resizerBlurCleanupRef.current = () => {
+      window.removeEventListener('blur', onBlur);
+      resizerBlurCleanupRef.current = null;
+    };
   };
 
   const applyPendingResizerMove = useCallback(() => {
@@ -2121,23 +2044,20 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     const clientX = resizerPendingXRef.current;
     resizerPendingXRef.current = null;
     if (!drag.dragging || clientX === null) return;
-    const dx = clientX - drag.startX;
-    drag.rawWidth = drag.startWidth + dx;
-
+    drag.rawWidth = drag.startWidth + (clientX - drag.startX);
     if (drag.rawWidth < SIDEBAR_COLLAPSE_THRESHOLD) {
       setDragCollapseHint((prev) => (prev ? prev : true));
-      document.documentElement.style.setProperty('--sidebar-w', `${SIDEBAR_WIDTH_MIN}px`);
+      slotRef.current?.style.setProperty('--sidebar-w', `${SIDEBAR_WIDTH_MIN}px`);
     } else {
       setDragCollapseHint((prev) => (prev ? false : prev));
       const clamped = clampSidebarWidth(drag.rawWidth);
       drag.lastValidWidth = clamped;
-      document.documentElement.style.setProperty('--sidebar-w', `${clamped}px`);
+      slotRef.current?.style.setProperty('--sidebar-w', `${clamped}px`);
     }
   }, []);
 
   const handleResizerPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragStateRef.current;
-    if (!drag.dragging) return;
+    if (!dragStateRef.current.dragging) return;
     resizerPendingXRef.current = e.clientX;
     if (resizerRafRef.current === null) {
       if (typeof window.requestAnimationFrame === 'function') {
@@ -2149,358 +2069,95 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   };
 
   const finishResizerDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    const drag = dragStateRef.current;
-    if (!drag.dragging) return;
-    if (resizerRafRef.current !== null && typeof window.cancelAnimationFrame === 'function') {
-      window.cancelAnimationFrame(resizerRafRef.current);
-      resizerRafRef.current = null;
-    }
-    if (resizerPendingXRef.current !== null) {
-      const dx = resizerPendingXRef.current - drag.startX;
-      drag.rawWidth = drag.startWidth + dx;
-      if (drag.rawWidth >= SIDEBAR_COLLAPSE_THRESHOLD) {
-        drag.lastValidWidth = clampSidebarWidth(drag.rawWidth);
-      }
-      resizerPendingXRef.current = null;
-    }
-    drag.dragging = false;
-    onResizingChange?.(false);
-    setDragCollapseHint(false);
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-
-    if (drag.rawWidth < SIDEBAR_COLLAPSE_THRESHOLD) {
-      document.documentElement.style.setProperty('--sidebar-w', `${drag.startWidth}px`);
-      setLeftSidebarOpen(false);
-    } else {
-      setSidebarWidth(drag.lastValidWidth);
-    }
+    endResizerDrag(e.currentTarget, e.pointerId);
   };
 
   const handleResizerDoubleClick = () => {
     setSidebarWidth(SIDEBAR_WIDTH_DEFAULT);
-    document.documentElement.style.setProperty('--sidebar-w', `${SIDEBAR_WIDTH_DEFAULT}px`);
+    slotRef.current?.style.setProperty('--sidebar-w', `${SIDEBAR_WIDTH_DEFAULT}px`);
   };
 
-  const isGitClean =
-    !!gitStatus &&
-    gitStatus.dirtyCount === 0 &&
-    gitStatus.ahead === 0 &&
-    gitStatus.behind === 0;
+  const isGitClean = Boolean(gitStatus && gitStatus.dirtyCount === 0 && gitStatus.ahead === 0 && gitStatus.behind === 0);
 
   const gitTooltipText = useMemo(() => {
     if (!gitStatus?.isRepo) return '';
     const branch = gitStatus.branch || 'HEAD';
     if (isSyncingGit) return `${branch} · 同步中…`;
     if (gitError) return `${branch} · 同步失败：${gitError}`;
-
     const parts: string[] = [branch];
-    if (gitStatus.dirtyCount > 0) {
-      parts.push(`${gitStatus.dirtyCount} 处改动`);
-    }
-    if (gitStatus.ahead > 0) {
-      parts.push(`领先 ${gitStatus.ahead}`);
-    }
-    if (gitStatus.behind > 0) {
-      parts.push(`落后 ${gitStatus.behind}`);
-    }
-    if (parts.length === 1) {
-      parts.push('工作区干净');
-    }
+    if (gitStatus.dirtyCount > 0) parts.push(`${gitStatus.dirtyCount} 处改动`);
+    if (gitStatus.ahead > 0) parts.push(`领先 ${gitStatus.ahead}`);
+    if (gitStatus.behind > 0) parts.push(`落后 ${gitStatus.behind}`);
+    if (parts.length === 1) parts.push('工作区干净');
     parts.push('点击同步');
     return parts.join(' · ');
   }, [gitStatus, isSyncingGit, gitError]);
 
-  const contextMenuItems: ContextMenuItem[] = (() => {
-    if (!contextMenu) return [];
-    if (contextMenu.kind === 'header') {
-      if (isScratchMode) {
-        const scratchHeaderItems: ContextMenuItem[] = [
-          {
-            id: 'scratch-header-open-external',
-            label: '打开外部文档…',
-            icon: <OpenFolderIcon size={14} />,
-            onSelect: () => {
-              void openScratchFilesFromPicker?.();
-            },
-          },
-        ];
-        if (scratchFiles.length > 0) {
-          scratchHeaderItems.push(
-            { type: 'divider', id: 'scratch-header-div-clear' },
-            {
-              id: 'scratch-header-clear',
-              label: '清空临时工作区',
-              icon: <TrashIcon size={14} />,
-              danger: true,
-              onSelect: () => {
-                void clearScratchFiles?.();
-              },
-            }
-          );
-        }
-        return scratchHeaderItems;
-      }
-      const items: ContextMenuItem[] = [
-        {
-          id: 'header-new-note',
-          label: '新建笔记',
-          icon: <NewNoteIcon size={14} />,
-          onSelect: () => handleHeaderCreateClick('note'),
-        },
-        {
-          id: 'header-new-folder',
-          label: '新建文件夹',
-          icon: <NewFolderIcon size={14} />,
-          onSelect: () => handleHeaderCreateClick('folder'),
-        },
-        { type: 'divider', id: 'header-div-external' },
-        {
-          id: 'header-open-external',
-          label: '打开外部文档…',
-          icon: <OpenFolderIcon size={14} />,
-          onSelect: () => {
-            void openScratchFilesFromPicker?.();
-          },
-        },
-        {
-          id: 'header-manage-assets',
-          label: '管理附件资源…',
-          icon: <DatabaseIcon size={14} />,
-          onSelect: () => setAssetManagerOpen(true),
-        },
-        { type: 'divider', id: 'header-div-sort' },
-        { type: 'header', id: 'header-sec-sort', label: '排序方式' },
-        ...SORT_ORDER_OPTIONS.map((order) => ({
-          id: `sort-${order}`,
-          label: SORT_ORDER_LABELS[order],
-          icon: <SortOrderIcon size={14} />,
-          checked: treeSortOrder === order,
-          onSelect: () => {
-            setTreeSortOrder?.(order);
-          },
-        })),
-        { type: 'divider', id: 'header-div-collapse' },
-        {
-          id: 'header-collapse-all',
-          label: '折叠全部文件夹',
-          icon: <CollapseAllIcon size={14} />,
-          disabled: Object.keys(expandedDirs).every((k) => !expandedDirs[k]),
-          onSelect: () => setExpandedDirs({}),
-        },
-      ];
-      if (showGitControls) {
-        items.push(
-          { type: 'divider', id: 'header-div-git' },
-          {
-            id: 'header-sync-git',
-            label: isSyncingGit ? '同步中…' : '同步 Git 仓库',
-            icon: <SyncIcon size={14} />,
-            disabled: isSyncingGit,
-            onSelect: () => {
-              void handleSyncGit();
-            },
-          }
-        );
-      }
-      return items;
+  const s3TooltipText = useMemo(() => {
+    if (!showS3Controls) return '';
+    if (isSyncingS3) return 'S3 对象存储 · 正在同步…';
+    if (isS3LockedE2ee) {
+      return activeS3Status?.lastError
+        ? `S3 对象存储 · ${activeS3Status.lastError}`
+        : 'S3 对象存储 · 端到端加密待解锁 · 请在设置中解锁';
     }
-    if (contextMenu.kind === 'scratch') {
-      const targetPath = contextMenu.path;
-      return [
-        {
-          id: 'scratch-open-tab',
-          label: '在标签页中打开',
-          icon: <FileDocIcon size={14} />,
-          onSelect: () => {
-            setSelectedFolderPath(null);
-            void openFile(targetPath, { newTab: true });
-          },
-        },
-        {
-          id: 'scratch-reveal',
-          label: '在访达中显示',
-          icon: <OpenFolderIcon size={14} />,
-          onSelect: () => {
-            void handleRevealInFinder(targetPath);
-          },
-        },
-        {
-          id: 'scratch-copy-abs',
-          label: '复制绝对路径',
-          icon: <CopyIcon size={14} />,
-          onSelect: () => {
-            void copyPath(targetPath, 'absolute');
-          },
-        },
-        { type: 'divider', id: 'scratch-div-remove' },
-        {
-          id: 'scratch-remove',
-          label: '从临时工作区移除',
-          icon: <CloseIcon size={14} />,
-          onSelect: () => {
-            void removeScratchFile?.(targetPath);
-          },
-        },
-      ];
+    if (isS3Error) {
+      return activeS3Status?.lastError
+        ? `S3 对象存储 · 同步异常：${activeS3Status.lastError} · 点击重试`
+        : 'S3 对象存储 · 同步异常 · 点击立即同步';
     }
-    if (contextMenu.kind === 'root') {
-      return [
-        {
-          id: 'root-new-note',
-          label: '新建笔记',
-          icon: <NewNoteIcon size={14} />,
-          onSelect: () => openCreateInParent('note', '', false),
-        },
-        {
-          id: 'root-new-folder',
-          label: '新建文件夹',
-          icon: <NewFolderIcon size={14} />,
-          onSelect: () => openCreateInParent('folder', '', false),
-        },
-      ];
-    }
+    const age = formatSidebarRelativeSyncTime(activeS3Status?.lastSyncedAtMs);
+    return age
+      ? `S3 对象存储 · ${age} · 点击立即同步`
+      : 'S3 对象存储 · 点击立即同步';
+  }, [showS3Controls, isSyncingS3, isS3LockedE2ee, isS3Error, activeS3Status]);
 
-    const { node } = contextMenu;
-    const nodeIsDir = isDirNode(node);
-    const nodeIsMarkdown =
-      !nodeIsDir &&
-      Boolean(node.isMarkdown || /\.(md|markdown|mdx)$/i.test(node.name));
-    const copyTargetPath = node.isIcloudPlaceholder
-      ? toLogicalIcloudPath(node.path)
-      : node.path;
-
-    const items: ContextMenuItem[] = [];
-    if (nodeIsDir) {
-      items.push(
-        {
-          id: 'new-note-in-folder',
-          label: '新建笔记',
-          icon: <NewNoteIcon size={14} />,
-          onSelect: () => openCreateInParent('note', node.path, false),
+  const activeContextMenu = contextMenu
+    ? buildSidebarContextMenu(contextMenu, {
+        isScratchMode,
+        scratchCount: scratchFiles.length,
+        treeSortOrder,
+        hasExpandedDirs: Object.keys(expandedDirs).some((k) => expandedDirs[k]),
+        showGitControls,
+        isSyncingGit,
+        showS3Controls,
+        isSyncingS3,
+        onCreateInHeader: handleHeaderCreateClick,
+        onCreateInParent: (mode, parentDirPath) => openCreateInParent(mode, parentDirPath, false),
+        onOpenExternal: () => { void openScratchFilesFromPicker?.(); },
+        onClearScratch: () => { void clearScratchFiles?.(); },
+        onOpenAssetManager: () => setAssetManagerOpen(true),
+        onSetSortOrder: (order) => setTreeSortOrder?.(order),
+        onCollapseAll: () => setExpandedDirs({}),
+        onSyncGit: () => { void handleSyncGit(); },
+        onSyncS3: () => { void handleSyncS3(); },
+        onOpenNewTab: (path) => {
+          setSelectedFolderPath(null);
+          void openFile(path, { newTab: true });
         },
-        {
-          id: 'new-subfolder',
-          label: '新建子文件夹',
-          icon: <NewFolderIcon size={14} />,
-          onSelect: () => openCreateInParent('folder', node.path, false),
-        },
-        { type: 'divider', id: 'divider-create' }
-      );
-    } else if (nodeIsMarkdown) {
-      items.push(
-        {
-          id: 'open-in-new-tab',
-          label: '在新标签页打开',
-          icon: <FileDocIcon size={14} />,
-          onSelect: () => {
-            setSelectedFolderPath(null);
-            void openFile(node.path, { newTab: true });
-          },
-        },
-        { type: 'divider', id: 'divider-open-tab' }
-      );
-    }
-
-    items.push({
-      id: 'rename',
-      label: '重命名',
-      icon: <EditPenIcon size={14} />,
-      onSelect: () => startRename(node),
-    });
-    if (!nodeIsDir) {
-      items.push({
-        id: 'duplicate-entry',
-        label: '创建副本',
-        icon: <CopyIcon size={14} />,
-        disabled: Boolean(node.isIcloudPlaceholder),
-        onSelect: () => {
-          void duplicateEntry?.(node.path);
-        },
-      });
-    }
-    items.push(
-      {
-        id: 'move-to',
-        label: '移动到…',
-        icon: <MoveToFolderIcon size={14} />,
-        onSelect: () => {
+        onRevealInFinder: (path) => { void handleRevealInFinder(path); },
+        onCopyPath: (path, mode) => { void copyPath(path, mode); },
+        onRemoveScratch: (path) => { void removeScratchFile?.(path); },
+        onStartRename: startRename,
+        onDuplicateEntry: (path) => { void duplicateEntry?.(path); },
+        onStartMove: (node) => {
           setContextMenu(null);
           cancelCreate();
-          setRenamingNode(null);
+          cancelRename();
           setMovingNode(node);
         },
-      },
-      { type: 'divider', id: 'divider-1' },
-      {
-        id: 'copy-relative-path',
-        label: '复制相对路径',
-        icon: <CopyIcon size={14} />,
-        onSelect: () => {
-          void copyPath(copyTargetPath, 'relative');
-        },
-      },
-      {
-        id: 'copy-absolute-path',
-        label: '复制绝对路径',
-        icon: <CopyIcon size={14} />,
-        onSelect: () => {
-          void copyPath(copyTargetPath, 'absolute');
-        },
-      },
-      {
-        id: 'reveal-in-finder',
-        label: '在 Finder 中显示',
-        icon: <OpenFolderIcon size={14} />,
-        onSelect: () => {
-          void handleRevealInFinder(node.path);
-        },
-      }
-    );
-    if (showGitControls) {
-      items.push({
-        id: 'sync-git',
-        label: isSyncingGit ? '同步中…' : '同步',
-        icon: <SyncIcon size={14} />,
-        disabled: isSyncingGit,
-        onSelect: () => {
-          void handleSyncGit();
-        },
-      });
-    }
-    items.push(
-      { type: 'divider', id: 'divider-2' },
-      {
-        id: 'delete-entry',
-        label: '移到废纸篓',
-        icon: <TrashIcon size={14} />,
-        danger: true,
-        onSelect: () => {
-          void handleDeleteEntry(node.path);
-        },
-      }
-    );
-    return items;
-  })();
+        onDeleteEntry: (path) => { void handleDeleteEntry(path); },
+      })
+    : null;
 
   const isDraggingNested = Boolean(
-    dragVisual &&
-      vaultPath &&
-      isValidDropTarget(
-        dragVisual.sourcePath,
-        dragVisual.sourceIsDir,
-        normalizePosixPath(vaultPath)
-      )
+    dragVisual && vaultPath && isValidDropTarget(dragVisual.sourcePath, dragVisual.sourceIsDir, normalizePosixPath(vaultPath))
   );
 
   const renderInlineCreateRow = (depth: number, parentRowIdx?: number) => {
     if (!creatingState) return null;
     const depthStyle = { '--depth': depth } as React.CSSProperties;
-    const nextDepth =
-      parentRowIdx !== undefined && parentRowIdx + 1 < visibleItems.length
-        ? visibleItems[parentRowIdx + 1].depth
-        : 0;
+    const nextDepth = parentRowIdx !== undefined && parentRowIdx + 1 < visibleItems.length ? visibleItems[parentRowIdx + 1].depth : 0;
     return (
       <div
         className={`beread-tree-create-wrap${depth > 0 ? ' is-nested' : ''}`}
@@ -2508,30 +2165,10 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
         onContextMenu={(e) => e.stopPropagation()}
       >
-        {depth > 0 && (
-          <span className="beread-tree-guides" aria-hidden="true">
-            {Array.from({ length: depth }, (_, level) => (
-              <span
-                key={level}
-                className="beread-tree-guide-line"
-                data-guide-start={level === depth - 1 ? 'true' : undefined}
-                data-guide-end={nextDepth <= level ? 'true' : undefined}
-                style={{ '--guide-level': level } as React.CSSProperties}
-              />
-            ))}
-          </span>
-        )}
-        <div
-          className="beread-tree-row beread-tree-create-row"
-          data-depth={depth}
-          style={depthStyle}
-        >
+        <TreeGuides depth={depth} startLevel={depth - 1} endFromLevel={nextDepth} />
+        <div className="beread-tree-row beread-tree-create-row" data-depth={depth} style={depthStyle}>
           <span className="beread-tree-create-icon" aria-hidden="true">
-            {creatingState.mode === 'note' ? (
-              <FileDocIcon size={14} />
-            ) : (
-              <TivanoFolderIcon size={14} />
-            )}
+            {creatingState.mode === 'note' ? <FileDocIcon size={14} /> : <TivanoFolderIcon size={14} />}
           </span>
           <input
             ref={createInputRef}
@@ -2541,49 +2178,35 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
             disabled={isCreatingSubmitting}
             placeholder={creatingState.mode === 'note' ? '输入笔记名称…' : '输入文件夹名称…'}
             aria-label={creatingState.mode === 'note' ? '新建笔记名称' : '新建文件夹名称'}
+            onCompositionStart={createInputGuard.onCompositionStart}
+            onCompositionEnd={createInputGuard.onCompositionEnd}
             onChange={(e) => {
+              createInputGuard.markEdited();
               setCreateDraft(e.target.value);
               if (createError) setCreateError(null);
             }}
-            onKeyDown={(e) => {
-              e.stopPropagation();
-              if (isImeComposingReactEvent(e)) return;
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void submitCreate();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                createEscapedRef.current = true;
-                cancelCreate();
-              }
-            }}
-            onBlur={() => {
-              if (createEscapedRef.current) {
-                createEscapedRef.current = false;
-                return;
-              }
-              if (isCreatingSubmitting || isCreatingSubmittingRef.current) {
-                return;
-              }
-              if (createDraft.trim()) {
-                void submitCreate();
-              } else {
-                cancelCreate();
-              }
-            }}
+            onKeyDown={(e) => createInputGuard.handleKeyDown(e, () => { void submitCreate(); }, cancelCreate)}
+            onBlur={() =>
+              createInputGuard.handleBlur(
+                isCreatingSubmitting || isCreatingSubmittingRef.current,
+                () => Boolean(createDraft.trim()),
+                () => { void submitCreate(); },
+                cancelCreate
+              )
+            }
           />
         </div>
-        {createError && (
-          <div className="beread-tree-create-error" style={depthStyle}>
-            {createError}
-          </div>
-        )}
+        {createError && <div className="beread-tree-create-error" style={depthStyle}>{createError}</div>}
       </div>
     );
   };
 
   return (
-    <div className={`beread-sidebar-slot${open ? '' : ' is-collapsed'}`}>
+    <div
+      ref={slotRef}
+      className={`beread-sidebar-slot${open ? '' : ' is-collapsed'}`}
+      style={{ '--sidebar-w': `${sidebarWidth}px` } as React.CSSProperties}
+    >
       <aside
         ref={asideRef}
         className={`beread-sidebar-tray${dragCollapseHint ? ' is-drag-collapse-hint' : ''}`}
@@ -2595,7 +2218,10 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
             type="button"
             className="beread-tray-collapse-btn"
             onClick={toggleLeftSidebar}
-            title="收起侧栏 (⌘\)"
+            title={formatShortcutTooltip(
+              '收起侧栏',
+              resolveShortcut('toggleLeftSidebar', shortcutOverrides)
+            )}
             aria-label="收起侧栏"
             tabIndex={open ? 0 : -1}
           >
@@ -2612,52 +2238,76 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
               onClick={toggleVaultSwitcher}
               aria-haspopup="dialog"
               aria-expanded={isVaultSwitcherOpen}
-              title={isScratchMode ? '切换仓库或工作区 (⌘O)' : '切换仓库 (⌘O)'}
+              title={formatShortcutTooltip(
+                isScratchMode ? '切换仓库或工作区' : '切换仓库',
+                resolveShortcut('toggleVaultSwitcher', shortcutOverrides)
+              )}
               tabIndex={open ? 0 : -1}
             >
-              <span
-                className="beread-vault-name"
-                title={isScratchMode ? '临时工作区' : vaultName}
-              >
+              <span className="beread-vault-name" title={isScratchMode ? '临时工作区' : vaultName}>
                 {isScratchMode ? '临时工作区' : vaultName || 'BeRead Vault'}
               </span>
               {isScratchMode && scratchFiles.length > 0 && (
-                <span className="beread-vault-scratch-count" aria-hidden="true">
-                  {scratchFiles.length}
-                </span>
+                <span className="beread-vault-scratch-count" aria-hidden="true">{scratchFiles.length}</span>
               )}
               <ChevronDownIcon size={12} className="beread-vault-chevron" />
             </button>
 
-            {!isScratchMode && isIcloudDrive && (
-              <span
-                className="beread-vault-icloud-badge"
-                title="Vault 存储在 iCloud Drive"
-                aria-label="iCloud Drive"
-              >
+            {!isScratchMode && isIcloudDrive && !showS3Controls && !showGitControls && (
+              <span className="beread-vault-icloud-badge" title="Vault 存储在 iCloud Drive" aria-label="iCloud Drive">
                 <CloudBadgeIcon size={10} />
                 <span>iCloud</span>
               </span>
             )}
+          </div>
 
+          <div className="beread-tray-vault-actions">
             {!isScratchMode && showGitControls && (
               <button
                 type="button"
-                className={`beread-git-dot-wrap${isSyncingGit ? ' is-syncing' : ''}`}
-                onClick={() => {
-                  void handleSyncGit();
-                }}
+                className={`beread-git-dot-wrap${isSyncingGit ? ' is-syncing' : ''}${gitError ? ' is-error' : ''}`}
+                onClick={() => { void handleSyncGit(); }}
                 disabled={isSyncingGit}
                 aria-label={gitTooltipText}
                 tabIndex={open ? 0 : -1}
               >
-                <span className={`beread-git-dot${isGitClean ? ' is-clean' : ''}`} />
-                <span className="beread-git-tooltip">{gitTooltipText}</span>
+                <span className="beread-sync-b-layer beread-sync-b-dot-layer" aria-hidden="true">
+                  <span
+                    className={`beread-git-dot${isGitClean ? ' is-clean' : ''}${gitError ? ' is-error' : ''}`}
+                  />
+                </span>
+                <span className="beread-sync-b-layer beread-sync-b-glyph-layer" aria-hidden="true">
+                  <SyncIcon size={13} />
+                </span>
+                <span className="beread-git-tooltip beread-sync-tooltip" aria-hidden="true">
+                  {gitTooltipText}
+                </span>
               </button>
             )}
-          </div>
 
-          <div className="beread-tray-vault-actions">
+            {!isScratchMode && showS3Controls && (
+              <button
+                type="button"
+                className={`beread-s3-sync-btn${isSyncingS3 ? ' is-syncing' : ''}${isS3Error || isS3LockedE2ee ? ' is-error' : ''}${isS3LockedE2ee ? ' is-locked' : ''}`}
+                onClick={() => { void handleSyncS3(); }}
+                disabled={isSyncingS3}
+                aria-label={s3TooltipText}
+                tabIndex={open ? 0 : -1}
+              >
+                <span className="beread-sync-b-layer beread-sync-b-dot-layer" aria-hidden="true">
+                  <span
+                    className={`beread-s3-status-dot${isSyncingS3 ? ' is-syncing' : isS3Error || isS3LockedE2ee ? ' is-error' : activeS3Status?.configured ? ' is-ok' : ''}${isS3LockedE2ee ? ' is-locked' : ''}`}
+                  />
+                </span>
+                <span className="beread-sync-b-layer beread-sync-b-glyph-layer" aria-hidden="true">
+                  <SyncIcon size={13} />
+                </span>
+                <span className="beread-git-tooltip beread-sync-tooltip" aria-hidden="true">
+                  {s3TooltipText}
+                </span>
+              </button>
+            )}
+
             {isScratchMode && (
               <button
                 type="button"
@@ -2665,14 +2315,11 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
                 title="打开外部文档…"
                 aria-label="打开外部文档…"
                 tabIndex={open ? 0 : -1}
-                onClick={() => {
-                  void openScratchFilesFromPicker?.();
-                }}
+                onClick={() => { void openScratchFilesFromPicker?.(); }}
               >
                 <PlusSmallIcon size={14} />
               </button>
             )}
-
             <button
               type="button"
               ref={moreBtnRef}
@@ -2685,9 +2332,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
               onClick={(e) => {
                 const rect = e.currentTarget.getBoundingClientRect();
                 setContextMenu((prev) =>
-                  prev?.kind === 'header'
-                    ? null
-                    : { kind: 'header', x: rect.left, y: rect.bottom + 4 }
+                  prev?.kind === 'header' ? null : { kind: 'header', x: rect.left, y: rect.bottom + 4 }
                 );
               }}
             >
@@ -2695,9 +2340,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
             </button>
           </div>
 
-          {open && isVaultSwitcherOpen && (
-            <VaultSwitcherPopover anchor="sidebar" triggerRef={vaultTriggerRef} />
-          )}
+          {open && isVaultSwitcherOpen && <VaultSwitcherPopover anchor="sidebar" triggerRef={vaultTriggerRef} />}
         </div>
 
         {isScratchMode ? (
@@ -2705,9 +2348,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
             className="beread-file-tree beread-scratch-workspace"
             role="region"
             aria-label="临时工作区"
-            onScroll={() => {
-              if (contextMenu) setContextMenu(null);
-            }}
+            onScroll={() => { if (contextMenu) setContextMenu(null); }}
           >
             {scratchFiles.length === 0 ? (
               <div className="beread-scratch-empty-state">
@@ -2719,9 +2360,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
                   type="button"
                   className="beread-open-folder-btn beread-scratch-empty-btn"
                   tabIndex={open ? 0 : -1}
-                  onClick={() => {
-                    void openScratchFilesFromPicker?.();
-                  }}
+                  onClick={() => { void openScratchFilesFromPicker?.(); }}
                 >
                   <PlusSmallIcon size={13} />
                   <span>打开外部文档…</span>
@@ -2730,25 +2369,14 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
             ) : (
               <div className="beread-scratch-list" role="list" aria-label="临时工作区文件">
                 {scratchFiles.map((filePath) => {
-                  const entry: ExternalFileEntry | undefined =
-                    scratchFileEntries?.[filePath];
-                  const basename =
-                    entry?.name || filePath.split('/').filter(Boolean).pop() || filePath;
+                  const entry: ExternalFileEntry | undefined = scratchFileEntries?.[filePath];
+                  const basename = entry?.name || filePath.split('/').filter(Boolean).pop() || filePath;
                   const label = displayFileName(basename);
-                  const parentDir =
-                    entry?.parentDir || getParentDir(filePath) || '/';
-                  const condensedParent = condenseHomePath(parentDir);
+                  const condensedParent = condenseHomePath(entry?.parentDir || getParentDir(filePath) || '/');
                   const isSelected = activeFilePath === filePath;
                   const isOpenInTab = openTabSet.has(filePath);
-                  const hasScratchMenu =
-                    contextMenu?.kind === 'scratch' && contextMenu.path === filePath;
-                  const rowClass = [
-                    'beread-tree-row',
-                    'is-file',
-                    'beread-scratch-row',
-                    isSelected ? 'is-selected' : '',
-                    isOpenInTab ? 'is-open-in-tab' : '',
-                  ]
+                  const hasScratchMenu = contextMenu?.kind === 'scratch' && contextMenu.path === filePath;
+                  const rowClass = ['beread-tree-row', 'is-file', 'beread-scratch-row', isSelected ? 'is-selected' : '', isOpenInTab ? 'is-open-in-tab' : '']
                     .filter(Boolean)
                     .join(' ');
 
@@ -2762,66 +2390,43 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
                       tabIndex={open ? 0 : -1}
                       title={`${label} — ${condensedParent}`}
                       style={{ '--depth': 0 } as React.CSSProperties}
-                      onClick={(e) =>
-                        handleSelectFile(filePath, { newTab: e.metaKey || e.ctrlKey })
-                      }
-                      onMouseDown={(e) => {
-                        if (e.button === 1) e.preventDefault();
-                      }}
+                      onClick={(e) => handleSelectFile(filePath, { newTab: e.metaKey || e.ctrlKey })}
+                      onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
                       onAuxClick={(e) => {
-                        if (e.button !== 1) return;
-                        const targetEl = e.target as HTMLElement | null;
-                        if (targetEl?.closest('button')) return;
+                        if (e.button !== 1 || (e.target as HTMLElement | null)?.closest('button')) return;
                         e.preventDefault();
                         handleSelectFile(filePath, { newTab: true });
                       }}
                       onKeyDown={(e) => {
-                        if (isImeComposingReactEvent(e)) return;
+                        if (isComposingKeyboardEvent(e) || e.key === 'Process') return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          handleSelectFile(filePath, {
-                            newTab: e.metaKey || e.ctrlKey,
-                          });
+                          handleSelectFile(filePath, { newTab: e.metaKey || e.ctrlKey });
                         }
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        setContextMenu({
-                          kind: 'scratch',
-                          path: filePath,
-                          x: e.clientX,
-                          y: e.clientY,
-                        });
+                        setContextMenu({ kind: 'scratch', path: filePath, x: e.clientX, y: e.clientY });
                       }}
                     >
                       <span className="beread-scratch-row-main">
                         <span className="beread-tree-label">{label}</span>
                         <span className="beread-scratch-dir">{condensedParent}</span>
                       </span>
-
                       <span className="beread-tree-trail">
-                        <span
-                          className={`beread-tree-row-actions${hasScratchMenu ? ' is-visible' : ''}`}
-                        >
+                        <span className={`beread-tree-row-actions${hasScratchMenu ? ' is-visible' : ''}`}>
                           <RowActionButton
                             title="更多操作"
                             ariaLabel={`${label} 更多操作`}
                             ariaExpanded={hasScratchMenu}
                             tabIndex={open ? 0 : -1}
                             onClick={(e) => {
-                              const rect = (
-                                e.currentTarget as HTMLElement
-                              ).getBoundingClientRect();
+                              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                               setContextMenu((prev) =>
                                 prev?.kind === 'scratch' && prev.path === filePath
                                   ? null
-                                  : {
-                                      kind: 'scratch',
-                                      path: filePath,
-                                      x: rect.left,
-                                      y: rect.bottom + 4,
-                                    }
+                                  : { kind: 'scratch', path: filePath, x: rect.left, y: rect.bottom + 4 }
                               );
                             }}
                           >
@@ -2841,121 +2446,98 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
             className={`beread-file-tree${renamingNode ? ' is-renaming' : ''}${dragVisual ? ' is-dragging' : ''}`}
             role="tree"
             onClick={(e) => {
-              if (
-                (e.target as HTMLElement).closest(
-                  '.beread-tree-row, .beread-tree-create-wrap'
-                )
-              ) {
-                return;
+              if (!(e.target as HTMLElement).closest('.beread-tree-row, .beread-tree-create-wrap')) {
+                setSelectedFolderPath(null);
               }
-              setSelectedFolderPath(null);
             }}
             onContextMenu={(e) => {
-              if (
-                (e.target as HTMLElement).closest(
-                  '.beread-tree-row, .beread-tree-create-wrap'
-                )
-              ) {
-                return;
-              }
+              if ((e.target as HTMLElement).closest('.beread-tree-row, .beread-tree-create-wrap')) return;
               e.preventDefault();
               setSelectedFolderPath(null);
               setContextMenu({ kind: 'root', x: e.clientX, y: e.clientY });
             }}
             onScroll={(e) => {
               if (contextMenu) setContextMenu(null);
-              if (isVirtualized) {
-                const nextTop = e.currentTarget.scrollTop;
-                const nextRow = findVirtualIndexForOffset(
-                  virtualLayout.offsets,
-                  visibleItems.length,
-                  nextTop
-                );
-                if (nextRow !== lastVirtualScrollRowRef.current) {
-                  lastVirtualScrollRowRef.current = nextRow;
-                  setTreeScrollTop(nextTop);
-                }
+              if (!isVirtualized) return;
+              const nextTop = e.currentTarget.scrollTop;
+              const nextRow = findVirtualIndexForOffset(virtualLayout.offsets, visibleItems.length, nextTop);
+              if (nextRow !== lastVirtualScrollRowRef.current) {
+                lastVirtualScrollRowRef.current = nextRow;
+                setTreeScrollTop(nextTop);
               }
             }}
           >
-            {creatingState &&
-              (!creatingState.parentDirPath || !hasNestedCreateAnchor) &&
-              renderInlineCreateRow(0)}
+            {creatingState && (!creatingState.parentDirPath || !hasNestedCreateAnchor) && renderInlineCreateRow(0)}
 
             {visibleItems.length === 0 ? (
               <div className="beread-tree-empty">未找到 Markdown 文档</div>
-            ) : (() => {
-              const rows = renderedSlice.map((item, sliceIdx) => {
-                const idx = virtualStart + sliceIdx;
-                const isRowRenaming = renamingNode?.path === item.node.path;
-                const isNestedCreateHere =
-                  Boolean(creatingState?.parentDirPath) &&
-                  creatingState?.parentDirPath === item.node.path;
-                return (
-                  <React.Fragment key={item.node.path}>
-                    <TreeRow
-                      item={item}
-                      rowIndex={idx}
-                      sidebarOpen={open}
-                      isSelected={!item.isDir && activeFilePath === item.node.path}
-                      isFolderSelected={item.isDir && selectedFolderPath === item.node.path}
-                      isOpenInTab={!item.isDir && openTabSet.has(item.node.path)}
-                      isAncestor={item.isDir && activeAncestorPaths.has(item.node.path)}
-                      isCreatingInside={isNestedCreateHere}
-                      hasRootGap={virtualLayout.gaps[idx] === 1}
-                      hasContextMenu={
-                        contextMenu?.kind === 'tree' && contextMenu.node.path === item.node.path
-                      }
-                      isDragSource={dragVisual?.sourcePath === item.node.path}
-                      isDropTarget={
-                        dropTarget?.kind === 'folder' && dropTarget.dirPath === item.node.path
-                      }
-                      isRenaming={isRowRenaming}
-                      renameDraft={isRowRenaming ? renameDraft : ''}
-                      renameOriginalExt={isRowRenaming ? renameOriginalExt : ''}
-                      renameError={isRowRenaming ? renameError : null}
-                      isRenamingSubmitting={isRowRenaming ? isRenamingSubmitting : false}
-                      onToggleDir={toggleDir}
-                      onSelectEmptyDir={handleSelectEmptyDir}
-                      onSelectFile={handleSelectFile}
-                      onStartRename={startRename}
-                      onChangeRenameDraft={handleChangeRenameDraft}
-                      onCommitRename={handleCommitRename}
-                      onCancelRename={cancelRename}
-                      onOpenContextMenu={handleOpenContextMenu}
-                      onTreeKeyNavigate={handleTreeKeyNavigate}
-                      onRowPointerDown={handleRowPointerDown}
-                    />
-                    {isNestedCreateHere && renderInlineCreateRow(item.depth + 1, idx)}
-                  </React.Fragment>
-                );
-              });
-
-              if (!isVirtualized) {
-                return rows;
-              }
-              return (
-                <>
-                  {topSpacerHeight > 0 && (
-                    <div
-                      className="beread-tree-virtual-spacer"
-                      data-virtual-spacer="top"
-                      style={{ height: topSpacerHeight, flexShrink: 0 }}
-                      aria-hidden="true"
-                    />
-                  )}
-                  {rows}
-                  {bottomSpacerHeight > 0 && (
-                    <div
-                      className="beread-tree-virtual-spacer"
-                      data-virtual-spacer="bottom"
-                      style={{ height: bottomSpacerHeight, flexShrink: 0 }}
-                      aria-hidden="true"
-                    />
-                  )}
-                </>
-              );
-            })()}
+            ) : (
+              <>
+                {isVirtualized && topSpacerHeight > 0 && (
+                  <div
+                    className="beread-tree-virtual-spacer"
+                    data-virtual-spacer="top"
+                    style={{ height: topSpacerHeight, flexShrink: 0 }}
+                    aria-hidden="true"
+                  />
+                )}
+                {renderedSlice.map((item, localIdx) => {
+                  const idx = virtualStart + localIdx;
+                  const isRowRenaming = renamingNode?.path === item.node.path;
+                  const isNestedCreateHere = Boolean(creatingState && creatingState.parentDirPath === item.node.path);
+                  return (
+                    <React.Fragment key={item.node.path}>
+                      <TreeRow
+                        path={item.node.path}
+                        name={item.node.name}
+                        depth={item.depth}
+                        isDir={item.isDir}
+                        isEmptyDir={item.isEmptyDir}
+                        isExpanded={item.isExpanded}
+                        collapsedCount={item.collapsedCount}
+                        guideStartLevel={item.guideStartLevel}
+                        guideEndFromLevel={item.guideEndFromLevel}
+                        isIcloudPlaceholder={Boolean(item.node.isIcloudPlaceholder)}
+                        sidebarOpen={open}
+                        isSelected={!item.isDir && activeFilePath === item.node.path}
+                        isFolderSelected={item.isDir && selectedFolderPath === item.node.path}
+                        isOpenInTab={!item.isDir && openTabSet.has(item.node.path)}
+                        isAncestor={item.isDir && activeAncestorPaths.has(item.node.path)}
+                        isCreatingInside={isNestedCreateHere}
+                        hasRootGap={virtualLayout.gaps[idx] === 1}
+                        hasContextMenu={contextMenu?.kind === 'tree' && contextMenu.node.path === item.node.path}
+                        isDragSource={dragVisual?.sourcePath === item.node.path}
+                        isDropTarget={dropTarget?.kind === 'folder' && dropTarget.dirPath === item.node.path}
+                        isRenaming={isRowRenaming}
+                        renameDraft={isRowRenaming ? renameDraft : ''}
+                        renameOriginalExt={isRowRenaming ? renameOriginalExt : ''}
+                        renameError={isRowRenaming ? renameError : null}
+                        isRenamingSubmitting={isRowRenaming ? isRenamingSubmitting : false}
+                        onToggleDir={toggleDir}
+                        onSelectEmptyDir={handleSelectEmptyDir}
+                        onSelectFile={handleSelectFile}
+                        onStartRename={handleStartRenameByPath}
+                        onChangeRenameDraft={handleChangeRenameDraft}
+                        onCommitRename={handleCommitRename}
+                        onCancelRename={cancelRename}
+                        onOpenContextMenu={handleOpenContextMenu}
+                        onTreeKeyNavigate={handleTreeKeyNavigate}
+                        onRowPointerDown={handleRowPointerDown}
+                      />
+                      {isNestedCreateHere && renderInlineCreateRow(item.depth + 1, idx)}
+                    </React.Fragment>
+                  );
+                })}
+                {isVirtualized && bottomSpacerHeight > 0 && (
+                  <div
+                    className="beread-tree-virtual-spacer"
+                    data-virtual-spacer="bottom"
+                    style={{ height: bottomSpacerHeight, flexShrink: 0 }}
+                    aria-hidden="true"
+                  />
+                )}
+              </>
+            )}
 
             {isDraggingNested && (
               <div
@@ -2968,14 +2550,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
           </div>
         )}
 
-        <OverlayScrollbar
-          getScrollElement={() =>
-            asideRef.current?.querySelector<HTMLElement>('.beread-file-tree') ??
-            null
-          }
-          topInset={4}
-          bottomInset={10}
-        />
+        <OverlayScrollbar getScrollElement={getSidebarScrollElement} topInset={4} bottomInset={10} />
 
         <div
           className="beread-sidebar-resizer"
@@ -2984,44 +2559,22 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
           onPointerMove={handleResizerPointerMove}
           onPointerUp={finishResizerDrag}
           onPointerCancel={finishResizerDrag}
+          onLostPointerCapture={finishResizerDrag}
           onDoubleClick={handleResizerDoubleClick}
         />
 
-        {contextMenu && (
+        {contextMenu && activeContextMenu && (
           <ContextMenu
             x={contextMenu.x}
             y={contextMenu.y}
-            items={contextMenuItems}
-            onClose={() => setContextMenu(null)}
+            items={activeContextMenu.items}
+            onClose={handleCloseContextMenu}
             triggerRef={contextMenu.kind === 'header' ? moreBtnRef : undefined}
-            ariaLabel={
-              contextMenu.kind === 'root'
-                ? '仓库根目录操作菜单'
-                : contextMenu.kind === 'header'
-                  ? isScratchMode
-                    ? '临时工作区操作菜单'
-                    : '文档树操作菜单'
-                  : contextMenu.kind === 'scratch'
-                    ? '临时工作区文件菜单'
-                    : `${contextMenu.node.name} 操作菜单`
-            }
+            ariaLabel={activeContextMenu.ariaLabel}
           />
         )}
-
-        {movingNode !== null && (
-          <MoveToModal
-            open
-            sourceNode={movingNode}
-            onClose={() => setMovingNode(null)}
-          />
-        )}
-
-        {assetManagerOpen && (
-          <AssetManagerModal
-            open
-            onClose={() => setAssetManagerOpen(false)}
-          />
-        )}
+        {movingNode !== null && <MoveToModal open sourceNode={movingNode} onClose={handleCloseMoveToModal} />}
+        {assetManagerOpen && <AssetManagerModal open onClose={handleCloseAssetManager} />}
 
         {dragVisual &&
           typeof document !== 'undefined' &&
@@ -3029,17 +2582,11 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
             <div
               ref={dragGhostRef}
               className="beread-tree-drag-ghost"
-              style={{
-                transform: `translate3d(${dragVisual.initialX + 12}px, ${dragVisual.initialY + 12}px, 0)`,
-              }}
+              style={{ transform: `translate3d(${dragVisual.initialX + 12}px, ${dragVisual.initialY + 12}px, 0)` }}
               aria-hidden="true"
             >
               <span className="beread-tree-drag-ghost-icon">
-                {dragVisual.sourceIsDir ? (
-                  <TivanoFolderIcon size={14} />
-                ) : (
-                  <FileDocIcon size={14} />
-                )}
+                {dragVisual.sourceIsDir ? <TivanoFolderIcon size={14} /> : <FileDocIcon size={14} />}
               </span>
               <span className="beread-tree-drag-ghost-label">{dragVisual.sourceName}</span>
             </div>,

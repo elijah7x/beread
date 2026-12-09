@@ -47,7 +47,6 @@ vi.mock('../services/bridge', () => ({
   cancelAgentTurn: vi.fn(),
   respondAgentPermission: vi.fn(),
   stopAgentSession: vi.fn(),
-  setAgentSessionModel: vi.fn(),
   invalidateCachedAgentSessions: vi.fn(),
   captureTurnSnapshot: vi.fn(),
   revertTurnSnapshot: vi.fn(),
@@ -89,12 +88,14 @@ import {
   AGENT_PREFS_STORAGE_KEY,
   ASSISTANT_SIDEBAR_WIDTH_DEFAULT,
   DEFAULT_AGENT_PERMISSION_MODE,
+  DEFAULT_ASSISTANT_LAYOUT,
   buildConversationHandoff,
   clampAssistantSidebarWidth,
   formatAgentModelPillLabel,
   matchesFilePath,
   resetPendingVaultPersistsForTests,
   useAgentStore,
+  type AssistantLayoutMode,
 } from './agentStore';
 import { useVaultStore } from './vaultStore';
 
@@ -190,7 +191,8 @@ function resetStores(): void {
 
   useAgentStore.setState({
     assistantOpen: false,
-    assistantLayout: 'floating',
+    defaultAssistantLayout: DEFAULT_ASSISTANT_LAYOUT,
+    assistantLayout: DEFAULT_ASSISTANT_LAYOUT,
     assistantSidebarWidth: ASSISTANT_SIDEBAR_WIDTH_DEFAULT,
     capsuleOpen: false,
     capsuleActiveTurnId: null,
@@ -1356,7 +1358,7 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
       providerId: 'claude',
       modelByProvider: { claude: 'sonnet', opencode: null, tivano: 'claude/sonnet' },
       permissionMode: 'vault_only',
-      assistantLayout: 'floating',
+      defaultAssistantLayout: 'floating',
       assistantSidebarWidth: 388,
     });
 
@@ -1439,53 +1441,58 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
 
     // Valid switch on codex with messages stops all live sessions, invalidates vault cache,
     // clears codex/opencode externalSessionIds while preserving claude/tivano, persists, and sets handoff.
-    useAgentStore.getState().setPermissionMode('vault_only');
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    vi.useFakeTimers();
+    try {
+      useAgentStore.getState().setPermissionMode('vault_only');
+      await vi.advanceTimersByTimeAsync(0);
 
-    expect(useAgentStore.getState().permissionMode).toBe('vault_only');
-    expect(useAgentStore.getState().sessionIdByProvider).toEqual({});
-    expect(bridge.stopAgentSession).toHaveBeenCalledWith('sess-claude-live');
-    expect(bridge.stopAgentSession).toHaveBeenCalledWith('sess-codex-live');
-    expect(bridge.invalidateCachedAgentSessions).toHaveBeenCalledWith({
-      vaultPath: VAULT_ROOT,
-    });
+      expect(useAgentStore.getState().permissionMode).toBe('vault_only');
+      expect(useAgentStore.getState().sessionIdByProvider).toEqual({});
+      expect(bridge.stopAgentSession).toHaveBeenCalledWith('sess-claude-live');
+      expect(bridge.stopAgentSession).toHaveBeenCalledWith('sess-codex-live');
+      expect(bridge.invalidateCachedAgentSessions).toHaveBeenCalledWith({
+        vaultPath: VAULT_ROOT,
+      });
 
-    const activeConv = useAgentStore
-      .getState()
-      .conversations.find((c) => c.id === 'conv-perm')!;
-    expect(activeConv.externalSessionIds).toEqual({
-      claude: 'ext-claude',
-      tivano: 'ext-tivano',
-    });
-    expect(activeConv.permissionMode).toBe('vault_only');
-    const otherConv = useAgentStore
-      .getState()
-      .conversations.find((c) => c.id === 'conv-other')!;
-    expect(otherConv.externalSessionIds).toEqual({});
-    expect(otherConv.permissionMode).toBe('vault_only');
-    expect(useAgentStore.getState().pendingHandoffReason).toBe('provider_switch');
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    expect(bridge.saveVaultChatSessions).toHaveBeenCalledWith(
-      VAULT_ROOT,
-      expect.objectContaining({
-        activeSessionId: 'conv-perm',
-        sessions: expect.arrayContaining([
-          expect.objectContaining({
-            id: 'conv-perm',
-            permissionMode: 'vault_only',
-            externalSessionIds: {
-              claude: 'ext-claude',
-              tivano: 'ext-tivano',
-            },
-          }),
-          expect.objectContaining({
-            id: 'conv-other',
-            permissionMode: 'vault_only',
-            externalSessionIds: {},
-          }),
-        ]),
-      })
-    );
+      const activeConv = useAgentStore
+        .getState()
+        .conversations.find((c) => c.id === 'conv-perm')!;
+      expect(activeConv.externalSessionIds).toEqual({
+        claude: 'ext-claude',
+        tivano: 'ext-tivano',
+      });
+      expect(activeConv.permissionMode).toBe('vault_only');
+      const otherConv = useAgentStore
+        .getState()
+        .conversations.find((c) => c.id === 'conv-other')!;
+      expect(otherConv.externalSessionIds).toEqual({});
+      expect(otherConv.permissionMode).toBe('vault_only');
+      expect(useAgentStore.getState().pendingHandoffReason).toBe('provider_switch');
+      await vi.advanceTimersByTimeAsync(350);
+      expect(bridge.saveVaultChatSessions).toHaveBeenCalledWith(
+        VAULT_ROOT,
+        expect.objectContaining({
+          activeSessionId: 'conv-perm',
+          sessions: expect.arrayContaining([
+            expect.objectContaining({
+              id: 'conv-perm',
+              permissionMode: 'vault_only',
+              externalSessionIds: {
+                claude: 'ext-claude',
+                tivano: 'ext-tivano',
+              },
+            }),
+            expect.objectContaining({
+              id: 'conv-other',
+              permissionMode: 'vault_only',
+              externalSessionIds: {},
+            }),
+          ]),
+        })
+      );
+    } finally {
+      vi.useRealTimers();
+    }
 
     // Switching on claude with messages does NOT set pendingHandoffReason
     useAgentStore.setState({
@@ -1972,7 +1979,8 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
     ).toBeUndefined();
   });
 
-  it('persists assistantLayout, assistantOpen, and clamped assistantSidebarWidth while respecting persist: false', () => {
+  it('persists defaultAssistantLayout, assistantOpen, and clamped assistantSidebarWidth while keeping session layout toggles in memory', () => {
+    expect(DEFAULT_ASSISTANT_LAYOUT).toBe('floating');
     expect(clampAssistantSidebarWidth(200)).toBe(320);
     expect(clampAssistantSidebarWidth(700)).toBe(560);
     expect(clampAssistantSidebarWidth(412.6)).toBe(413);
@@ -1981,34 +1989,38 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
 
     useAgentStore.setState({
       assistantOpen: false,
+      defaultAssistantLayout: 'floating',
       assistantLayout: 'floating',
       assistantSidebarWidth: 388,
     });
     window.localStorage.removeItem(AGENT_PREFS_STORAGE_KEY);
 
-    // openAssistant persists assistantOpen: true by default
+    // openAssistant persists assistantOpen: true and defaultAssistantLayout by default
     useAgentStore.getState().openAssistant();
     expect(useAgentStore.getState().assistantOpen).toBe(true);
-    expect(
-      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
-    ).toMatchObject({
-      assistantLayout: 'floating',
+    const afterOpen = JSON.parse(
+      window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}'
+    );
+    expect(afterOpen).toMatchObject({
+      defaultAssistantLayout: 'floating',
       assistantOpen: true,
       assistantSidebarWidth: 388,
     });
+    expect(afterOpen.assistantLayout).toBeUndefined();
 
-    // toggleAssistantLayout switches floating <-> sidebar, keeps assistantOpen: true, persists immediately
+    // toggleAssistantLayout switches floating <-> sidebar in memory only without mutating defaultAssistantLayout or storage
     useAgentStore.getState().toggleAssistantLayout();
     expect(useAgentStore.getState().assistantLayout).toBe('sidebar');
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('floating');
     expect(useAgentStore.getState().assistantOpen).toBe(true);
     expect(
       JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
     ).toMatchObject({
-      assistantLayout: 'sidebar',
+      defaultAssistantLayout: 'floating',
       assistantOpen: true,
     });
 
-    // setAssistantSidebarWidth clamps to 320..560 and persists
+    // setAssistantSidebarWidth clamps to 320..560 and persists defaultAssistantLayout (not transient session layout)
     useAgentStore.getState().setAssistantSidebarWidth(640);
     expect(useAgentStore.getState().assistantSidebarWidth).toBe(560);
     expect(
@@ -2027,15 +2039,17 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
         .assistantOpen
     ).toBe(true);
 
-    // Subsequent unrelated pref write must still preserve persisted assistantOpen: true
+    // Subsequent unrelated pref write must still preserve persisted assistantOpen: true and defaultAssistantLayout: 'floating'
     useAgentStore.getState().setAssistantSidebarWidth(420);
-    expect(
-      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
-    ).toMatchObject({
-      assistantLayout: 'sidebar',
+    const afterWidth = JSON.parse(
+      window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}'
+    );
+    expect(afterWidth).toMatchObject({
+      defaultAssistantLayout: 'floating',
       assistantOpen: true,
       assistantSidebarWidth: 420,
     });
+    expect(afterWidth.assistantLayout).toBeUndefined();
 
     // Explicit closeAssistant() persists assistantOpen: false
     useAgentStore.getState().setAssistantOpen(true, { persist: false });
@@ -2065,13 +2079,415 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
         .assistantOpen
     ).toBe(true);
 
-    // setAssistantLayout switches directly and persists
+    // setAssistantLayout switches live layout in memory only without modifying defaultAssistantLayout or storage
     useAgentStore.getState().setAssistantLayout('floating');
     expect(useAgentStore.getState().assistantLayout).toBe('floating');
-    expect(
-      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
-        .assistantLayout
-    ).toBe('floating');
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('floating');
+
+    // setDefaultAssistantLayout updates both defaultAssistantLayout and live assistantLayout and persists
+    useAgentStore.getState().setDefaultAssistantLayout('sidebar');
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
+    expect(useAgentStore.getState().assistantLayout).toBe('sidebar');
+    const afterDefaultChange = JSON.parse(
+      window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}'
+    );
+    expect(afterDefaultChange.defaultAssistantLayout).toBe('sidebar');
+    expect(afterDefaultChange.assistantLayout).toBeUndefined();
+
+    // Invalid defaultAssistantLayout values are ignored
+    useAgentStore
+      .getState()
+      .setDefaultAssistantLayout('invalid' as unknown as AssistantLayoutMode);
+    expect(useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
+    expect(useAgentStore.getState().assistantLayout).toBe('sidebar');
+  });
+
+  it('flushes the first delta of a turn immediately and batches subsequent deltas on animation frames at least ~32 ms apart', async () => {
+    vi.useFakeTimers();
+    const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame');
+    try {
+      let emitEvent!: (ev: UnifiedAgentEvent) => void;
+      let startedTurnId = '';
+      vi.mocked(bridge.sendAgentTurn).mockImplementationOnce(async (req, onEvent) => {
+        startedTurnId = req.turnId;
+        emitEvent = onEvent;
+        return 'sess-stream';
+      });
+
+      await useAgentStore.getState().sendPrompt('Stream batching');
+      expect(startedTurnId).toBeTruthy();
+
+      const contentSnapshots: string[] = [];
+      const unsubscribe = useAgentStore.subscribe((state, prevState) => {
+        const curText = state.messages.at(-1)?.displayContent ?? '';
+        const prevText = prevState.messages.at(-1)?.displayContent ?? '';
+        if (curText !== prevText) {
+          contentSnapshots.push(curText);
+        }
+      });
+
+      try {
+        // First delta flushes synchronously without waiting for a timer or frame
+        emitEvent({ type: 'text_delta', turnId: startedTurnId, text: 'Hello' });
+        expect(useAgentStore.getState().messages.at(-1)?.displayContent).toBe('Hello');
+        expect(contentSnapshots).toEqual(['Hello']);
+
+        // Subsequent deltas within < 32ms are buffered
+        vi.advanceTimersByTime(10);
+        emitEvent({ type: 'text_delta', turnId: startedTurnId, text: ', ' });
+        vi.advanceTimersByTime(10);
+        emitEvent({ type: 'text_delta', turnId: startedTurnId, text: 'world' });
+        vi.advanceTimersByTime(10); // total 30ms since first flush (< 32ms)
+        expect(useAgentStore.getState().messages.at(-1)?.displayContent).toBe('Hello');
+        expect(contentSnapshots).toEqual(['Hello']);
+
+        // After >= 32ms + next animation frame, buffered deltas flush once together
+        vi.advanceTimersByTime(20); // total 50ms: 32ms timer + 16ms rAF
+        expect(rafSpy).toHaveBeenCalled();
+        expect(useAgentStore.getState().messages.at(-1)?.displayContent).toBe('Hello, world');
+        expect(contentSnapshots).toEqual(['Hello', 'Hello, world']);
+
+        // After >= 32ms idle, multiple deltas in the same frame batch into a single rAF flush
+        vi.advanceTimersByTime(40);
+        const rafCountBefore = rafSpy.mock.calls.length;
+        emitEvent({ type: 'text_delta', turnId: startedTurnId, text: '!' });
+        emitEvent({ type: 'text_delta', turnId: startedTurnId, text: ' How' });
+        emitEvent({ type: 'thinking_delta', turnId: startedTurnId, text: 'plan' });
+        expect(useAgentStore.getState().messages.at(-1)?.displayContent).toBe('Hello, world');
+        expect(rafSpy.mock.calls.length).toBe(rafCountBefore + 1);
+
+        vi.advanceTimersByTime(16);
+        expect(useAgentStore.getState().messages.at(-1)?.displayContent).toBe(
+          'Hello, world! How'
+        );
+        expect(useAgentStore.getState().messages.at(-1)?.thinking).toBe('plan');
+        expect(contentSnapshots).toEqual([
+          'Hello',
+          'Hello, world',
+          'Hello, world! How',
+        ]);
+
+        // turn_complete synchronously flushes any remaining buffered delta
+        emitEvent({ type: 'text_delta', turnId: startedTurnId, text: ' are you?' });
+        emitEvent({ type: 'turn_complete', turnId: startedTurnId });
+        expect(useAgentStore.getState().messages.at(-1)?.displayContent).toBe(
+          'Hello, world! How are you?'
+        );
+        expect(useAgentStore.getState().messages.at(-1)?.turnStatus).toBe('complete');
+      } finally {
+        unsubscribe();
+      }
+    } finally {
+      rafSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('settles streaming state and surfaces error on the turn when captureTurnSnapshot throws', async () => {
+    vi.mocked(bridge.isTauriRuntime).mockReturnValue(false);
+    vi.mocked(bridge.captureTurnSnapshot).mockRejectedValueOnce(
+      new Error('Snapshot disk full')
+    );
+
+    const prevMsgCount = useAgentStore.getState().messages.length;
+    const aborted = await useAgentStore
+      .getState()
+      .sendPrompt('Edit with snapshot error', { surface: 'capsule' });
+
+    expect(aborted).toBeNull();
+    expect(bridge.sendAgentTurn).not.toHaveBeenCalled();
+    const state = useAgentStore.getState();
+    expect(state.isStreaming).toBe(false);
+    expect(state.activeTurnId).toBeNull();
+    expect(state.capsuleActiveTurnId).toBeNull();
+    expect(state.messages).toHaveLength(prevMsgCount);
+    expect(state.lastError).toMatchObject({
+      recoverable: true,
+      retryPrompt: 'Edit with snapshot error',
+      retrySurface: 'capsule',
+    });
+    expect(state.lastError?.turnId).toBeTruthy();
+    expect(state.lastError?.message).toContain('Snapshot disk full');
+
+    // UI is not deadlocked: a subsequent prompt succeeds once snapshot works
+    vi.mocked(bridge.captureTurnSnapshot).mockResolvedValueOnce(undefined);
+    vi.mocked(bridge.sendAgentTurn).mockImplementationOnce(async (req, onEvent) => {
+      onEvent({ type: 'text_delta', turnId: req.turnId, text: 'Recovered' });
+      onEvent({ type: 'turn_complete', turnId: req.turnId });
+      return 'sess-recovered';
+    });
+    const nextTurnId = await useAgentStore.getState().sendPrompt('Try again');
+    expect(nextTurnId).toBeTruthy();
+    expect(useAgentStore.getState().isStreaming).toBe(false);
+    expect(useAgentStore.getState().messages.at(-1)?.displayContent).toBe('Recovered');
+  });
+
+  it('keeps permission card actionable and surfaces error when respondPermission IPC fails, then removes it on retry success', async () => {
+    let emitEvent!: (ev: UnifiedAgentEvent) => void;
+    let startedTurnId = '';
+    vi.mocked(bridge.sendAgentTurn).mockImplementationOnce(async (req, onEvent) => {
+      startedTurnId = req.turnId;
+      emitEvent = onEvent;
+      onEvent({
+        type: 'session_ready',
+        sessionId: 'sess-perm-card',
+        providerId: 'claude',
+      });
+      onEvent({
+        type: 'permission_request',
+        turnId: req.turnId,
+        requestId: 'perm-retry-1',
+        action: 'write',
+        target: FILE_A,
+        detail: 'Edit note.md',
+      });
+      return 'sess-perm-card';
+    });
+
+    await useAgentStore.getState().sendPrompt('Need approval');
+    expect(useAgentStore.getState().pendingPermissions).toHaveLength(1);
+    expect(useAgentStore.getState().pendingPermissions[0]?.requestId).toBe('perm-retry-1');
+
+    // First attempt fails -> card stays pending/actionable and lastError surfaces failure
+    vi.mocked(bridge.respondAgentPermission).mockRejectedValueOnce(
+      new Error('IPC channel closed')
+    );
+    await useAgentStore.getState().respondPermission('perm-retry-1', true);
+
+    const afterFail = useAgentStore.getState();
+    expect(afterFail.pendingPermissions).toHaveLength(1);
+    expect(afterFail.pendingPermissions[0]).toMatchObject({
+      requestId: 'perm-retry-1',
+      status: 'pending',
+    });
+    expect(afterFail.lastError?.message).toContain('IPC channel closed');
+    expect(afterFail.lastError?.turnId).toBe(startedTurnId);
+
+    // Retry succeeds -> card is removed and permission error clears
+    vi.mocked(bridge.respondAgentPermission).mockResolvedValueOnce(undefined);
+    await useAgentStore.getState().respondPermission('perm-retry-1', true);
+
+    expect(bridge.respondAgentPermission).toHaveBeenCalledTimes(2);
+    expect(bridge.respondAgentPermission).toHaveBeenNthCalledWith(
+      1,
+      'sess-perm-card',
+      'perm-retry-1',
+      true
+    );
+    expect(bridge.respondAgentPermission).toHaveBeenNthCalledWith(
+      2,
+      'sess-perm-card',
+      'perm-retry-1',
+      true
+    );
+    expect(useAgentStore.getState().pendingPermissions).toEqual([]);
+    expect(useAgentStore.getState().lastError).toBeNull();
+
+    emitEvent({ type: 'turn_complete', turnId: startedTurnId });
+  });
+
+  it('drops late async results when vault path or session id changes mid-flight', async () => {
+    const VAULT_B = '/other-vault';
+
+    // 1. Vault switch during flushDirtyBeforeAiTurn aborts without writing to Vault B
+    let resolveFlush!: () => void;
+    const flushSpy = vi
+      .spyOn(useVaultStore.getState(), 'flushDirtyBeforeAiTurn')
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveFlush = resolve;
+          })
+      );
+
+    try {
+      const pFlush = useAgentStore.getState().sendPrompt('Vault A before flush');
+      useVaultStore.setState({ vaultPath: VAULT_B, activePath: `${VAULT_B}/b.md` });
+      useAgentStore.setState({
+        loadedVaultPath: VAULT_B,
+        conversations: [],
+        activeConversationId: null,
+        messages: [],
+        sessionIdByProvider: {},
+        activeTurnId: null,
+        isStreaming: false,
+        lastError: null,
+      });
+      resolveFlush();
+      const flushResult = await pFlush;
+
+      expect(flushResult).toBeNull();
+      expect(bridge.sendAgentTurn).not.toHaveBeenCalled();
+      expect(useAgentStore.getState().loadedVaultPath).toBe(VAULT_B);
+      expect(useAgentStore.getState().messages).toEqual([]);
+      expect(useAgentStore.getState().conversations).toEqual([]);
+      expect(useAgentStore.getState().lastError).toBeNull();
+    } finally {
+      flushSpy.mockRestore();
+    }
+
+    // 2. Vault switch while sendAgentTurn is streaming drops all late events and resolution
+    resetStores();
+    const handleExternalSpy = vi
+      .spyOn(useVaultStore.getState(), 'handleExternalFileChange')
+      .mockResolvedValue(undefined);
+
+    try {
+      let capturedVaultPath = '';
+      let emitEvent!: (ev: UnifiedAgentEvent) => void;
+      let resolveSend!: (sid: string) => void;
+      let startedTurnId = '';
+      vi.mocked(bridge.sendAgentTurn).mockImplementationOnce((req, onEvent) => {
+        capturedVaultPath = req.vaultPath;
+        startedTurnId = req.turnId;
+        emitEvent = onEvent;
+        return new Promise<string>((resolve) => {
+          resolveSend = resolve;
+        });
+      });
+
+      const pStream = useAgentStore.getState().sendPrompt('Vault A streaming');
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(capturedVaultPath).toBe(VAULT_ROOT);
+
+      // Switch to Vault B while turn is in flight
+      useVaultStore.setState({ vaultPath: VAULT_B, activePath: `${VAULT_B}/b.md` });
+      useAgentStore.setState({
+        loadedVaultPath: VAULT_B,
+        conversations: [],
+        activeConversationId: null,
+        messages: [],
+        sessionIdByProvider: {},
+        turnDiffsByTurnId: {},
+        pendingPermissions: [],
+        activeTurnId: null,
+        isStreaming: false,
+        lastError: null,
+      });
+
+      emitEvent({ type: 'text_delta', turnId: startedTurnId, text: 'Late from A' });
+      emitEvent({
+        type: 'permission_request',
+        turnId: startedTurnId,
+        requestId: 'perm-stale-a',
+        action: 'write',
+        target: FILE_A,
+        detail: 'stale',
+      });
+      emitEvent({
+        type: 'turn_diffs',
+        turnId: startedTurnId,
+        vaultRoot: VAULT_ROOT,
+        diffs: [],
+      });
+      emitEvent({
+        type: 'file_touched',
+        turnId: startedTurnId,
+        path: FILE_A,
+        kind: 'write',
+      });
+      emitEvent({ type: 'turn_complete', turnId: startedTurnId });
+      resolveSend('sess-from-a');
+      await pStream;
+
+      const vaultBState = useAgentStore.getState();
+      expect(vaultBState.loadedVaultPath).toBe(VAULT_B);
+      expect(vaultBState.messages).toEqual([]);
+      expect(vaultBState.conversations).toEqual([]);
+      expect(vaultBState.sessionIdByProvider).toEqual({});
+      expect(vaultBState.pendingPermissions).toEqual([]);
+      expect(vaultBState.turnDiffsByTurnId).toEqual({});
+      expect(vaultBState.lastError).toBeNull();
+      expect(handleExternalSpy).not.toHaveBeenCalled();
+
+      // 3. Session id change mid-flight drops late events/errors from the old session
+      resetStores();
+      useAgentStore.setState({
+        sessionIdByProvider: { claude: 'sess-origin' },
+      });
+      let emitOldSessionEvent!: (ev: UnifiedAgentEvent) => void;
+      let resolveOldSession!: (sid: string) => void;
+      let oldTurnId = '';
+      vi.mocked(bridge.sendAgentTurn).mockImplementationOnce((req, onEvent) => {
+        oldTurnId = req.turnId;
+        emitOldSessionEvent = onEvent;
+        return new Promise<string>((resolve) => {
+          resolveOldSession = resolve;
+        });
+      });
+
+      const pOldSess = useAgentStore.getState().sendPrompt('Old session turn');
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Replace live session id for activeProvider while turn is in flight
+      useAgentStore.setState({
+        sessionIdByProvider: { claude: 'sess-replaced' },
+      });
+
+      emitOldSessionEvent({
+        type: 'text_delta',
+        turnId: oldTurnId,
+        text: 'Must be dropped',
+      });
+      emitOldSessionEvent({
+        type: 'turn_error',
+        turnId: oldTurnId,
+        code: 'STALE_ERROR',
+        message: 'Old session failed',
+        recoverable: true,
+      });
+      resolveOldSession('sess-origin');
+      await pOldSess;
+
+      expect(useAgentStore.getState().sessionIdByProvider.claude).toBe('sess-replaced');
+      expect(useAgentStore.getState().lastError).toBeNull();
+      expect(useAgentStore.getState().messages.at(-1)?.displayContent).toBe('');
+
+      // 4. Vault switch during revertTurn drops late state write and file refresh
+      resetStores();
+      let resolveRevert!: (res: { turnId: string; revertedPaths: string[] }) => void;
+      vi.mocked(bridge.revertTurnSnapshot).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRevert = resolve;
+          })
+      );
+      useAgentStore.setState({
+        turnDiffsByTurnId: {
+          'turn-a': [
+            { path: FILE_A, relPath: 'note.md', diffs: [] },
+          ],
+        },
+      });
+      const pRevert = useAgentStore.getState().revertTurn('turn-a');
+
+      const vaultBDiffs: FileBlockDiffs[] = [
+        { path: `${VAULT_B}/b.md`, relPath: 'b.md', diffs: [] },
+      ];
+      useVaultStore.setState({ vaultPath: VAULT_B, activePath: `${VAULT_B}/b.md` });
+      useAgentStore.setState({
+        loadedVaultPath: VAULT_B,
+        turnDiffsByTurnId: { 'turn-b': vaultBDiffs },
+        messages: [],
+        conversations: [],
+        lastError: null,
+      });
+
+      resolveRevert({ turnId: 'turn-a', revertedPaths: ['note.md'] });
+      await pRevert;
+
+      expect(useAgentStore.getState().turnDiffsByTurnId).toEqual({
+        'turn-b': vaultBDiffs,
+      });
+      expect(useAgentStore.getState().lastError).toBeNull();
+      expect(handleExternalSpy).not.toHaveBeenCalled();
+    } finally {
+      handleExternalSpy.mockRestore();
+    }
   });
 });
 
@@ -2112,7 +2528,15 @@ describe('agentStore permissionMode localStorage hydration', () => {
     expect(modDefault.useAgentStore.getState().permissionMode).toBe('full_access');
   });
 
-  it('hydrates assistantLayout, assistantOpen, and clamped assistantSidebarWidth on startup', async () => {
+  it('defaults native cold-start layout to floating and ignores legacy transient assistantLayout key', async () => {
+    window.localStorage.removeItem(AGENT_PREFS_STORAGE_KEY);
+    vi.resetModules();
+    const modFresh = await import('./agentStore');
+    expect(modFresh.DEFAULT_ASSISTANT_LAYOUT).toBe('floating');
+    expect(modFresh.useAgentStore.getState().defaultAssistantLayout).toBe('floating');
+    expect(modFresh.useAgentStore.getState().assistantLayout).toBe('floating');
+
+    // Legacy transient assistantLayout: 'sidebar' without defaultAssistantLayout must NOT override native floating default
     window.localStorage.setItem(
       AGENT_PREFS_STORAGE_KEY,
       JSON.stringify({
@@ -2123,23 +2547,85 @@ describe('agentStore permissionMode localStorage hydration', () => {
       })
     );
     vi.resetModules();
-    const modHydrated = await import('./agentStore');
-    expect(modHydrated.useAgentStore.getState().assistantLayout).toBe('sidebar');
-    expect(modHydrated.useAgentStore.getState().assistantOpen).toBe(true);
-    expect(modHydrated.useAgentStore.getState().assistantSidebarWidth).toBe(452);
+    const modLegacy = await import('./agentStore');
+    expect(modLegacy.useAgentStore.getState().defaultAssistantLayout).toBe('floating');
+    expect(modLegacy.useAgentStore.getState().assistantLayout).toBe('floating');
+    expect(modLegacy.useAgentStore.getState().assistantOpen).toBe(true);
+    expect(modLegacy.useAgentStore.getState().assistantSidebarWidth).toBe(452);
 
+    // Invalid defaultAssistantLayout falls back to floating and clamps width
     window.localStorage.setItem(
       AGENT_PREFS_STORAGE_KEY,
       JSON.stringify({
-        assistantLayout: 'invalid-layout',
+        defaultAssistantLayout: 'invalid-layout',
         assistantOpen: 'yes',
         assistantSidebarWidth: 999,
       })
     );
     vi.resetModules();
     const modClamped = await import('./agentStore');
+    expect(modClamped.useAgentStore.getState().defaultAssistantLayout).toBe('floating');
     expect(modClamped.useAgentStore.getState().assistantLayout).toBe('floating');
     expect(modClamped.useAgentStore.getState().assistantOpen).toBe(false);
     expect(modClamped.useAgentStore.getState().assistantSidebarWidth).toBe(560);
+  });
+
+  it('keeps panel toggleAssistantLayout transient across simulated cold reload while restoring defaultAssistantLayout', async () => {
+    window.localStorage.removeItem(AGENT_PREFS_STORAGE_KEY);
+    vi.resetModules();
+    const modFirst = await import('./agentStore');
+    expect(modFirst.useAgentStore.getState().defaultAssistantLayout).toBe('floating');
+    expect(modFirst.useAgentStore.getState().assistantLayout).toBe('floating');
+
+    // In-session panel toggle switches to sidebar without changing persisted defaultAssistantLayout
+    modFirst.useAgentStore.getState().toggleAssistantLayout();
+    expect(modFirst.useAgentStore.getState().assistantLayout).toBe('sidebar');
+    expect(modFirst.useAgentStore.getState().defaultAssistantLayout).toBe('floating');
+    expect(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY)).toBeNull();
+
+    // Even if another pref write happens while temporarily in sidebar, defaultAssistantLayout stays floating
+    modFirst.useAgentStore.getState().setAssistantSidebarWidth(440);
+    const saved = JSON.parse(
+      window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}'
+    );
+    expect(saved.defaultAssistantLayout).toBe('floating');
+    expect(saved.assistantLayout).toBeUndefined();
+
+    // Simulated cold restart restores defaultAssistantLayout ('floating')
+    vi.resetModules();
+    const modReloaded = await import('./agentStore');
+    expect(modReloaded.useAgentStore.getState().defaultAssistantLayout).toBe('floating');
+    expect(modReloaded.useAgentStore.getState().assistantLayout).toBe('floating');
+    expect(modReloaded.useAgentStore.getState().assistantSidebarWidth).toBe(440);
+  });
+
+  it('persists setDefaultAssistantLayout("sidebar") for both live session and cold restarts', async () => {
+    window.localStorage.removeItem(AGENT_PREFS_STORAGE_KEY);
+    vi.resetModules();
+    const modFirst = await import('./agentStore');
+
+    modFirst.useAgentStore.getState().setDefaultAssistantLayout('sidebar');
+    expect(modFirst.useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
+    expect(modFirst.useAgentStore.getState().assistantLayout).toBe('sidebar');
+    expect(
+      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
+        .defaultAssistantLayout
+    ).toBe('sidebar');
+
+    // Simulated cold restart hydrates both defaultAssistantLayout and assistantLayout as 'sidebar'
+    vi.resetModules();
+    const modRestarted = await import('./agentStore');
+    expect(modRestarted.useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
+    expect(modRestarted.useAgentStore.getState().assistantLayout).toBe('sidebar');
+
+    // Temporary in-session toggle to floating does not overwrite defaultAssistantLayout: 'sidebar'
+    modRestarted.useAgentStore.getState().toggleAssistantLayout();
+    expect(modRestarted.useAgentStore.getState().assistantLayout).toBe('floating');
+    expect(modRestarted.useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
+
+    vi.resetModules();
+    const modRestartedAgain = await import('./agentStore');
+    expect(modRestartedAgain.useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
+    expect(modRestartedAgain.useAgentStore.getState().assistantLayout).toBe('sidebar');
   });
 });

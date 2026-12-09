@@ -128,17 +128,10 @@ body.is-resizing-ai * {
   padding: 0;
   border-radius: 999px;
   border: 0;
-  background-color: var(--beread-ai-panel-orb-bg, var(--beread-ai-panel-bg, rgba(238, 241, 246, 0.91)));
-  backdrop-filter: var(--beread-ai-panel-backdrop, blur(28px) saturate(1.38));
-  -webkit-backdrop-filter: var(--beread-ai-panel-backdrop, blur(28px) saturate(1.38));
-  box-shadow: var(
-    --beread-ai-panel-orb-shadow,
-    0 0 0 0.5px rgba(26, 40, 62, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.42),
-    0 8px 20px -4px rgba(15, 28, 48, 0.20),
-    0 2px 6px rgba(15, 28, 48, 0.08)
-  );
+  background-color: var(--beread-ai-panel-orb-bg);
+  backdrop-filter: var(--beread-ai-panel-backdrop);
+  -webkit-backdrop-filter: var(--beread-ai-panel-backdrop);
+  box-shadow: var(--beread-ai-panel-orb-shadow);
   color: var(--beread-text-primary);
   display: inline-flex;
   align-items: center;
@@ -152,6 +145,8 @@ body.is-resizing-ai * {
     transform 180ms var(--beread-ease-open),
     opacity 160ms var(--beread-ease-close),
     visibility 0ms linear 0ms,
+    backdrop-filter 0ms linear 0ms,
+    -webkit-backdrop-filter 0ms linear 0ms,
     background-color 150ms var(--beread-ease-snappy),
     border-color 150ms var(--beread-ease-snappy),
     color 150ms var(--beread-ease-snappy),
@@ -159,7 +154,7 @@ body.is-resizing-ai * {
 }
 
 .beread-orb-btn:hover:not(.is-concealed) {
-  background-color: var(--beread-ai-panel-orb-hover-bg, rgba(246, 248, 252, 0.96));
+  background-color: var(--beread-ai-panel-orb-hover-bg);
   transform: translateY(-1px);
 }
 
@@ -177,10 +172,14 @@ body.is-resizing-ai * {
   visibility: hidden;
   transform: scale(0.84);
   pointer-events: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   transition:
     transform 160ms var(--beread-ease-close),
     opacity 150ms var(--beread-ease-close),
     visibility 0ms linear 160ms,
+    backdrop-filter 0ms linear 160ms,
+    -webkit-backdrop-filter 0ms linear 160ms,
     background-color 150ms var(--beread-ease-snappy);
 }
 
@@ -203,36 +202,36 @@ body.is-resizing-ai * {
   height: 7px;
   border-radius: 999px;
   background-color: var(--beread-accent-primary);
-  box-shadow: 0 0 0 2px var(--beread-ai-panel-bg-solid, #eef1f6);
+  box-shadow: 0 0 0 2px var(--beread-ai-panel-bg-solid);
   pointer-events: none;
   animation: beread-orb-breathe 1.6s ease-in-out infinite;
 }
 
-.beread-orb-tooltip {
+.beread-orb-tooltip,
+.beread-orb-toast {
   position: absolute;
-  right: 0;
-  bottom: calc(100% + 10px);
-  padding: 5px 9px;
-  border-radius: 8px;
-  background-color: var(--beread-bg-popover, rgba(255, 255, 255, 0.94));
+  background-color: var(--beread-bg-popover);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   border: 0;
   box-shadow:
     inset 0 0 0 1px var(--beread-rim-floating),
-    var(
-      --beread-shadow-popover,
-      0 2px 6px rgba(0, 0, 0, 0.06),
-      0 10px 26px rgba(0, 0, 0, 0.12)
-    );
+    var(--beread-shadow-popover);
   color: var(--beread-text-primary);
-  font-size: 11.5px;
-  font-weight: 500;
   white-space: nowrap;
   opacity: 0;
   visibility: hidden;
-  transform: translateY(4px);
   pointer-events: none;
+}
+
+.beread-orb-tooltip {
+  right: 0;
+  bottom: calc(100% + 10px);
+  padding: 5px 9px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  transform: translateY(4px);
   transition:
     opacity 140ms var(--beread-ease-snappy),
     transform 140ms var(--beread-ease-snappy),
@@ -266,7 +265,6 @@ body.is-resizing-ai * {
 /* Completion Toast Sliding Out Left of the Orb */
 
 .beread-orb-toast {
-  position: absolute;
   right: calc(100% + 10px);
   display: inline-flex;
   align-items: center;
@@ -274,28 +272,14 @@ body.is-resizing-ai * {
   height: 36px;
   padding: 0 13px;
   border-radius: 999px;
-  background-color: var(--beread-bg-popover, rgba(255, 255, 255, 0.94));
-  backdrop-filter: var(--beread-backdrop-popover, blur(22px) saturate(1.25));
-  -webkit-backdrop-filter: var(--beread-backdrop-popover, blur(22px) saturate(1.25));
-  border: 0;
-  box-shadow:
-    inset 0 0 0 1px var(--beread-rim-floating),
-    var(
-      --beread-shadow-popover,
-      0 2px 6px rgba(0, 0, 0, 0.06),
-      0 10px 26px rgba(0, 0, 0, 0.12)
-    );
-  color: var(--beread-text-primary);
   font-size: 12px;
-  white-space: nowrap;
-  opacity: 0;
-  visibility: hidden;
   transform: translateX(12px);
-  pointer-events: none;
   transition:
     opacity 200ms var(--beread-ease-open),
     transform 220ms var(--beread-ease-open),
-    visibility 0ms linear 200ms;
+    visibility 0ms linear 200ms,
+    backdrop-filter 0ms linear 200ms,
+    -webkit-backdrop-filter 0ms linear 200ms;
 }
 
 .beread-orb-toast.is-visible {
@@ -303,10 +287,14 @@ body.is-resizing-ai * {
   visibility: visible;
   transform: translateX(0);
   pointer-events: auto;
+  backdrop-filter: var(--beread-backdrop-popover);
+  -webkit-backdrop-filter: var(--beread-backdrop-popover);
   transition:
     opacity 200ms var(--beread-ease-open),
     transform 220ms var(--beread-ease-open),
-    visibility 0ms linear 0ms;
+    visibility 0ms linear 0ms,
+    backdrop-filter 0ms linear 0ms,
+    -webkit-backdrop-filter 0ms linear 0ms;
 }
 
 .beread-orb-toast-dot {
@@ -344,7 +332,7 @@ body.is-resizing-ai * {
 }
 
 .beread-orb-toast-link.is-muted:hover {
-  background-color: var(--beread-bg-control-hover, var(--beread-bg-hover, rgba(0, 0, 0, 0.05)));
+  background-color: var(--beread-bg-control-hover);
   color: var(--beread-text-primary);
 }
 
@@ -422,8 +410,8 @@ body.is-resizing-ai * {
 }
 
 .beread-ai-mod-btn.is-accept:hover {
-  color: var(--beread-status-added, #10a893);
-  background-color: var(--beread-status-added-soft, rgba(16, 168, 147, 0.12));
+  color: var(--beread-status-added);
+  background-color: var(--beread-status-added-soft);
 }
 
 .beread-ai-mod-btn.is-undo:hover {
@@ -474,7 +462,7 @@ html[data-ai-typing='true'] .beread-orb-stream-dot {
 
 @media (prefers-reduced-transparency: reduce) {
   .beread-orb-btn {
-    background-color: var(--beread-ai-panel-bg-solid, #eef1f6);
+    background-color: var(--beread-ai-panel-bg-solid);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }

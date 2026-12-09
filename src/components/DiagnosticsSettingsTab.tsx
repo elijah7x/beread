@@ -7,6 +7,19 @@ import {
   ExternalRevealIcon,
   ResetCounterClockwiseIcon,
 } from './ChromeIcons';
+import {
+  SettingsBadge,
+  SettingsButton,
+  SettingsEmptyState,
+  SettingsInlineConfirmAction,
+  SettingsNotice,
+  SettingsPanel,
+  SettingsRow,
+  SettingsSection,
+  SettingsSegmentedSelect,
+  SettingsStorageRow,
+  formatErrorMessage,
+} from './SettingsPrimitives';
 
 interface DiagnosticsSettingsTabProps {
   isOpen?: boolean;
@@ -36,10 +49,8 @@ function formatCompactLogTime(timestamp: string | null | undefined): string {
   const parsed = Date.parse(timestamp);
   if (!Number.isNaN(parsed)) {
     const d = new Date(parsed);
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    const ss = String(d.getSeconds()).padStart(2, '0');
-    return `${hh}:${mm}:${ss}`;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
   return timestamp;
 }
@@ -53,6 +64,29 @@ function normalizeLevelTag(level: string | null | undefined): string {
   return 'INFO';
 }
 
+function useTransientFlag(durationMs: number): [boolean, () => void] {
+  const [active, setActive] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    []
+  );
+
+  const trigger = () => {
+    setActive(true);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      setActive(false);
+      timerRef.current = null;
+    }, durationMs);
+  };
+
+  return [active, trigger];
+}
+
 export const DiagnosticsSettingsTab: React.FC<DiagnosticsSettingsTabProps> = ({
   isOpen = true,
 }) => {
@@ -60,29 +94,18 @@ export const DiagnosticsSettingsTab: React.FC<DiagnosticsSettingsTabProps> = ({
   const updateCacheUsage = useAppMetaStore((s) => s.updateCacheUsage);
   const recentLogs = useAppMetaStore((s) => s.recentLogs);
   const isLoadingLogs = useAppMetaStore((s) => s.isLoadingLogs);
-  const refreshDiagnostics = useAppMetaStore((s) => s.refreshDiagnostics);
-  const loadRecentLogs = useAppMetaStore((s) => s.loadRecentLogs);
-  const openLogDir = useAppMetaStore((s) => s.openLogDir);
-  const clearOldLogs = useAppMetaStore((s) => s.clearOldLogs);
-  const clearUpdateCache = useAppMetaStore((s) => s.clearUpdateCache);
-  const setLogLevel = useAppMetaStore((s) => s.setLogLevel);
-  const copyDiagnosticsSummary = useAppMetaStore((s) => s.copyDiagnosticsSummary);
-  const exportDiagnosticsLog = useAppMetaStore((s) => s.exportDiagnosticsLog);
 
   const [confirmClearLogs, setConfirmClearLogs] = useState(false);
   const [confirmClearCache, setConfirmClearCache] = useState(false);
   const [isClearingLogs, setIsClearingLogs] = useState(false);
   const [isClearingCache, setIsClearingCache] = useState(false);
   const [isExportingDiagnostics, setIsExportingDiagnostics] = useState(false);
-  const [exportedDiagnostics, setExportedDiagnostics] = useState(false);
-  const [copiedSummary, setCopiedSummary] = useState(false);
+  const [exportedDiagnostics, triggerExported] = useTransientFlag(2500);
+  const [copiedSummary, triggerCopied] = useTransientFlag(2000);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
   const [levelFilter, setLevelFilter] = useState<LogFilterLevel>('all');
   const [searchQuery, setSearchQuery] = useState('');
-
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (!isOpen) {
@@ -91,31 +114,18 @@ export const DiagnosticsSettingsTab: React.FC<DiagnosticsSettingsTabProps> = ({
       setActionFeedback(null);
       return;
     }
-    void refreshDiagnostics();
-    void loadRecentLogs();
-  }, [isOpen, refreshDiagnostics, loadRecentLogs]);
+    const meta = useAppMetaStore.getState();
+    void meta.refreshDiagnostics();
+    void meta.loadRecentLogs();
+  }, [isOpen]);
 
   useEffect(() => {
-    if (logInfo?.level) {
-      setCachedFrontendLogLevel(logInfo.level);
-    }
+    if (logInfo?.level) setCachedFrontendLogLevel(logInfo.level);
   }, [logInfo?.level]);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-      }
-      if (exportTimerRef.current !== null) {
-        clearTimeout(exportTimerRef.current);
-      }
-    };
-  }, []);
 
   const logDir = logInfo?.logDir ?? '';
   const logTotalBytes = logInfo?.totalBytes ?? 0;
   const logCleanableBytes = logInfo?.cleanableBytes ?? 0;
-
   const cacheTotalBytes = updateCacheUsage?.totalBytes ?? 0;
   const cacheCleanableBytes = updateCacheUsage?.cleanableBytes ?? 0;
 
@@ -134,66 +144,45 @@ export const DiagnosticsSettingsTab: React.FC<DiagnosticsSettingsTabProps> = ({
         return false;
       }
       if (!keyword) return true;
-      const target = (entry.target ?? '').toLowerCase();
-      const message = (entry.message ?? '').toLowerCase();
       return (
-        target.includes(keyword) ||
-        message.includes(keyword) ||
+        (entry.target ?? '').toLowerCase().includes(keyword) ||
+        (entry.message ?? '').toLowerCase().includes(keyword) ||
         normalized.toLowerCase().includes(keyword)
       );
     });
   }, [recentLogs, levelFilter, searchQuery]);
 
-  const handleConfirmClearLogs = async () => {
-    if (isClearingLogs) return;
-    setIsClearingLogs(true);
+  const runClearAction = async (
+    busy: boolean,
+    setBusy: (v: boolean) => void,
+    setConfirm: (v: boolean) => void,
+    errorPrefix: string,
+    task: () => Promise<unknown>
+  ) => {
+    if (busy) return;
+    setBusy(true);
     setActionFeedback(null);
     try {
-      await clearOldLogs();
-      setConfirmClearLogs(false);
+      await task();
+      setConfirm(false);
     } catch (err) {
-      const detail = err instanceof Error && err.message ? err.message : String(err);
-      setActionFeedback(`清理日志失败：${detail}`);
+      setActionFeedback(`${errorPrefix}：${formatErrorMessage(err)}`);
     } finally {
-      setIsClearingLogs(false);
-    }
-  };
-
-  const handleConfirmClearCache = async () => {
-    if (isClearingCache) return;
-    setIsClearingCache(true);
-    setActionFeedback(null);
-    try {
-      await clearUpdateCache();
-      setConfirmClearCache(false);
-    } catch (err) {
-      const detail = err instanceof Error && err.message ? err.message : String(err);
-      setActionFeedback(`清理更新缓存失败：${detail}`);
-    } finally {
-      setIsClearingCache(false);
+      setBusy(false);
     }
   };
 
   const handleCopySummary = async () => {
     setActionFeedback(null);
     try {
-      const ok = await copyDiagnosticsSummary();
+      const ok = await useAppMetaStore.getState().copyDiagnosticsSummary();
       if (!ok) {
         setActionFeedback('复制诊断摘要失败：剪贴板不可用');
         return;
       }
-      setCopiedSummary(true);
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = setTimeout(() => {
-        setCopiedSummary(false);
-        copyTimerRef.current = null;
-      }, 2000);
+      triggerCopied();
     } catch (err) {
-      setActionFeedback(
-        `复制诊断摘要失败：${err instanceof Error ? err.message : String(err)}`
-      );
+      setActionFeedback(`复制诊断摘要失败：${formatErrorMessage(err)}`);
     }
   };
 
@@ -202,21 +191,11 @@ export const DiagnosticsSettingsTab: React.FC<DiagnosticsSettingsTabProps> = ({
     setIsExportingDiagnostics(true);
     setActionFeedback(null);
     try {
-      const savedPath = await exportDiagnosticsLog();
-      if (savedPath) {
-        setExportedDiagnostics(true);
-        if (exportTimerRef.current !== null) {
-          clearTimeout(exportTimerRef.current);
-        }
-        exportTimerRef.current = setTimeout(() => {
-          setExportedDiagnostics(false);
-          exportTimerRef.current = null;
-        }, 2500);
+      if (await useAppMetaStore.getState().exportDiagnosticsLog()) {
+        triggerExported();
       }
     } catch (err) {
-      setActionFeedback(
-        `导出脱敏诊断失败：${err instanceof Error ? err.message : String(err)}`
-      );
+      setActionFeedback(`导出脱敏诊断失败：${formatErrorMessage(err)}`);
     } finally {
       setIsExportingDiagnostics(false);
     }
@@ -224,311 +203,207 @@ export const DiagnosticsSettingsTab: React.FC<DiagnosticsSettingsTabProps> = ({
 
   const handleRefreshAll = () => {
     setActionFeedback(null);
-    void refreshDiagnostics();
-    void loadRecentLogs();
+    const meta = useAppMetaStore.getState();
+    void meta.refreshDiagnostics();
+    void meta.loadRecentLogs();
   };
 
   return (
-    <div className="beread-settings-panel" role="tabpanel">
-      <h2 className="beread-settings-page-title">日志与诊断</h2>
-
-      <div className="beread-settings-section">
-        <h3 className="beread-settings-section-title">存储与清理</h3>
-        <div className="beread-settings-card">
-          <div className="beread-settings-row is-align-top">
-            <div className="beread-settings-row-info">
-              <div className="beread-settings-row-label">诊断日志</div>
-              <div className="beread-settings-row-desc is-chip-wrap">
-                <span className="beread-vault-path-chip" title={logDir}>
-                  {logDir || '正在读取日志目录…'}
-                </span>
-              </div>
-              <div className="beread-settings-row-desc is-storage-stat">
-                共 {formatBytes(logTotalBytes)} · 可清理{' '}
-                {formatBytes(logCleanableBytes)}
-              </div>
-              <div className="beread-settings-row-desc">
-                1 MB × 2 自动轮转与隐私脱敏（上限 2 MB）
-              </div>
+    <SettingsPanel title="日志与诊断">
+      <SettingsSection title="存储与清理">
+        <SettingsStorageRow
+          alignTop
+          label="诊断日志"
+          prefix={
+            <div className="beread-settings-row-desc is-chip-wrap">
+              <span className="beread-vault-path-chip" title={logDir}>
+                {logDir || '正在读取日志目录…'}
+              </span>
             </div>
+          }
+          stat={`共 ${formatBytes(logTotalBytes)} · 可清理 ${formatBytes(logCleanableBytes)}`}
+          note="1 MB × 2 自动轮转与隐私脱敏（上限 2 MB）"
+        >
+          <SettingsButton
+            onClick={() => {
+              void useAppMetaStore.getState().openLogDir();
+            }}
+          >
+            <ExternalRevealIcon size={13} />
+            <span>打开日志文件夹</span>
+          </SettingsButton>
 
-            <div className="beread-diag-row-actions">
-              <button
-                type="button"
-                className="beread-mac-btn"
-                onClick={() => {
-                  void openLogDir();
-                }}
-              >
-                <ExternalRevealIcon size={13} />
-                <span>打开日志文件夹</span>
-              </button>
+          <SettingsInlineConfirmAction
+            confirming={confirmClearLogs}
+            busy={isClearingLogs}
+            triggerLabel="清理日志"
+            triggerDisabled={
+              (logCleanableBytes === 0 &&
+                logTotalBytes === 0 &&
+                recentLogs.length === 0) ||
+              isClearingLogs
+            }
+            onRequestConfirm={() => setConfirmClearLogs(true)}
+            onConfirm={() => {
+              void runClearAction(
+                isClearingLogs,
+                setIsClearingLogs,
+                setConfirmClearLogs,
+                '清理日志失败',
+                () => useAppMetaStore.getState().clearOldLogs()
+              );
+            }}
+            onCancel={() => setConfirmClearLogs(false)}
+          />
+        </SettingsStorageRow>
 
-              {confirmClearLogs ? (
-                <div className="beread-inline-confirm">
-                  <button
-                    type="button"
-                    className="beread-mac-btn is-danger"
-                    disabled={isClearingLogs}
-                    onClick={() => {
-                      void handleConfirmClearLogs();
-                    }}
-                  >
-                    {isClearingLogs ? '清理中…' : '确认清理'}
-                  </button>
-                  <button
-                    type="button"
-                    className="beread-mac-btn"
-                    disabled={isClearingLogs}
-                    onClick={() => setConfirmClearLogs(false)}
-                  >
-                    取消
-                  </button>
-                </div>
+        <SettingsStorageRow
+          label="更新缓存"
+          stat={`暂存更新包占用：共 ${formatBytes(cacheTotalBytes)} · 可清理 ${formatBytes(cacheCleanableBytes)}`}
+        >
+          <SettingsInlineConfirmAction
+            confirming={confirmClearCache}
+            busy={isClearingCache}
+            triggerLabel="清理缓存"
+            triggerDisabled={cacheCleanableBytes === 0 || isClearingCache}
+            onRequestConfirm={() => setConfirmClearCache(true)}
+            onConfirm={() => {
+              void runClearAction(
+                isClearingCache,
+                setIsClearingCache,
+                setConfirmClearCache,
+                '清理更新缓存失败',
+                () => useAppMetaStore.getState().clearUpdateCache()
+              );
+            }}
+            onCancel={() => setConfirmClearCache(false)}
+          />
+        </SettingsStorageRow>
+
+        <SettingsNotice tone="error" lines={actionFeedback} />
+      </SettingsSection>
+
+      <SettingsSection title="日志记录">
+        <SettingsRow
+          label="日志级别"
+          description="控制本地滚动日志的记录粒度，调试模式仅建议排查问题时开启"
+        >
+          <SettingsSegmentedSelect
+            options={LOG_LEVEL_OPTIONS}
+            value={currentLogLevel}
+            ariaLabel="日志级别"
+            onChange={(nextLevel) => {
+              setCachedFrontendLogLevel(nextLevel);
+              void useAppMetaStore.getState().setLogLevel(nextLevel);
+            }}
+          />
+        </SettingsRow>
+
+        <SettingsRow
+          label="诊断报告"
+          description="导出不含笔记内容与密钥的脱敏系统信息、滚动日志与内存缓冲"
+        >
+          <div className="beread-diag-row-actions">
+            <SettingsButton
+              variant={exportedDiagnostics ? 'primary' : 'default'}
+              disabled={isExportingDiagnostics}
+              onClick={() => {
+                void handleExportDiagnostics();
+              }}
+            >
+              {exportedDiagnostics ? (
+                <>
+                  <CheckmarkIcon size={13} />
+                  <span>已导出</span>
+                </>
+              ) : isExportingDiagnostics ? (
+                '导出中…'
               ) : (
-                <button
-                  type="button"
-                  className="beread-mac-btn"
-                  disabled={
-                    (logCleanableBytes === 0 &&
-                      logTotalBytes === 0 &&
-                      recentLogs.length === 0) ||
-                    isClearingLogs
-                  }
-                  onClick={() => setConfirmClearLogs(true)}
-                >
-                  清理日志
-                </button>
+                '导出脱敏诊断…'
               )}
-            </div>
-          </div>
-
-          <div className="beread-settings-row">
-            <div className="beread-settings-row-info">
-              <div className="beread-settings-row-label">更新缓存</div>
-              <div className="beread-settings-row-desc is-storage-stat">
-                暂存更新包占用：共 {formatBytes(cacheTotalBytes)} · 可清理{' '}
-                {formatBytes(cacheCleanableBytes)}
-              </div>
-            </div>
-
-            <div className="beread-diag-row-actions">
-              {confirmClearCache ? (
-                <div className="beread-inline-confirm">
-                  <button
-                    type="button"
-                    className="beread-mac-btn is-danger"
-                    disabled={isClearingCache}
-                    onClick={() => {
-                      void handleConfirmClearCache();
-                    }}
-                  >
-                    {isClearingCache ? '清理中…' : '确认清理'}
-                  </button>
-                  <button
-                    type="button"
-                    className="beread-mac-btn"
-                    disabled={isClearingCache}
-                    onClick={() => setConfirmClearCache(false)}
-                  >
-                    取消
-                  </button>
-                </div>
+            </SettingsButton>
+            <SettingsButton
+              variant={copiedSummary ? 'primary' : 'default'}
+              onClick={() => {
+                void handleCopySummary();
+              }}
+            >
+              {copiedSummary ? (
+                <>
+                  <CheckmarkIcon size={13} />
+                  <span>已复制</span>
+                </>
               ) : (
-                <button
-                  type="button"
-                  className="beread-mac-btn"
-                  disabled={cacheCleanableBytes === 0 || isClearingCache}
-                  onClick={() => setConfirmClearCache(true)}
-                >
-                  清理缓存
-                </button>
+                '复制诊断摘要'
               )}
-            </div>
+            </SettingsButton>
           </div>
+        </SettingsRow>
+      </SettingsSection>
 
-          {actionFeedback && (
-            <div className="beread-blocker-notice is-error" role="alert">
-              <div className="beread-blocker-notice-line">{actionFeedback}</div>
-            </div>
+      <SettingsSection title="近期日志">
+        <div className="beread-log-toolbar">
+          <SettingsSegmentedSelect
+            options={LOG_FILTER_OPTIONS}
+            value={levelFilter}
+            ariaLabel="日志级别筛选"
+            compact
+            onChange={setLevelFilter}
+          />
+
+          <div className="beread-log-toolbar-right">
+            <input
+              type="search"
+              className="beread-log-search-input"
+              placeholder="搜索关键词或模块…"
+              aria-label="搜索日志"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            <SettingsButton disabled={isLoadingLogs} onClick={handleRefreshAll}>
+              <ResetCounterClockwiseIcon size={13} />
+              <span>{isLoadingLogs ? '刷新中…' : '刷新'}</span>
+            </SettingsButton>
+          </div>
+        </div>
+
+        <div className="beread-log-viewer" role="log" aria-label="近期日志列表">
+          {isLoadingLogs && recentLogs.length === 0 ? (
+            <SettingsEmptyState className="beread-log-empty">
+              正在加载近期日志…
+            </SettingsEmptyState>
+          ) : filteredLogs.length === 0 ? (
+            <SettingsEmptyState className="beread-log-empty">
+              {recentLogs.length === 0
+                ? '暂无日志记录'
+                : '没有匹配当前筛选条件的日志'}
+            </SettingsEmptyState>
+          ) : (
+            filteredLogs.map((entry, idx) => {
+              const levelTag = normalizeLevelTag(entry.level);
+              return (
+                <div
+                  key={`${entry.timestamp}-${idx}`}
+                  className="beread-log-row"
+                >
+                  <span className="beread-log-time" title={entry.timestamp}>
+                    {formatCompactLogTime(entry.timestamp)}
+                  </span>
+                  <SettingsBadge
+                    className={`beread-log-level is-${levelTag.toLowerCase()}`}
+                  >
+                    {levelTag}
+                  </SettingsBadge>
+                  <span className="beread-log-target" title={entry.target}>
+                    {entry.target || 'app'}
+                  </span>
+                  <span className="beread-log-message">{entry.message}</span>
+                </div>
+              );
+            })
           )}
         </div>
-      </div>
-
-      <div className="beread-settings-section">
-        <h3 className="beread-settings-section-title">日志记录</h3>
-        <div className="beread-settings-card">
-          <div className="beread-settings-row">
-            <div className="beread-settings-row-info">
-              <div className="beread-settings-row-label">日志级别</div>
-              <div className="beread-settings-row-desc">
-                控制本地滚动日志的记录粒度，调试模式仅建议排查问题时开启
-              </div>
-            </div>
-            <div
-              className="beread-mac-segmented"
-              role="radiogroup"
-              aria-label="日志级别"
-            >
-              {LOG_LEVEL_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={currentLogLevel === opt.id}
-                  className={`beread-mac-segmented-btn${
-                    currentLogLevel === opt.id ? ' is-active' : ''
-                  }`}
-                  onClick={() => {
-                    setCachedFrontendLogLevel(opt.id);
-                    void setLogLevel(opt.id);
-                  }}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="beread-settings-row">
-            <div className="beread-settings-row-info">
-              <div className="beread-settings-row-label">诊断报告</div>
-              <div className="beread-settings-row-desc">
-                导出不含笔记内容与密钥的脱敏系统信息、滚动日志与内存缓冲
-              </div>
-            </div>
-            <div className="beread-diag-row-actions">
-              <button
-                type="button"
-                className={`beread-mac-btn${exportedDiagnostics ? ' is-primary' : ''}`}
-                disabled={isExportingDiagnostics}
-                onClick={() => {
-                  void handleExportDiagnostics();
-                }}
-              >
-                {exportedDiagnostics ? (
-                  <>
-                    <CheckmarkIcon size={13} />
-                    <span>已导出</span>
-                  </>
-                ) : isExportingDiagnostics ? (
-                  '导出中…'
-                ) : (
-                  '导出脱敏诊断…'
-                )}
-              </button>
-              <button
-                type="button"
-                className={`beread-mac-btn${copiedSummary ? ' is-primary' : ''}`}
-                onClick={() => {
-                  void handleCopySummary();
-                }}
-              >
-                {copiedSummary ? (
-                  <>
-                    <CheckmarkIcon size={13} />
-                    <span>已复制</span>
-                  </>
-                ) : (
-                  '复制诊断摘要'
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="beread-settings-section">
-        <h3 className="beread-settings-section-title">近期日志</h3>
-        <div className="beread-settings-card">
-          <div className="beread-log-toolbar">
-            <div
-              className="beread-mac-segmented is-compact"
-              role="radiogroup"
-              aria-label="日志级别筛选"
-            >
-              {LOG_FILTER_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={levelFilter === opt.id}
-                  className={`beread-mac-segmented-btn${
-                    levelFilter === opt.id ? ' is-active' : ''
-                  }`}
-                  onClick={() => setLevelFilter(opt.id)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="beread-log-toolbar-right">
-              <input
-                type="search"
-                className="beread-log-search-input"
-                placeholder="搜索关键词或模块…"
-                aria-label="搜索日志"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-              <button
-                type="button"
-                className="beread-mac-btn"
-                disabled={isLoadingLogs}
-                onClick={handleRefreshAll}
-              >
-                <ResetCounterClockwiseIcon size={13} />
-                <span>{isLoadingLogs ? '刷新中…' : '刷新'}</span>
-              </button>
-            </div>
-          </div>
-
-          <div
-            className="beread-log-viewer"
-            role="log"
-            aria-label="近期日志列表"
-          >
-            {isLoadingLogs && recentLogs.length === 0 ? (
-              <div className="beread-log-empty">正在加载近期日志…</div>
-            ) : filteredLogs.length === 0 ? (
-              <div className="beread-log-empty">
-                {recentLogs.length === 0
-                  ? '暂无日志记录'
-                  : '没有匹配当前筛选条件的日志'}
-              </div>
-            ) : (
-              filteredLogs.map((entry, idx) => {
-                const levelTag = normalizeLevelTag(entry.level);
-                const levelClass = levelTag.toLowerCase();
-                return (
-                  <div
-                    key={`${entry.timestamp}-${idx}`}
-                    className="beread-log-row"
-                  >
-                    <span
-                      className="beread-log-time"
-                      title={entry.timestamp}
-                    >
-                      {formatCompactLogTime(entry.timestamp)}
-                    </span>
-                    <span className={`beread-log-level is-${levelClass}`}>
-                      {levelTag}
-                    </span>
-                    <span
-                      className="beread-log-target"
-                      title={entry.target}
-                    >
-                      {entry.target || 'app'}
-                    </span>
-                    <span className="beread-log-message">{entry.message}</span>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-      </div>
-    </div>
+      </SettingsSection>
+    </SettingsPanel>
   );
 };

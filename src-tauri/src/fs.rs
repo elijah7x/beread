@@ -3,6 +3,7 @@
 
 use crate::watcher::{SuppressionRegistry, WatcherManager};
 use crate::CommandError;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -67,7 +68,7 @@ pub(crate) fn resolve_app_data_dir(app: &AppHandle) -> PathBuf {
         .unwrap_or_else(|_| crate::logging::app_support_dir())
 }
 
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
     if let Ok(canon) = std_fs::canonicalize(path) {
         return canon;
     }
@@ -86,39 +87,10 @@ pub fn is_safe_media_extension(file_name: &str) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "svg"
-            | "avif"
-            | "bmp"
-            | "tif"
-            | "tiff"
-            | "heic"
-            | "heif"
-            | "ico"
-            | "jfif"
-            | "mp4"
-            | "mov"
-            | "webm"
-            | "m4v"
-            | "mkv"
-            | "avi"
-            | "ogv"
-            | "3gp"
-            | "mp3"
-            | "wav"
-            | "m4a"
-            | "ogg"
-            | "flac"
-            | "aac"
-            | "opus"
-            | "weba"
-            | "aiff"
-            | "aif"
-            | "pdf"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" | "bmp" | "tif" | "tiff"
+            | "heic" | "heif" | "ico" | "jfif" | "mp4" | "mov" | "webm" | "m4v" | "mkv" | "avi"
+            | "ogv" | "3gp" | "mp3" | "wav" | "m4a" | "ogg" | "flac" | "aac" | "opus" | "weba"
+            | "aiff" | "aif" | "pdf"
     )
 }
 
@@ -127,7 +99,7 @@ fn has_safe_relative_components(
     canon_target: &Path,
     allow_icloud_leaf: bool,
 ) -> bool {
-    let Ok(rel) = canon_target.strip_prefix(canon_base) else {
+    let Some(rel) = strip_prefix_within_dir(canon_target, canon_base) else {
         return false;
     };
     let comps: Vec<_> = rel.components().collect();
@@ -166,6 +138,34 @@ pub struct ExternalFileRegistry {
     loose_assets_roots: Arc<RwLock<HashSet<PathBuf>>>,
 }
 
+fn validate_absolute_external_path<'a>(
+    requested: &'a str,
+    rel_err_code: &str,
+    rel_err_prefix: &str,
+) -> Result<(&'a str, &'a Path), CommandError> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::new("INVALID_PATH", "Path cannot be empty"));
+    }
+    let req_path = Path::new(trimmed);
+    if req_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CommandError::new(
+            "PATH_TRAVERSAL",
+            format!("Parent directory traversal ('..') is forbidden: {trimmed}"),
+        ));
+    }
+    if !req_path.is_absolute() {
+        return Err(CommandError::new(
+            rel_err_code,
+            format!("{rel_err_prefix}: {trimmed}"),
+        ));
+    }
+    Ok((trimmed, req_path))
+}
+
 impl ExternalFileRegistry {
     pub fn register_loose_assets_root(&self, dir: PathBuf) {
         if let Ok(mut roots) = self.loose_assets_roots.write() {
@@ -178,59 +178,54 @@ impl ExternalFileRegistry {
 
     /// Authorizes an external `.md` / `.markdown` / `.mdx` file and returns its canonical path.
     pub fn authorize(&self, requested: &str) -> Result<PathBuf, CommandError> {
-        let trimmed = requested.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::new("INVALID_PATH", "Path cannot be empty"));
-        }
-        let req_path = Path::new(trimmed);
-        for comp in req_path.components() {
-            if matches!(comp, Component::ParentDir) {
-                return Err(CommandError::new(
-                    "PATH_TRAVERSAL",
-                    format!("Parent directory traversal ('..') is forbidden: {trimmed}"),
-                ));
-            }
-        }
-        if !req_path.is_absolute() {
-            return Err(CommandError::new(
-                "INVALID_PATH",
-                format!("External file path must be absolute: {trimmed}"),
-            ));
-        }
+        let (trimmed, req_path) = validate_absolute_external_path(
+            requested,
+            "INVALID_PATH",
+            "External file path must be absolute",
+        )?;
 
-        let canon = if req_path.exists() {
-            let resolved = std_fs::canonicalize(req_path)
-                .map_err(|e| CommandError::io("Failed to canonicalize external file path", e))?;
-            let meta = std_fs::metadata(&resolved)
-                .map_err(|e| CommandError::io("Failed to inspect external file", e))?;
-            if meta.is_dir() {
+        let canon = match std_fs::canonicalize(req_path) {
+            Ok(resolved) => {
+                let meta = std_fs::metadata(&resolved)
+                    .map_err(|e| CommandError::io("Failed to inspect external file", e))?;
+                if meta.is_dir() {
+                    return Err(CommandError::new(
+                        "IS_A_DIRECTORY",
+                        format!("External path is a directory, not a file: {trimmed}"),
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(CommandError::new(
+                        "INVALID_PATH",
+                        format!("External path is not a regular file: {trimmed}"),
+                    ));
+                }
+                resolved
+            }
+            Err(_) if icloud_placeholder_sibling(req_path).is_some() => {
+                let parent = req_path.parent().ok_or_else(|| {
+                    CommandError::new(
+                        "INVALID_PATH",
+                        format!("External file has no parent: {trimmed}"),
+                    )
+                })?;
+                let name = req_path.file_name().ok_or_else(|| {
+                    CommandError::new(
+                        "INVALID_PATH",
+                        format!("External file has no name: {trimmed}"),
+                    )
+                })?;
+                let canon_parent = std_fs::canonicalize(parent).map_err(|e| {
+                    CommandError::io("Failed to canonicalize external file parent", e)
+                })?;
+                canon_parent.join(name)
+            }
+            Err(_) => {
                 return Err(CommandError::new(
-                    "IS_A_DIRECTORY",
-                    format!("External path is a directory, not a file: {trimmed}"),
+                    "NOT_FOUND",
+                    format!("External file not found: {trimmed}"),
                 ));
             }
-            if !meta.is_file() {
-                return Err(CommandError::new(
-                    "INVALID_PATH",
-                    format!("External path is not a regular file: {trimmed}"),
-                ));
-            }
-            resolved
-        } else if icloud_placeholder_sibling(req_path).is_some() {
-            let parent = req_path.parent().ok_or_else(|| {
-                CommandError::new("INVALID_PATH", format!("External file has no parent: {trimmed}"))
-            })?;
-            let name = req_path.file_name().ok_or_else(|| {
-                CommandError::new("INVALID_PATH", format!("External file has no name: {trimmed}"))
-            })?;
-            let canon_parent = std_fs::canonicalize(parent)
-                .map_err(|e| CommandError::io("Failed to canonicalize external file parent", e))?;
-            canon_parent.join(name)
-        } else {
-            return Err(CommandError::new(
-                "NOT_FOUND",
-                format!("External file not found: {trimmed}"),
-            ));
         };
 
         let file_name = canon
@@ -304,25 +299,11 @@ impl ExternalFileRegistry {
     }
 
     pub fn resolve_authorized_file(&self, requested: &str) -> Result<PathBuf, CommandError> {
-        let trimmed = requested.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::new("INVALID_PATH", "Path cannot be empty"));
-        }
-        let req_path = Path::new(trimmed);
-        for comp in req_path.components() {
-            if matches!(comp, Component::ParentDir) {
-                return Err(CommandError::new(
-                    "PATH_TRAVERSAL",
-                    format!("Parent directory traversal ('..') is forbidden: {trimmed}"),
-                ));
-            }
-        }
-        if !req_path.is_absolute() {
-            return Err(CommandError::new(
-                "PATH_OUTSIDE_VAULT",
-                format!("Path is not an authorized external file: {trimmed}"),
-            ));
-        }
+        let (trimmed, req_path) = validate_absolute_external_path(
+            requested,
+            "PATH_OUTSIDE_VAULT",
+            "Path is not an authorized external file",
+        )?;
         let canon = canonicalize_best_effort(req_path);
         if self.is_authorized(&canon) {
             Ok(canon)
@@ -336,58 +317,48 @@ impl ExternalFileRegistry {
 
     fn loose_assets_candidate_roots(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if let Ok(guard) = self.loose_assets_roots.read() {
-            for root in guard.iter() {
-                if let Ok(meta) = std_fs::symlink_metadata(root) {
-                    if !meta.file_type().is_symlink() && meta.is_dir() {
-                        if let Ok(canon) = std_fs::canonicalize(root) {
-                            if !out.contains(&canon) {
-                                out.push(canon);
-                            }
+        let mut push_valid_dir = |dir: &Path| {
+            if let Ok(meta) = std_fs::symlink_metadata(dir) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    if let Ok(canon) = std_fs::canonicalize(dir) {
+                        if !out.contains(&canon) {
+                            out.push(canon);
                         }
                     }
                 }
             }
-        }
-        let support_loose = crate::logging::app_support_dir().join("loose-assets");
-        if let Ok(meta) = std_fs::symlink_metadata(&support_loose) {
-            if !meta.file_type().is_symlink() && meta.is_dir() {
-                if let Ok(canon) = std_fs::canonicalize(&support_loose) {
-                    if !out.contains(&canon) {
-                        out.push(canon);
-                    }
-                }
+        };
+        if let Ok(guard) = self.loose_assets_roots.read() {
+            for root in guard.iter() {
+                push_valid_dir(root);
             }
         }
+        push_valid_dir(&crate::logging::app_support_dir().join("loose-assets"));
         out
     }
 
-    /// Returns `true` if `path` is a safe sibling media file inside an authorized
-    /// external file's parent directory or inside `<app_data_dir>/loose-assets` /
-    /// `<app_support_dir>/loose-assets`.
-    pub fn is_safe_sibling_media(&self, path: &Path) -> bool {
-        if !path.is_absolute() {
-            return false;
-        }
-        for comp in path.components() {
-            if matches!(comp, Component::ParentDir) {
-                return false;
+    fn resolve_safe_sibling_media(&self, path: &Path, raw_checked: bool) -> Option<PathBuf> {
+        if !raw_checked {
+            if !path.is_absolute()
+                || path.components().any(|c| matches!(c, Component::ParentDir))
+            {
+                return None;
             }
-        }
-        if let Ok(raw_meta) = std_fs::symlink_metadata(path) {
-            if raw_meta.file_type().is_symlink() || raw_meta.is_dir() {
-                return false;
+            if let Ok(raw_meta) = std_fs::symlink_metadata(path) {
+                if raw_meta.file_type().is_symlink() || raw_meta.is_dir() {
+                    return None;
+                }
             }
         }
         let canon = canonicalize_best_effort(path);
-        if let Ok(meta) = std_fs::symlink_metadata(&canon) {
-            if meta.file_type().is_symlink() || meta.is_dir() {
-                return false;
+        if canon != path {
+            if let Ok(meta) = std_fs::symlink_metadata(&canon) {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    return None;
+                }
             }
         }
-        let Some(file_name) = canon.file_name().and_then(|n| n.to_str()) else {
-            return false;
-        };
+        let file_name = canon.file_name()?.to_str()?;
         let logical_name =
             parse_icloud_placeholder(file_name).unwrap_or_else(|| file_name.to_string());
 
@@ -395,16 +366,14 @@ impl ExternalFileRegistry {
             if has_safe_relative_components(&loose_root, &canon, true)
                 && !is_markdown_name(&logical_name)
             {
-                return true;
+                return Some(canon);
             }
         }
 
         if !is_safe_media_extension(&logical_name) {
-            return false;
+            return None;
         }
-        let Ok(guard) = self.files.read() else {
-            return false;
-        };
+        let guard = self.files.read().ok()?;
         for ext_file in guard.iter() {
             let Some(ext_parent) = ext_file.parent() else {
                 continue;
@@ -413,32 +382,26 @@ impl ExternalFileRegistry {
                 continue;
             }
             if has_safe_relative_components(ext_parent, &canon, true) {
-                return true;
+                return Some(canon);
             }
         }
-        false
+        None
+    }
+
+    /// Returns `true` if `path` is a safe sibling media file inside an authorized
+    /// external file's parent directory or inside `<app_data_dir>/loose-assets` /
+    /// `<app_support_dir>/loose-assets`.
+    #[cfg(test)]
+    pub fn is_safe_sibling_media(&self, path: &Path) -> bool {
+        self.resolve_safe_sibling_media(path, false).is_some()
     }
 
     pub fn resolve_authorized_media_path(&self, requested: &str) -> Result<PathBuf, CommandError> {
-        let trimmed = requested.trim();
-        if trimmed.is_empty() {
-            return Err(CommandError::new("INVALID_PATH", "Path cannot be empty"));
-        }
-        let req_path = Path::new(trimmed);
-        for comp in req_path.components() {
-            if matches!(comp, Component::ParentDir) {
-                return Err(CommandError::new(
-                    "PATH_TRAVERSAL",
-                    format!("Parent directory traversal ('..') is forbidden: {trimmed}"),
-                ));
-            }
-        }
-        if !req_path.is_absolute() {
-            return Err(CommandError::new(
-                "PATH_OUTSIDE_VAULT",
-                format!("Media path is outside active vault: {trimmed}"),
-            ));
-        }
+        let (trimmed, req_path) = validate_absolute_external_path(
+            requested,
+            "PATH_OUTSIDE_VAULT",
+            "Media path is outside active vault",
+        )?;
         if let Ok(raw_meta) = std_fs::symlink_metadata(req_path) {
             if raw_meta.file_type().is_symlink() {
                 return Err(CommandError::new(
@@ -446,15 +409,20 @@ impl ExternalFileRegistry {
                     format!("Cannot access symbolic link as media asset: {trimmed}"),
                 ));
             }
+            if raw_meta.is_dir() {
+                return Err(CommandError::new(
+                    "PATH_OUTSIDE_VAULT",
+                    format!("Path is not an authorized media asset: {trimmed}"),
+                ));
+            }
         }
-        if self.is_safe_sibling_media(req_path) {
-            Ok(canonicalize_best_effort(req_path))
-        } else {
-            Err(CommandError::new(
-                "PATH_OUTSIDE_VAULT",
-                format!("Path is not an authorized media asset: {trimmed}"),
-            ))
-        }
+        self.resolve_safe_sibling_media(req_path, true)
+            .ok_or_else(|| {
+                CommandError::new(
+                    "PATH_OUTSIDE_VAULT",
+                    format!("Path is not an authorized media asset: {trimmed}"),
+                )
+            })
     }
 }
 
@@ -507,100 +475,75 @@ impl ResolvedTarget {
     }
 }
 
-fn resolve_vault_or_external_file(
-    vault_root: Option<&Path>,
-    external: &ExternalFileRegistry,
-    requested: &str,
-) -> Result<ResolvedTarget, CommandError> {
-    if let Some(root) = vault_root {
-        let canon_root = std_fs::canonicalize(root)
-            .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
-        match resolve_vault_path_canonical(&canon_root, requested, false) {
-            Ok(target) => {
-                return Ok(ResolvedTarget::Vault {
-                    vault_root: canon_root,
-                    target,
-                });
-            }
-            Err(err) if err.code == "PATH_OUTSIDE_VAULT" => {
-                return external
-                    .resolve_authorized_file(requested)
-                    .map(|target| ResolvedTarget::External { target })
-                    .map_err(|_| err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-
-    let trimmed = requested.trim();
-    if trimmed.is_empty() {
-        return Err(CommandError::new("INVALID_PATH", "Path cannot be empty"));
-    }
-    if !Path::new(trimmed).is_absolute() {
-        return Err(CommandError::new(
-            "NO_VAULT",
-            "No vault directory is currently open",
-        ));
-    }
-    external
-        .resolve_authorized_file(trimmed)
-        .map(|target| ResolvedTarget::External { target })
+#[derive(Clone, Copy)]
+enum VaultRoot<'a> {
+    Canonical(&'a Path),
+    Raw(&'a Path),
 }
 
-fn resolve_vault_or_external_media(
-    vault_root: Option<&Path>,
+impl<'a> From<&'a Path> for VaultRoot<'a> {
+    fn from(path: &'a Path) -> Self {
+        Self::Raw(path)
+    }
+}
+
+impl<'a> VaultRoot<'a> {
+    fn as_canonical(self) -> Result<std::borrow::Cow<'a, Path>, CommandError> {
+        match self {
+            Self::Canonical(p) => Ok(std::borrow::Cow::Borrowed(p)),
+            Self::Raw(p) => std_fs::canonicalize(p)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|e| CommandError::io("Failed to canonicalize vault root", e)),
+        }
+    }
+}
+
+fn resolve_vault_or_external(
+    vault_root: Option<VaultRoot<'_>>,
     external: &ExternalFileRegistry,
     requested: &str,
-    allow_authorized_md: bool,
+    allow_file: bool,
+    allow_media: bool,
 ) -> Result<ResolvedTarget, CommandError> {
-    if let Some(root) = vault_root {
-        let canon_root = std_fs::canonicalize(root)
-            .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
+    let vault_err = if let Some(root) = vault_root {
+        let canon_root = root.as_canonical()?;
         match resolve_vault_path_canonical(&canon_root, requested, false) {
             Ok(target) => {
                 return Ok(ResolvedTarget::Vault {
-                    vault_root: canon_root,
+                    vault_root: canon_root.into_owned(),
                     target,
                 });
             }
-            Err(err) if err.code == "PATH_OUTSIDE_VAULT" => {
-                if allow_authorized_md {
-                    if let Ok(target) = external.resolve_authorized_file(requested) {
-                        return Ok(ResolvedTarget::External { target });
-                    }
-                }
-                return match external.resolve_authorized_media_path(requested) {
-                    Ok(target) => Ok(ResolvedTarget::External { target }),
-                    Err(ext_err)
-                        if matches!(ext_err.code.as_str(), "INVALID_PATH" | "PATH_TRAVERSAL") =>
-                    {
-                        Err(ext_err)
-                    }
-                    Err(_) => Err(err),
-                };
-            }
+            Err(err) if err.code == "PATH_OUTSIDE_VAULT" => Some(err),
             Err(err) => return Err(err),
         }
-    }
+    } else {
+        let trimmed = requested.trim();
+        if trimmed.is_empty() {
+            return Err(CommandError::new("INVALID_PATH", "Path cannot be empty"));
+        }
+        if !Path::new(trimmed).is_absolute() {
+            return Err(CommandError::new("NO_VAULT", "No vault directory is currently open"));
+        }
+        None
+    };
 
-    let trimmed = requested.trim();
-    if trimmed.is_empty() {
-        return Err(CommandError::new("INVALID_PATH", "Path cannot be empty"));
-    }
-    if !Path::new(trimmed).is_absolute() {
-        return Err(CommandError::new(
-            "NO_VAULT",
-            "No vault directory is currently open",
-        ));
-    }
-    if allow_authorized_md {
-        if let Ok(target) = external.resolve_authorized_file(trimmed) {
-            return Ok(ResolvedTarget::External { target });
+    if allow_file {
+        match external.resolve_authorized_file(requested) {
+            Ok(target) => return Ok(ResolvedTarget::External { target }),
+            Err(err) if !allow_media => return Err(vault_err.unwrap_or(err)),
+            Err(_) => {}
         }
     }
-    external
-        .resolve_authorized_media_path(trimmed)
-        .map(|target| ResolvedTarget::External { target })
+    match external.resolve_authorized_media_path(requested) {
+        Ok(target) => Ok(ResolvedTarget::External { target }),
+        Err(ext_err) => match vault_err {
+            Some(err) if !matches!(ext_err.code.as_str(), "INVALID_PATH" | "PATH_TRAVERSAL") => {
+                Err(err)
+            }
+            _ => Err(ext_err),
+        },
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -678,60 +621,21 @@ pub struct SearchMatch {
     pub snippet: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Utf8OrBytes {
+    Str(String),
+    Bytes(Vec<u8>),
+}
+
 fn deserialize_utf8_or_bytes<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct Utf8OrBytesVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for Utf8OrBytesVisitor {
-        type Value = Vec<u8>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a UTF-8 string or an array of bytes")
-        }
-
-        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(v.as_bytes().to_vec())
-        }
-
-        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(v.into_bytes())
-        }
-
-        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(v.to_vec())
-        }
-
-        fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            Ok(v)
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: serde::de::SeqAccess<'de>,
-        {
-            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-            while let Some(byte) = seq.next_element::<u8>()? {
-                out.push(byte);
-            }
-            Ok(out)
-        }
+    match Utf8OrBytes::deserialize(deserializer)? {
+        Utf8OrBytes::Str(s) => Ok(s.into_bytes()),
+        Utf8OrBytes::Bytes(b) => Ok(b),
     }
-
-    deserializer.deserialize_any(Utf8OrBytesVisitor)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -769,11 +673,9 @@ pub struct WriteMeta {
     pub modified_ms: Option<u64>,
 }
 
-/// Computes lowercase hex-encoded SHA-256 digest of `bytes`.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
+const SHA256_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn digest_to_hex(digest: &[u8]) -> String {
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
         use std::fmt::Write as _;
@@ -782,14 +684,219 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Computes lowercase hex-encoded SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    digest_to_hex(&hasher.finalize())
+}
+
+/// Streams a file through SHA-256 in 64 KiB chunks, returning `(hex_digest, byte_len)`.
+fn sha256_hex_file(path: &Path) -> Result<(String, usize), CommandError> {
+    let mut file =
+        std_fs::File::open(path).map_err(|e| CommandError::io("Failed to read file", e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; SHA256_STREAM_CHUNK_BYTES];
+    let mut total_bytes = 0usize;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| CommandError::io("Failed to read file", e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_bytes = total_bytes.saturating_add(n);
+    }
+    Ok((digest_to_hex(&hasher.finalize()), total_bytes))
+}
+
 pub fn system_time_to_ms(t: SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
+#[cfg(target_os = "macos")]
+fn normalize_unicode_nfc(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_string();
+    }
+    objc2_foundation::NSString::from_str(s)
+        .precomposedStringWithCanonicalMapping()
+        .to_string()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn normalize_unicode_nfc(s: &str) -> String {
+    s.to_string()
+}
+
+fn apfs_fold_str(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        normalize_unicode_nfc(s).to_lowercase()
+    }
+}
+
+fn names_eq_apfs(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        apfs_fold_str(a) == apfs_fold_str(b)
+    }
+}
+
+fn components_eq_apfs(a: Component<'_>, b: Component<'_>) -> bool {
+    match (a, b) {
+        (Component::Normal(sa), Component::Normal(sb)) => {
+            names_eq_apfs(&sa.to_string_lossy(), &sb.to_string_lossy())
+        }
+        _ => a == b,
+    }
+}
+
+fn paths_eq_apfs(a: &Path, b: &Path) -> bool {
+    let mut ca = a.components();
+    let mut cb = b.components();
+    loop {
+        match (ca.next(), cb.next()) {
+            (Some(xa), Some(xb)) => {
+                if !components_eq_apfs(xa, xb) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn is_beread_dir_name(name: &str) -> bool {
+    names_eq_apfs(name, ".beread")
+}
+
+fn is_same_file_entry(a: &std_fs::Metadata, b: &std_fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+/// Compares two directory/entry paths using exact canonical equality first, falling back to
+/// APFS case/normalization folding ONLY when the filesystem confirms both paths resolve to
+/// the exact same `(dev, ino)` directory/file identity (preventing `/vault` from matching
+/// `/Vault` on case-sensitive volumes).
+fn is_same_canonical_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if !paths_eq_apfs(a, b) {
+        return false;
+    }
+    match (std_fs::metadata(a), std_fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => is_same_file_entry(&ma, &mb),
+        _ => false,
+    }
+}
+
+/// Strips `canon_base` from `target` using the volume's real directory identity rather than
+/// unconditional case folding, so `/vault/file.md` never matches `/Vault` on a case-sensitive volume.
+fn strip_prefix_within_dir(target: &Path, canon_base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = target.strip_prefix(canon_base) {
+        return Some(rel.to_path_buf());
+    }
+    let mut cp = target.components();
+    let mut prefix = PathBuf::new();
+    for cb in canon_base.components() {
+        let xp = cp.next()?;
+        if !components_eq_apfs(xp, cb) {
+            return None;
+        }
+        prefix.push(xp.as_os_str());
+    }
+    if !is_same_canonical_dir(&prefix, canon_base) {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for rest in cp {
+        rel.push(rest.as_os_str());
+    }
+    Some(rel)
+}
+
+fn path_is_within_dir(target: &Path, canon_base: &Path) -> bool {
+    strip_prefix_within_dir(target, canon_base).is_some()
+}
+
+fn is_in_beread_dir(canon_root: &Path, target: &Path) -> bool {
+    strip_prefix_within_dir(target, canon_root)
+        .and_then(|rel| {
+            rel.components().next().and_then(|c| match c {
+                Component::Normal(first) => Some(is_beread_dir_name(&first.to_string_lossy())),
+                _ => None,
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Returns the canonical active vault root. If `requested` is non-empty and its
+/// canonical path differs from the active root (case- and normalization-insensitive),
+/// returns `CommandError` with code `VAULT_MISMATCH`.
+pub fn require_active_vault_root(
+    vault: &VaultState,
+    requested: Option<&str>,
+) -> Result<PathBuf, CommandError> {
+    let active_root = vault.get_root()?;
+    let meta = std_fs::metadata(&active_root)
+        .map_err(|e| CommandError::io("Failed to inspect active vault root", e))?;
+    if !meta.is_dir() {
+        return Err(CommandError::new(
+            "NOT_A_DIRECTORY",
+            format!(
+                "Active vault root is not a directory: {}",
+                active_root.display()
+            ),
+        ));
+    }
+
+    if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let canon_requested = std_fs::canonicalize(req).map_err(|_| {
+            CommandError::new(
+                "VAULT_MISMATCH",
+                format!("Requested vault path does not match active vault: {req}"),
+            )
+        })?;
+        if !is_same_canonical_dir(&canon_requested, &active_root) {
+            return Err(CommandError::new(
+                "VAULT_MISMATCH",
+                format!("Requested vault path does not match active vault: {req}"),
+            ));
+        }
+    }
+
+    Ok(active_root)
+}
+
 pub fn normalize_rel_path(vault_root: &Path, target: &Path) -> String {
-    let rel = target.strip_prefix(vault_root).unwrap_or(target);
+    let fallback;
+    let rel = match target.strip_prefix(vault_root) {
+        Ok(r) => r,
+        Err(_) => match strip_prefix_within_dir(target, vault_root) {
+            Some(r) => {
+                fallback = r;
+                fallback.as_path()
+            }
+            None => target,
+        },
+    };
     rel.components()
         .filter_map(|c| match c {
             Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
@@ -802,11 +909,13 @@ pub fn normalize_rel_path(vault_root: &Path, target: &Path) -> String {
 /// Parses an evicted macOS iCloud placeholder filename like `.notes.md.icloud`
 /// into its logical filename `notes.md`.
 pub fn parse_icloud_placeholder(file_name: &str) -> Option<String> {
-    if file_name.starts_with('.')
-        && file_name.ends_with(".icloud")
-        && file_name.len() > ".icloud".len() + 1
+    const SUFFIX: &str = ".icloud";
+    let bytes = file_name.as_bytes();
+    if bytes.len() > SUFFIX.len() + 1
+        && bytes[0] == b'.'
+        && bytes[bytes.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX.as_bytes())
     {
-        let inner = &file_name[1..file_name.len() - ".icloud".len()];
+        let inner = &file_name[1..file_name.len() - SUFFIX.len()];
         if !inner.is_empty() {
             return Some(inner.to_string());
         }
@@ -820,21 +929,26 @@ pub fn is_markdown_name(name: &str) -> bool {
 }
 
 pub fn should_skip_entry_name(name: &str) -> bool {
+    if name.is_ascii() {
+        return name.eq_ignore_ascii_case(".git")
+            || name.eq_ignore_ascii_case(".beread")
+            || name.eq_ignore_ascii_case("node_modules")
+            || name.eq_ignore_ascii_case(".ds_store")
+            || name.eq_ignore_ascii_case(".trash")
+            || name.eq_ignore_ascii_case("target");
+    }
+    let folded = apfs_fold_str(name);
     matches!(
-        name,
-        ".git" | ".beread" | "node_modules" | ".DS_Store" | ".Trash" | "target"
+        folded.as_str(),
+        ".git" | ".beread" | "node_modules" | ".ds_store" | ".trash" | "target"
     )
 }
 
-/// Resolves and sandboxes a requested path strictly inside an already-canonicalized
-/// `canon_root`.
-///
-/// Rejects `..` traversal, symlink escapes, and access to `.beread` unless
-/// `allow_beread` is explicitly enabled for internal snapshot storage.
-fn resolve_vault_path_canonical(
+fn resolve_vault_path_with_mode(
     canon_root: &Path,
     requested: &str,
     allow_beread: bool,
+    follow_leaf_symlink: bool,
 ) -> Result<PathBuf, CommandError> {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
@@ -851,58 +965,97 @@ fn resolve_vault_path_canonical(
         }
     }
 
-    let candidate = if req_path.is_absolute() {
+    let raw_candidate = if req_path.is_absolute() {
         req_path.to_path_buf()
     } else {
         canon_root.join(req_path)
     };
+    let mut candidate = PathBuf::new();
+    for comp in raw_candidate.components() {
+        if !matches!(comp, Component::CurDir) {
+            candidate.push(comp.as_os_str());
+        }
+    }
 
-    let resolved = if candidate.exists() {
-        std_fs::canonicalize(&candidate)
-            .map_err(|e| CommandError::io("Failed to canonicalize target path", e))?
-    } else {
-        // Walk up to the nearest existing ancestor and canonicalize it to
-        // prevent symlink escapes through parent directories.
-        let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
-        let mut cursor = candidate.as_path();
-        while !cursor.exists() {
-            let name = cursor.file_name().ok_or_else(|| {
-                CommandError::new("INVALID_PATH", format!("Invalid path: {trimmed}"))
-            })?;
-            suffix_parts.push(name.to_os_string());
-            cursor = cursor.parent().ok_or_else(|| {
-                CommandError::new("INVALID_PATH", format!("Invalid path parent: {trimmed}"))
-            })?;
+    let resolved = match std_fs::symlink_metadata(&candidate) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() && !follow_leaf_symlink {
+                let parent = candidate.parent().ok_or_else(|| {
+                    CommandError::new("INVALID_PATH", format!("Invalid path parent: {trimmed}"))
+                })?;
+                let file_name = candidate.file_name().ok_or_else(|| {
+                    CommandError::new("INVALID_PATH", format!("Invalid path: {trimmed}"))
+                })?;
+                let canon_parent = std_fs::canonicalize(parent)
+                    .map_err(|e| CommandError::io("Failed to canonicalize parent path", e))?;
+                canon_parent.join(file_name)
+            } else {
+                std_fs::canonicalize(&candidate)
+                    .map_err(|e| CommandError::io("Failed to canonicalize target path", e))?
+            }
         }
-        let mut base = std_fs::canonicalize(cursor)
-            .map_err(|e| CommandError::io("Failed to canonicalize ancestor path", e))?;
-        for part in suffix_parts.into_iter().rev() {
-            base.push(part);
+        Err(_) => {
+            // Walk up to the nearest existing ancestor (via symlink_metadata so
+            // dangling symlinks are not skipped) and canonicalize it to prevent
+            // symlink escapes through parent directories.
+            let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+            let mut cursor = candidate.as_path();
+            while std_fs::symlink_metadata(cursor).is_err() {
+                let name = cursor.file_name().ok_or_else(|| {
+                    CommandError::new("INVALID_PATH", format!("Invalid path: {trimmed}"))
+                })?;
+                suffix_parts.push(name.to_os_string());
+                cursor = cursor.parent().ok_or_else(|| {
+                    CommandError::new("INVALID_PATH", format!("Invalid path parent: {trimmed}"))
+                })?;
+            }
+            let mut base = std_fs::canonicalize(cursor)
+                .map_err(|e| CommandError::io("Failed to canonicalize ancestor path", e))?;
+            for part in suffix_parts.into_iter().rev() {
+                base.push(part);
+            }
+            base
         }
-        base
     };
 
-    if !resolved.starts_with(canon_root) {
+    if !path_is_within_dir(&resolved, canon_root) {
         return Err(CommandError::new(
             "PATH_OUTSIDE_VAULT",
             format!("Path escapes active vault root: {trimmed}"),
         ));
     }
 
-    if !allow_beread {
-        if let Ok(rel) = resolved.strip_prefix(canon_root) {
-            if let Some(Component::Normal(first)) = rel.components().next() {
-                if first == ".beread" {
-                    return Err(CommandError::new(
-                        "RESTRICTED_PATH",
-                        "Direct access to internal .beread metadata directory is forbidden",
-                    ));
-                }
-            }
-        }
+    if !allow_beread && is_in_beread_dir(canon_root, &resolved) {
+        return Err(CommandError::new(
+            "RESTRICTED_PATH",
+            "Direct access to internal .beread metadata directory is forbidden",
+        ));
     }
 
     Ok(resolved)
+}
+
+/// Resolves and sandboxes a requested path strictly inside an already-canonicalized
+/// `canon_root`.
+///
+/// Rejects `..` traversal, symlink escapes, and access to `.beread` unless
+/// `allow_beread` is explicitly enabled for internal snapshot storage.
+fn resolve_vault_path_canonical(
+    canon_root: &Path,
+    requested: &str,
+    allow_beread: bool,
+) -> Result<PathBuf, CommandError> {
+    resolve_vault_path_with_mode(canon_root, requested, allow_beread, true)
+}
+
+/// Resolves a vault entry path without following a leaf symlink, while still
+/// canonicalizing ancestor directories to block escapes and `.beread` access.
+fn resolve_vault_entry_no_follow(
+    canon_root: &Path,
+    requested: &str,
+    allow_beread: bool,
+) -> Result<PathBuf, CommandError> {
+    resolve_vault_path_with_mode(canon_root, requested, allow_beread, false)
 }
 
 /// Resolves and sandboxes a requested path strictly inside `vault_root`.
@@ -925,8 +1078,168 @@ pub fn resolve_vault_path(
     resolve_vault_path_canonical(&canon_root, trimmed, allow_beread)
 }
 
+#[cfg(target_os = "macos")]
+const MAX_PRESERVED_XATTR_LIST_BYTES: usize = 1024 * 1024;
+#[cfg(target_os = "macos")]
+const MAX_PRESERVED_XATTR_VALUE_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+fn read_xattrs_best_effort(path: &Path) -> Vec<(std::ffi::CString, Vec<u8>)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return Vec::new();
+    };
+    let list_len = unsafe {
+        libc::listxattr(
+            c_path.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if list_len <= 0 || (list_len as usize) > MAX_PRESERVED_XATTR_LIST_BYTES {
+        return Vec::new();
+    }
+
+    let mut name_buf = vec![0u8; list_len as usize];
+    let actual_len = unsafe {
+        libc::listxattr(
+            c_path.as_ptr(),
+            name_buf.as_mut_ptr() as *mut libc::c_char,
+            name_buf.len(),
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    if actual_len <= 0 {
+        return Vec::new();
+    }
+
+    let mut attrs = Vec::new();
+    for raw_name in name_buf[..actual_len as usize].split(|&b| b == 0) {
+        if raw_name.is_empty() {
+            continue;
+        }
+        let Ok(c_name) = CString::new(raw_name) else {
+            continue;
+        };
+        let val_len = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if val_len < 0 || (val_len as usize) > MAX_PRESERVED_XATTR_VALUE_BYTES {
+            continue;
+        }
+        if val_len == 0 {
+            attrs.push((c_name, Vec::new()));
+            continue;
+        }
+        let mut val_buf = vec![0u8; val_len as usize];
+        let read_len = unsafe {
+            libc::getxattr(
+                c_path.as_ptr(),
+                c_name.as_ptr(),
+                val_buf.as_mut_ptr() as *mut libc::c_void,
+                val_buf.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        if read_len >= 0 {
+            val_buf.truncate(read_len as usize);
+            attrs.push((c_name, val_buf));
+        }
+    }
+    attrs
+}
+
+#[cfg(target_os = "macos")]
+fn write_xattrs_best_effort(file: &std_fs::File, attrs: &[(std::ffi::CString, Vec<u8>)]) {
+    use std::os::unix::io::AsRawFd;
+
+    if attrs.is_empty() {
+        return;
+    }
+    let fd = file.as_raw_fd();
+    for (c_name, val) in attrs {
+        let _ = unsafe {
+            libc::fsetxattr(
+                fd,
+                c_name.as_ptr(),
+                val.as_ptr() as *const libc::c_void,
+                val.len(),
+                0,
+                0,
+            )
+        };
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_xattrs_best_effort(_path: &Path) -> Vec<()> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_xattrs_best_effort(_file: &std_fs::File, _attrs: &[()]) {}
+
+#[cfg(unix)]
+fn fsync_dir(dir: &Path) {
+    if let Ok(d) = std_fs::File::open(dir) {
+        if let Err(e) = d.sync_all() {
+            log::debug!("Directory fsync failed for '{}': {e}", dir.display());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn fsync_dir(_dir: &Path) {}
+
+fn rollback_suppression_lease(suppression: &SuppressionRegistry, path: &Path) {
+    // Passing an empty digest (which never matches a 64-hex SHA-256) causes
+    // `SuppressionRegistry::check_and_consume` to drop the active lease immediately.
+    let _ = suppression.check_and_consume(path, "");
+}
+
+struct SuppressionLeaseGuard<'a> {
+    suppression: &'a SuppressionRegistry,
+    path: &'a Path,
+    committed: bool,
+}
+
+impl<'a> SuppressionLeaseGuard<'a> {
+    fn register(suppression: &'a SuppressionRegistry, path: &'a Path, sha256: String) -> Self {
+        suppression.register(path, sha256);
+        Self {
+            suppression,
+            path,
+            committed: false,
+        }
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SuppressionLeaseGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            rollback_suppression_lease(self.suppression, self.path);
+        }
+    }
+}
+
 /// Registers a self-write suppression token and atomically replaces `target`
-/// via tempfile + fsync + atomic rename.
+/// via tempfile + permission/xattr preservation + fsync + atomic rename +
+/// parent directory fsync, rolling back the suppression lease if persist fails.
 pub fn atomic_write_bytes(
     target: &Path,
     bytes: &[u8],
@@ -945,18 +1258,38 @@ pub fn atomic_write_bytes(
     })?;
     let canon_target = canon_parent.join(file_name);
 
+    let existing_meta = std_fs::symlink_metadata(&canon_target).ok();
+    let existing_perms = existing_meta
+        .as_ref()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .map(|m| m.permissions());
+    let existing_xattrs = if existing_perms.is_some() {
+        read_xattrs_best_effort(&canon_target)
+    } else {
+        Vec::new()
+    };
+
     let sha256 = sha256_hex(bytes);
-    suppression.register(&canon_target, sha256.clone());
 
     let mut tmp = NamedTempFile::new_in(&canon_parent)
         .map_err(|e| CommandError::io("Failed to create temp file for atomic write", e))?;
     tmp.write_all(bytes)
         .map_err(|e| CommandError::io("Failed to write temporary file", e))?;
+    write_xattrs_best_effort(tmp.as_file(), &existing_xattrs);
+    if let Some(perms) = existing_perms {
+        if let Err(e) = tmp.as_file().set_permissions(perms) {
+            log::warn!("Failed to preserve file permissions on atomic write: {e}");
+        }
+    }
     tmp.as_file()
         .sync_all()
         .map_err(|e| CommandError::io("Failed to fsync temporary file", e))?;
+
+    let lease_guard = SuppressionLeaseGuard::register(suppression, &canon_target, sha256.clone());
     tmp.persist(&canon_target)
         .map_err(|e| CommandError::io("Failed to atomically replace target file", e.error))?;
+    lease_guard.commit();
+    fsync_dir(&canon_parent);
 
     let modified_ms = std_fs::metadata(&canon_target)
         .ok()
@@ -1028,136 +1361,221 @@ fn build_vault_info(canon_root: &Path) -> VaultInfo {
 
 const MAX_VAULT_TRAVERSAL_DEPTH: usize = 64;
 
-fn read_dir_entries(vault_root: &Path, dir: &Path) -> Result<Vec<VaultEntry>, CommandError> {
-    let mut active_dirs = std::collections::HashSet::new();
-    if let Ok(canon_dir) = std_fs::canonicalize(dir) {
-        active_dirs.insert(canon_dir);
-    }
-    read_dir_entries_inner(vault_root, dir, &mut active_dirs, 0)
+struct WalkOptions {
+    follow_symlinks: bool,
+    include_icloud_files: bool,
+    sort_before_recurse: bool,
+    need_dir_meta: bool,
+    max_files: Option<usize>,
+    cancel_gen: Option<u64>,
+    read_dir_err_ctx: &'static str,
 }
 
-fn read_dir_entries_inner(
-    vault_root: &Path,
+enum WalkEntry<T> {
+    File(String, Option<String>, PathBuf, std_fs::Metadata),
+    Dir(String, PathBuf, Option<std_fs::Metadata>, Vec<T>),
+}
+
+fn walk_should_stop(opts: &WalkOptions, emitted_files: usize) -> bool {
+    opts.max_files.is_some_and(|max| emitted_files >= max) || is_search_cancelled(opts.cancel_gen)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_vault_dir<T, F, E>(
+    canon_root: &Path,
     dir: &Path,
-    active_dirs: &mut std::collections::HashSet<PathBuf>,
+    canon_dir: &Path,
+    opts: &WalkOptions,
+    active_dirs: &mut HashSet<PathBuf>,
+    emitted_files: &mut usize,
     depth: usize,
-) -> Result<Vec<VaultEntry>, CommandError> {
-    if depth >= MAX_VAULT_TRAVERSAL_DEPTH {
+    accept_file: &F,
+    on_entry: &mut E,
+) -> Result<Vec<T>, CommandError>
+where
+    F: Fn(&str) -> bool,
+    E: FnMut(WalkEntry<T>) -> Option<T>,
+{
+    if depth >= MAX_VAULT_TRAVERSAL_DEPTH || walk_should_stop(opts, *emitted_files) {
         return Ok(Vec::new());
     }
     let read_dir = std_fs::read_dir(dir)
-        .map_err(|e| CommandError::io("Failed to read vault directory", e))?;
+        .map_err(|e| CommandError::io(opts.read_dir_err_ctx, e))?;
 
-    let mut entries = Vec::new();
-    for item in read_dir {
-        let entry = match item {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let raw_name = entry.file_name().to_string_lossy().into_owned();
-        let icloud_logical_name = parse_icloud_placeholder(&raw_name);
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
+
+    for (idx, item) in read_dir.enumerate() {
+        if (idx & 31) == 0 && walk_should_stop(opts, *emitted_files) {
+            return Ok(Vec::new());
+        }
+        let Ok(entry) = item else { continue };
+        let os_name = entry.file_name();
+        let raw_name = os_name.to_string_lossy().into_owned();
+        let icloud_logical = opts
+            .include_icloud_files
+            .then(|| parse_icloud_placeholder(&raw_name))
+            .flatten();
         if should_skip_entry_name(&raw_name)
-            || (raw_name.starts_with('.') && icloud_logical_name.is_none())
+            || (raw_name.starts_with('.') && icloud_logical.is_none())
         {
             continue;
         }
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
 
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() && raw_name.starts_with('.') {
-            continue;
-        }
-
-        let entry_path = entry.path();
-        let symlink_meta = match std_fs::symlink_metadata(&entry_path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        let meta = if ft.is_symlink() || symlink_meta.file_type().is_symlink() {
-            // Only follow symlinks that resolve inside the vault root.
-            let Ok(canon) = std_fs::canonicalize(&entry_path) else {
-                continue;
-            };
-            if !canon.starts_with(vault_root) {
-                continue;
+        if ft.is_dir() {
+            if !raw_name.starts_with('.') {
+                let meta = opts.need_dir_meta.then(|| entry.metadata().ok()).flatten();
+                subdirs.push((raw_name, path, canon_dir.join(&os_name), meta));
             }
-            let Ok(target_meta) = std_fs::metadata(&canon) else {
-                continue;
-            };
-            if target_meta.is_dir() {
-                if active_dirs.contains(&canon) {
-                    continue;
+        } else if ft.is_file() {
+            if accept_file(icloud_logical.as_deref().unwrap_or(&raw_name)) {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        files.push((raw_name, icloud_logical, path, meta));
+                    }
                 }
-            } else if !target_meta.is_file() {
+            }
+        } else if ft.is_symlink() && opts.follow_symlinks {
+            // Only follow symlinks that resolve inside the vault root (and outside .beread).
+            let Ok(canon) = std_fs::canonicalize(&path) else { continue };
+            if !path_is_within_dir(&canon, canon_root) || is_in_beread_dir(canon_root, &canon) {
                 continue;
             }
-            target_meta
-        } else {
-            symlink_meta
-        };
-
-        if meta.is_dir() {
-            if raw_name.starts_with('.') {
-                continue;
+            let Ok(meta) = std_fs::metadata(&canon) else { continue };
+            if meta.is_dir() && !raw_name.starts_with('.') && !active_dirs.contains(&canon) {
+                subdirs.push((raw_name, path, canon, opts.need_dir_meta.then_some(meta)));
+            } else if meta.is_file()
+                && accept_file(icloud_logical.as_deref().unwrap_or(&raw_name))
+            {
+                files.push((raw_name, icloud_logical, path, meta));
             }
-            let Ok(canon_child) = std_fs::canonicalize(&entry_path) else {
-                continue;
-            };
-            if !canon_child.starts_with(vault_root) || !active_dirs.insert(canon_child.clone()) {
-                continue;
-            }
-            let children_res =
-                read_dir_entries_inner(vault_root, &entry_path, active_dirs, depth + 1);
-            active_dirs.remove(&canon_child);
-            let children = children_res?;
-            entries.push(VaultEntry {
-                name: raw_name,
-                path: normalize_rel_path(vault_root, &entry_path),
-                abs_path: entry_path.to_string_lossy().into_owned(),
-                is_dir: true,
-                is_markdown: false,
-                is_icloud_placeholder: false,
-                size: 0,
-                modified_ms: meta.modified().ok().and_then(system_time_to_ms),
-                children,
-            });
-            continue;
         }
-
-        if let Some(logical_name) = icloud_logical_name {
-            let is_md = is_markdown_name(&logical_name);
-            let logical_path = entry_path.with_file_name(&logical_name);
-            entries.push(VaultEntry {
-                name: logical_name,
-                path: normalize_rel_path(vault_root, &logical_path),
-                abs_path: entry_path.to_string_lossy().into_owned(),
-                is_dir: false,
-                is_markdown: is_md,
-                is_icloud_placeholder: true,
-                size: meta.len(),
-                modified_ms: meta.modified().ok().and_then(system_time_to_ms),
-                children: Vec::new(),
-            });
-            continue;
-        }
-
-        entries.push(VaultEntry {
-            name: raw_name.clone(),
-            path: normalize_rel_path(vault_root, &entry_path),
-            abs_path: entry_path.to_string_lossy().into_owned(),
-            is_dir: false,
-            is_markdown: is_markdown_name(&raw_name),
-            is_icloud_placeholder: false,
-            size: meta.len(),
-            modified_ms: meta.modified().ok().and_then(system_time_to_ms),
-            children: Vec::new(),
-        });
     }
 
-    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+    if opts.sort_before_recurse {
+        files.sort_by(|a, b| a.2.cmp(&b.2));
+        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+    }
 
+    let mut out = Vec::new();
+    for (raw_name, icloud_logical, path, meta) in files {
+        if walk_should_stop(opts, *emitted_files) {
+            return Ok(out);
+        }
+        *emitted_files += 1;
+        if let Some(val) = on_entry(WalkEntry::File(raw_name, icloud_logical, path, meta)) {
+            out.push(val);
+        }
+    }
+
+    for (raw_name, path, canon_child, meta) in subdirs {
+        if walk_should_stop(opts, *emitted_files) {
+            return Ok(out);
+        }
+        if !active_dirs.insert(canon_child.clone()) {
+            continue;
+        }
+        let children_res = walk_vault_dir(
+            canon_root,
+            &path,
+            &canon_child,
+            opts,
+            active_dirs,
+            emitted_files,
+            depth + 1,
+            accept_file,
+            on_entry,
+        );
+        active_dirs.remove(&canon_child);
+        let children = children_res?;
+        if let Some(val) = on_entry(WalkEntry::Dir(raw_name, path, meta, children)) {
+            out.push(val);
+        }
+    }
+
+    Ok(out)
+}
+
+fn read_dir_entries_canonical(
+    canon_root: &Path,
+    canon_dir: &Path,
+) -> Result<Vec<VaultEntry>, CommandError> {
+    let opts = WalkOptions {
+        follow_symlinks: true,
+        include_icloud_files: true,
+        sort_before_recurse: false,
+        need_dir_meta: true,
+        max_files: None,
+        cancel_gen: None,
+        read_dir_err_ctx: "Failed to read vault directory",
+    };
+    let mut active_dirs = HashSet::from([canon_dir.to_path_buf()]);
+    let mut emitted = 0usize;
+    let mut entries = walk_vault_dir(
+        canon_root,
+        canon_dir,
+        canon_dir,
+        &opts,
+        &mut active_dirs,
+        &mut emitted,
+        0,
+        &|_| true,
+        &mut |entry| match entry {
+            WalkEntry::File(raw_name, icloud_logical, path, meta) => {
+                let is_icloud_placeholder = icloud_logical.is_some();
+                let (name, rel_path) = match icloud_logical {
+                    Some(logical) => {
+                        let rel = normalize_rel_path(canon_root, &path.with_file_name(&logical));
+                        (logical, rel)
+                    }
+                    None => (raw_name, normalize_rel_path(canon_root, &path)),
+                };
+                let is_markdown = is_markdown_name(&name);
+                Some(VaultEntry {
+                    name,
+                    path: rel_path,
+                    abs_path: path.to_string_lossy().into_owned(),
+                    is_dir: false,
+                    is_markdown,
+                    is_icloud_placeholder,
+                    size: meta.len(),
+                    modified_ms: meta.modified().ok().and_then(system_time_to_ms),
+                    children: Vec::new(),
+                })
+            }
+            WalkEntry::Dir(raw_name, path, meta, mut children) => {
+                children.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+                Some(VaultEntry {
+                    name: raw_name,
+                    path: normalize_rel_path(canon_root, &path),
+                    abs_path: path.to_string_lossy().into_owned(),
+                    is_dir: true,
+                    is_markdown: false,
+                    is_icloud_placeholder: false,
+                    size: 0,
+                    modified_ms: meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(system_time_to_ms),
+                    children,
+                })
+            }
+        },
+    )?;
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
     Ok(entries)
+}
+
+#[cfg(test)]
+fn read_dir_entries(vault_root: &Path, dir: &Path) -> Result<Vec<VaultEntry>, CommandError> {
+    let canon_root = std_fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
+    let canon_dir = if vault_root == dir {
+        canon_root.clone()
+    } else {
+        std_fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    };
+    read_dir_entries_canonical(&canon_root, &canon_dir)
 }
 
 #[tauri::command]
@@ -1210,11 +1628,6 @@ pub async fn open_vault(
     Ok(info)
 }
 
-#[tauri::command]
-pub fn get_active_vault(vault: State<'_, VaultState>) -> Result<Option<VaultInfo>, CommandError> {
-    Ok(vault.try_get_root().map(|root| build_vault_info(&root)))
-}
-
 const MAX_INSPECT_VAULTS: usize = 24;
 const MAX_INSPECT_CONCURRENCY: usize = 4;
 
@@ -1244,14 +1657,9 @@ pub async fn inspect_vaults(paths: Vec<String>) -> Result<Vec<VaultSummary>, Com
             })?;
             let probe_path = p.clone();
             let canon_opt = tokio::task::spawn_blocking(move || {
-                let candidate = PathBuf::from(&probe_path);
-                if candidate.exists() && candidate.is_dir() {
-                    std_fs::canonicalize(&candidate)
-                        .ok()
-                        .filter(|canon| canon.is_dir())
-                } else {
-                    None
-                }
+                std_fs::canonicalize(&probe_path)
+                    .ok()
+                    .filter(|canon| canon.is_dir())
             })
             .await
             .ok()
@@ -1316,14 +1724,13 @@ fn register_external_files_internal(
         if !seen.insert(canon.clone()) {
             continue;
         }
-        let meta_target = if std_fs::symlink_metadata(&canon).is_ok() {
-            canon.clone()
-        } else if let Some(ph) = icloud_placeholder_sibling(&canon) {
-            ph
-        } else {
-            canon.clone()
-        };
-        let meta = std_fs::metadata(&meta_target).ok();
+        let meta = resolve_existing_or_icloud_placeholder(&canon).and_then(|(target, _, m)| {
+            if m.file_type().is_symlink() {
+                std_fs::metadata(&target).ok()
+            } else {
+                Some(m)
+            }
+        });
         let raw_name = canon
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1357,11 +1764,12 @@ pub async fn register_external_files(
 }
 
 #[tauri::command]
-pub fn unregister_external_file(
+pub async fn unregister_external_file(
     path: String,
     external: State<'_, ExternalFileRegistry>,
 ) -> Result<(), CommandError> {
-    external.unauthorize(&path)
+    let external = external.inner().clone();
+    run_blocking(move || external.unauthorize(&path)).await
 }
 
 fn sanitize_loose_asset_stem_and_ext(file_name: &str) -> (String, String) {
@@ -1406,26 +1814,13 @@ fn sanitize_loose_asset_stem_and_ext(file_name: &str) -> (String, String) {
 }
 
 fn ensure_non_symlink_dir(dir: &Path, label: &str) -> Result<(), CommandError> {
-    match std_fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CommandError::new(
-                    "UNSAFE_ASSET_PATH",
-                    format!("Refusing to use unsafe {label} directory"),
-                ));
-            }
-        }
+    let meta = match std_fs::symlink_metadata(dir) {
+        Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std_fs::create_dir_all(dir)
                 .map_err(|err| CommandError::io(&format!("Failed to create {label} directory"), err))?;
-            let meta = std_fs::symlink_metadata(dir)
-                .map_err(|err| CommandError::io(&format!("Failed to inspect {label} directory"), err))?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CommandError::new(
-                    "UNSAFE_ASSET_PATH",
-                    format!("Refusing to use unsafe {label} directory"),
-                ));
-            }
+            std_fs::symlink_metadata(dir)
+                .map_err(|err| CommandError::io(&format!("Failed to inspect {label} directory"), err))?
         }
         Err(e) => {
             return Err(CommandError::io(
@@ -1433,6 +1828,12 @@ fn ensure_non_symlink_dir(dir: &Path, label: &str) -> Result<(), CommandError> {
                 e,
             ));
         }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CommandError::new(
+            "UNSAFE_ASSET_PATH",
+            format!("Refusing to use unsafe {label} directory"),
+        ));
     }
     Ok(())
 }
@@ -1464,59 +1865,78 @@ fn allocate_unique_loose_asset_target(
     ))
 }
 
-pub fn write_loose_asset_for_authorized_note(
-    external: &ExternalFileRegistry,
-    note_path: &str,
+fn write_loose_asset_to_subdir(
+    parent_dir: &Path,
+    parent_label: &str,
+    subdir_name: &str,
+    subdir_label: &str,
     file_name: &str,
-    base64_data: &str,
+    bytes: &[u8],
     suppression: &SuppressionRegistry,
 ) -> Result<String, CommandError> {
-    let bytes = decode_base64(base64_data, MAX_BINARY_ASSET_WRITE_BYTES)?;
-    let canon_note = external.resolve_authorized_file(note_path)?;
-    let parent = canon_note.parent().ok_or_else(|| {
-        CommandError::new("INVALID_PATH", "External Markdown file has no parent directory")
+    ensure_non_symlink_dir(parent_dir, parent_label)?;
+    let subdir = parent_dir.join(subdir_name);
+    ensure_non_symlink_dir(&subdir, subdir_label)?;
+    let canon_dir = std_fs::canonicalize(&subdir).map_err(|e| {
+        CommandError::io(&format!("Failed to canonicalize {subdir_label} directory"), e)
     })?;
-    if parent.parent().is_none() {
-        return Err(CommandError::new(
-            "UNSAFE_ASSET_PATH",
-            "Refusing to create assets folder directly under filesystem root",
-        ));
-    }
-    ensure_non_symlink_dir(parent, "external note parent")?;
-    let sibling_assets = parent.join("assets");
-    ensure_non_symlink_dir(&sibling_assets, "sibling assets")?;
-    let canon_assets_dir = std_fs::canonicalize(&sibling_assets)
-        .map_err(|e| CommandError::io("Failed to canonicalize sibling assets directory", e))?;
-
-    let target = allocate_unique_loose_asset_target(&canon_assets_dir, file_name)?;
+    let target = allocate_unique_loose_asset_target(&canon_dir, file_name)?;
     let vault_read = vault_read_guard();
     let _write_guard = acquire_file_write_guard(vault_read, &target);
-    let _meta = atomic_write_bytes(&target, &bytes, suppression)?;
+    let _meta = atomic_write_bytes(&target, bytes, suppression)?;
     let final_path = std_fs::canonicalize(&target).unwrap_or(target);
     Ok(final_path.to_string_lossy().into_owned())
 }
 
-pub fn write_loose_asset_in_dir(
+fn write_loose_asset_internal(
     app_data_dir: &Path,
+    note_target: Option<(&ExternalFileRegistry, &str)>,
     file_name: &str,
     base64_data: &str,
     suppression: &SuppressionRegistry,
 ) -> Result<String, CommandError> {
     let bytes = decode_base64(base64_data, MAX_BINARY_ASSET_WRITE_BYTES)?;
-
-    ensure_non_symlink_dir(app_data_dir, "app data")?;
-    let loose_dir = app_data_dir.join("loose-assets");
-    ensure_non_symlink_dir(&loose_dir, "loose-assets")?;
-    let canon_loose_dir = std_fs::canonicalize(&loose_dir)
-        .map_err(|e| CommandError::io("Failed to canonicalize loose-assets directory", e))?;
-
-    let target = allocate_unique_loose_asset_target(&canon_loose_dir, file_name)?;
-
-    let vault_read = vault_read_guard();
-    let _write_guard = acquire_file_write_guard(vault_read, &target);
-    let _meta = atomic_write_bytes(&target, &bytes, suppression)?;
-    let final_path = std_fs::canonicalize(&target).unwrap_or(target);
-    Ok(final_path.to_string_lossy().into_owned())
+    if let Some((external, note_path)) = note_target {
+        let sibling_res = (|| -> Result<String, CommandError> {
+            let canon_note = external.resolve_authorized_file(note_path)?;
+            let parent = canon_note.parent().ok_or_else(|| {
+                CommandError::new("INVALID_PATH", "External Markdown file has no parent directory")
+            })?;
+            if parent.parent().is_none() {
+                return Err(CommandError::new(
+                    "UNSAFE_ASSET_PATH",
+                    "Refusing to create assets folder directly under filesystem root",
+                ));
+            }
+            write_loose_asset_to_subdir(
+                parent,
+                "external note parent",
+                "assets",
+                "sibling assets",
+                file_name,
+                &bytes,
+                suppression,
+            )
+        })();
+        match sibling_res {
+            Ok(saved) => return Ok(saved),
+            Err(err) if err.code == "PATH_TRAVERSAL" => return Err(err),
+            Err(err) => {
+                log::warn!(
+                    "write_loose_asset falling back to app_data loose-assets after sibling write error: {err}"
+                );
+            }
+        }
+    }
+    write_loose_asset_to_subdir(
+        app_data_dir,
+        "app data",
+        "loose-assets",
+        "loose-assets",
+        file_name,
+        &bytes,
+        suppression,
+    )
 }
 
 #[tauri::command]
@@ -1530,101 +1950,62 @@ pub async fn write_loose_asset(
 ) -> Result<String, CommandError> {
     let app_data_dir = resolve_app_data_dir(&app);
     let external = external.inner().clone();
-    external.register_loose_assets_root(app_data_dir.join("loose-assets"));
     let suppression = suppression.inner().clone();
     run_blocking(move || {
-        if let Some(ref np) = note_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            match write_loose_asset_for_authorized_note(
-                &external,
-                np,
-                &file_name,
-                &base64_data,
-                &suppression,
-            ) {
-                Ok(saved) => return Ok(saved),
-                Err(err)
-                    if matches!(
-                        err.code.as_str(),
-                        "INVALID_BASE64" | "PAYLOAD_TOO_LARGE" | "PATH_TRAVERSAL"
-                    ) =>
-                {
-                    return Err(err);
-                }
-                Err(err) => {
-                    log::warn!(
-                        "write_loose_asset falling back to app_data loose-assets after sibling write error: {err}"
-                    );
-                }
-            }
-        }
-        write_loose_asset_in_dir(&app_data_dir, &file_name, &base64_data, &suppression)
+        external.register_loose_assets_root(app_data_dir.join("loose-assets"));
+        let note_ref = note_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|np| (&external, np));
+        write_loose_asset_internal(&app_data_dir, note_ref, &file_name, &base64_data, &suppression)
     })
     .await
 }
 
-fn collect_vault_assets_inner(
-    canon_root: &Path,
-    dir: &Path,
-    out: &mut Vec<VaultAssetEntry>,
-    depth: usize,
-) -> Result<(), CommandError> {
-    if depth >= MAX_VAULT_TRAVERSAL_DEPTH || out.len() >= MAX_VAULT_ASSETS {
-        return Ok(());
-    }
-    let read_dir = std_fs::read_dir(dir)
-        .map_err(|e| CommandError::io("Failed to read vault directory for assets", e))?;
-
-    for item in read_dir {
-        if out.len() >= MAX_VAULT_ASSETS {
-            break;
-        }
-        let entry = match item {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let raw_name = entry.file_name().to_string_lossy().into_owned();
-        if should_skip_entry_name(&raw_name) || raw_name.starts_with('.') {
-            continue;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let entry_path = entry.path();
-        let Ok(meta) = std_fs::symlink_metadata(&entry_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            collect_vault_assets_inner(canon_root, &entry_path, out, depth + 1)?;
-        } else if meta.is_file() {
-            if is_markdown_name(&raw_name) || !is_safe_media_extension(&raw_name) {
-                continue;
-            }
-            let rel_path = normalize_rel_path(canon_root, &entry_path);
-            let in_root_assets = rel_path.starts_with("assets/");
-            out.push(VaultAssetEntry {
-                path: entry_path.to_string_lossy().into_owned(),
-                rel_path,
-                name: raw_name,
-                size_bytes: meta.len(),
-                modified_ms: meta.modified().ok().and_then(system_time_to_ms),
-                in_root_assets,
-            });
-        }
-    }
-    Ok(())
-}
-
-pub fn list_vault_assets_in_root(vault_root: &Path) -> Result<Vec<VaultAssetEntry>, CommandError> {
-    let canon_root = std_fs::canonicalize(vault_root)
-        .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
+fn list_vault_assets_in_root<'a>(
+    root: impl Into<VaultRoot<'a>>,
+) -> Result<Vec<VaultAssetEntry>, CommandError> {
+    let canon_root = root.into().as_canonical()?;
+    let opts = WalkOptions {
+        follow_symlinks: false,
+        include_icloud_files: false,
+        sort_before_recurse: false,
+        need_dir_meta: false,
+        max_files: Some(MAX_VAULT_ASSETS),
+        cancel_gen: None,
+        read_dir_err_ctx: "Failed to read vault directory for assets",
+    };
+    let mut active_dirs = HashSet::from([canon_root.to_path_buf()]);
+    let mut emitted = 0usize;
     let mut assets = Vec::new();
-    collect_vault_assets_inner(&canon_root, &canon_root, &mut assets, 0)?;
+    let _: Vec<()> = walk_vault_dir(
+        &canon_root,
+        &canon_root,
+        &canon_root,
+        &opts,
+        &mut active_dirs,
+        &mut emitted,
+        0,
+        &|name| !is_markdown_name(name) && is_safe_media_extension(name),
+        &mut |entry| {
+            if let WalkEntry::File(raw_name, _, path, meta) = entry {
+                let rel_path = normalize_rel_path(&canon_root, &path);
+                let in_root_assets = rel_path
+                    .get(..7)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("assets/"));
+                assets.push(VaultAssetEntry {
+                    path: path.to_string_lossy().into_owned(),
+                    rel_path,
+                    name: raw_name,
+                    size_bytes: meta.len(),
+                    modified_ms: meta.modified().ok().and_then(system_time_to_ms),
+                    in_root_assets,
+                });
+            }
+            None
+        },
+    )?;
     assets.sort_by(|a, b| {
         a.rel_path
             .to_lowercase()
@@ -1639,31 +2020,116 @@ pub async fn list_vault_assets(
     vault: State<'_, VaultState>,
 ) -> Result<Vec<VaultAssetEntry>, CommandError> {
     let root = vault.get_root()?;
-    run_blocking(move || list_vault_assets_in_root(&root)).await
+    run_blocking(move || list_vault_assets_in_root(VaultRoot::Canonical(&root))).await
 }
 
 #[tauri::command]
 pub async fn list_vault_tree(vault: State<'_, VaultState>) -> Result<Vec<VaultEntry>, CommandError> {
     let root = vault.get_root()?;
-    run_blocking(move || read_dir_entries(&root, &root)).await
+    run_blocking(move || read_dir_entries_canonical(&root, &root)).await
+}
+
+fn is_icloud_placeholder_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| parse_icloud_placeholder(name).is_some())
+}
+
+fn icloud_placeholder_err() -> CommandError {
+    CommandError::new(
+        "ICLOUD_PLACEHOLDER",
+        "File is an undownloaded iCloud placeholder; download via Finder/iCloud first",
+    )
+}
+
+fn ensure_not_icloud_placeholder(target: &Path, check_sibling: bool) -> Result<(), CommandError> {
+    if is_icloud_placeholder_path(target)
+        || (check_sibling && icloud_placeholder_sibling(target).is_some())
+    {
+        return Err(icloud_placeholder_err());
+    }
+    Ok(())
+}
+
+/// Verifies `target` is not an iCloud placeholder (nor shadowed by one when missing)
+/// and returns the single `symlink_metadata(target)` result so callers do not re-stat it.
+fn inspect_write_target_not_icloud(
+    target: &Path,
+) -> Result<Result<std_fs::Metadata, std::io::Error>, CommandError> {
+    ensure_not_icloud_placeholder(target, false)?;
+    let meta_res = std_fs::symlink_metadata(target);
+    if meta_res.is_err() && icloud_placeholder_sibling(target).is_some() {
+        return Err(icloud_placeholder_err());
+    }
+    Ok(meta_res)
+}
+
+fn inspect_regular_non_symlink_file(
+    vault_root: Option<&Path>,
+    raw_path: &str,
+    target: &Path,
+    symlink_err_prefix: &str,
+    not_found_prefix: &str,
+    is_dir_prefix: &str,
+) -> Result<std_fs::Metadata, CommandError> {
+    ensure_not_icloud_placeholder(target, true)?;
+
+    let raw_candidate = {
+        let p = Path::new(raw_path.trim());
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(root) = vault_root {
+            root.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    if raw_candidate != target {
+        if let Ok(raw_meta) = std_fs::symlink_metadata(&raw_candidate) {
+            if raw_meta.file_type().is_symlink() {
+                return Err(CommandError::new(
+                    "INVALID_PATH",
+                    format!("{symlink_err_prefix}: {raw_path}"),
+                ));
+            }
+        }
+    }
+
+    let meta = std_fs::symlink_metadata(target).map_err(|_| {
+        CommandError::new("NOT_FOUND", format!("{not_found_prefix}: {raw_path}"))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(CommandError::new(
+            "INVALID_PATH",
+            format!("{symlink_err_prefix}: {raw_path}"),
+        ));
+    }
+    if meta.is_dir() {
+        return Err(CommandError::new(
+            "IS_A_DIRECTORY",
+            format!("{is_dir_prefix}: {raw_path}"),
+        ));
+    }
+    Ok(meta)
+}
+
+fn resolve_existing_or_icloud_placeholder(target: &Path) -> Option<(PathBuf, bool, std_fs::Metadata)> {
+    if let Ok(meta) = std_fs::symlink_metadata(target) {
+        return Some((target.to_path_buf(), is_icloud_placeholder_path(target), meta));
+    }
+    let placeholder = icloud_placeholder_sibling(target)?;
+    let meta = std_fs::symlink_metadata(&placeholder).ok()?;
+    Some((placeholder, true, meta))
 }
 
 fn read_vault_file_internal(
-    vault_root: Option<&Path>,
+    vault_root: Option<VaultRoot<'_>>,
     external: &ExternalFileRegistry,
     path: &str,
 ) -> Result<FileDocument, CommandError> {
-    let resolved = resolve_vault_or_external_file(vault_root, external, path)?;
+    let resolved = resolve_vault_or_external(vault_root, external, path, true, false)?;
     let target = resolved.target();
-
-    if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-        if parse_icloud_placeholder(name).is_some() {
-            return Err(CommandError::new(
-                "ICLOUD_PLACEHOLDER",
-                "File is an undownloaded iCloud placeholder; download via Finder/iCloud first",
-            ));
-        }
-    }
+    ensure_not_icloud_placeholder(target, false)?;
 
     let mut file =
         std_fs::File::open(target).map_err(|e| CommandError::io("Failed to read file", e))?;
@@ -1701,11 +2167,14 @@ pub async fn read_vault_file(
 ) -> Result<FileDocument, CommandError> {
     let root = vault.try_get_root();
     let external = external.inner().clone();
-    run_blocking(move || read_vault_file_internal(root.as_deref(), &external, &path)).await
+    run_blocking(move || {
+        read_vault_file_internal(root.as_deref().map(VaultRoot::Canonical), &external, &path)
+    })
+    .await
 }
 
 fn write_vault_file_internal(
-    vault_root: Option<&Path>,
+    vault_root: Option<VaultRoot<'_>>,
     external: &ExternalFileRegistry,
     path: &str,
     content: &str,
@@ -1713,25 +2182,40 @@ fn write_vault_file_internal(
     suppression: &SuppressionRegistry,
 ) -> Result<WriteResult, CommandError> {
     let vault_read = vault_read_guard();
-    let resolved = resolve_vault_or_external_file(vault_root, external, path)?;
+    let resolved = resolve_vault_or_external(vault_root, external, path, true, false)?;
     let target = resolved.target();
     let rel_path = resolved.rel_path();
     let _write_guard = acquire_file_write_guard(vault_read, target);
 
+    let existing_meta = inspect_write_target_not_icloud(target)?;
+
     if let Some(expected) = expected_sha256 {
-        if target.exists() {
-            let current = std_fs::read(target)
-                .map_err(|e| CommandError::io("Failed to read existing file", e))?;
-            let current_sha = sha256_hex(&current);
-            if current_sha != expected {
+        match existing_meta {
+            Ok(_) => {
+                let (current_sha, _) = sha256_hex_file(target)?;
+                if current_sha != expected {
+                    log::warn!(
+                        "Write conflict (CONFLICT) on '{}': file changed on disk since last read",
+                        rel_path
+                    );
+                    return Err(CommandError::new(
+                        "CONFLICT",
+                        "File changed on disk since last read; refusing to overwrite",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 log::warn!(
-                    "Write conflict (CONFLICT) on '{}': file changed on disk since last read",
+                    "Write conflict (CONFLICT) on '{}': file was deleted on disk since last read",
                     rel_path
                 );
                 return Err(CommandError::new(
                     "CONFLICT",
-                    "File changed on disk since last read; refusing to overwrite",
+                    "File was deleted on disk since last read; refusing to overwrite",
                 ));
+            }
+            Err(e) => {
+                return Err(CommandError::io("Failed to inspect existing file", e));
             }
         }
     }
@@ -1760,7 +2244,7 @@ pub async fn write_vault_file(
     let suppression = suppression.inner().clone();
     run_blocking(move || {
         write_vault_file_internal(
-            root.as_deref(),
+            root.as_deref().map(VaultRoot::Canonical),
             &external,
             &path,
             &content,
@@ -1772,19 +2256,30 @@ pub async fn write_vault_file(
 }
 
 fn surgical_patch_file_internal(
-    vault_root: Option<&Path>,
+    vault_root: Option<VaultRoot<'_>>,
     external: &ExternalFileRegistry,
     patch: SurgicalTextPatch,
     suppression: &SuppressionRegistry,
 ) -> Result<SurgicalPatchResult, CommandError> {
     let vault_read = vault_read_guard();
-    let resolved = resolve_vault_or_external_file(vault_root, external, &patch.file_path)?;
+    let resolved =
+        resolve_vault_or_external(vault_root, external, &patch.file_path, true, false)?;
     let target = resolved.target();
     let rel_path = resolved.rel_path();
     let _write_guard = acquire_file_write_guard(vault_read, target);
 
-    let bytes = std_fs::read(target)
-        .map_err(|e| CommandError::io("Failed to read file for surgical patch", e))?;
+    let _ = inspect_write_target_not_icloud(target)?;
+
+    let bytes = std_fs::read(target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound && patch.expected_base_sha256.is_some() {
+            CommandError::new(
+                "CONFLICT",
+                "Base file was deleted externally before surgical patch",
+            )
+        } else {
+            CommandError::io("Failed to read file for surgical patch", e)
+        }
+    })?;
 
     if let Some(expected_base) = &patch.expected_base_sha256 {
         let actual_base = sha256_hex(&bytes);
@@ -1845,7 +2340,12 @@ pub async fn surgical_patch_file(
     let external = external.inner().clone();
     let suppression = suppression.inner().clone();
     run_blocking(move || {
-        surgical_patch_file_internal(root.as_deref(), &external, patch, &suppression)
+        surgical_patch_file_internal(
+            root.as_deref().map(VaultRoot::Canonical),
+            &external,
+            patch,
+            &suppression,
+        )
     })
     .await
 }
@@ -1863,7 +2363,7 @@ pub async fn create_vault_file(
         let vault_read = vault_read_guard();
         let target = resolve_vault_path_canonical(&root, &path, false)?;
         let _write_guard = acquire_file_write_guard(vault_read, &target);
-        if target.exists() {
+        if inspect_write_target_not_icloud(&target)?.is_ok() {
             return Err(CommandError::new(
                 "ALREADY_EXISTS",
                 format!("File already exists: {path}"),
@@ -1887,61 +2387,25 @@ const MAX_SEARCH_MATCHES: usize = 80;
 const SEARCH_SNIPPET_MAX_CHARS: usize = 160;
 const MAX_BINARY_ASSET_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BINARY_ASSET_WRITE_BYTES: usize = 256 * 1024 * 1024;
-const BASE64_ALPHABET: &[u8; 64] =
-    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Pure-Rust standard RFC 4648 base64 encoder.
+/// Standard RFC 4648 base64 encoder backed by the `base64` crate.
 pub fn encode_base64(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let out_len = bytes.len().div_ceil(3) * 4;
-    let mut out = String::with_capacity(out_len);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-
-        out.push(BASE64_ALPHABET[(b0 >> 2) as usize] as char);
-        out.push(BASE64_ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(BASE64_ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(BASE64_ALPHABET[(b2 & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn decode_base64_val(byte: u8) -> Result<u8, CommandError> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(CommandError::new(
-            "INVALID_BASE64",
-            format!("Invalid base64 character: 0x{byte:02x}"),
-        )),
-    }
-}
-
-/// Pure-Rust standard RFC 4648 base64 decoder that skips ASCII whitespace on
-/// the fly without allocating an intermediate copy, validates structure/padding,
-/// and enforces a decoded byte size limit.
+/// Standard RFC 4648 base64 decoder backed by the `base64` crate that ignores
+/// ASCII whitespace, validates length/padding, and enforces `max_bytes` before
+/// decoding.
 pub fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>, CommandError> {
     let bytes = input.as_bytes();
     let mut non_ws_len = 0usize;
+    let mut has_ws = false;
     let mut prev = 0u8;
     let mut last = 0u8;
     for &b in bytes {
-        if !b.is_ascii_whitespace() {
+        if b.is_ascii_whitespace() {
+            has_ws = true;
+        } else {
             non_ws_len += 1;
             prev = last;
             last = b;
@@ -1971,84 +2435,49 @@ pub fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>, CommandEr
         ));
     }
 
-    let mut out = Vec::with_capacity(decoded_len);
-    let num_chunks = non_ws_len / 4;
-    let mut chunk = [0u8; 4];
-    let mut chunk_len = 0usize;
-    let mut chunk_idx = 0usize;
+    let decoded = if has_ws {
+        let mut cleaned = Vec::with_capacity(non_ws_len);
+        cleaned.extend(bytes.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+        base64::engine::general_purpose::STANDARD.decode(&cleaned)
+    } else {
+        base64::engine::general_purpose::STANDARD.decode(bytes)
+    }
+    .map_err(|e| CommandError::new("INVALID_BASE64", format!("Invalid base64 payload: {e}")))?;
 
-    for &b in bytes {
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        chunk[chunk_len] = b;
-        chunk_len += 1;
-        if chunk_len < 4 {
-            continue;
-        }
-        chunk_len = 0;
-
-        let is_last = chunk_idx + 1 == num_chunks;
-        chunk_idx += 1;
-        let v0 = decode_base64_val(chunk[0])?;
-        let v1 = decode_base64_val(chunk[1])?;
-
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err(CommandError::new(
-                    "INVALID_BASE64",
-                    "Invalid base64 padding",
-                ));
-            }
-            out.push((v0 << 2) | (v1 >> 4));
-        } else {
-            let v2 = decode_base64_val(chunk[2])?;
-            if chunk[3] == b'=' {
-                if !is_last {
-                    return Err(CommandError::new(
-                        "INVALID_BASE64",
-                        "Invalid base64 padding",
-                    ));
-                }
-                out.push((v0 << 2) | (v1 >> 4));
-                out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-            } else {
-                let v3 = decode_base64_val(chunk[3])?;
-                out.push((v0 << 2) | (v1 >> 4));
-                out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
-                out.push(((v2 & 0x03) << 6) | v3);
-            }
-        }
+    if decoded.len() > max_bytes {
+        return Err(CommandError::new(
+            "PAYLOAD_TOO_LARGE",
+            format!("Binary payload exceeds maximum size of {max_bytes} bytes"),
+        ));
     }
 
-    Ok(out)
+    Ok(decoded)
 }
 
-pub fn write_vault_binary_file_internal(
-    vault_root: &Path,
+fn write_vault_binary_file_internal<'a>(
+    root: impl Into<VaultRoot<'a>>,
     rel_path: &str,
     data_base64: &str,
     suppression: &SuppressionRegistry,
 ) -> Result<String, CommandError> {
     let bytes = decode_base64(data_base64, MAX_BINARY_ASSET_WRITE_BYTES)?;
-    let canon_root = std_fs::canonicalize(vault_root)
-        .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
+    let canon_root = root.into().as_canonical()?;
     let vault_read = vault_read_guard();
     let target = resolve_vault_path_canonical(&canon_root, rel_path, false)?;
     let _write_guard = acquire_file_write_guard(vault_read, &target);
-    if target == canon_root {
+    if paths_eq_apfs(&target, &canon_root) {
         return Err(CommandError::new(
             "INVALID_PATH",
             "Cannot write binary file at vault root",
         ));
     }
-    if target.is_dir() {
-        return Err(CommandError::new(
-            "IS_A_DIRECTORY",
-            format!("Target path is a directory: {rel_path}"),
-        ));
-    }
-    if std_fs::symlink_metadata(&target).is_ok() {
+    if let Ok(meta) = inspect_write_target_not_icloud(&target)? {
+        if meta.is_dir() || (meta.file_type().is_symlink() && target.is_dir()) {
+            return Err(CommandError::new(
+                "IS_A_DIRECTORY",
+                format!("Target path is a directory: {rel_path}"),
+            ));
+        }
         return Err(CommandError::new(
             "ALREADY_EXISTS",
             format!("Asset already exists: {rel_path}"),
@@ -2069,8 +2498,15 @@ pub async fn write_vault_binary_file(
 ) -> Result<String, CommandError> {
     let root = vault.get_root()?;
     let suppression = suppression.inner().clone();
-    run_blocking(move || write_vault_binary_file_internal(&root, &rel_path, &data_base64, &suppression))
-        .await
+    run_blocking(move || {
+        write_vault_binary_file_internal(
+            VaultRoot::Canonical(&root),
+            &rel_path,
+            &data_base64,
+            &suppression,
+        )
+    })
+    .await
 }
 
 fn read_binary_base64_from_resolved(
@@ -2078,70 +2514,27 @@ fn read_binary_base64_from_resolved(
     path: &str,
 ) -> Result<String, CommandError> {
     let target = resolved.target();
-    if let ResolvedTarget::Vault { ref vault_root, .. } = resolved {
-        if target == vault_root.as_path() {
-            return Err(CommandError::new(
-                "IS_A_DIRECTORY",
-                "Cannot read vault root directory as binary file",
-            ));
+    let vault_root = match resolved {
+        ResolvedTarget::Vault { vault_root, .. } => {
+            if target == vault_root.as_path() {
+                return Err(CommandError::new(
+                    "IS_A_DIRECTORY",
+                    "Cannot read vault root directory as binary file",
+                ));
+            }
+            Some(vault_root.as_path())
         }
-    }
-
-    if let Some(name) = target.file_name().and_then(|n| n.to_str()) {
-        if parse_icloud_placeholder(name).is_some() {
-            return Err(CommandError::new(
-                "ICLOUD_PLACEHOLDER",
-                "File is an undownloaded iCloud placeholder; download via Finder/iCloud first",
-            ));
-        }
-    }
-    if icloud_placeholder_sibling(target).is_some() {
-        return Err(CommandError::new(
-            "ICLOUD_PLACEHOLDER",
-            "File is an undownloaded iCloud placeholder; download via Finder/iCloud first",
-        ));
-    }
-
-    let raw_candidate = {
-        let p = Path::new(path.trim());
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else if let ResolvedTarget::Vault { ref vault_root, .. } = resolved {
-            vault_root.join(p)
-        } else {
-            p.to_path_buf()
-        }
+        ResolvedTarget::External { .. } => None,
     };
-    if let Ok(raw_meta) = std_fs::symlink_metadata(&raw_candidate) {
-        if raw_meta.file_type().is_symlink() {
-            return Err(CommandError::new(
-                "INVALID_PATH",
-                format!("Cannot read symbolic link as binary asset: {path}"),
-            ));
-        }
-    }
 
-    let meta = match std_fs::symlink_metadata(target) {
-        Ok(m) => m,
-        Err(_) => {
-            return Err(CommandError::new(
-                "NOT_FOUND",
-                format!("Binary asset not found: {path}"),
-            ));
-        }
-    };
-    if meta.file_type().is_symlink() {
-        return Err(CommandError::new(
-            "INVALID_PATH",
-            format!("Cannot read symbolic link as binary asset: {path}"),
-        ));
-    }
-    if meta.is_dir() {
-        return Err(CommandError::new(
-            "IS_A_DIRECTORY",
-            format!("Target path is a directory: {path}"),
-        ));
-    }
+    let meta = inspect_regular_non_symlink_file(
+        vault_root,
+        path,
+        target,
+        "Cannot read symbolic link as binary asset",
+        "Binary asset not found",
+        "Target path is a directory",
+    )?;
     if meta.len() > MAX_BINARY_ASSET_BYTES as u64 {
         return Err(CommandError::new(
             "PAYLOAD_TOO_LARGE",
@@ -2160,27 +2553,12 @@ fn read_binary_base64_from_resolved(
     Ok(encode_base64(&bytes))
 }
 
-#[allow(dead_code)]
-pub fn read_vault_binary_base64_internal(
-    vault_root: &Path,
-    path: &str,
-) -> Result<String, CommandError> {
-    let canon_root = std_fs::canonicalize(vault_root)
-        .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
-    let target = resolve_vault_path_canonical(&canon_root, path, false)?;
-    let resolved = ResolvedTarget::Vault {
-        vault_root: canon_root,
-        target,
-    };
-    read_binary_base64_from_resolved(&resolved, path)
-}
-
 fn read_vault_binary_base64_with_external(
-    vault_root: Option<&Path>,
+    vault_root: Option<VaultRoot<'_>>,
     external: &ExternalFileRegistry,
     path: &str,
 ) -> Result<String, CommandError> {
-    let resolved = resolve_vault_or_external_media(vault_root, external, path, false)?;
+    let resolved = resolve_vault_or_external(vault_root, external, path, false, true)?;
     read_binary_base64_from_resolved(&resolved, path)
 }
 
@@ -2193,9 +2571,16 @@ pub async fn read_vault_binary_base64(
 ) -> Result<String, CommandError> {
     let root = vault.try_get_root();
     let external = external.inner().clone();
-    external.register_loose_assets_root(resolve_app_data_dir(&app).join("loose-assets"));
-    run_blocking(move || read_vault_binary_base64_with_external(root.as_deref(), &external, &path))
-        .await
+    let loose_assets_root = resolve_app_data_dir(&app).join("loose-assets");
+    run_blocking(move || {
+        external.register_loose_assets_root(loose_assets_root);
+        read_vault_binary_base64_with_external(
+            root.as_deref().map(VaultRoot::Canonical),
+            &external,
+            &path,
+        )
+    })
+    .await
 }
 
 /// Coordinates vault-wide mutations (rename/delete/duplicate/snapshot revert & reject)
@@ -2269,28 +2654,24 @@ fn icloud_placeholder_sibling(target: &Path) -> Option<PathBuf> {
 }
 
 fn stat_vault_file_internal(
-    vault_root: Option<&Path>,
+    vault_root: Option<VaultRoot<'_>>,
     external: &ExternalFileRegistry,
     path: &str,
 ) -> Result<Option<FileStat>, CommandError> {
-    let resolved = resolve_vault_or_external_file(vault_root, external, path)?;
-    let target = resolved.target().to_path_buf();
+    let resolved = resolve_vault_or_external(vault_root, external, path, true, false)?;
+    let target = resolved.target();
 
-    let (actual_target, is_icloud_placeholder) = if std_fs::symlink_metadata(&target).is_ok() {
-        let is_ph = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(parse_icloud_placeholder)
-            .is_some();
-        (target, is_ph)
-    } else if let Some(placeholder) = icloud_placeholder_sibling(&target) {
-        (placeholder, true)
-    } else {
+    let Some((actual_target, is_icloud_placeholder, link_meta)) =
+        resolve_existing_or_icloud_placeholder(target)
+    else {
         return Ok(None);
     };
-
-    let meta = std_fs::metadata(&actual_target)
-        .map_err(|e| CommandError::io("Failed to stat file", e))?;
+    let meta = if link_meta.file_type().is_symlink() {
+        std_fs::metadata(&actual_target)
+            .map_err(|e| CommandError::io("Failed to stat file", e))?
+    } else {
+        link_meta
+    };
     if meta.is_dir() {
         return Ok(None);
     }
@@ -2315,14 +2696,13 @@ fn stat_vault_file_internal(
         }));
     }
 
-    let bytes = std_fs::read(&actual_target)
-        .map_err(|e| CommandError::io("Failed to read file", e))?;
+    let (sha256, byte_len) = sha256_hex_file(&actual_target)?;
 
     Ok(Some(FileStat {
         path: actual_target.to_string_lossy().into_owned(),
         rel_path,
-        sha256: sha256_hex(&bytes),
-        byte_len: bytes.len(),
+        sha256,
+        byte_len,
         modified_ms,
         is_icloud_placeholder: false,
     }))
@@ -2336,14 +2716,16 @@ pub async fn stat_vault_file(
 ) -> Result<Option<FileStat>, CommandError> {
     let root = vault.try_get_root();
     let external = external.inner().clone();
-    run_blocking(move || stat_vault_file_internal(root.as_deref(), &external, &path)).await
+    run_blocking(move || {
+        stat_vault_file_internal(root.as_deref().map(VaultRoot::Canonical), &external, &path)
+    })
+    .await
 }
 
-pub fn create_vault_folder_internal(vault_root: &Path, rel_path: &str) -> Result<(), CommandError> {
-    let canon_root = std_fs::canonicalize(vault_root)
-        .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
+fn create_vault_folder_with_root(root: VaultRoot<'_>, rel_path: &str) -> Result<(), CommandError> {
+    let canon_root = root.as_canonical()?;
     let target = resolve_vault_path_canonical(&canon_root, rel_path, false)?;
-    if target == canon_root {
+    if target == canon_root.as_ref() {
         return Err(CommandError::new(
             "INVALID_PATH",
             "Cannot create folder at vault root",
@@ -2360,13 +2742,19 @@ pub fn create_vault_folder_internal(vault_root: &Path, rel_path: &str) -> Result
     Ok(())
 }
 
+#[allow(dead_code)]
+pub fn create_vault_folder_internal(vault_root: &Path, rel_path: &str) -> Result<(), CommandError> {
+    create_vault_folder_with_root(VaultRoot::Raw(vault_root), rel_path)
+}
+
 #[tauri::command]
 pub async fn create_vault_folder(
     rel_path: String,
     vault: State<'_, VaultState>,
 ) -> Result<(), CommandError> {
     let root = vault.get_root()?;
-    run_blocking(move || create_vault_folder_internal(&root, &rel_path)).await
+    run_blocking(move || create_vault_folder_with_root(VaultRoot::Canonical(&root), &rel_path))
+        .await
 }
 
 #[cfg(test)]
@@ -2378,46 +2766,47 @@ pub fn rename_vault_entry_internal(
     rename_vault_entry_with_snapshots(vault_root, from_path, to_path, None)
 }
 
-pub fn rename_vault_entry_with_snapshots(
-    vault_root: &Path,
+fn rename_vault_entry_with_root(
+    root: VaultRoot<'_>,
     from_path: &str,
     to_path: &str,
     snapshots: Option<&crate::snapshots::SnapshotStore>,
 ) -> Result<String, CommandError> {
     let _write_guard = vault_write_guard();
-    let canon_root = std_fs::canonicalize(vault_root)
-        .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
-    let src = resolve_vault_path_canonical(&canon_root, from_path, false)?;
-    if src == canon_root {
+    let canon_root = root.as_canonical()?;
+    let src = resolve_vault_entry_no_follow(&canon_root, from_path, false)?;
+    if is_same_canonical_dir(&src, &canon_root) {
         return Err(CommandError::new(
             "INVALID_PATH",
             "Cannot rename vault root directory",
         ));
     }
-    if std_fs::symlink_metadata(&src).is_err() {
-        return Err(CommandError::new(
+    let src_meta = std_fs::symlink_metadata(&src).map_err(|_| {
+        CommandError::new(
             "NOT_FOUND",
             format!("Source entry not found: {from_path}"),
-        ));
-    }
+        )
+    })?;
+    let src_is_symlink = src_meta.file_type().is_symlink();
+    let src_is_dir = !src_is_symlink && src_meta.is_dir();
 
-    let dst = resolve_vault_path_canonical(&canon_root, to_path, false)?;
-    if dst == canon_root {
+    let dst = resolve_vault_entry_no_follow(&canon_root, to_path, false)?;
+    if is_same_canonical_dir(&dst, &canon_root) {
         return Err(CommandError::new(
             "INVALID_PATH",
             "Target path cannot be vault root directory",
         ));
     }
 
-    if src.is_dir() && dst != src && dst.starts_with(&src) {
+    if src_is_dir && !is_same_canonical_dir(&dst, &src) && path_is_within_dir(&dst, &src) {
         return Err(CommandError::new(
             "INVALID_MOVE",
             "Cannot move a folder into itself or a subfolder",
         ));
     }
 
-    let actual_dst = if std_fs::symlink_metadata(&dst).is_ok() {
-        if src == dst {
+    let actual_dst = if let Ok(dst_meta) = std_fs::symlink_metadata(&dst) {
+        if paths_eq_apfs(&src, &dst) && is_same_file_entry(&src_meta, &dst_meta) {
             let req_name = Path::new(to_path.trim()).file_name().ok_or_else(|| {
                 CommandError::new("INVALID_PATH", "Target path has no file name")
             })?;
@@ -2437,9 +2826,9 @@ pub fn rename_vault_entry_with_snapshots(
 
     if let Some(parent) = actual_dst.parent() {
         let mut cursor = parent;
-        while cursor != canon_root {
-            if std_fs::symlink_metadata(cursor).is_ok() {
-                if !cursor.is_dir() {
+        while !is_same_canonical_dir(cursor, &canon_root) {
+            if let Ok(meta) = std_fs::symlink_metadata(cursor) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(CommandError::new(
                         "NOT_A_DIRECTORY",
                         format!(
@@ -2462,11 +2851,25 @@ pub fn rename_vault_entry_with_snapshots(
     std_fs::rename(&src, &actual_dst)
         .map_err(|e| CommandError::io("Failed to rename vault entry", e))?;
 
-    let final_path = std_fs::canonicalize(&actual_dst).unwrap_or(actual_dst);
+    let final_path = if src_is_symlink {
+        actual_dst
+    } else {
+        std_fs::canonicalize(&actual_dst).unwrap_or(actual_dst)
+    };
     if let Some(store) = snapshots {
         store.remap_entry_paths(&canon_root, &src, &final_path);
     }
     Ok(final_path.to_string_lossy().into_owned())
+}
+
+#[allow(dead_code)]
+pub fn rename_vault_entry_with_snapshots(
+    vault_root: &Path,
+    from_path: &str,
+    to_path: &str,
+    snapshots: Option<&crate::snapshots::SnapshotStore>,
+) -> Result<String, CommandError> {
+    rename_vault_entry_with_root(VaultRoot::Raw(vault_root), from_path, to_path, snapshots)
 }
 
 #[tauri::command]
@@ -2479,7 +2882,12 @@ pub async fn rename_vault_entry(
     let root = vault.get_root()?;
     let store = snapshots.inner().clone();
     let res = run_blocking(move || {
-        rename_vault_entry_with_snapshots(&root, &from_path, &to_path, Some(&store))
+        rename_vault_entry_with_root(
+            VaultRoot::Canonical(&root),
+            &from_path,
+            &to_path,
+            Some(&store),
+        )
     })
     .await;
     if let Err(ref err) = res {
@@ -2516,81 +2924,33 @@ fn strip_duplicate_suffix(stem: &str) -> &str {
     stem
 }
 
-pub fn duplicate_vault_file_internal(
-    vault_root: &Path,
+fn duplicate_vault_file_internal<'a>(
+    root: impl Into<VaultRoot<'a>>,
     path: &str,
     suppression: &SuppressionRegistry,
 ) -> Result<WriteResult, CommandError> {
     let _write_guard = vault_write_guard();
-    let canon_root = std_fs::canonicalize(vault_root)
-        .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
+    let canon_root = root.into().as_canonical()?;
     let src = resolve_vault_path_canonical(&canon_root, path, false)?;
-    if src == canon_root {
+    if src == canon_root.as_ref() {
         return Err(CommandError::new(
             "INVALID_PATH",
             "Cannot duplicate vault root directory",
         ));
     }
 
-    if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
-        if parse_icloud_placeholder(name).is_some() {
-            return Err(CommandError::new(
-                "ICLOUD_PLACEHOLDER",
-                "File is an undownloaded iCloud placeholder; download via Finder/iCloud first",
-            ));
-        }
-    }
-    if icloud_placeholder_sibling(&src).is_some() {
-        return Err(CommandError::new(
-            "ICLOUD_PLACEHOLDER",
-            "File is an undownloaded iCloud placeholder; download via Finder/iCloud first",
-        ));
-    }
+    let _meta = inspect_regular_non_symlink_file(
+        Some(&canon_root),
+        path,
+        &src,
+        "Cannot duplicate symbolic link",
+        "Source file not found",
+        "Cannot duplicate a directory",
+    )?;
 
-    let raw_candidate = {
-        let p = Path::new(path.trim());
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            canon_root.join(p)
-        }
-    };
-    if let Ok(raw_meta) = std_fs::symlink_metadata(&raw_candidate) {
-        if raw_meta.file_type().is_symlink() {
-            return Err(CommandError::new(
-                "INVALID_PATH",
-                format!("Cannot duplicate symbolic link: {path}"),
-            ));
-        }
-    }
-
-    let meta = match std_fs::symlink_metadata(&src) {
-        Ok(m) => m,
-        Err(_) => {
-            return Err(CommandError::new(
-                "NOT_FOUND",
-                format!("Source file not found: {path}"),
-            ));
-        }
-    };
-    if meta.file_type().is_symlink() {
-        return Err(CommandError::new(
-            "INVALID_PATH",
-            format!("Cannot duplicate symbolic link: {path}"),
-        ));
-    }
-    if meta.is_dir() {
-        return Err(CommandError::new(
-            "IS_A_DIRECTORY",
-            format!("Cannot duplicate a directory: {path}"),
-        ));
-    }
-
-    let parent = src.parent().ok_or_else(|| {
+    let canon_parent = src.parent().ok_or_else(|| {
         CommandError::new("INVALID_PATH", "Source file has no parent directory")
     })?;
-    let canon_parent = std_fs::canonicalize(parent)
-        .map_err(|e| CommandError::io("Failed to canonicalize parent directory", e))?;
     let file_name = src
         .file_name()
         .and_then(|n| n.to_str())
@@ -2641,12 +3001,15 @@ pub fn duplicate_vault_file_internal(
         )
     })?;
 
-    suppression.register(&dest, sha256.clone());
+    let lease_guard = SuppressionLeaseGuard::register(suppression, &dest, sha256.clone());
     if let Err(e) = dest_file.write_all(&bytes).and_then(|()| dest_file.sync_all()) {
         let _ = std_fs::remove_file(&dest);
+        drop(lease_guard);
         return Err(CommandError::io("Failed to write duplicated file", e));
     }
+    lease_guard.commit();
     drop(dest_file);
+    fsync_dir(canon_parent);
 
     let modified_ms = std_fs::metadata(&dest)
         .ok()
@@ -2671,28 +3034,27 @@ pub async fn duplicate_vault_file(
 ) -> Result<WriteResult, CommandError> {
     let root = vault.get_root()?;
     let suppression = suppression.inner().clone();
-    run_blocking(move || duplicate_vault_file_internal(&root, &path, &suppression)).await
+    run_blocking(move || {
+        duplicate_vault_file_internal(VaultRoot::Canonical(&root), &path, &suppression)
+    })
+    .await
 }
 
-pub fn delete_empty_vault_dir_internal(
-    vault_root: &Path,
+fn delete_empty_vault_dir_internal<'a>(
+    root: impl Into<VaultRoot<'a>>,
     path: &str,
 ) -> Result<bool, CommandError> {
     let _write_guard = vault_write_guard();
-    let canon_root = std_fs::canonicalize(vault_root)
-        .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
-
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(CommandError::new("INVALID_PATH", "Path cannot be empty"));
+    let canon_root = root.into().as_canonical()?;
+    let target = resolve_vault_entry_no_follow(&canon_root, path, false)?;
+    if is_same_canonical_dir(&target, &canon_root) {
+        return Err(CommandError::new(
+            "INVALID_PATH",
+            "Cannot delete vault root directory",
+        ));
     }
-    let req_path = Path::new(trimmed);
-    let raw_candidate = if req_path.is_absolute() {
-        req_path.to_path_buf()
-    } else {
-        canon_root.join(req_path)
-    };
-    match std_fs::symlink_metadata(&raw_candidate) {
+
+    match std_fs::symlink_metadata(&target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Ok(false);
@@ -2700,14 +3062,6 @@ pub fn delete_empty_vault_dir_internal(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(CommandError::io("Failed to inspect directory", e)),
-    }
-
-    let target = resolve_vault_path_canonical(&canon_root, trimmed, false)?;
-    if target == canon_root {
-        return Err(CommandError::new(
-            "INVALID_PATH",
-            "Cannot delete vault root directory",
-        ));
     }
 
     let mut entries = std_fs::read_dir(&target)
@@ -2736,7 +3090,44 @@ pub async fn delete_empty_vault_dir(
     vault: State<'_, VaultState>,
 ) -> Result<bool, CommandError> {
     let root = vault.get_root()?;
-    run_blocking(move || delete_empty_vault_dir_internal(&root, &path)).await
+    run_blocking(move || delete_empty_vault_dir_internal(VaultRoot::Canonical(&root), &path)).await
+}
+
+fn delete_vault_entry_internal<'a>(
+    root: impl Into<VaultRoot<'a>>,
+    path: &str,
+) -> Result<(), CommandError> {
+    let _write_guard = vault_write_guard();
+    let canon_root = root.into().as_canonical()?;
+    let target = resolve_vault_entry_no_follow(&canon_root, path, false)?;
+    if is_same_canonical_dir(&target, &canon_root) {
+        return Err(CommandError::new(
+            "INVALID_PATH",
+            "Cannot delete vault root directory",
+        ));
+    }
+    let meta = std_fs::symlink_metadata(&target).map_err(|_| {
+        CommandError::new("NOT_FOUND", format!("Entry not found: {path}"))
+    })?;
+    if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            if let Err(err) = std_fs::remove_file(&target) {
+                std_fs::remove_dir(&target)
+                    .map_err(|_| CommandError::io("Failed to remove symbolic link", err))?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std_fs::remove_file(&target)
+                .map_err(|e| CommandError::io("Failed to remove symbolic link", e))?;
+        }
+        return Ok(());
+    }
+    trash::delete(&target).map_err(|e| {
+        CommandError::new("TRASH_ERROR", format!("Failed to move entry to Trash: {e}"))
+    })?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -2745,27 +3136,9 @@ pub async fn delete_vault_entry(
     vault: State<'_, VaultState>,
 ) -> Result<(), CommandError> {
     let root = vault.get_root()?;
-    let res = run_blocking(move || {
-        let _write_guard = vault_write_guard();
-        let target = resolve_vault_path_canonical(&root, &path, false)?;
-        if target == root {
-            return Err(CommandError::new(
-                "INVALID_PATH",
-                "Cannot delete vault root directory",
-            ));
-        }
-        if std_fs::symlink_metadata(&target).is_err() {
-            return Err(CommandError::new(
-                "NOT_FOUND",
-                format!("Entry not found: {path}"),
-            ));
-        }
-        trash::delete(&target).map_err(|e| {
-            CommandError::new("TRASH_ERROR", format!("Failed to move entry to Trash: {e}"))
-        })?;
-        Ok(())
-    })
-    .await;
+    let res =
+        run_blocking(move || delete_vault_entry_internal(VaultRoot::Canonical(&root), &path))
+            .await;
     if let Err(ref err) = res {
         log::warn!("delete_vault_entry failed: {err}");
     }
@@ -2781,9 +3154,16 @@ pub async fn reveal_in_finder(
 ) -> Result<(), CommandError> {
     let root = vault.try_get_root();
     let external = external.inner().clone();
-    external.register_loose_assets_root(resolve_app_data_dir(&app).join("loose-assets"));
+    let loose_assets_root = resolve_app_data_dir(&app).join("loose-assets");
     run_blocking(move || {
-        let resolved = resolve_vault_or_external_media(root.as_deref(), &external, &path, true)?;
+        external.register_loose_assets_root(loose_assets_root);
+        let resolved = resolve_vault_or_external(
+            root.as_deref().map(VaultRoot::Canonical),
+            &external,
+            &path,
+            true,
+            true,
+        )?;
         let target = resolved.target().to_path_buf();
         if std_fs::symlink_metadata(&target).is_err() {
             return Err(CommandError::new(
@@ -2823,13 +3203,16 @@ pub async fn download_icloud_file(
     let root = vault.try_get_root();
     let external = external.inner().clone();
     run_blocking(move || {
-        let resolved = resolve_vault_or_external_file(root.as_deref(), &external, &path)?;
-        let target = resolved.target().to_path_buf();
-        let download_target = if std_fs::symlink_metadata(&target).is_ok() {
-            target
-        } else if let Some(placeholder) = icloud_placeholder_sibling(&target) {
-            placeholder
-        } else {
+        let resolved = resolve_vault_or_external(
+            root.as_deref().map(VaultRoot::Canonical),
+            &external,
+            &path,
+            true,
+            false,
+        )?;
+        let Some((download_target, _, _)) =
+            resolve_existing_or_icloud_placeholder(resolved.target())
+        else {
             return Err(CommandError::new(
                 "NOT_FOUND",
                 format!("iCloud entry not found: {path}"),
@@ -2888,7 +3271,7 @@ fn is_search_cancelled(generation: Option<u64>) -> bool {
     generation.is_some_and(|search_gen| SEARCH_GENERATION.load(Ordering::Acquire) != search_gen)
 }
 
-/// Allocation-free ASCII case-insensitive substring check.
+/// Allocation-free ASCII case-insensitive substring check using SIMD `memchr`.
 /// Caller must ensure `needle_lower` is ASCII lowercase.
 #[inline]
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
@@ -2900,20 +3283,25 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool 
     if h.len() < n_len {
         return false;
     }
-    let first = needle_lower[0];
-    let last_start = h.len() - n_len;
-    let mut i = 0usize;
-    while i <= last_start {
-        if h[i].to_ascii_lowercase() == first {
-            let mut j = 1usize;
-            while j < n_len && h[i + j].to_ascii_lowercase() == needle_lower[j] {
-                j += 1;
-            }
-            if j == n_len {
-                return true;
-            }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let tail = &needle_lower[1..];
+    let mut pos = 0usize;
+    while pos + n_len <= h.len() {
+        let slice = &h[pos..=h.len() - n_len];
+        let rel = if first_lo == first_hi {
+            memchr::memchr(first_lo, slice)
+        } else {
+            memchr::memchr2(first_lo, first_hi, slice)
+        };
+        let Some(offset) = rel else {
+            return false;
+        };
+        let start = pos + offset;
+        if h[start + 1..start + n_len].eq_ignore_ascii_case(tail) {
+            return true;
         }
-        i += 1;
+        pos = start + 1;
     }
     false
 }
@@ -2959,172 +3347,17 @@ fn build_search_snippet(line: &str, query_lower: &str) -> String {
 const PARALLEL_SEARCH_MIN_FILES: usize = 32;
 const PARALLEL_SEARCH_MAX_WORKERS: usize = 6;
 
-fn collect_searchable_markdown_files(
-    canon_root: &Path,
-    dir: &Path,
-    out: &mut Vec<(PathBuf, u64)>,
+struct SearchQuery<'a> {
+    lower: &'a str,
+    is_ascii: bool,
     generation: Option<u64>,
-    active_dirs: &mut std::collections::HashSet<PathBuf>,
-    depth: usize,
-) -> Result<(), CommandError> {
-    if depth >= MAX_VAULT_TRAVERSAL_DEPTH || is_search_cancelled(generation) {
-        return Ok(());
-    }
-    let rd = std_fs::read_dir(dir)
-        .map_err(|e| CommandError::io("Failed to read vault directory for search", e))?;
-
-    let mut subdirs = Vec::new();
-    let mut files = Vec::new();
-    let mut visited = 0usize;
-
-    for item in rd.flatten() {
-        visited += 1;
-        if (visited & 31) == 0 && is_search_cancelled(generation) {
-            return Ok(());
-        }
-        let name = item.file_name().to_string_lossy().into_owned();
-        if should_skip_entry_name(&name) || name.starts_with('.') {
-            continue;
-        }
-        let Ok(ft) = item.file_type() else {
-            continue;
-        };
-        if ft.is_dir() {
-            subdirs.push(item.path());
-            continue;
-        }
-        if ft.is_file() {
-            if !is_markdown_name(&name) {
-                continue;
-            }
-            let path = item.path();
-            let Ok(meta) = std_fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.is_file() {
-                files.push((path, meta.len()));
-            }
-            continue;
-        }
-        if ft.is_symlink() {
-            let path = item.path();
-            let Ok(canon) = std_fs::canonicalize(&path) else {
-                continue;
-            };
-            if !canon.starts_with(canon_root) {
-                continue;
-            }
-            let Ok(meta) = std_fs::metadata(&canon) else {
-                continue;
-            };
-            if meta.is_dir() {
-                if active_dirs.contains(&canon) {
-                    continue;
-                }
-                subdirs.push(path);
-            } else if meta.is_file() && is_markdown_name(&name) {
-                files.push((path, meta.len()));
-            }
-        }
-    }
-
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    subdirs.sort();
-    out.extend(files);
-    for sub in subdirs {
-        if is_search_cancelled(generation) {
-            return Ok(());
-        }
-        let Ok(canon_sub) = std_fs::canonicalize(&sub) else {
-            continue;
-        };
-        if !canon_sub.starts_with(canon_root) || !active_dirs.insert(canon_sub.clone()) {
-            continue;
-        }
-        let res = collect_searchable_markdown_files(
-            canon_root,
-            &sub,
-            out,
-            generation,
-            active_dirs,
-            depth + 1,
-        );
-        active_dirs.remove(&canon_sub);
-        res?;
-    }
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn search_large_file_streaming(
-    file_path: &Path,
-    path_str: &str,
-    rel_path: &str,
-    file_name: &str,
-    query_lower: &str,
-    query_lower_bytes: &[u8],
-    is_ascii_query: bool,
-    generation: Option<u64>,
-    matches: &mut Vec<SearchMatch>,
-) -> bool {
-    let Ok(file) = std_fs::File::open(file_path) else {
-        return false;
-    };
-    let mut reader = BufReader::with_capacity(STREAM_SEARCH_BUF_BYTES, file);
-    let mut raw_line = Vec::with_capacity(1024);
-    let mut line_idx = 0usize;
-
-    loop {
-        if (line_idx & 255) == 0 && is_search_cancelled(generation) {
-            return true;
-        }
-        raw_line.clear();
-        let Ok(read_bytes) = reader.read_until(b'\n', &mut raw_line) else {
-            break;
-        };
-        if read_bytes == 0 {
-            break;
-        }
-        if raw_line.last() == Some(&b'\n') {
-            raw_line.pop();
-            if raw_line.last() == Some(&b'\r') {
-                raw_line.pop();
-            }
-        }
-        let Ok(line) = std::str::from_utf8(&raw_line) else {
-            break;
-        };
-        let matched = if is_ascii_query {
-            contains_ascii_case_insensitive(line, query_lower_bytes)
-        } else {
-            line.to_lowercase().contains(query_lower)
-        };
-        if matched {
-            matches.push(SearchMatch {
-                path: path_str.to_string(),
-                rel_path: rel_path.to_string(),
-                file_name: file_name.to_string(),
-                line: line_idx + 1,
-                snippet: build_search_snippet(line, query_lower),
-            });
-            if matches.len() >= MAX_SEARCH_MATCHES {
-                break;
-            }
-        }
-        line_idx += 1;
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
 fn search_single_file(
     canon_root: &Path,
     file_path: &Path,
     file_size: u64,
-    query_lower: &str,
-    query_lower_bytes: &[u8],
-    is_ascii_query: bool,
-    generation: Option<u64>,
+    query: &SearchQuery<'_>,
     matches: &mut Vec<SearchMatch>,
 ) -> bool {
     if matches.len() >= MAX_SEARCH_MATCHES {
@@ -3138,32 +3371,14 @@ fn search_single_file(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| rel_path.clone());
 
-    if file_size > STREAM_SEARCH_THRESHOLD_BYTES {
-        return search_large_file_streaming(
-            file_path,
-            &path_str,
-            &rel_path,
-            &file_name,
-            query_lower,
-            query_lower_bytes,
-            is_ascii_query,
-            generation,
-            matches,
-        );
-    }
-
-    let Ok(content) = std_fs::read_to_string(file_path) else {
-        return false;
-    };
-
-    for (idx, line) in content.lines().enumerate() {
-        if (idx & 255) == 0 && is_search_cancelled(generation) {
-            return true;
+    let mut match_line = |idx: usize, line: &str| -> Option<bool> {
+        if (idx & 255) == 0 && is_search_cancelled(query.generation) {
+            return Some(true);
         }
-        let matched = if is_ascii_query {
-            contains_ascii_case_insensitive(line, query_lower_bytes)
+        let matched = if query.is_ascii {
+            contains_ascii_case_insensitive(line, query.lower.as_bytes())
         } else {
-            line.to_lowercase().contains(query_lower)
+            line.to_lowercase().contains(query.lower)
         };
         if matched {
             matches.push(SearchMatch {
@@ -3171,19 +3386,60 @@ fn search_single_file(
                 rel_path: rel_path.clone(),
                 file_name: file_name.clone(),
                 line: idx + 1,
-                snippet: build_search_snippet(line, query_lower),
+                snippet: build_search_snippet(line, query.lower),
             });
             if matches.len() >= MAX_SEARCH_MATCHES {
-                break;
+                return Some(false);
             }
         }
+        None
+    };
+
+    if file_size > STREAM_SEARCH_THRESHOLD_BYTES {
+        let Ok(file) = std_fs::File::open(file_path) else {
+            return false;
+        };
+        let mut reader = BufReader::with_capacity(STREAM_SEARCH_BUF_BYTES, file);
+        let mut raw_line = Vec::with_capacity(1024);
+        let mut line_idx = 0usize;
+        loop {
+            raw_line.clear();
+            let Ok(read_bytes) = reader.read_until(b'\n', &mut raw_line) else {
+                break;
+            };
+            if read_bytes == 0 {
+                break;
+            }
+            if raw_line.last() == Some(&b'\n') {
+                raw_line.pop();
+                if raw_line.last() == Some(&b'\r') {
+                    raw_line.pop();
+                }
+            }
+            let Ok(line) = std::str::from_utf8(&raw_line) else {
+                break;
+            };
+            if let Some(cancelled) = match_line(line_idx, line) {
+                return cancelled;
+            }
+            line_idx += 1;
+        }
+        return false;
     }
 
+    let Ok(content) = std_fs::read_to_string(file_path) else {
+        return false;
+    };
+    for (idx, line) in content.lines().enumerate() {
+        if let Some(cancelled) = match_line(idx, line) {
+            return cancelled;
+        }
+    }
     false
 }
 
-fn search_vault_in_root_with_generation(
-    vault_root: &Path,
+fn search_vault_with_root<'a>(
+    root: impl Into<VaultRoot<'a>>,
     query: &str,
     generation: Option<u64>,
 ) -> Result<Vec<SearchMatch>, CommandError> {
@@ -3192,22 +3448,41 @@ fn search_vault_in_root_with_generation(
         return Ok(Vec::new());
     }
 
-    let canon_root = std_fs::canonicalize(vault_root)
-        .map_err(|e| CommandError::io("Failed to canonicalize vault root", e))?;
+    let canon_root = root.into().as_canonical()?;
     let query_lower = trimmed_query.to_lowercase();
-    let is_ascii_query = query_lower.is_ascii();
-    let query_lower_bytes = query_lower.as_bytes();
-
-    let mut md_files = Vec::new();
-    let mut active_dirs = std::collections::HashSet::new();
-    active_dirs.insert(canon_root.clone());
-    collect_searchable_markdown_files(
-        &canon_root,
-        &canon_root,
-        &mut md_files,
+    let search_query = SearchQuery {
+        lower: &query_lower,
+        is_ascii: query_lower.is_ascii(),
         generation,
+    };
+
+    let opts = WalkOptions {
+        follow_symlinks: true,
+        include_icloud_files: false,
+        sort_before_recurse: true,
+        need_dir_meta: false,
+        max_files: None,
+        cancel_gen: generation,
+        read_dir_err_ctx: "Failed to read vault directory for search",
+    };
+    let mut md_files = Vec::new();
+    let mut active_dirs = HashSet::from([canon_root.to_path_buf()]);
+    let mut emitted = 0usize;
+    let _: Vec<()> = walk_vault_dir(
+        &canon_root,
+        &canon_root,
+        &canon_root,
+        &opts,
         &mut active_dirs,
+        &mut emitted,
         0,
+        &is_markdown_name,
+        &mut |entry| {
+            if let WalkEntry::File(_, _, path, meta) = entry {
+                md_files.push((path, meta.len()));
+            }
+            None
+        },
     )?;
     if is_search_cancelled(generation) {
         return Ok(Vec::new());
@@ -3232,17 +3507,8 @@ fn search_vault_in_root_with_generation(
             if matches.len() >= MAX_SEARCH_MATCHES {
                 break;
             }
-            let cancelled = search_single_file(
-                &canon_root,
-                file_path,
-                *file_size,
-                &query_lower,
-                query_lower_bytes,
-                is_ascii_query,
-                generation,
-                &mut matches,
-            );
-            if cancelled {
+            if search_single_file(&canon_root, file_path, *file_size, &search_query, &mut matches)
+            {
                 return Ok(Vec::new());
             }
         }
@@ -3252,8 +3518,8 @@ fn search_vault_in_root_with_generation(
     let next_idx = AtomicUsize::new(0);
     let total_matches = AtomicUsize::new(0);
     let md_files_ref = md_files.as_slice();
-    let canon_root_ref = canon_root.as_path();
-    let query_lower_ref = query_lower.as_str();
+    let canon_root_ref = canon_root.as_ref();
+    let query_ref = &search_query;
 
     let mut per_file_results: Vec<(usize, Vec<SearchMatch>)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
@@ -3274,17 +3540,13 @@ fn search_vault_in_root_with_generation(
                     }
                     let (ref file_path, file_size) = md_files_ref[idx];
                     let mut file_matches = Vec::new();
-                    let cancelled = search_single_file(
+                    if search_single_file(
                         canon_root_ref,
                         file_path,
                         file_size,
-                        query_lower_ref,
-                        query_lower_bytes,
-                        is_ascii_query,
-                        generation,
+                        query_ref,
                         &mut file_matches,
-                    );
-                    if cancelled {
+                    ) {
                         break;
                     }
                     if !file_matches.is_empty() {
@@ -3327,7 +3589,7 @@ pub fn search_vault_in_root(
     vault_root: &Path,
     query: &str,
 ) -> Result<Vec<SearchMatch>, CommandError> {
-    search_vault_in_root_with_generation(vault_root, query, None)
+    search_vault_with_root(VaultRoot::Raw(vault_root), query, None)
 }
 
 #[tauri::command]
@@ -3339,8 +3601,10 @@ pub async fn search_vault(
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
     let root = vault.get_root()?;
-    run_blocking(move || search_vault_in_root_with_generation(&root, &query, Some(search_gen)))
-        .await
+    run_blocking(move || {
+        search_vault_with_root(VaultRoot::Canonical(&root), &query, Some(search_gen))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3377,6 +3641,97 @@ pub async fn export_html_document(
         Ok(Some(dest.to_string_lossy().into_owned()))
     })
     .await
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPickerSelection {
+    pub directories: Vec<String>,
+    pub files: Vec<String>,
+}
+
+/// Classifies picked local paths into existing directories and Markdown files
+/// (`.md`, `.markdown`, `.mdx`, case-insensitive), deduplicating in order.
+/// Returns `None` when neither directories nor supported Markdown files remain.
+pub fn partition_picked_local_paths(paths: Vec<PathBuf>) -> Option<LocalPickerSelection> {
+    let mut directories = Vec::new();
+    let mut files = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+
+    for path in paths {
+        if path.is_dir() {
+            let raw = path.to_string_lossy().into_owned();
+            if seen_dirs.insert(raw.clone()) {
+                directories.push(raw);
+            }
+        } else if path.is_file() {
+            let is_md = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("md")
+                        || ext.eq_ignore_ascii_case("markdown")
+                        || ext.eq_ignore_ascii_case("mdx")
+                });
+            if is_md {
+                let raw = path.to_string_lossy().into_owned();
+                if seen_files.insert(raw.clone()) {
+                    files.push(raw);
+                }
+            }
+        }
+    }
+
+    if directories.is_empty() && files.is_empty() {
+        None
+    } else {
+        Some(LocalPickerSelection { directories, files })
+    }
+}
+
+#[tauri::command]
+pub async fn pick_local_vault_or_files(
+    window: tauri::WebviewWindow,
+) -> Result<Option<LocalPickerSelection>, CommandError> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<std::path::PathBuf>>>();
+    let win_for_main = window.clone();
+
+    window
+        .run_on_main_thread(move || {
+            #[cfg(target_os = "macos")]
+            let fut = rfd::AsyncFileDialog::new()
+                .set_parent(&win_for_main)
+                .set_can_create_directories(true)
+                .add_filter("Markdown", &["md", "markdown", "mdx"])
+                .pick_files_or_folders();
+
+            #[cfg(not(target_os = "macos"))]
+            let fut = async move {
+                rfd::AsyncFileDialog::new()
+                    .set_parent(&win_for_main)
+                    .set_can_create_directories(true)
+                    .pick_folder()
+                    .await
+                    .map(|handle| vec![handle])
+            };
+
+            tauri::async_runtime::spawn(async move {
+                let paths = fut
+                    .await
+                    .map(|handles| handles.into_iter().map(|h| h.path().to_path_buf()).collect());
+                let _ = tx.send(paths);
+            });
+        })
+        .map_err(|e| {
+            CommandError::new(
+                "DIALOG_FAILED",
+                format!("Failed to open file dialog on main thread: {e}"),
+            )
+        })?;
+
+    let picked_paths = rx.await.ok().flatten();
+    Ok(picked_paths.and_then(partition_picked_local_paths))
 }
 
 #[tauri::command]
@@ -3721,7 +4076,12 @@ mod tests {
 
         let raw_png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5];
         std_fs::write(dir.path().join("notes/diagram.png"), raw_png).unwrap();
-        let b64 = read_vault_binary_base64_internal(dir.path(), "notes/diagram.png").unwrap();
+        let b64 = read_vault_binary_base64_with_external(
+            Some(VaultRoot::Raw(dir.path())),
+            &ExternalFileRegistry::default(),
+            "notes/diagram.png",
+        )
+        .unwrap();
         assert_eq!(decode_base64(&b64, 64).unwrap(), raw_png);
     }
 
@@ -3955,7 +4315,7 @@ mod tests {
             "PATH_OUTSIDE_VAULT"
         );
         assert_eq!(
-            read_vault_file_internal(Some(vault_dir.path()), &registry, &ext_path_str)
+            read_vault_file_internal(Some(VaultRoot::Raw(vault_dir.path())), &registry, &ext_path_str)
                 .unwrap_err()
                 .code,
             "PATH_OUTSIDE_VAULT"
@@ -3980,7 +4340,7 @@ mod tests {
         let start = original.find("48ms").unwrap();
         let end = start + "48ms".len();
         let patch_res = surgical_patch_file_internal(
-            Some(vault_dir.path()),
+            Some(VaultRoot::Raw(vault_dir.path())),
             &registry,
             SurgicalTextPatch {
                 file_path: ext_path_str.clone(),
@@ -4035,8 +4395,9 @@ mod tests {
         let payload = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 42, 99];
         let b64 = encode_base64(&payload);
 
-        let written = write_loose_asset_in_dir(
+        let written = write_loose_asset_internal(
             app_dir.path(),
+            None,
             "../../Weird Screen Shot (1).PNG",
             &b64,
             &suppression,
@@ -4067,9 +4428,9 @@ mod tests {
         let ext_note_str = ext_note.to_string_lossy().into_owned();
         registry.authorize(&ext_note_str).unwrap();
 
-        let sibling_written = write_loose_asset_for_authorized_note(
-            &registry,
-            &ext_note_str,
+        let sibling_written = write_loose_asset_internal(
+            app_dir.path(),
+            Some((&registry, &ext_note_str)),
             "Clip Demo.mp4",
             &b64,
             &suppression,
@@ -4087,8 +4448,14 @@ mod tests {
         assert_eq!(decode_base64(&roundtrip_sibling, 64).unwrap(), payload);
 
         // Rejects invalid base64.
-        let bad = write_loose_asset_in_dir(app_dir.path(), "bad.png", "not-b64!", &suppression)
-            .unwrap_err();
+        let bad = write_loose_asset_internal(
+            app_dir.path(),
+            None,
+            "bad.png",
+            "not-b64!",
+            &suppression,
+        )
+        .unwrap_err();
         assert_eq!(bad.code, "INVALID_BASE64");
 
         // Rejects symlinked loose-assets directory.
@@ -4098,8 +4465,14 @@ mod tests {
             let app_sym = TempDir::new().unwrap();
             let outside = TempDir::new().unwrap();
             symlink(outside.path(), app_sym.path().join("loose-assets")).unwrap();
-            let err =
-                write_loose_asset_in_dir(app_sym.path(), "pic.png", &b64, &suppression).unwrap_err();
+            let err = write_loose_asset_internal(
+                app_sym.path(),
+                None,
+                "pic.png",
+                &b64,
+                &suppression,
+            )
+            .unwrap_err();
             assert_eq!(err.code, "UNSAFE_ASSET_PATH");
         }
     }
@@ -4186,5 +4559,416 @@ mod tests {
         std_fs::create_dir_all(&truly_empty).unwrap();
         assert!(delete_empty_vault_dir_internal(vault.path(), "notes/empty-assets").unwrap());
         assert!(!truly_empty.exists());
+    }
+
+    #[test]
+    fn apfs_beread_and_skip_guards_are_case_and_normalization_insensitive() {
+        for name in [
+            ".beread",
+            ".BeRead",
+            ".BEREAD",
+            ".git",
+            ".GIT",
+            "Node_Modules",
+            ".ds_store",
+            ".TRASH",
+            "Target",
+        ] {
+            assert!(
+                should_skip_entry_name(name),
+                "expected should_skip_entry_name({name:?}) to be true"
+            );
+        }
+        assert!(!should_skip_entry_name("notes"));
+
+        let dir = TempDir::new().unwrap();
+        for restricted in [".beread/x.md", ".BeRead/x.md", ".BEREAD/snapshots/a", ".BeRead"] {
+            let err = resolve_vault_path(dir.path(), restricted, false).unwrap_err();
+            assert_eq!(err.code, "RESTRICTED_PATH", "expected RESTRICTED_PATH for {restricted}");
+        }
+        assert!(resolve_vault_path(dir.path(), ".BeRead/snapshots/a", true).is_ok());
+
+        // Case-insensitive and (on macOS) NFC/NFD normalization-insensitive comparisons.
+        assert!(paths_eq_apfs(
+            Path::new("/Users/Demo/Vault"),
+            Path::new("/users/demo/vault")
+        ));
+        // Case-differing prefix that does NOT share on-disk directory identity must be rejected.
+        let parent_tmp = TempDir::new().unwrap();
+        let upper_vault = parent_tmp.path().join("VaultCaseCheck");
+        std_fs::create_dir_all(&upper_vault).unwrap();
+        let canon_upper = std_fs::canonicalize(&upper_vault).unwrap();
+        assert!(path_is_within_dir(&canon_upper.join("note.md"), &canon_upper));
+        assert!(!path_is_within_dir(
+            Path::new("/nonexistent_case_sensitive_mount_check/vault/note.md"),
+            Path::new("/nonexistent_case_sensitive_mount_check/Vault")
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(names_eq_apfs("caf\u{00e9}.md", "cafe\u{0301}.md"));
+            assert!(names_eq_apfs("CAF\u{00c9}.md", "cafe\u{0301}.md"));
+            assert!(paths_eq_apfs(
+                Path::new("/Vault/caf\u{00e9}/doc.md"),
+                Path::new("/vault/cafe\u{0301}/DOC.MD")
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_and_rename_act_on_symlinks_without_mutating_targets() {
+        use std::os::unix::fs::symlink;
+
+        let vault = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+
+        let real_file = vault.path().join("real.md");
+        std_fs::write(&real_file, "# Real\n").unwrap();
+        let real_dir = vault.path().join("real_dir");
+        std_fs::create_dir(&real_dir).unwrap();
+        let dir_child = real_dir.join("keep.md");
+        std_fs::write(&dir_child, "# Keep\n").unwrap();
+        let outside_file = outside.path().join("secret.md");
+        std_fs::write(&outside_file, "# Outside\n").unwrap();
+
+        let link_file = vault.path().join("link_file.md");
+        let link_dir = vault.path().join("link_dir");
+        let link_outside = vault.path().join("link_outside.md");
+        let dangling = vault.path().join("dangling.md");
+        symlink(&real_file, &link_file).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+        symlink(&outside_file, &link_outside).unwrap();
+        symlink(vault.path().join("does-not-exist.md"), &dangling).unwrap();
+
+        // Rename moves the symlink itself, never the target.
+        let renamed =
+            rename_vault_entry_internal(vault.path(), "link_file.md", "moved_link.md").unwrap();
+        assert!(renamed.ends_with("moved_link.md"));
+        assert!(std_fs::symlink_metadata(&link_file).is_err());
+        let moved_link = vault.path().join("moved_link.md");
+        assert!(std_fs::symlink_metadata(&moved_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std_fs::read_to_string(&real_file).unwrap(), "# Real\n");
+
+        // Renaming real.md onto an existing symlink pointing to real.md must fail with ALREADY_EXISTS.
+        let err_collide =
+            rename_vault_entry_internal(vault.path(), "real.md", "moved_link.md").unwrap_err();
+        assert_eq!(err_collide.code, "ALREADY_EXISTS");
+
+        // Deleting symlinks removes only the link entries, never their targets.
+        delete_vault_entry_internal(vault.path(), "moved_link.md").unwrap();
+        assert!(std_fs::symlink_metadata(&moved_link).is_err());
+        assert_eq!(std_fs::read_to_string(&real_file).unwrap(), "# Real\n");
+
+        delete_vault_entry_internal(vault.path(), "link_dir").unwrap();
+        assert!(std_fs::symlink_metadata(&link_dir).is_err());
+        assert_eq!(std_fs::read_to_string(&dir_child).unwrap(), "# Keep\n");
+
+        delete_vault_entry_internal(vault.path(), "link_outside.md").unwrap();
+        assert!(std_fs::symlink_metadata(&link_outside).is_err());
+        assert_eq!(std_fs::read_to_string(&outside_file).unwrap(), "# Outside\n");
+
+        delete_vault_entry_internal(vault.path(), "dangling.md").unwrap();
+        assert!(std_fs::symlink_metadata(&dangling).is_err());
+
+        // Deleting .BeRead (case variant) is blocked with RESTRICTED_PATH.
+        let err_beread = delete_vault_entry_internal(vault.path(), ".BeRead").unwrap_err();
+        assert_eq!(err_beread.code, "RESTRICTED_PATH");
+    }
+
+    #[test]
+    fn write_vault_file_conflicts_after_external_delete_and_refuses_icloud_placeholders() {
+        let vault = TempDir::new().unwrap();
+        let external = ExternalFileRegistry::default();
+        let suppression = SuppressionRegistry::default();
+
+        let note_path = vault.path().join("note.md");
+        std_fs::write(&note_path, "# Initial\n").unwrap();
+        let initial_sha = sha256_hex(b"# Initial\n");
+
+        // Externally delete the file; saving with expected_sha256 must fail with CONFLICT
+        // instead of silently recreating the file.
+        std_fs::remove_file(&note_path).unwrap();
+        let err = write_vault_file_internal(
+            Some(VaultRoot::Raw(vault.path())),
+            &external,
+            "note.md",
+            "# Recreated\n",
+            Some(initial_sha.clone()),
+            &suppression,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "CONFLICT");
+        assert!(!note_path.exists());
+
+        // When an iCloud placeholder exists and the real file does not, writing must fail
+        // with ICLOUD_PLACEHOLDER (both with and without expected_sha256) and not create a file.
+        let placeholder = vault.path().join(".evicted.md.icloud");
+        std_fs::write(&placeholder, b"placeholder").unwrap();
+
+        let err_none = write_vault_file_internal(
+            Some(VaultRoot::Raw(vault.path())),
+            &external,
+            "evicted.md",
+            "# Local write\n",
+            None,
+            &suppression,
+        )
+        .unwrap_err();
+        assert_eq!(err_none.code, "ICLOUD_PLACEHOLDER");
+        assert!(!vault.path().join("evicted.md").exists());
+
+        let err_some = write_vault_file_internal(
+            Some(VaultRoot::Raw(vault.path())),
+            &external,
+            "evicted.md",
+            "# Local write\n",
+            Some(initial_sha),
+            &suppression,
+        )
+        .unwrap_err();
+        assert_eq!(err_some.code, "ICLOUD_PLACEHOLDER");
+        assert!(!vault.path().join("evicted.md").exists());
+
+        let err_direct = write_vault_file_internal(
+            Some(VaultRoot::Raw(vault.path())),
+            &external,
+            ".evicted.md.icloud",
+            "# Local write\n",
+            None,
+            &suppression,
+        )
+        .unwrap_err();
+        assert_eq!(err_direct.code, "ICLOUD_PLACEHOLDER");
+    }
+
+    #[test]
+    fn atomic_write_preserves_metadata_and_rolls_back_suppression_lease_on_failure() {
+        let dir = TempDir::new().unwrap();
+        let suppression = SuppressionRegistry::default();
+
+        // Roll back watcher suppression lease when persist fails (e.g. target is a directory).
+        let dir_target = dir.path().join("existing_dir");
+        std_fs::create_dir(&dir_target).unwrap();
+        let err = atomic_write_bytes(&dir_target, b"cannot overwrite dir", &suppression);
+        assert!(err.is_err());
+        assert!(!suppression.has_active_lease(&dir_target));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let file_target = dir.path().join("perms.md");
+            std_fs::write(&file_target, "v1").unwrap();
+            std_fs::set_permissions(&file_target, std_fs::Permissions::from_mode(0o640)).unwrap();
+
+            #[cfg(target_os = "macos")]
+            let xattr_set = {
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
+
+                let c_path = CString::new(file_target.as_os_str().as_bytes()).unwrap();
+                let c_name = CString::new("user.beread.test").unwrap();
+                let val = b"preserved-xattr";
+                unsafe {
+                    libc::setxattr(
+                        c_path.as_ptr(),
+                        c_name.as_ptr(),
+                        val.as_ptr() as *const libc::c_void,
+                        val.len(),
+                        0,
+                        0,
+                    ) == 0
+                }
+            };
+
+            atomic_write_bytes(&file_target, b"v2", &suppression).unwrap();
+            assert_eq!(std_fs::read_to_string(&file_target).unwrap(), "v2");
+            let mode = std_fs::metadata(&file_target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o640);
+
+            #[cfg(target_os = "macos")]
+            if xattr_set {
+                use std::ffi::CString;
+                use std::os::unix::ffi::OsStrExt;
+
+                let c_path = CString::new(file_target.as_os_str().as_bytes()).unwrap();
+                let c_name = CString::new("user.beread.test").unwrap();
+                let mut buf = vec![0u8; 64];
+                let len = unsafe {
+                    libc::getxattr(
+                        c_path.as_ptr(),
+                        c_name.as_ptr(),
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                        0,
+                        0,
+                    )
+                };
+                assert!(len > 0);
+                assert_eq!(&buf[..len as usize], b"preserved-xattr");
+            }
+        }
+    }
+
+    #[test]
+    fn require_active_vault_root_validates_active_and_mismatched_vaults() {
+        let state = VaultState::default();
+        assert_eq!(
+            require_active_vault_root(&state, None).unwrap_err().code,
+            "NO_VAULT"
+        );
+
+        let vault_a = TempDir::new().unwrap();
+        let vault_b = TempDir::new().unwrap();
+        let canon_a = std_fs::canonicalize(vault_a.path()).unwrap();
+        state.set_root(canon_a.clone()).unwrap();
+
+        assert_eq!(require_active_vault_root(&state, None).unwrap(), canon_a);
+        assert_eq!(require_active_vault_root(&state, Some("")).unwrap(), canon_a);
+        assert_eq!(
+            require_active_vault_root(&state, Some("   ")).unwrap(),
+            canon_a
+        );
+        assert_eq!(
+            require_active_vault_root(&state, Some(vault_a.path().to_str().unwrap())).unwrap(),
+            canon_a
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let upper = canon_a.to_string_lossy().to_uppercase();
+            if std_fs::canonicalize(&upper).is_ok() {
+                assert_eq!(
+                    require_active_vault_root(&state, Some(&upper)).unwrap(),
+                    canon_a
+                );
+            }
+        }
+
+        let mismatch =
+            require_active_vault_root(&state, Some(vault_b.path().to_str().unwrap())).unwrap_err();
+        assert_eq!(mismatch.code, "VAULT_MISMATCH");
+
+        let missing = require_active_vault_root(
+            &state,
+            Some(vault_a.path().join("nonexistent").to_str().unwrap()),
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, "VAULT_MISMATCH");
+    }
+
+    #[test]
+    fn stat_vault_file_streams_multi_chunk_sha256_accurately() {
+        let vault = TempDir::new().unwrap();
+        let external = ExternalFileRegistry::default();
+        let data: Vec<u8> = (0..(SHA256_STREAM_CHUNK_BYTES * 2 + 12345))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        std_fs::write(vault.path().join("big.md"), &data).unwrap();
+
+        let stat = stat_vault_file_internal(Some(VaultRoot::Raw(vault.path())), &external, "big.md")
+            .unwrap()
+            .expect("file stat");
+        assert_eq!(stat.byte_len, data.len());
+        assert_eq!(stat.sha256, sha256_hex(&data));
+        assert!(!stat.is_icloud_placeholder);
+    }
+
+    #[test]
+    fn list_vault_tree_skips_case_variant_beread_and_symlinks_to_beread() {
+        let vault = TempDir::new().unwrap();
+        std_fs::create_dir_all(vault.path().join(".BeRead/snapshots")).unwrap();
+        std_fs::write(vault.path().join(".BeRead/snapshots/a.md"), "hidden").unwrap();
+        std_fs::create_dir_all(vault.path().join("notes")).unwrap();
+        std_fs::write(vault.path().join("notes/ok.md"), "# OK\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(
+                vault.path().join(".BeRead"),
+                vault.path().join("sneaky_beread"),
+            )
+            .unwrap();
+        }
+
+        let tree = read_dir_entries(vault.path(), vault.path()).unwrap();
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].name, "notes");
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].name, "ok.md");
+    }
+
+    #[test]
+    fn partition_picked_local_paths_classifies_deduplicates_and_filters_inputs() {
+        let root = TempDir::new().unwrap();
+        let vault_a = root.path().join("vault-a");
+        let vault_b = root.path().join("vault-b");
+        std_fs::create_dir(&vault_a).unwrap();
+        std_fs::create_dir(&vault_b).unwrap();
+
+        let note_md = root.path().join("note.md");
+        let guide_mdx = root.path().join("guide.mdx");
+        let readme_upper = root.path().join("README.MD");
+        let spec_markdown = root.path().join("spec.markdown");
+        let ignored_txt = root.path().join("notes.txt");
+        let ignored_png = root.path().join("cover.png");
+        let missing_md = root.path().join("missing.md");
+
+        std_fs::write(&note_md, "# Note\n").unwrap();
+        std_fs::write(&guide_mdx, "# Guide\n").unwrap();
+        std_fs::write(&readme_upper, "# Readme\n").unwrap();
+        std_fs::write(&spec_markdown, "# Spec\n").unwrap();
+        std_fs::write(&ignored_txt, "plain text").unwrap();
+        std_fs::write(&ignored_png, [0x89u8, b'P', b'N', b'G']).unwrap();
+
+        // Empty input returns None.
+        assert_eq!(partition_picked_local_paths(Vec::new()), None);
+
+        // Only non-markdown or missing paths returns None.
+        assert_eq!(
+            partition_picked_local_paths(vec![
+                ignored_txt.clone(),
+                ignored_png.clone(),
+                missing_md.clone(),
+            ]),
+            None
+        );
+
+        // Mixed input classifies directories and Markdown files, drops unsupported/missing paths,
+        // and deduplicates while preserving first-seen order.
+        let selection = partition_picked_local_paths(vec![
+            vault_a.clone(),
+            note_md.clone(),
+            ignored_txt.clone(),
+            guide_mdx.clone(),
+            vault_a.clone(),
+            readme_upper.clone(),
+            note_md.clone(),
+            spec_markdown.clone(),
+            vault_b.clone(),
+            ignored_png.clone(),
+            missing_md.clone(),
+        ])
+        .expect("expected non-empty selection");
+
+        assert_eq!(
+            selection,
+            LocalPickerSelection {
+                directories: vec![
+                    vault_a.to_string_lossy().into_owned(),
+                    vault_b.to_string_lossy().into_owned(),
+                ],
+                files: vec![
+                    note_md.to_string_lossy().into_owned(),
+                    guide_mdx.to_string_lossy().into_owned(),
+                    readme_upper.to_string_lossy().into_owned(),
+                    spec_markdown.to_string_lossy().into_owned(),
+                ],
+            }
+        );
     }
 }

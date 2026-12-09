@@ -5,7 +5,7 @@ vi.mock('../services/bridge', () => ({
 }));
 
 import * as bridge from '../services/bridge';
-import { copyTextToClipboard } from './clipboard';
+import { copyRichHtmlToClipboard, copyTextToClipboard } from './clipboard';
 
 describe('copyTextToClipboard', () => {
   const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
@@ -110,5 +110,96 @@ describe('copyTextToClipboard', () => {
     expect(result).toBe(false);
     expect(execCommand).toHaveBeenCalledWith('copy');
     expect(document.body.querySelector('textarea')).toBeNull();
+  });
+});
+
+describe('copyRichHtmlToClipboard', () => {
+  const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+    navigator,
+    'clipboard'
+  );
+  const originalClipboardItemDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'ClipboardItem'
+  );
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(bridge.isTauriRuntime).mockReturnValue(false);
+    document.body.innerHTML = '';
+  });
+
+  afterEach(() => {
+    if (originalClipboardDescriptor) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
+    } else {
+      delete (navigator as { clipboard?: Clipboard }).clipboard;
+    }
+
+    if (originalClipboardItemDescriptor) {
+      Object.defineProperty(
+        globalThis,
+        'ClipboardItem',
+        originalClipboardItemDescriptor
+      );
+    } else {
+      delete (globalThis as { ClipboardItem?: unknown }).ClipboardItem;
+    }
+  });
+
+  it('writes HTML and plain text via navigator.clipboard.write when ClipboardItem is available', async () => {
+    class MockClipboardItem {
+      readonly items: Record<string, Blob>;
+      constructor(items: Record<string, Blob>) {
+        this.items = items;
+      }
+    }
+    Object.defineProperty(globalThis, 'ClipboardItem', {
+      value: MockClipboardItem,
+      configurable: true,
+      writable: true,
+    });
+
+    const write = vi.fn().mockResolvedValue(undefined);
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { write, writeText },
+      configurable: true,
+      writable: true,
+    });
+
+    const ok = await copyRichHtmlToClipboard('<p>Hello</p>', 'Hello');
+
+    expect(ok).toBe(true);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  it('falls back to copyTextToClipboard when rich clipboard write fails', async () => {
+    class MockClipboardItem {
+      readonly items: Record<string, Blob>;
+      constructor(items: Record<string, Blob>) {
+        this.items = items;
+      }
+    }
+    Object.defineProperty(globalThis, 'ClipboardItem', {
+      value: MockClipboardItem,
+      configurable: true,
+      writable: true,
+    });
+
+    const write = vi.fn().mockRejectedValue(new Error('Unsupported'));
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { write, writeText },
+      configurable: true,
+      writable: true,
+    });
+
+    const ok = await copyRichHtmlToClipboard('<p>Fallback</p>', 'Fallback');
+
+    expect(ok).toBe(true);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith('Fallback');
   });
 });

@@ -6,6 +6,7 @@ import { TopBar } from './TopBar';
 describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
   afterEach(() => {
     cleanup();
+    useVaultStore.setState({ shortcutOverrides: {} });
   });
 
   const baseProps = {
@@ -19,7 +20,6 @@ describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
     hidden: false,
     scrolled: false,
     isVaultSwitcherOpen: false,
-    onToggleVaultSwitcher: vi.fn(),
     onSelectTab: vi.fn(),
     onCloseTab: vi.fn(),
     onToggleFocusMode: vi.fn(),
@@ -175,7 +175,7 @@ describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
     expect(onCopyPath).toHaveBeenCalledWith('/vault/readme.md', 'absolute');
   });
 
-  it('renders equal-width TB3 tabs with pinned ordering, zero-jitter close overlay, and + fallback', () => {
+  it('renders equal-width TB3 tabs in openTabs order with Scheme A pin micro-dot, zero-jitter close overlay, and + fallback', () => {
     const onSelectTab = vi.fn();
     const onCloseTab = vi.fn();
     const onTogglePinTab = vi.fn();
@@ -196,29 +196,36 @@ describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
     );
 
     const tabs = screen.getAllByRole('tab');
-    expect(tabs[0].dataset.tabPath).toBe('/vault/readme.md');
-    expect(tabs[0].classList.contains('is-pinned')).toBe(true);
-    expect(tabs[1].dataset.tabPath).toBe('/vault/notes/hello.md');
-    expect(tabs[1].classList.contains('is-pinned')).toBe(false);
-    expect(container.querySelector('.beread-inline-tabs-group-sep')).toBeTruthy();
+    expect(tabs[0].dataset.tabPath).toBe('/vault/notes/hello.md');
+    expect(tabs[0].classList.contains('is-pinned')).toBe(false);
+    expect(tabs[1].dataset.tabPath).toBe('/vault/readme.md');
+    expect(tabs[1].classList.contains('is-pinned')).toBe(true);
+    expect(container.querySelector('.beread-inline-tabs-group-sep')).toBeNull();
 
-    // Pinned tab has unpin button and no close button
-    const unpinBtn = within(tabs[0]).getByRole('button', { name: '取消固定 readme' });
-    expect(within(tabs[0]).queryByRole('button', { name: '关闭 readme' })).toBeNull();
+    // Pinned tab renders title first, followed by right-side micro-dot unpin button (no SVG pushpin or close button)
+    const pinnedTitle = tabs[1].querySelector('.beread-inline-tab-title');
+    expect(pinnedTitle?.textContent).toBe('readme');
+    const unpinBtn = within(tabs[1]).getByRole('button', { name: '取消固定 readme' });
+    expect(tabs[1].firstElementChild).toBe(pinnedTitle);
+    expect(tabs[1].lastElementChild).toBe(unpinBtn);
+    expect(unpinBtn.getAttribute('title')).toBe('已固定 · 点击取消固定');
+    expect(unpinBtn.querySelector('.beread-inline-tab-pin-dot')).toBeTruthy();
+    expect(unpinBtn.querySelector('svg')).toBeNull();
+    expect(within(tabs[1]).queryByRole('button', { name: '关闭 readme' })).toBeNull();
     fireEvent.click(unpinBtn);
     expect(onTogglePinTab).toHaveBeenCalledWith('/vault/readme.md');
     expect(onSelectTab).not.toHaveBeenCalled();
 
     // Unpinned tab uses .beread-inline-tab-title and direct .beread-inline-tab-close overlay
-    expect(tabs[1].querySelector('.beread-inline-tab-title')?.textContent).toBe('hello');
-    expect(tabs[1].querySelector('.beread-inline-tab-tail')).toBeNull();
-    const closeBtn = within(tabs[1]).getByRole('button', { name: '关闭 hello' });
+    expect(tabs[0].querySelector('.beread-inline-tab-title')?.textContent).toBe('hello');
+    expect(tabs[0].querySelector('.beread-inline-tab-tail')).toBeNull();
+    const closeBtn = within(tabs[0]).getByRole('button', { name: '关闭 hello' });
     fireEvent.click(closeBtn);
     expect(onCloseTab).toHaveBeenCalledWith('/vault/notes/hello.md');
     expect(onSelectTab).not.toHaveBeenCalled();
 
     // Double-clicking an unpinned tab toggles pin
-    fireEvent.doubleClick(tabs[1]);
+    fireEvent.doubleClick(tabs[0]);
     expect(onTogglePinTab).toHaveBeenCalledWith('/vault/notes/hello.md');
 
     // New tab (+) button calls onOpenNewTab when provided
@@ -237,6 +244,121 @@ describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: '在新标签页打开文档' }));
     expect(onOpenQuickSwitcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows free drag-reorder across pinned and unpinned tabs', () => {
+    const onReorderTabs = vi.fn();
+
+    const { container } = render(
+      <TopBar
+        {...baseProps}
+        activeFilePath="/vault/notes/hello.md"
+        openTabs={[
+          '/vault/readme.md',
+          '/vault/notes/hello.md',
+          '/vault/specs/typography.md',
+        ]}
+        pinnedTabs={['/vault/readme.md']}
+        onReorderTabs={onReorderTabs}
+      />
+    );
+
+    const makeRect = (left: number, right: number): DOMRect =>
+      ({
+        left,
+        right,
+        top: 8,
+        bottom: 38,
+        width: right - left,
+        height: 30,
+        x: left,
+        y: 8,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const strip = container.querySelector('.beread-inline-tabs-strip') as HTMLDivElement;
+    strip.getBoundingClientRect = () => makeRect(0, 660);
+
+    const tabs = screen.getAllByRole('tab');
+    tabs[0].getBoundingClientRect = () => makeRect(0, 220);
+    tabs[1].getBoundingClientRect = () => makeRect(220, 440);
+    tabs[2].getBoundingClientRect = () => makeRect(440, 660);
+
+    const dispatchPointer = (
+      target: Window | Element,
+      type: 'pointerdown' | 'pointermove' | 'pointerup',
+      clientX: number,
+      clientY = 20
+    ) => {
+      fireEvent(
+        target,
+        new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          clientX,
+          clientY,
+        })
+      );
+    };
+
+    // Drag pinned tab across unpinned tabs to after the last unpinned tab
+    dispatchPointer(tabs[0], 'pointerdown', 60);
+    dispatchPointer(window, 'pointermove', 600);
+    dispatchPointer(window, 'pointerup', 600);
+    expect(onReorderTabs).toHaveBeenNthCalledWith(
+      1,
+      '/vault/readme.md',
+      '/vault/specs/typography.md',
+      true
+    );
+
+    // Drag unpinned tab before the pinned tab
+    dispatchPointer(tabs[1], 'pointerdown', 300);
+    dispatchPointer(window, 'pointermove', 40);
+    dispatchPointer(window, 'pointerup', 40);
+    expect(onReorderTabs).toHaveBeenNthCalledWith(
+      2,
+      '/vault/notes/hello.md',
+      '/vault/readme.md',
+      false
+    );
+  });
+
+  it('protects pinned tabs from middle-click close while closing unpinned tabs', () => {
+    const onCloseTab = vi.fn();
+
+    render(
+      <TopBar
+        {...baseProps}
+        openTabs={['/vault/notes/hello.md', '/vault/readme.md']}
+        pinnedTabs={['/vault/readme.md']}
+        onCloseTab={onCloseTab}
+      />
+    );
+
+    const tabs = screen.getAllByRole('tab');
+    const unpinnedTab = tabs[0];
+    const pinnedTab = tabs[1];
+
+    const pinnedAuxEvent = new MouseEvent('auxclick', {
+      bubbles: true,
+      cancelable: true,
+      button: 1,
+    });
+    fireEvent(pinnedTab, pinnedAuxEvent);
+    expect(pinnedAuxEvent.defaultPrevented).toBe(true);
+    expect(onCloseTab).not.toHaveBeenCalled();
+
+    const unpinnedAuxEvent = new MouseEvent('auxclick', {
+      bubbles: true,
+      cancelable: true,
+      button: 1,
+    });
+    fireEvent(unpinnedTab, unpinnedAuxEvent);
+    expect(unpinnedAuxEvent.defaultPrevented).toBe(true);
+    expect(onCloseTab).toHaveBeenCalledTimes(1);
+    expect(onCloseTab).toHaveBeenCalledWith('/vault/notes/hello.md');
   });
 
   it('tracks horizontal overflow fade flags, converts wheel deltaY, and shows tabular overflow badge', () => {
@@ -368,16 +490,21 @@ describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
     const listbox = within(popover).getByRole('listbox', { name: '已打开页签列表' });
     const initialOptions = within(listbox).getAllByRole('option');
     expect(initialOptions).toHaveLength(3);
-    // Pinned tab comes first with pin badge and parent folder display
-    expect(initialOptions[0].dataset.tabPath).toBe('/vault/readme.md');
-    expect(initialOptions[0].querySelector('.beread-tabs-popover-pin')).toBeTruthy();
-    expect(initialOptions[0].querySelector('.beread-tabs-popover-folder')?.textContent).toBe('Test Vault');
+    // Preserves openTabs in-place ordering; active tab has aria-selected="true" and active class
+    expect(initialOptions[0].dataset.tabPath).toBe('/vault/notes/hello.md');
+    expect(initialOptions[0].getAttribute('aria-selected')).toBe('true');
+    expect(initialOptions[0].classList.contains('is-active')).toBe(true);
+    expect(initialOptions[0].querySelector('.beread-tabs-popover-folder')?.textContent).toBe('notes');
 
-    // Active tab has aria-selected="true" and active class for indicator dot
-    expect(initialOptions[1].dataset.tabPath).toBe('/vault/notes/hello.md');
-    expect(initialOptions[1].getAttribute('aria-selected')).toBe('true');
-    expect(initialOptions[1].classList.contains('is-active')).toBe(true);
-    expect(initialOptions[1].querySelector('.beread-tabs-popover-folder')?.textContent).toBe('notes');
+    expect(initialOptions[1].dataset.tabPath).toBe('/vault/specs/typography.md');
+
+    // Pinned tab keeps its in-place slot and renders micro-dot pin badge without SVG pushpin
+    expect(initialOptions[2].dataset.tabPath).toBe('/vault/readme.md');
+    const popoverPin = initialOptions[2].querySelector('.beread-tabs-popover-pin');
+    expect(popoverPin).toBeTruthy();
+    expect(popoverPin?.querySelector('.beread-tabs-popover-pin-dot')).toBeTruthy();
+    expect(popoverPin?.querySelector('svg')).toBeNull();
+    expect(initialOptions[2].querySelector('.beread-tabs-popover-folder')?.textContent).toBe('Test Vault');
 
     // Filter by parent folder name
     const searchInput = within(popover).getByRole('textbox', { name: '搜索已打开页签' });
@@ -412,11 +539,10 @@ describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
     expect(screen.queryByRole('dialog', { name: '所有已打开页签' })).toBeNull();
   });
 
-  it('omits back/forward navigation buttons and dirty blue dots even when isDirty is true', () => {
+  it('omits back/forward navigation buttons and dirty blue dots', () => {
     const { container } = render(
       <TopBar
         {...baseProps}
-        isDirty
         openTabs={['/vault/notes/hello.md', '/vault/readme.md']}
         pinnedTabs={['/vault/readme.md']}
       />
@@ -591,5 +717,85 @@ describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
       <TopBar {...baseProps} viewMode="edit" onSelectViewMode={onSelectViewMode} />
     );
     expect(group.getAttribute('data-active-mode')).toBe('edit');
+  });
+
+  it('triggers hover callbacks and simple tab pointerdowns without layout reads', () => {
+    const onHoverChange = vi.fn();
+    const { container } = render(
+      <TopBar {...baseProps} onHoverChange={onHoverChange} />
+    );
+
+    const header = container.querySelector('.beread-topbar') as HTMLElement;
+    const tabs = screen.getAllByRole('tab');
+    const rectSpy = vi.spyOn(Element.prototype, 'getBoundingClientRect');
+    try {
+      fireEvent.mouseEnter(header);
+      fireEvent.mouseLeave(header);
+      expect(onHoverChange).toHaveBeenNthCalledWith(1, true);
+      expect(onHoverChange).toHaveBeenNthCalledWith(2, false);
+      expect(rectSpy).not.toHaveBeenCalled();
+
+      fireEvent.pointerDown(tabs[1], { button: 0, clientX: 100 });
+      fireEvent.pointerUp(window);
+      expect(rectSpy).not.toHaveBeenCalled();
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it('updates button tooltips and more-menu shortcut badges dynamically from shortcutOverrides and omits them when unbound', () => {
+    useVaultStore.setState({
+      shortcutOverrides: {
+        toggleLeftSidebar: 'Mod+Alt+KeyB',
+        newTab: 'Mod+Shift+KeyT',
+        viewModeRead: 'Mod+Shift+Digit1',
+        viewModeEdit: null,
+        quickSwitcher: 'Mod+KeyK',
+        toggleFocusMode: null,
+        copyRichText: 'Mod+Alt+KeyC',
+        exportPdf: null,
+        toggleSettings: 'Mod+Semicolon',
+      },
+    });
+
+    render(
+      <TopBar
+        {...baseProps}
+        leftSidebarOpen={false}
+        viewMode="read"
+      />
+    );
+
+    const expandBtn = screen.getByRole('button', { name: '展开侧栏' });
+    expect(expandBtn.getAttribute('title')).toBe('展开侧栏 (⌘⌥B)');
+
+    const newTabBtn = screen.getByRole('button', { name: '在新标签页打开文档' });
+    expect(newTabBtn.getAttribute('title')).toBe('在新标签页打开文档 (⌘⇧T)');
+
+    const group = screen.getByRole('radiogroup', { name: '视图模式' });
+    const readRadio = within(group).getByRole('radio', { name: '阅读模式' });
+    const editRadio = within(group).getByRole('radio', { name: '可视化编辑' });
+    const sourceRadio = within(group).getByRole('radio', { name: '源码模式' });
+    expect(readRadio.getAttribute('title')).toBe('阅读模式 · ⌘⇧1');
+    expect(editRadio.getAttribute('title')).toBe('可视化编辑');
+    expect(sourceRadio.getAttribute('title')).toBe('源码模式 · ⌘3');
+
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+    const menu = screen.getByRole('menu', { name: '更多操作菜单' });
+
+    const quickItem = within(menu).getByRole('menuitem', { name: '快速打开文档…' });
+    expect(quickItem.querySelector('.beread-popover-shortcut')?.textContent).toBe('⌘K');
+
+    const focusItem = within(menu).getByRole('menuitem', { name: '专注模式' });
+    expect(focusItem.querySelector('.beread-popover-shortcut')).toBeNull();
+
+    const copyItem = within(menu).getByRole('menuitem', { name: '复制为富文本' });
+    expect(copyItem.querySelector('.beread-popover-shortcut')?.textContent).toBe('⌘⌥C');
+
+    const pdfItem = within(menu).getByRole('menuitem', { name: '导出 PDF…' });
+    expect(pdfItem.querySelector('.beread-popover-shortcut')).toBeNull();
+
+    const settingsItem = within(menu).getByRole('menuitem', { name: '设置…' });
+    expect(settingsItem.querySelector('.beread-popover-shortcut')?.textContent).toBe('⌘;');
   });
 });

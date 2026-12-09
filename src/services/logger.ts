@@ -16,18 +16,10 @@ let cachedFrontendLogLevel: LogLevel = 'info';
 let rateWindowStart = 0;
 let rateWindowCount = 0;
 
-function isValidLogLevel(level: unknown): level is LogLevel {
-  return level === 'debug' || level === 'info' || level === 'warn' || level === 'error';
-}
-
 export function setCachedFrontendLogLevel(level: LogLevel): void {
-  if (isValidLogLevel(level)) {
+  if (level in LOG_LEVEL_RANK) {
     cachedFrontendLogLevel = level;
   }
-}
-
-export function getCachedFrontendLogLevel(): LogLevel {
-  return cachedFrontendLogLevel;
 }
 
 function allowLogNow(): boolean {
@@ -37,30 +29,24 @@ function allowLogNow(): boolean {
     rateWindowCount = 1;
     return true;
   }
-  if (rateWindowCount >= MAX_LOGS_PER_SECOND) {
-    return false;
-  }
+  if (rateWindowCount >= MAX_LOGS_PER_SECOND) return false;
   rateWindowCount += 1;
   return true;
 }
 
-function sanitizeMessage(message: string): string {
-  const text = typeof message === 'string' ? message : String(message);
-  if (text.length <= MAX_MESSAGE_LENGTH) {
-    return text;
-  }
-  return `${text.slice(0, MAX_MESSAGE_LENGTH)}… [truncated]`;
-}
-
 function emitLog(level: LogLevel, target: string, message: string): void {
-  if (LOG_LEVEL_RANK[level] < LOG_LEVEL_RANK[cachedFrontendLogLevel]) {
-    return;
-  }
-  if (!allowLogNow()) {
+  if (
+    LOG_LEVEL_RANK[level] < LOG_LEVEL_RANK[cachedFrontendLogLevel] ||
+    !allowLogNow()
+  ) {
     return;
   }
   const safeTarget = (target || 'frontend').trim() || 'frontend';
-  const safeMessage = sanitizeMessage(message);
+  const raw = typeof message === 'string' ? message : String(message);
+  const safeMessage =
+    raw.length <= MAX_MESSAGE_LENGTH
+      ? raw
+      : `${raw.slice(0, MAX_MESSAGE_LENGTH)}… [truncated]`;
   try {
     void logFrontendEvent(level, safeTarget, safeMessage).catch(() => {
       // Silently swallow IPC logging failures to prevent recursive error loops.
@@ -68,14 +54,6 @@ function emitLog(level: LogLevel, target: string, message: string): void {
   } catch {
     // Silently swallow synchronous failures.
   }
-}
-
-export function logDebug(target: string, message: string): void {
-  emitLog('debug', target, message);
-}
-
-export function logInfo(target: string, message: string): void {
-  emitLog('info', target, message);
 }
 
 export function logWarn(target: string, message: string): void {
@@ -88,14 +66,12 @@ export function logError(target: string, message: string): void {
 
 function formatUnknownReason(reason: unknown): string {
   if (reason instanceof Error) {
-    const stackSnippet = reason.stack
-      ? reason.stack.split('\n').slice(0, 4).join(' | ')
-      : '';
-    return stackSnippet || `${reason.name}: ${reason.message}`;
+    return (
+      reason.stack?.split('\n').slice(0, 4).join(' | ') ||
+      `${reason.name}: ${reason.message}`
+    );
   }
-  if (typeof reason === 'string') {
-    return reason;
-  }
+  if (typeof reason === 'string') return reason;
   try {
     return JSON.stringify(reason);
   } catch {
@@ -104,9 +80,7 @@ function formatUnknownReason(reason: unknown): string {
 }
 
 export function installGlobalErrorLogging(): () => void {
-  if (typeof window === 'undefined') {
-    return () => {};
-  }
+  if (typeof window === 'undefined') return () => {};
 
   const handleError = (event: ErrorEvent) => {
     const location = event.filename
@@ -120,13 +94,14 @@ export function installGlobalErrorLogging(): () => void {
   };
 
   const handleRejection = (event: PromiseRejectionEvent) => {
-    const detail = formatUnknownReason(event.reason);
-    logError('window', `Unhandled promise rejection: ${detail}`);
+    logError(
+      'window',
+      `Unhandled promise rejection: ${formatUnknownReason(event.reason)}`
+    );
   };
 
   window.addEventListener('error', handleError);
   window.addEventListener('unhandledrejection', handleRejection);
-
   return () => {
     window.removeEventListener('error', handleError);
     window.removeEventListener('unhandledrejection', handleRejection);

@@ -11,8 +11,8 @@
 - [第一部分：多渠道版本与自动更新规范](#第一部分多渠道版本与自动更新规范)
   - [1.1 版本号与 Build 号双字段模型](#11-版本号与-build-号双字段模型)
   - [1.2 单生产 Bundle ID 与三级累积渠道](#12-单生产-bundle-id-与三级累积渠道)
-  - [1.3 双源协同与对称校验契约](#13-双源协同与对称校验契约)
-  - [1.4 升降级门禁、安全暂存与安装交接](#14-升降级门禁安全暂存与安装交接)
+  - [1.3 官方 `tauri-plugin-updater` 架构与渠道签名清单](#13-官方-tauri-plugin-updater-架构与渠道签名清单)
+  - [1.4 升降级门禁、密码学验签与原子替换安装](#14-升降级门禁密码学验签与原子替换安装)
   - [1.5 更新日志（CHANGELOG / Release Notes）与发布预检门禁](#15-更新日志changelog--release-notes与发布预检门禁)
 - [第二部分：日志与诊断规范](#第二部分日志与诊断规范)
   - [2.1 目录隔离与文件安全](#21-目录隔离与文件安全)
@@ -70,7 +70,7 @@ BeRead 采用**营销版本号（`version`）+ 单调递增构建号（`build`�
 2. **渠道稳定性等级（`channel_rank`）**：严格满足
    $$\text{beta}\ (0) < \text{preview}\ (1) < \text{stable}\ (2)$$
 3. **预发布序号（`prerelease_num`）**：当两者同为 `beta` 或同为 `preview` 时，按数值比较 `N`（Stable 视为 `None` / 无序号）；
-4. **构建号（`build`）**：当 `marketing`、渠道等级与预发布序号完全相同时，按数值比较 `build`（支持同一营销版本下的紧急重签名/热修重打包升级；对接缺少 `build` 字段的历史 `beread-v1` 源时，缺失的 `build` 视为 `0` 仅作兼容比较）。
+4. **构建号（`build`）**：当 `marketing`、渠道等级与预发布序号完全相同时，按数值比较 `build`（支持同一营销版本下的紧急重签名/热修重打包升级；当清单或本地构建未提供 `build` 时视为 `0` 仅作兼容比较）。
 
 **排序示例（严格递增）**：
 
@@ -129,248 +129,125 @@ $$\begin{aligned}
 
 ---
 
-### 1.3 双源协同与对称校验契约
+### 1.3 官方 `tauri-plugin-updater` 架构与渠道签名清单
+
+BeRead 放弃自研 DMG 挂载与独立 Shell 交接脚本方案，统一采用 Tauri 2 官方 **`tauri-plugin-updater`** 作为更新检查、签名校验与原子包替换内核，通过按渠道拆分的静态签名清单实现零限流、离线可验证的多渠道分发。
 
 ```mermaid
 flowchart TD
-    Check["触发更新检查 (user_channel)"] --> IsStable{"user_channel == stable?"}
-
-    IsStable -- "是" --> Static["并发拉取静态 updates-v2.json<br/>(主源 + 镜像, 404 时回退 updates.json, 仅允许 Stable)"]
-    Static --> StaticOk{"至少 1 个静态源可用?"}
-    StaticOk -- "是" --> Reconcile["跨源候选归并 & 冲突校验"]
-    StaticOk -- "否 (受控回退)" --> GHStable["GitHub Releases API<br/>(per_page=50, 仅采纳 stable)"]
-    GHStable --> Reconcile
-
-    IsStable -- "否 (preview / beta)" --> Both["并发拉取:<br/>1) 静态 updates-v2.json (404 回退 updates.json)<br/>2) GitHub Releases API (per_page=50)"]
-    Both --> SymCheck["过滤 draft==true<br/>+ prerelease 与版本后缀双向对称校验"]
-    SymCheck --> Reconcile
-
-    Reconcile --> Conflict{"同 (version, build)<br/>sha256 或 size 冲突?"}
-    Conflict -- "是" --> FailClosed["Fail-Closed 整组丢弃<br/>返回 MetadataConflict"]
-    Conflict -- "否" --> DigestCheck{"最高候选 > current<br/>但缺少有效 sha256?"}
-    DigestCheck -- "是" --> Pending["返回 PendingDigest 状态<br/>(禁止误报 UpToDate)"]
-    DigestCheck -- "否" --> Filter["合并去重 downloadUrls[]<br/>门禁: candidate > current && channel.includes"]
-    Filter --> Result["输出 UpdateAvailable / UpToDate"]
+    Check["触发更新检查 (user_channel)"] --> Endpoints["按累积订阅集合解析静态清单端点<br/>stable: latest.json<br/>preview: latest.json + latest-preview.json<br/>beta: latest.json + latest-preview.json + latest-beta.json"]
+    Endpoints --> Fetch["tauri-plugin-updater 拉取静态签名清单<br/>(主源 GitHub Pages + 镜像回退, 支持 BEREAD_UPDATE_FEED_URL)"]
+    Fetch --> Parse["解析标准字段 + Update.raw_json 扩展元数据<br/>(build / channel / tag_name / minimum_system_version)"]
+    Parse --> Gate["门禁裁决: candidate > current<br/>&& channel ∈ Allowed(user_channel) && macOS >= min_os"]
+    Gate -- "无更高候选" --> UpToDate["UpToDate"]
+    Gate -- "命中最高候选" --> Download["HTTPS 下载目标架构 .app.tar.gz<br/>(流式进度上报前端)"]
+    Download --> Verify["Minisign 密码学验签<br/>(内嵌 pubkey 校验 .sig)"]
+    Verify -- "验签失败 (Fail-Closed)" --> Abort["阻断安装并上报 signatureInvalid"]
+    Verify -- "验签通过" --> Replace["tauri-plugin-updater 解压并原子替换 BeRead.app<br/>用户确认后安全重启生效"]
 ```
 
-#### 1.3.1 静态更新源（`updates-v2.json` / `updates.json`）与 `beread-v1` → `schema_version: 2` 过渡策略
+#### 1.3.1 构建签名配置与密钥管理
 
-- **职责边界**：静态更新清单（托管于 GitHub Pages 及 `raw.githubusercontent.com` 镜像，客户端并发探测、单源超时 `2s`）**严格仅承载 `Stable` 版本**。
-  - `scripts/generate_update_feed.py` 必须拒绝向静态清单写入任何 `preview` / `beta` 预发布版本；
-  - 客户端在解析静态清单时，若发现任何 `prerelease == true` 或带预发布后缀的条目，必须直接丢弃并记录 `WARN` 日志。
-- **从 `beread-v1`（当前 `schema_version: 1`）到 `schema_version: 2` 的兼容过渡**：
-  - **现状（`beread-v1`）**：当前 `src-tauri/src/updater.rs` 与 `scripts/generate_update_feed.py` 使用 `schema_version: 1`，缺少 `build`、`channel` 与多下载源数组 `download_urls[]`。
-  - **目标 Schema（`schema_version: 2`）**：
+- **`src-tauri/tauri.conf.json` 配置契约**：
+  - `bundle.createUpdaterArtifacts: true`：启用后，`tauri build` 在打包 macOS 应用的同时自动产出更新归档 `BeRead.app.tar.gz`（或按架构命名的 `.app.tar.gz`）及其配套 Minisign 签名文件 `*.app.tar.gz.sig`；
+  - `plugins.updater.pubkey`：在配置中内嵌官方 Minisign 公钥（Base64 编码字符串），供 `tauri-plugin-updater` 在客户端运行时对所有远端更新包执行强密码学验签；
+  - `plugins.updater.endpoints`：配置默认静态更新清单端点（按渠道指向静态托管的 `latest.json`、`latest-preview.json`、`latest-beta.json`，支持通过环境变量 `BEREAD_UPDATE_FEED_URL` 进行本地或私有镜像覆盖）。
+- **本地与 CI 私钥注入（`TAURI_SIGNING_PRIVATE_KEY`）**：
+  - 执行 `tauri build` 生成正式更新产物时，通过环境变量 `TAURI_SIGNING_PRIVATE_KEY`（及带口令保护时的 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）向 Tauri CLI 注入 Minisign 私钥；
+  - Minisign 私钥**严禁**提交至 Git 仓库或写入任何跟踪文件，仅保存在 CI Encrypted Secrets 或开发者本机受保护路径（权限 `0600`）；
+  - 缺少私钥或 `.sig` 签名产出为空时，发布流水线必须立即失败并阻断清单生成。
+
+#### 1.3.2 按渠道拆分的静态签名清单与 `scripts/generate_update_feed.py`
+
+三渠道均使用标准 Tauri v2 静态更新清单格式，并由 `scripts/generate_update_feed.py` 统一生成与合并：
+
+| 渠道（Channel） | 规范版本后缀 | 默认静态清单文件名 | 托管说明 |
+| :--- | :--- | :--- | :--- |
+| **Stable** | `X.Y.Z` | `latest.json` | 仅承载正式版，严禁写入预发布版本 |
+| **Preview** | `X.Y.Z-preview.N` | `latest-preview.json` | 仅承载 Preview 版本 |
+| **Beta** | `X.Y.Z-beta.N` | `latest-beta.json` | 仅承载 Beta 版本 |
+
+**标准清单 Schema（Tauri v2 标准字段 + BeRead `Update.raw_json` 扩展元数据）**：
 
 ```json
 {
-  "schema_version": 2,
-  "format": "beread-v2",
-  "channel": "stable",
-  "generated_at": "2026-12-07T12:00:00Z",
-  "latest": {
-    "version": "0.2.0",
-    "build": 111,
-    "channel": "stable",
-    "tag_name": "v0.2.0-b111",
-    "name": "BeRead 0.2.0 (Build 111)",
-    "body": "### English\n...",
-    "published_at": "2026-12-07T12:00:00Z",
-    "release_url": "https://github.com/elijah7x/beread/releases/tag/v0.2.0-b111",
-    "prerelease": false,
-    "assets": [
-      {
-        "name": "BeRead_0.2.0_aarch64.dmg",
-        "platform": "macos",
-        "arch": "aarch64",
-        "size": 12582912,
-        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "download_url": "https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/BeRead_0.2.0_aarch64.dmg",
-        "download_urls": [
-          "https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/BeRead_0.2.0_aarch64.dmg"
-        ]
-      }
-    ]
+  "version": "0.2.0",
+  "notes": "### English\n...",
+  "pub_date": "2026-12-09T05:39:00Z",
+  "platforms": {
+    "darwin-aarch64": {
+      "signature": "<contents of .app.tar.gz.sig>",
+      "url": "https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/BeRead_0.2.0_aarch64.app.tar.gz",
+      "size": 12582912
+    },
+    "darwin-x86_64": {
+      "signature": "<contents of .app.tar.gz.sig>",
+      "url": "https://github.com/elijah7x/beread/releases/download/v0.2.0-b111/BeRead_0.2.0_x64.app.tar.gz",
+      "size": 13107200
+    }
   },
-  "releases": []
+  "build": 111,
+  "channel": "stable",
+  "tag_name": "v0.2.0-b111",
+  "release_url": "https://github.com/elijah7x/beread/releases/tag/v0.2.0-b111",
+  "minimum_system_version": "13.0"
 }
 ```
 
-  - **两阶段平滑迁移与客户端探测归并契约**：
-    1. **双写发布与 v2 优先探测（Phase A — 过渡期）**：
-       - **发布侧双写**：每次发布 Stable 构建（含同版本更高 `build` 重打包）时，`generate_update_feed.py` 在同一原子提交中同时生成 `updates-v2.json`（`schema_version: 2`，携带完整 `build` 与 `tag_name: "v<version>-b<build>"`）与供旧客户端兼容的 `updates.json`（`schema_version: 1`，指向同一最新构建产物）。
-       - **客户端 v2 优先拉取**：新版客户端在每个静态源（GitHub Pages 主源与 `raw.githubusercontent.com` 镜像）**优先请求 `updates-v2.json`**；仅当该源返回 `HTTP 404`（即服务端尚未首次部署 `updates-v2.json`）时，才在该源受控回退请求 `updates.json`。严禁新版客户端在 `updates-v2.json` 已上线时只读 `updates.json`，否则会因 v1 默认 `build = 0` 而漏掉同营销版本的 `build` 热修升级。
-       - **双 Schema 解析器**：新版客户端同时支持解析 `schema_version: 1` 与 `schema_version: 2`。读取回退的 `schema_version: 1` 时：`build` 若可从 `tag_name` / 下载 URL 的 `v<version>-b<build>` 段无歧义提取则采用该正整数，仅历史纯 `v<version>` Tag 回退为 `0`；`channel` 仅接受 `prerelease == false` 的 Stable 条目；遇到 `schema_version > 2` 或非正整数版本时返回 `UpdateErrorCode::FeedSchemaUnsupported`。
-    2. **收口合并期（Phase B — 旧客户端退场后）**：待低于过渡版本的旧客户端淘汰后，`generate_update_feed.py` 可将 `updates.json` 直接升级为 `schema_version: 2`（与 `updates-v2.json` 同构并保留单数 `download_url` 冗余字段）；客户端保留 `updates-v2.json` → `updates.json` 探测链，实现零中断收口。
-
-#### 1.3.2 动态源（GitHub Releases API）与双向对称校验
-
-- **端点与分页**：`Preview` 与 `Beta` 版本**仅**通过 GitHub Releases API 拉取，分页参数从当前 `per_page=20` 提升至 **`per_page=50`**（`https://api.github.com/repos/elijah7x/beread/releases?per_page=50`），防止高频预发布或草稿占用前页导致有效版本被截断。
-- **草稿硬性过滤**：任何 `draft == true` 的 Release 必须在解析第一阶段直接丢弃。
-- **双向对称校验（Bidirectional Symmetry Validation）**：
-  - 废除现行 `updater.rs` 中 `rel.prerelease || parsed_ver.is_prerelease()` 的宽松合并规则；
-  - 强制验证 GitHub Release 的 `prerelease` 布尔位与规范版本号后缀**双向严格一致**：
-
-| `release.prerelease` | 解析后的版本渠道 | 校验结果 | 处理方式 |
-| :--- | :--- | :--- | :--- |
-| `false` | `stable`（`X.Y.Z`） | **合法** | 进入候选池 |
-| `false` | `preview` / `beta` | **对称校验失败** | 丢弃该 Release，记 `WARN` 审计日志 |
-| `true` | `preview` / `beta` | **合法** | 进入候选池 |
-| `true` | `stable`（无后缀 `X.Y.Z`） | **对称校验失败** | 丢弃该 Release，记 `WARN` 审计日志 |
-| 任意 | 非规范后缀（`-rc`/`-alpha` 等） | **格式非法** | 丢弃该 Release，记 `DEBUG`/`WARN` 日志 |
-
-- **Tag 解析、Build 号提取与一致性核对**：
-  - GitHub Release 的 `tag_name` 按规范解析 `^v(?P<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:preview|beta)\.[1-9]\d*)?)(?:-b(?P<build>[1-9]\d*))?$`：其中 `<version>` 参与上表双向对称校验，`<build>` 作为该 Release 的权威构建身份（同一 `<version>` 存在多次紧急重打包如 `v0.2.0-b104` 与 `v0.2.0-b105` 时，在 GitHub Releases 列表中自然并存且按 `(version, build)` 全序择优）；
-  - Release 正文或伴随资产（如受控注释头 `<!-- beread-meta: {"build": 111} -->` 或 `release-meta.json`）若同时声明了 `build`，客户端必须核对其与 Tag 中的 `-b<build>` 完全一致，不一致则视为元数据损坏直接丢弃该 Release 并记录 `WARN`；仅无 `-b<build>` 的历史遗留 `v<version>` Tag 允许回退读取元数据或按 `build = 0` 兼容；
-  - 进入暂存校验阶段后，客户端必须进一步核对安装包 `Info.plist` 中的 `CFBundleVersion` 与候选 `build` 一致（当 `candidate.build > 0` 时）。
-
-#### 1.3.3 跨源归并、多地址回退与 Fail-Closed 冲突丢弃
-
-当客户端同时从主静态源、镜像静态源与 GitHub Releases API 获取到多个匹配当前 `(platform, arch)` 的候选条目时（注：若某回退 v1 源因历史 Tag 未携带 `-b<build>` 而解析出 `build == 0`，且候选池中存在同营销 `version` 的显式 `build > 0` 候选，则仅在其 `(sha256, size)` 与最高 `(version, build > 0)` 候选完全一致时才将其下载地址并入该候选，若不一致且该 v1 源并非历史旧 Tag 而是当前静态主清单，则同样按冲突处理；不同显式 `(version, build)` 如 `b104` 与 `b105` 属于不同构建实体，互不冲突，按 1.1.3 全序比较择优），针对指向同一个 `(version, build)` 键的多个源条目：
-
-1. **一致性核对**：逐字段比对规范化后的 `sha256`（64 位小写十六进制）与 `size`（正整数字节数）；
-2. **一致合并**：若所有源的 `(sha256, size)` 完全一致，将各源通过 HTTPS 白名单校验的下载地址去重合并为有序数组 **`downloadUrls[]`**（按响应延迟与源优先级排序）。下载阶段依次尝试 `downloadUrls[0]`, `downloadUrls[1]`, …，单源失败（网络超时/5xx）时自动切换下一个镜像地址；
-3. **Fail-Closed 冲突丢弃**：若同一 `(version, build)` 在任意两个源之间出现 `sha256` 不一致或 `size` 不一致，**严禁择优猜测或静默采信单一源**。更新器必须：
-   - 立即将整个 `(version, build)` 候选组**整组丢弃**；
-   - 写入脱敏 `ERROR` 审计日志（记录冲突源标识、版本号、build、双方截断摘要前 8 位与字节数）；
-   - 当冲突组为唯一或最高有效候选时，返回错误码 `UpdateErrorCode::MetadataConflict`，阻止任何下载与安装流程。
-
-#### 1.3.4 GitHub 资产 `digest` 未就绪处理（`pendingDigest`）
-
-GitHub Releases 在上传二进制资产后，API 返回的原生 `asset.digest`（格式 `sha256:<64-hex>`）存在短暂异步生成窗口。若满足以下全部条件：
-- 发现符合当前渠道集合且 `candidate > current` 的最高候选版本；
-- 该候选仅来自 GitHub Releases API（或静态源尚未覆盖该预发布）；
-- 目标资产的 `asset.digest` 尚未生成（`null`/空）且不存在可信的同源伴随校验和文件（如 `SHA256SUMS`）；
-
-此时客户端**严禁**丢弃该候选并误报 `UpdateCheckStatus::UpToDate`，也**严禁**降级为无 SHA-256 校验的裸下载，而必须返回专属检查状态：
-- `checkStatus: "pendingDigest"`（`UpdateCheckStatus::PendingDigest`）
-- `errorCode: "pendingDigest"`（`UpdateErrorCode::PendingDigest`）
-- 保留目标版本预览信息（不含可执行自动安装的下载动作），并在 UI 提示「新版本正在完成完整性校验信息同步，请数分钟后重试」，同时允许后台按指数退避复检（如 60s → 180s → 600s，上限 3 次）。
+- **`scripts/generate_update_feed.py` 行为契约**：
+  - 严格校验 `--version` 符合 1.1.1 规范 SemVer；若显式传入 `--channel`，必须与版本后缀严格一致，杜绝跨渠道误发；
+  - 校验 `--artifact`（`.app.tar.gz`）及对应 `--sig`（默认 `<artifact>.sig`）存在且签名内容非空，仅允许 HTTPS 下载与发布链接；
+  - 自动从产物文件名或宿主 `platform.machine()` 识别架构（也可经 `--arch aarch64|x86_64` 显式指定），在 `platforms["darwin-<arch>"]` 内分别记录该架构独立的 `signature`、`url` 与 `size`（字节数）；
+  - 默认读取 `src-tauri/tauri.conf.json` 中的 `bundle.macOS.minimumSystemVersion` 填充 `minimum_system_version`，并写入 `build`（来自 `--build` / `BEREAD_BUILD_NUMBER` / `--tag v<version>-b<build>`）、`channel`、`tag_name`、`release_url` 供客户端经 `tauri_plugin_updater::Update.raw_json` 读取；
+  - **多架构并发串行锁与原子写入**：通过同目录排他文件锁（`flock`）串行化整个「读取 → 合并 `platforms` → 临时文件 `fsync` + `os.replace`」临界区，防止多架构并发任务互相覆盖。
+- **客户端多渠道累积裁决**：
+  - 客户端依据 1.2.2 累积订阅集合并发查询允许的渠道清单，借助 `Update.raw_json` 补齐 `build`、`channel`、`tag_name`、`release_url`、`minimum_system_version` 与 `asset_size`，按 1.1.3 四阶全序选出唯一最高有效候选；
+  - 静态清单可由 GitHub Pages 及 `raw.githubusercontent.com` 镜像直出，彻底消除 GitHub Releases API 匿名限流与异步 `asset.digest` 竞态问题。
 
 ---
 
-### 1.4 升降级门禁、安全暂存与安装交接
+### 1.4 升降级门禁、密码学验签与原子替换安装
 
 #### 1.4.1 严禁自动降级门禁
 
 自动检查与手动检查均执行统一的铁律判定：
 
-$$\text{Eligible}(c) \iff (c > \text{current}) \land \big(c.\text{channel} \in \text{Allowed}(\text{user\_channel})\big)$$
+$$\text{Eligible}(c) \iff (c > \text{current}) \land \big(c.\text{channel} \in \text{Allowed}(\text{user\_channel})\big) \land \big(\text{os\_version} \ge c.\text{minimum\_system\_version}\big)$$
 
 - **绝不自动降级**：当用户当前运行 `0.2.0-beta.2 (build=102)` 并切换订阅渠道至 `stable`（当前最新 Stable 为 `0.1.9 (build=95)`）时，因为 `0.1.9 < 0.2.0-beta.2`，更新器返回 `UpToDate`（无更高版本可升），并在设置页展示清晰的状态说明：「当前运行的版本高于 Stable 渠道最新版本；后续将在更高版本的 Stable 发布时自动切换回正式版」。
 - 若用户确需手动回退旧版，仅可通过显式外链前往 GitHub Release 页面手动下载安装，客户端不提供自动化降级通道。
 
-#### 1.4.2 切往更稳定渠道时的即时取消、清理与复检
+#### 1.4.2 切往更稳定渠道时的状态清理与复检
 
-当用户执行渠道降级切换（`beta -> preview`、`beta -> stable` 或 `preview -> stable`）时，`set_update_channel` 命令必须按以下原子序执行：
+当用户执行渠道降级切换（`beta -> preview`、`beta -> stable` 或 `preview -> stable`）时，`set_update_channel` 命令必须按以下顺序执行：
 
 1. **持久化新渠道**：原子更新 `updater_state.json` 中的 `updateChannel`；
-2. **立即取消在途不兼容任务**：若当前存在下载/校验/暂存任务且其目标版本渠道不在 `Allowed(new_channel)` 内，立即触发 `CancellationToken::cancel()` 中止网络流与子进程，状态复位至 `Idle`（若曾触发前端错误提示，标记为 `UpdateErrorCode::CancelledByChannelSwitch` 而非失败告警）；
-3. **清理不兼容缓存与暂存目录**：
-   - 若 `staged_version` / `staged_build` 不属于 `Allowed(new_channel)`，立即删除对应的 `Updates/<version>-<build>/` 目录；
-   - 清理 `Updates/` 下残留的 `.tmp-*` 与 `.stage-*` 目录；
-   - 清空不兼容的 `persisted.cached_update`；
-4. **立即复检**：广播最新快照后，立即发起一次非阻塞 `check_for_updates(false)`，将界面刷新为新渠道下的真实可用状态。
+2. **清理不兼容的待装状态与缓存**：若当前缓存的 `available_update` 或内存中的待安装更新对象不属于 `Allowed(new_channel)`，立即丢弃该候选、中止或复位在途下载状态（标记为 `Idle`），清空不兼容的 `persisted.cached_update`；
+3. **立即复检**：广播最新快照后，立即发起一次非阻塞更新检查，将界面刷新为新渠道下的真实可用状态。
 
-#### 1.4.3 安全暂存目录与 `install.complete` 原子标记
+#### 1.4.3 `.app.tar.gz` + `.sig` 密码学验签与原子包替换
 
-- **目录布局与权限**：
-  - 根目录：`~/Library/Application Support/<BeRead|BeRead Dev>/Updates/`，强制目录权限 `0700`，创建与访问前均核验路径及父级目录非符号链接；
-  - 临时解压校验目录：`Updates/.stage-<version>-<build>-<uuid>/`（权限 `0700`）；
-  - 最终就绪暂存目录：**`Updates/<version>-<build>/`**（权限 `0700`，取代旧版仅按 `<version>` 命名的方案，避免同营销版本不同 `build` 相互覆盖）。
-- **原子提交协议（`install.complete`）**：
-  1. 下载流经 SHA-256 与字节数双校验后，解压 `.app` 至临时目录 `.stage-<version>-<build>-<uuid>/BeRead.app` 并立即删除临时 DMG/归档文件；
-  2. 对临时目录内的 `BeRead.app` 完成全套 `Info.plist` + `codesign` + `TeamIdentifier` + `spctl` 校验；
-  3. 写入原子完成标记文件 `.stage-<version>-<build>-<uuid>/install.complete`（权限 `0600`，`fsync` 后重命名），内容为 JSON 清单：
-     ```json
-     {
-       "schemaVersion": 1,
-       "version": "0.2.0",
-       "build": 111,
-       "channel": "stable",
-       "sha256": "<64-hex>",
-       "bundleId": "app.beread.desktop",
-       "teamId": "<10-char-apple-team-id>",
-       "stagedAt": "2026-12-07T12:05:00Z"
-     }
-     ```
-  4. 将临时目录原子 `rename` 至 `Updates/<version>-<build>/`；
-  5. **恢复与清理规则**：启动恢复与退出安装时，**仅**承认目录内同时存在 `BeRead.app` 且 `install.complete` 校验合法（版本、build、Bundle ID 匹配）的暂存目录；任何缺少 `install.complete` 的残缺目录视为中断半成品，在启动或下次检查时自动安全删除。
+BeRead 更新下载与安装全流程由官方 `tauri-plugin-updater` 托管，形成端到端双层信任链：
 
-#### 1.4.4 外部系统命令显式超时与强制签名校验
+1. **HTTPS 流式下载与进度上报**：`tauri-plugin-updater` 依据当前架构选择清单中 `platforms["darwin-<arch>"].url` 指向的 `.app.tar.gz` 归档，并通过 `download` / `download_and_install` 回调向前端推送字节级进度；
+2. **Minisign 密码学验签（Fail-Closed）**：下载完成后，插件强制使用编译期内嵌于 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`，对归档字节流与清单中对应的 `signature`（源自 `.app.tar.gz.sig`）执行 Minisign 签名校验。任何字节篡改、签名缺失或密钥不匹配都会立即中止安装并返回验签失败错误，绝不解压或触碰现有应用包；
+3. **原子应用包替换（Atomic Bundle Replacement）**：验签通过后，由 `tauri-plugin-updater` 负责在 macOS 上安全解压 `.app.tar.gz` 并以原子方式替换当前运行中的 `BeRead.app`，同时保留既有 Bundle ID（`app.beread.desktop`）对应的 macOS TCC 权限与用户配置；
+4. **Apple 代码签名与公证协同**：正式对外分发的 `.app.tar.gz` 内应用包须经 Apple Developer ID Application 签名并通过 Apple Notarization 公证，确保替换后启动通过 macOS Gatekeeper 评估；
+5. **安装前用户态门禁**：在触发 `install` / 重启应用前，客户端必须检查本地状态——若存在未保存的 Markdown / HTML 块编辑或进行中的 AI Agent 流式 Turn，阻止立即重启并提示用户保存或等待完成；开发构建（`app.beread.desktop.dev`）默认禁用自动更新。
 
-**1. 外部系统命令显式超时矩阵**
+#### 1.4.4 前后端错误状态契约
 
-Rust 端严禁无超时地 `.output().await` 调用外部系统二进制。必须封装统一执行器 `run_cmd_with_timeout()`（基于 `tokio::time::timeout` + `Command::kill_on_drop(true)`），超时立即终止子进程并返回 `UpdateErrorCode::CommandTimeout`：
+后端在更新快照与命令错误中提供明确、结构化的失败状态供前端本地化展示，核心阻断与恢复场景如下：
 
-| 外部命令 | 用途 | 显式超时上限 |
+| 场景类别 | 触发条件 | 用户侧建议动作 |
 | :--- | :--- | :--- |
-| `/usr/bin/hdiutil attach` | 无挂载点只读挂载 DMG | **30 s** |
-| `/usr/bin/hdiutil detach` | 卸载 DMG（含 `-force` 回退） | **15 s** |
-| `/usr/bin/ditto` | 保留扩展属性与签名复制 `.app` | **60 s** |
-| `/usr/bin/plutil` | 读取 `Info.plist` JSON | **10 s** |
-| `/usr/bin/codesign` | `--verify --deep --strict` 及 `-dv` 证书元数据读取 | **20 s** |
-| `/usr/sbin/spctl` | `--assess --type execute -vv` Gatekeeper 公证评估 | **20 s** |
-
-**2. 强制 Developer ID 与固定 Team ID 校验**
-
-生产 Release 构建严禁依赖“仅当当前运行包具备 Developer ID 时才校验证书”的条件分支，防止被未签名或自签名包绕过。发布构建必须编译期注入官方固定 10 位 Apple Developer Team ID（常量 `EXPECTED_TEAM_ID`，CI 缺失时生产打包直接失败）：
-- 候选 `BeRead.app` 必须同时满足：
-  1. `Info.plist`：`CFBundleIdentifier == "app.beread.desktop"`、`CFBundleShortVersionString == candidate.version`、`CFBundleVersion == candidate.build`（当 `candidate.build > 0`）；
-  2. `/usr/bin/codesign --verify --deep --strict` 退出码 `0`；
-  3. `/usr/bin/codesign -dv --verbose=4` 中 `Authority` 链包含 `Developer ID Application:` 且 `TeamIdentifier == EXPECTED_TEAM_ID`；
-  4. `/usr/sbin/spctl --assess --type execute -vv` 通过 macOS 公证/Gatekeeper 评估；
-- 独立交接脚本在替换 `/Applications/BeRead.app` 前再次执行 `codesign --verify --deep --strict`、`TeamIdentifier == EXPECTED_TEAM_ID` 与 `spctl --assess`，防御暂存期至安装期之间的 TOCTOU 篡改。
-
-#### 1.4.5 前后端强类型 `UpdateErrorCode` 契约
-
-废弃前端通过正则表达式猜测后端报错文案的脆弱设计。后端在 `AppUpdateSnapshot`、`UpdateInstallProgressInfo` 与 `CommandError` 中输出强类型 `errorCode: UpdateErrorCode | null`（`serde(rename_all = "camelCase")`），前端按 `errorCode` 做确定性本地化文案映射（仅当兼容极端未知错误时回退兜底文案）：
-
-| `UpdateErrorCode`（JSON `camelCase`） | 触发场景 | 用户侧建议动作 |
-| :--- | :--- | :--- |
-| `notAllowedInDev` | 本地开发构建（`app.beread.desktop.dev`）触发更新 | 提示开发版已禁用自动更新 |
-| `networkUnavailable` | DNS、TLS、连接超时或所有源不可达 | 检查网络后重试 |
-| `rateLimited` | GitHub API 返回 HTTP 429 / 403 限流 | 提示稍后再试并展示退避提示 |
-| `feedSchemaUnsupported` | 静态 Feed `schema_version` 不受支持 | 前往发布页手动更新 |
-| `metadataConflict` | 跨源同 `(version, build)` 的 `sha256` 或 `size` 冲突 | Fail-Closed 阻断，提示稍后重试或手动核验 |
-| `pendingDigest` | GitHub Release 资产 `digest` 尚未生成 | 提示等待校验信息同步后重试 |
-| `checksumMismatch` | 下载流字节数或 SHA-256 校验不通过 | 重试或手动下载 |
-| `archiveExtractFailed` | DMG 挂载、`ditto` 或归档解压失败 | 重试或检查磁盘空间 |
-| `bundleMetadataInvalid` | `Info.plist` Bundle ID / 版本 / Build 不匹配 | 阻断安装并提示手动下载 |
-| `signatureInvalid` | `codesign --verify --deep --strict` 失败 | 阻断安装 |
-| `teamIdMismatch` | `Authority` 非 Developer ID 或 `TeamIdentifier` 不匹配固定值 | 阻断安装 |
-| `gatekeeperRejected` | `spctl --assess` 公证评估未通过 | 阻断安装 |
-| `commandTimeout` | 外部系统命令执行超过显式超时上限 | 清理临时状态并允许重试 |
-| `targetNotWritable` | `/Applications` 或当前应用目录无写权限 | 移至「应用程序」目录或授权后重试 |
-| `appTranslocated` | 运行在 `/AppTranslocation/` 或只读 `/Volumes/` 映像内 | 拖入「应用程序」文件夹后重启 |
-| `cacheWriteFailed` | `Updates/` 目录权限异常、软链拒绝或磁盘空间不足 | 检查权限/空间后重试 |
-| `blockedByUnsavedEdits` | 存在未保存的 Markdown 或 HTML 块编辑 | 保存文档后再更新 |
-| `blockedByActiveAgent` | AI 侧边栏存在进行中的流式 Turn | 等待 AI 完成后再更新 |
-| `cancelledByChannelSwitch` | 切往更稳定渠道自动取消在途下载 | 信息态提示，不显示错误红框 |
-| `handoffTimeout` | 退出等待超时或 25s 重启存活看门狗超时 | 已自动回滚，提示查看日志或手动下载 |
-| `rollbackOccurred` | 替换应用或重启失败并已恢复原版本 | 提示已恢复原版，建议检查诊断日志 |
-| `unknown` | 未归类的底层异常 | 通用重试提示 + 复制诊断摘要入口 |
-
-#### 1.4.6 退出安装关机抑制与 25s 重启交接看门狗
-
-**1. 退出安装关机抑制（Shutdown / Logout Inhibition）**
-- 静默退出安装（`install_staged_on_quit`，`RELAUNCH=0`）仅允许在**用户正常主动退出应用**时触发；
-- 满足以下任一条件时必须**抑制**退出安装，保留已验证的暂存目录供下次运行使用：
-  1. 检测到 macOS 系统关机、重启或用户注销信号（监听 `NSWorkspaceWillPowerOffNotification` 并设置原子标志 `system_powering_off`）；
-  2. 应用已存在未保存编辑（`has_unsaved_edits`）或进行中的 AI Agent Turn（`has_active_agent_turn`）；
-  3. 已经由“立即重启更新”启动过前台交接脚本（`handoff_launched == true`）；
-  4. 当前应用不处于可写标准路径或 `auto_update_enabled == false`；
-  5. 暂存目录缺少合法 `install.complete` 或当前版本不低于暂存版本。
-
-**2. 25 秒重启交接看门狗（25s Relaunch Handoff Watchdog）**
-- 当用户点击“立即重启更新”（`RELAUNCH=1`）时：
-  1. **客户端退出侧**：Rust 后端记录 `pending_relaunch_version` 与 `pending_relaunch_build`，拉起 `setsid()` 分离的交接脚本，随即调用 `app.exit(0)`；同时在主进程侧挂起一个 25 秒保险看门狗（若退出流程被意外弹窗/未释放锁卡死超过 25s，自动复位 `handoff_launched` 并向前端上报 `UpdateErrorCode::HandoffTimeout`）；
-  2. **交接脚本替换侧**：
-     - 等待原进程退出（上限 60s）→ 复验 `codesign` / 固定 `EXPECTED_TEAM_ID` / `spctl` → `ditto` 复制到同目录唯一临时路径 `INCOMING_APP` → `mv "$TARGET_APP" "$BACKUP_APP"` → `mv "$INCOMING_APP" "$TARGET_APP"` → 清除隔离属性 `com.apple.quarantine`；
-     - **延迟删除备份**：此时**暂不删除** `BACKUP_APP`，先执行 `/usr/bin/open -n "$TARGET_APP"` 拉起新版；
-     - **25 秒存活看门狗**：脚本启动 25 秒轮询循环（每 0.5s 检查一次，共 50 次），验证新版进程已实际启动并保持存活（检测新进程 PID 存活且未立即崩溃，或新进程启动后清除了 `pending_relaunch` 握手文件并写入存活确认）：
-       - **看门狗通过**：安全删除 `BACKUP_APP`、清理 `STAGE_DIR` 与 `LAST_ERROR_FILE`，记录成功日志并退出 `0`；
-       - **25s 内未拉起或拉起后闪退（看门狗超时）**：立即触发自动回滚——移除故障的 `TARGET_APP`，将 `BACKUP_APP` 原子 `mv` 回 `TARGET_APP`，写入结构化错误原因（`handoffTimeout` / `rollbackOccurred`）至 `last_install_error.txt`，再尝试 `/usr/bin/open -n "$TARGET_APP"` 恢复旧版并告知用户。
+| **开发版禁更** | 本地开发构建（`app.beread.desktop.dev`）触发更新 | 提示开发版已禁用自动更新 |
+| **网络与源不可达** | DNS、TLS、连接超时或所有静态清单端点不可达 | 检查网络后重试 |
+| **Minisign 验签失败** | `.app.tar.gz` 与 `.sig` 校验不通过或清单缺少平台签名 | Fail-Closed 阻断安装，提示重试或前往发布页核验 |
+| **系统版本不满足** | 当前 macOS 低于清单声明的 `minimum_system_version` | 提示升级 macOS 或维持当前版本 |
+| **目标路径不可写 / 移位运行** | 当前应用位于只读 `/Volumes/`、`/AppTranslocation/` 或无写权限目录 | 拖入「应用程序」文件夹后重启 |
+| **安装前用户态拦截** | 存在未保存文档编辑或活跃 AI Agent Turn | 保存文档或等待 AI 完成后再重启更新 |
+| **渠道切换取消** | 切往更稳定渠道自动清理不兼容候选或取消在途下载 | 信息态提示，不显示错误红框 |
 
 ---
 
@@ -431,8 +308,8 @@ Rust 端严禁无超时地 `.output().await` 调用外部系统二进制。必�
 | 2 | **版本号格式与三文件同步** | 目标 `version` 严格匹配 1.1.1 正则；`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 完全一致 | 阻断发布 |
 | 3 | **唯一构建 Tag 与 Build 单调性** | 唯一构建 Tag `v<version>-b<build>` 尚不存在；目标 `build` 为正整数且**严格大于**所有历史 Tag 中的最高 `build`；若历史已存在同 `<version>` 的 Tag（`v<version>` 或 `v<version>-b<prev>`），必须显式传入 `--repackage` 授权同版本重打包且满足 `build > prev`；与 `Info.plist` `CFBundleVersion` 完全一致 | 阻断发布 |
 | 4 | **双语 CHANGELOG 非空校验** | `CHANGELOG.md` 存在 `## <version> - YYYY-MM-DD`（或同版本重打包节 `## <version> (build <build>) - YYYY-MM-DD`）；同时存在非空的 `### English` 与 `### 简体中文`；两区均仅使用固定三分类标题且至少含 1 条有效条目 | 阻断发布 |
-| 5 | **产物完整性与签名校验** | 打包产出 `.dmg` / `.app` 实测 SHA-256 与字节数与发布清单一致；`Info.plist` 的 `CFBundleIdentifier` / `CFBundleShortVersionString` / `CFBundleVersion` 匹配；`codesign --verify --deep --strict`、固定 `EXPECTED_TEAM_ID` 与 `spctl --assess` 全部通过 | 阻断发布 |
-| 6 | **源职责与对称校验** | 仅当 `channel == stable` 时允许更新静态 `updates-v2.json`（`schema_version: 2`）与过渡期兼容 `updates.json`（`schema_version: 1`）；GitHub Release Tag 为 `v<version>-b<build>` 且 `prerelease` 布尔位与版本后缀完全对称 | 阻断发布 |
+| 5 | **更新归档与签名校验** | `bundle.createUpdaterArtifacts: true` 与 `TAURI_SIGNING_PRIVATE_KEY` 正常产出非空的 `.app.tar.gz` 与 `.app.tar.gz.sig`；`Info.plist` 的 `CFBundleIdentifier` / `CFBundleShortVersionString` / `CFBundleVersion` 匹配；生产包通过 Apple Developer ID 签名与公证评估 | 阻断发布 |
+| 6 | **渠道清单生成与匹配校验** | `scripts/generate_update_feed.py` 按渠道输出对应静态清单（`latest.json` / `latest-preview.json` / `latest-beta.json`），`--channel` 与版本后缀一致、`platforms["darwin-<arch>"]` 含有效 Minisign 签名与 HTTPS 下载地址、同 `(version, build)` 多架构合并完整 | 阻断发布 |
 
 ---
 
@@ -625,19 +502,20 @@ Updater Log: ~/Library/Logs/BeRead/beread-updater.log (4096 bytes)
 
 本清单按依赖顺序将上述规范拆解到 BeRead 现有源码模块，供后续分 PR 渐进落地与逐项核验。
 
-### Phase 1：版本双字段、Bundle ID 隔离与发布预检工具链
+### Phase 1：版本双字段、官方签名更新配置与发布工具链
 
 - [ ] **`scripts/set_version.py`**
   - [ ] 收紧 `SEMVER_RE` 至 1.1.1 发布侧严格正则（拒绝 `-alpha`/`-rc`/`+metadata`/`v` 前缀/前导零/`N=0`）
   - [ ] 新增 `--build <int>` 参数与 `build` 字段读写同步（写入 `src-tauri/tauri.conf.json` 的 `bundle.macOS` / `CFBundleVersion` 源及 Rust 构建元数据源）
   - [ ] 扩展 `--check` 门禁：清洁工作树检查、三文件版本与 `build` 一致性、唯一构建 Tag `v<version>-b<build>` 未占用校验（同版本重打包需显式 `--repackage`）、历史 Git Tag 最高 `build` 严格单调性校验、双语 `CHANGELOG.md`（`### English` + `### 简体中文` + 固定三分类）非空校验
 - [ ] **`scripts/generate_update_feed.py`**
-  - [ ] 强制仅允许生成 `Stable` 版本静态 Feed（传入预发布版本直接报错退出）
-  - [ ] 升级支持输出 `updates-v2.json`（`schema_version: 2`，包含 `format: "beread-v2"`、`channel: "stable"`、`build`、`tag_name: "v<version>-b<build>"`、`assets[].download_urls[]` 并保留 `download_url` 兼容字段），并在过渡期同步产出兼容旧客户端的 `updates.json`（`schema_version: 1`）
-  - [ ] 增加 `--check` 校验模式，核对产物实测 SHA-256、字节数与 `Info.plist` 元数据一致性
-- [ ] **`src-tauri/tauri.conf.json` 与构建配置**
-  - [ ] 配置本地开发构建使用独立 Bundle ID `app.beread.desktop.dev`（例如通过 `tauri.dev.conf.json` 或 dev 覆写配置），与生产 `app.beread.desktop` 严格隔离
-  - [ ] 配置生产打包强制注入 `CFBundleVersion`（来自 `build`）与固定 `EXPECTED_TEAM_ID` 编译期校验
+  - [ ] 生成 Tauri v2 官方静态签名清单（按渠道默认输出 `latest.json` / `latest-preview.json` / `latest-beta.json`），校验规范 SemVer 与 `--channel` 一致性
+  - [ ] 读取 `.app.tar.gz` 与非空 Minisign `.sig` 文件，写入 `platforms["darwin-<arch>"]` 及供 `Update.raw_json` 消费的 `build`、`channel`、`tag_name`、`release_url`、`minimum_system_version`、`asset_size`
+  - [ ] 支持同 `(version, build)` 多架构 `platforms` 合并与 `tempfile` + `os.replace` 原子落盘
+- [ ] **`src-tauri/tauri.conf.json` 与本地 / CI 签名配置**
+  - [ ] 开启 `bundle.createUpdaterArtifacts: true`，配置 `plugins.updater.pubkey`（Minisign 公钥）与渠道清单 `endpoints`
+  - [ ] 本地与 CI 构建通过环境变量 `TAURI_SIGNING_PRIVATE_KEY`（及可选 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）注入 Minisign 私钥产出 `.app.tar.gz` + `.sig`
+  - [ ] 配置本地开发构建使用独立 Bundle ID `app.beread.desktop.dev`，与生产 `app.beread.desktop` 严格隔离
 - [ ] **`CHANGELOG.md`**
   - [ ] 后续所有版本节按 `### English` + `### 简体中文` 及固定三分类（`New features / Refinements / Bug fixes` 对应 `新功能 / 优化改进 / 问题修复`）撰写
 
@@ -655,44 +533,38 @@ Updater Log: ~/Library/Logs/BeRead/beread-updater.log (4096 bytes)
   - [ ] 扩展 `log_frontend_event` 接受可选 `trace_id: Option<String>`，并在入口执行写前脱敏
   - [ ] 扩展 `build_diagnostics_summary` 输出 `build`、Bundle ID、`channel`、`sessionId`、脱敏状态、队列丢弃计数及 `beread-updater.log` 尾部摘要
 - [ ] **`src-tauri/src/lib.rs`**
-  - [ ] 在 `RunEvent::Exit` 中先完成 `updater::install_staged_on_quit` 决策，再调用 `log_state.flush_and_shutdown()` 限时刷盘
-  - [ ] 注册新增的渠道切换等 Tauri IPC 命令，并在应用退出时监听 macOS `NSWorkspaceWillPowerOffNotification` 写入关机抑制标记
+  - [ ] 在 `RunEvent::Exit` 中调用 `log_state.flush_and_shutdown()` 限时刷盘，确保退出前异步日志队列安全落盘
+  - [ ] 注册更新与渠道切换等 Tauri IPC 命令及 `tauri_plugin_updater` 插件
 
-### Phase 3：Rust 多渠道更新引擎与安全交接升级（`src-tauri/src/updater.rs`）
+### Phase 3：基于 `tauri-plugin-updater` 的多渠道更新引擎（`src-tauri/src/updater.rs` & `lib.rs`）
 
-- [ ] **版本与模型升级**
-  - [ ] 重构 `AppVersion` / 新增 `ReleaseVersion`（含 `build: u64` 与 `channel: UpdateChannel`），实现 1.1.3 全序比较及 1.1.4 历史 2/4 段宽容解析
-  - [ ] 新增 `UpdateChannel`（`Stable` / `Preview` / `Beta`）及累积匹配方法 `includes(&self, candidate: UpdateChannel) -> bool`，持久化于 `PersistedUpdaterState`；移除请求头/URL 中的任何渠道外发可能
-  - [ ] 新增 `UpdateCheckStatus::PendingDigest` 与强类型 `UpdateErrorCode` 枚举，并在 `AppUpdateSnapshot`、`UpdateInstallProgressInfo`、`AvailableUpdateInfo` 中新增 `currentBuild`、`channel`、`build`、`downloadUrls`、`errorCode` 字段
-  - [ ] 确认开发构建（`app.beread.desktop.dev`）默认 `allows_app_updates = false`
-- [ ] **双源协同与对称校验**
-  - [ ] 静态源 `fetch_static_feeds` 在主源与镜像优先探测 `updates-v2.json`（仅 `HTTP 404` 时回退 `updates.json`），兼容解析 `schema_version: 2` 与回退 `schema_version: 1`（支持从 `v<version>-b<build>` 提取 `build`），严格拒收静态源中的非 Stable 条目
-  - [ ] GitHub Releases API 端点升级为 `per_page=50`，过滤 `draft == true`，按 `v<version>-b<build>`（及历史 `v<version>` 兼容）解析版本与构建身份，实现 `prerelease` 布尔位与版本后缀的**双向对称校验**
-  - [ ] 实现跨源同 `(version, build)` 候选归并：`sha256` 与 `size` 一致则合并去重 `downloadUrls[]` 顺序回退下载；不一致则 **Fail-Closed 整组丢弃**并返回 `UpdateErrorCode::MetadataConflict`
-  - [ ] 实现 `PendingDigest` 分支：最高有效候选缺少可信 SHA-256 摘要时返回 `PendingDigest` 而非误报 `UpToDate`
-- [ ] **渠道切换、安全暂存与交接加固**
-  - [ ] 新增 `set_update_channel` 命令：切往更稳定渠道时通过 `CancellationToken` 立即取消不兼容下载、清理不兼容暂存目录与缓存、立即触发复检；全程严禁自动降级
-  - [ ] 升级暂存目录为 `0700` 权限的 `Updates/<version>-<build>/` + 原子写入 `install.complete` 清单文件
-  - [ ] 为 `hdiutil`、`ditto`、`plutil`、`codesign`、`spctl` 统一套用显式超时封装器（`kill_on_drop(true)`），生产构建强制校验 `Developer ID Application` + 编译期固定 `EXPECTED_TEAM_ID` + `CFBundleVersion` + `spctl`
-  - [ ] 交接安装脚本日志迁移至 `~/Library/Logs/<BeRead|BeRead Dev>/beread-updater.log`（`umask 077` + 拒软链）
-  - [ ] 补齐 `install_staged_on_quit` 的系统关机抑制逻辑（检测 `NSWorkspaceWillPowerOffNotification`）与 `RELAUNCH=1` 交接脚本的 **25s 重启存活看门狗 + 延迟删备份自动回滚机制**
+- [ ] **插件注册与模型对齐**
+  - [ ] 在 `src-tauri/src/lib.rs` 注册 `tauri_plugin_updater::Builder::new().build()`，移除自研 DMG 挂载与 Shell 交接脚本代码
+  - [ ] 保留 `AppVersion` 4 阶全序比较（含 `build` 与 `beta < preview < stable`）及 1.1.4 本地宽容解析
+  - [ ] 维护 `UpdateChannel`（`Stable` / `Preview` / `Beta`）累积订阅集合并持久化于 `PersistedUpdaterState`；保持开发构建（`app.beread.desktop.dev`）默认 `allows_app_updates = false`
+- [ ] **渠道签名清单检查与 `Update.raw_json` 扩展元数据**
+  - [ ] 按用户订阅渠道动态组装 `tauri-plugin-updater` 端点（`latest.json`、`latest-preview.json`、`latest-beta.json`，支持 `BEREAD_UPDATE_FEED_URL` 覆盖）
+  - [ ] 从 `Update.raw_json` 提取 `build`、`channel`、`tag_name`、`release_url`、`minimum_system_version`、`asset_size`，按 1.1.3 全序择优并强制执行 `candidate > current`（禁止自动降级）
+- [ ] **验签下载、原子包替换与渠道切换**
+  - [ ] 通过 `tauri-plugin-updater` 执行 `.app.tar.gz` 流式下载（上报字节进度）、Minisign `pubkey` + `.sig` 密码学验签与 macOS 原子包替换
+  - [ ] 在重启安装前执行未保存编辑与活跃 AI Agent Turn 门禁检查
+  - [ ] `set_update_channel` 切往更稳定渠道时立即清理不兼容缓存与待装状态并触发复检
 
 ### Phase 4：前端状态、工具与设置页面改造
 
 - [ ] **`src/types.ts` & `src/services/bridge.ts`**
-  - [ ] 对齐后端新增字段与类型：`UpdateChannel`、`UpdateErrorCode`、`UpdateCheckStatus`（新增 `'pendingDigest'`）、`LogLevel`（补齐 `'trace'`）、`currentBuild`、`downloadUrls`、`traceId`
-  - [ ] 新增 `setUpdateChannel(channel)` IPC 封装，更新 `logFrontendEvent(level, target, message, traceId?)`
+  - [ ] 对齐后端字段与类型：`UpdateChannel`、`LogLevel`（补齐 `'trace'`）、`currentBuild`、`traceId` 及结构化更新错误状态
+  - [ ] 维护 `setUpdateChannel(channel)` 与 `logFrontendEvent(level, target, message, traceId?)` IPC 封装
 - [ ] **`src/services/logger.ts` & `src/stores/appMetaStore.ts`**
   - [ ] `logger.ts` 补齐 `trace` 级别、可选 `traceId` 与轻度前置敏感清洗
   - [ ] `appMetaStore.ts` 在 `initAppMeta()` 冷启动阶段即刻调用 `getLogInfo()` 同步 `setCachedFrontendLogLevel()`，消除冷启动日志级别漂移
-  - [ ] `appMetaStore.ts` 新增 `setUpdateChannel()` Action 及渠道切换状态更新
+  - [ ] `appMetaStore.ts` 维护 `setUpdateChannel()` Action 及渠道切换状态更新
 - [ ] **`src/utils/updateError.ts` & `src/utils/releaseNotes.ts`**
-  - [ ] `updateError.ts` 改为优先基于强类型 `UpdateErrorCode` 查表映射用户提示文案，逐步淘汰脆弱正则匹配
+  - [ ] `updateError.ts` 适配 `tauri-plugin-updater` 验签、网络、权限与用户态门禁错误文案映射
   - [ ] `releaseNotes.ts` 在 `IMPROVEMENTS_HEADING_RE` 补充 `refinements?`，确保严格识别 `#### Refinements` 与双语结构
 - [ ] **`src/components/VersionSettingsTab.tsx`**
   - [ ] 展示规范版本号与构建号（`vX.Y.Z (build N)`）及开发版禁更标识
-  - [ ] 增加更新渠道选择器（`Stable` / `Preview` / `Beta`），切往更稳定渠道且当前版本更高时展示“无自动降级、待高版本自动收敛”提示
-  - [ ] 适配 `pendingDigest` 检查态与强类型 `UpdateErrorCode` 提示卡片
+  - [ ] 提供更新渠道选择器（`Stable` / `Preview` / `Beta`），切往更稳定渠道且当前版本更高时展示“无自动降级、待高版本自动收敛”提示
 - [ ] **`src/components/DiagnosticsSettingsTab.tsx`**
   - [ ] 日志级别选择器与过滤器补齐 `TRACE` 级别，展示当前 `sessionId`、脱敏开启状态及 `beread-updater.log` 存储占用
   - [ ] 支持按 `tid=` / 追踪头信息筛选与浏览新格式日志，更新「复制诊断摘要」预览说明
@@ -701,11 +573,11 @@ Updater Log: ~/Library/Logs/BeRead/beread-updater.log (4096 bytes)
 
 - [ ] **Rust 单元测试**（`src-tauri/src/updater.rs` & `logging.rs`）：
   - [ ] 版本严格校验、2/4 段宽容解析、`beta < preview < stable` 及 `build` 全序排序矩阵
-  - [ ] 静态源拒收预发布、GitHub Releases 双向对称校验、跨源 `sha256`/`size` 冲突 Fail-Closed 整组丢弃、`pendingDigest` 状态输出
-  - [ ] 渠道切往更稳定时的下载取消、暂存清理与禁止自动降级断言
+  - [ ] 累积渠道端点解析、`Update.raw_json` 扩展元数据提取、渠道切换缓存清理与禁止自动降级断言
   - [ ] 写前脱敏器全规则覆盖（Auth/Bearer/Cookie/KV/JWT/密钥前缀/邮箱/主目录路径）及 Never-Log 回归用例
   - [ ] `2 MiB` 轮转、`5` 份上限、`10 MiB` 总配额、`O_NOFOLLOW` 拒软链与有界异步队列背压丢弃统计
 - [ ] **前端单元测试**（`src/utils/updateError.test.ts`、`src/utils/releaseNotes.test.ts`、`src/components/SettingsView.test.tsx`）：
-  - [ ] `UpdateErrorCode` 全量映射覆盖、`### English` + `### 简体中文` + `#### Refinements` 解析覆盖、`initAppMeta()` 冷启动日志级别同步验证
+  - [ ] 更新错误文案映射覆盖、`### English` + `### 简体中文` + `#### Refinements` 解析覆盖、`initAppMeta()` 冷启动日志级别同步验证
 - [ ] **Python 脚本测试**（`scripts/set_version.py` & `scripts/generate_update_feed.py`）：
-  - [ ] `--check` 门禁正反用例（非规范后缀、前导零、`build` 倒退、缺双语节、预发布写入静态 Feed 均须拦截）
+  - [ ] `set_version.py --check` 门禁正反用例（非规范后缀、前导零、`build` 倒退、缺双语节均须拦截）
+  - [ ] `generate_update_feed.py` 正反用例（三渠道默认清单名、渠道与版本后缀校验、`.sig` 缺失/空文件拒收、同 `(version, build)` 多架构 `platforms` 合并、跨版本整份替换与原子写入）

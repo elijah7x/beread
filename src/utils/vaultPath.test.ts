@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   formatDocumentPath,
+  isPathWithinVault,
   normalizePosixPath,
   toVaultAbsolutePath,
   toVaultRelativePath,
@@ -15,6 +16,19 @@ describe('normalizePosixPath', () => {
     expect(normalizePosixPath('/Users/alice/vault///')).toBe('/Users/alice/vault');
     expect(normalizePosixPath('notes/daily/')).toBe('notes/daily');
     expect(normalizePosixPath('notes/daily/2026.md')).toBe('notes/daily/2026.md');
+  });
+
+  it('collapses duplicate slashes, dot segments, and parent ".." segments', () => {
+    expect(normalizePosixPath('/Users/alice/vault//notes/./a.md')).toBe(
+      '/Users/alice/vault/notes/a.md'
+    );
+    expect(normalizePosixPath('/vault/notes/../a.md')).toBe('/vault/a.md');
+    expect(normalizePosixPath('/vault/notes/../../outside.md')).toBe(
+      '/outside.md'
+    );
+    expect(normalizePosixPath('/..')).toBe('/');
+    expect(normalizePosixPath('./notes/sub/../a.md')).toBe('notes/a.md');
+    expect(normalizePosixPath('a/../../b.md')).toBe('../b.md');
   });
 });
 
@@ -57,6 +71,52 @@ describe('toVaultRelativePath', () => {
     );
     expect(toVaultRelativePath('notes/doc.md', '')).toBe('notes/doc.md');
   });
+
+  it('matches vault prefix case-insensitively on APFS while preserving relative casing and guarding against ".." traversal', () => {
+    expect(
+      toVaultRelativePath('/Users/Alice/Vault/Notes/Hello.md', '/users/alice/vault')
+    ).toBe('Notes/Hello.md');
+    expect(
+      toVaultRelativePath('/Users/Alice/VAULT///', '/users/alice/vault/')
+    ).toBe('');
+    expect(
+      toVaultRelativePath(
+        '/Users/Alice/Vault/caf\u0065\u0301/Note.md',
+        '/users/alice/vault/caf\u00e9/'
+      )
+    ).toBe('Note.md');
+
+    // ".." segments escaping the vault must NOT be treated as vault-relative
+    expect(
+      toVaultRelativePath('/vault/notes/../../outside.md', '/vault')
+    ).toBe('/outside.md');
+    expect(
+      toVaultRelativePath('/VAULT/a/../b/note.md/', '/vault/sub/..///')
+    ).toBe('b/note.md');
+  });
+});
+
+describe('isPathWithinVault', () => {
+  it('checks containment case-insensitively and safely across trailing slashes and ".." segments', () => {
+    expect(
+      isPathWithinVault('/Users/Alice/Vault/Notes/a.md', '/users/alice/vault/')
+    ).toBe(true);
+    expect(
+      isPathWithinVault('/Users/Alice/VAULT', '/users/alice/vault///')
+    ).toBe(true);
+    expect(
+      isPathWithinVault('/Users/Alice/Vault/a/../b.md', '/users/alice/vault/sub/..')
+    ).toBe(true);
+    expect(
+      isPathWithinVault('/Users/Alice/Vault/a/../../outside.md', '/Users/Alice/Vault')
+    ).toBe(false);
+    expect(
+      isPathWithinVault('/Users/Alice/Vault-2/a.md', '/Users/Alice/Vault')
+    ).toBe(false);
+    expect(isPathWithinVault('/notes/a.md', '/')).toBe(true);
+    expect(isPathWithinVault('', '/vault')).toBe(false);
+    expect(isPathWithinVault('/vault/a.md', '')).toBe(false);
+  });
 });
 
 describe('toVaultAbsolutePath', () => {
@@ -91,6 +151,12 @@ describe('toVaultAbsolutePath', () => {
     );
     expect(toVaultAbsolutePath('/DemoVault/Welcome.md', '/DemoVault')).toBe(
       '/DemoVault/Welcome.md'
+    );
+    expect(toVaultAbsolutePath('notes/../Welcome.md', '/DemoVault/')).toBe(
+      '/DemoVault/Welcome.md'
+    );
+    expect(toVaultAbsolutePath('../Outside.md', '/Users/alice/Vault')).toBe(
+      '/Users/alice/Outside.md'
     );
   });
 });

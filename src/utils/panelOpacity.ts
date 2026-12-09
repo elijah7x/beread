@@ -1,8 +1,23 @@
+const DEFAULT_PANEL_OPACITY = 0.92;
+
+function normalizePanelOpacity(value: unknown): number {
+  const numeric =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim().length > 0
+        ? Number(value)
+        : Number.NaN;
+  if (!Number.isFinite(numeric)) {
+    return DEFAULT_PANEL_OPACITY;
+  }
+  return Math.max(0, Math.min(1, numeric));
+}
+
 export function panelOpacityToAlpha(
   value: number,
   mode: 'light' | 'dark' = 'light'
 ): number {
-  const t = Math.max(0, Math.min(1, value));
+  const t = normalizePanelOpacity(value);
   const stock = mode === 'dark' ? 0.26 : 0.18;
 
   if (t <= 0.5) {
@@ -15,7 +30,7 @@ export function panelOpacityToAlpha(
 const lastAppliedOpacityByRoot = new WeakMap<HTMLElement, number>();
 
 export function applyPanelOpacity(root: HTMLElement, rawValue: number): void {
-  const t = Math.max(0, Math.min(1, rawValue));
+  const t = normalizePanelOpacity(rawValue);
   if (lastAppliedOpacityByRoot.get(root) === t) {
     return;
   }
