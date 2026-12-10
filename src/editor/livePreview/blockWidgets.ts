@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useLayoutEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { redo, undo } from '@codemirror/commands';
 import {
@@ -475,24 +475,33 @@ function getCachedWidgetHeight(cacheKey: string, fallback: number): number {
  * Gives a widget its last height until its content is there. Otherwise the editor measures it
  * empty each time it is created again, and the lines around it jump.
  */
-function holdMeasuredHeight(dom: HTMLElement, cacheKey: string): void {
+function holdMeasuredHeight(dom: HTMLElement, cacheKey: string): boolean {
   const height = measuredWidgetHeights.get(cacheKey);
-  if (height !== undefined) dom.style.minHeight = `${height}px`;
+  if (height !== undefined) {
+    dom.style.minHeight = `${height}px`;
+    return true;
+  }
+  return false;
 }
 
 const HeldHeight: React.FC<{ el: HTMLElement; children: React.ReactNode }> = ({
   el: targetEl,
   children,
 }) => {
-  useEffect(() => {
+  useLayoutEffect(() => {
     targetEl.style.minHeight = '';
+    delete targetEl.dataset.heightPending;
   }, [targetEl]);
   return children;
 };
 
+const WIDGET_RESIZE_WHEEL_QUIET_MS = 120;
+
 interface WidgetResizeTracker {
   observer: ResizeObserver;
-  rafId: number | null;
+  measureTimer: ReturnType<typeof setTimeout> | null;
+  lastWheelAt: number;
+  onWheel: () => void;
   lastHeights: WeakMap<Element, number>;
   destroyed: boolean;
 }
@@ -511,37 +520,59 @@ function ensureWidgetResizeTracker(view: EditorView): WidgetResizeTracker | null
   if (typeof ResizeObserver === 'undefined') return null;
   const existing = widgetResizeTrackers.get(view);
   if (existing && !existing.destroyed) return existing;
+
+  const scheduleMeasure = () => {
+    if (tracker.destroyed) return;
+    const remaining = WIDGET_RESIZE_WHEEL_QUIET_MS - (performance.now() - tracker.lastWheelAt);
+    if (remaining > 0) {
+      if (tracker.measureTimer === null) {
+        tracker.measureTimer = setTimeout(() => {
+          tracker.measureTimer = null;
+          scheduleMeasure();
+        }, Math.ceil(remaining));
+      }
+      return;
+    }
+    if (tracker.measureTimer !== null) {
+      clearTimeout(tracker.measureTimer);
+      tracker.measureTimer = null;
+    }
+    view.requestMeasure();
+  };
+
+  const onWheel = () => {
+    tracker.lastWheelAt = performance.now();
+  };
+
   const tracker: WidgetResizeTracker = {
     observer: new ResizeObserver((entries) => {
       if (tracker.destroyed) return;
       let heightChanged = false;
       for (const entry of entries) {
+        const isPending = (entry.target as HTMLElement).dataset?.heightPending === 'true';
         const nextHeight = getResizeEntryHeight(entry);
-        if (nextHeight > 0) {
+        if (nextHeight > 0 && !isPending) {
           const cacheKey = observedElementCacheKeys.get(entry.target);
           if (cacheKey) cacheMeasuredWidgetHeight(cacheKey, nextHeight);
         }
         const prevHeight = tracker.lastHeights.get(entry.target);
-        if (prevHeight === undefined || Math.abs(nextHeight - prevHeight) > 0.5) {
+        if (prevHeight === undefined) {
+          tracker.lastHeights.set(entry.target, nextHeight);
+          if (!isPending) heightChanged = true;
+        } else if (Math.abs(nextHeight - prevHeight) > 1) {
           tracker.lastHeights.set(entry.target, nextHeight);
           heightChanged = true;
         }
       }
-      if (heightChanged && tracker.rafId === null) {
-        if (typeof requestAnimationFrame !== 'undefined') {
-          tracker.rafId = requestAnimationFrame(() => {
-            tracker.rafId = null;
-            if (!tracker.destroyed) view.requestMeasure();
-          });
-        } else {
-          view.requestMeasure();
-        }
-      }
+      if (heightChanged) scheduleMeasure();
     }),
-    rafId: null,
+    measureTimer: null,
+    lastWheelAt: -Infinity,
+    onWheel,
     lastHeights: new WeakMap<Element, number>(),
     destroyed: false,
   };
+  view.scrollDOM.addEventListener('wheel', onWheel, { passive: true });
   widgetResizeTrackers.set(view, tracker);
   return tracker;
 }
@@ -550,10 +581,11 @@ function destroyWidgetResizeTracker(view: EditorView): void {
   const tracker = widgetResizeTrackers.get(view);
   if (!tracker) return;
   tracker.destroyed = true;
-  if (tracker.rafId !== null && typeof cancelAnimationFrame !== 'undefined') {
-    cancelAnimationFrame(tracker.rafId);
-    tracker.rafId = null;
+  if (tracker.measureTimer !== null) {
+    clearTimeout(tracker.measureTimer);
+    tracker.measureTimer = null;
   }
+  view.scrollDOM.removeEventListener('wheel', tracker.onWheel);
   tracker.observer.disconnect();
   widgetResizeTrackers.delete(view);
 }
@@ -1442,6 +1474,10 @@ class RawPreviewBarWidget extends WidgetType {
     super();
   }
 
+  get estimatedHeight(): number {
+    return 48;
+  }
+
   eq(other: RawPreviewBarWidget): boolean {
     return this.label === other.label;
   }
@@ -1717,7 +1753,10 @@ class HtmlBlockWidget extends WidgetType {
   toDOM(view: EditorView): HTMLElement {
     const wrapper = el('div', 'beread-lp-html-block');
     wrapper.dataset.blockId = this.slice.blockId;
-    holdMeasuredHeight(wrapper, this.heightCacheKey);
+    if (!holdMeasuredHeight(wrapper, this.heightCacheKey)) {
+      wrapper.style.minHeight = `${this.estimatedHeight}px`;
+      wrapper.dataset.heightPending = 'true';
+    }
 
     const state: HtmlBlockDomState = {
       root: createRoot(wrapper),
@@ -2531,7 +2570,8 @@ class TableBlockWidget extends WidgetType {
   }
 
   get estimatedHeight(): number {
-    return getCachedWidgetHeight(this.heightCacheKey, 160);
+    const fallback = Math.min(1200, 46 + (1 + this.block.table.rows.length) * 37);
+    return getCachedWidgetHeight(this.heightCacheKey, fallback);
   }
 
   eq(other: TableBlockWidget): boolean {
@@ -3302,7 +3342,7 @@ class CodeHeaderWidget extends WidgetType {
   }
 
   get estimatedHeight(): number {
-    return 34;
+    return 45;
   }
 
   eq(other: CodeHeaderWidget): boolean {
@@ -3438,15 +3478,19 @@ interface DiagramDomState {
 const diagramDomStates = new WeakMap<HTMLElement, DiagramDomState>();
 
 class DiagramBlockWidget extends WidgetType {
+  private readonly contentHash: string;
+
   constructor(
     private readonly block: DiagramBlockDescriptor,
-    private readonly colorMode: RichMediaColorMode
+    private readonly colorMode: RichMediaColorMode,
+    private readonly filePath = ''
   ) {
     super();
+    this.contentHash = hashStringFnv1a(block.code);
   }
 
   private get heightCacheKey(): string {
-    return `diagram:${this.block.diagramKind}:${this.block.key}`;
+    return `diagram:${this.filePath}:${this.block.diagramKind}:${this.contentHash}`;
   }
 
   get estimatedHeight(): number {
@@ -3455,6 +3499,7 @@ class DiagramBlockWidget extends WidgetType {
 
   eq(other: DiagramBlockWidget): boolean {
     return (
+      this.filePath === other.filePath &&
       this.block.diagramKind === other.block.diagramKind &&
       this.block.code === other.block.code &&
       this.block.rawLabel === other.block.rawLabel &&
@@ -3482,6 +3527,7 @@ class DiagramBlockWidget extends WidgetType {
 
     if (code.trim().length === 0) {
       state.wrap.style.minHeight = '';
+      delete state.wrap.dataset.heightPending;
       bodyEl.classList.remove('is-error', 'is-loading');
       bodyEl.replaceChildren(
         el(
@@ -3496,6 +3542,7 @@ class DiagramBlockWidget extends WidgetType {
     const cachedHtml = DiagramBlockWidget.peekCachedHtml(diagramKind, code, colorMode);
     if (cachedHtml !== null) {
       state.wrap.style.minHeight = '';
+      delete state.wrap.dataset.heightPending;
       bodyEl.classList.remove('is-loading', 'is-error');
       bodyEl.innerHTML = cachedHtml;
       return true;
@@ -3515,18 +3562,19 @@ class DiagramBlockWidget extends WidgetType {
 
     const show = (html: string | null | undefined, error?: string | null) => {
       if (state.destroyed || state.renderSeq !== seq) return;
-      state.wrap.style.minHeight = '';
       bodyEl.classList.remove('is-loading');
       if (html && !error) {
         bodyEl.innerHTML = html;
-        return;
+      } else {
+        bodyEl.classList.add('is-error');
+        const label = diagramKind === 'mermaid' ? 'Mermaid ' : '公式';
+        bodyEl.replaceChildren(
+          el('div', 'beread-lp-diagram-error-msg', `${label}渲染失败：${error ?? '未知错误'}`),
+          el('pre', 'beread-lp-diagram-error-src', code)
+        );
       }
-      bodyEl.classList.add('is-error');
-      const label = diagramKind === 'mermaid' ? 'Mermaid ' : '公式';
-      bodyEl.replaceChildren(
-        el('div', 'beread-lp-diagram-error-msg', `${label}渲染失败：${error ?? '未知错误'}`),
-        el('pre', 'beread-lp-diagram-error-src', code)
-      );
+      state.wrap.style.minHeight = '';
+      delete state.wrap.dataset.heightPending;
     };
 
     if (diagramKind === 'mermaid') {
@@ -3596,7 +3644,11 @@ class DiagramBlockWidget extends WidgetType {
     const card = el('div', 'beread-lp-diagram-card');
     card.append(toolbar, bodyEl);
     wrap.appendChild(card);
-    observeWidgetResize(wrap, view, this.heightCacheKey, !renderedSync);
+    if (!renderedSync && !holdMeasuredHeight(wrap, this.heightCacheKey)) {
+      wrap.style.minHeight = `${this.estimatedHeight}px`;
+      wrap.dataset.heightPending = 'true';
+    }
+    observeWidgetResize(wrap, view, this.heightCacheKey);
     return wrap;
   }
 
@@ -3649,20 +3701,30 @@ interface RichFenceDomState {
 const richFenceDomStates = new WeakMap<HTMLElement, RichFenceDomState>();
 
 class RichFenceBlockWidget extends WidgetType {
-  constructor(private readonly block: CodeBlockDescriptor) {
+  private readonly contentHash: string;
+
+  constructor(
+    private readonly block: CodeBlockDescriptor,
+    private readonly filePath = ''
+  ) {
     super();
+    this.contentHash = hashStringFnv1a(block.codeBody);
   }
 
   private get heightCacheKey(): string {
-    return `rich-fence:${this.block.richKind ?? 'code'}:${this.block.key}`;
+    return `rich-fence:${this.filePath}:${this.block.richKind ?? 'code'}:${this.contentHash}`;
   }
 
   get estimatedHeight(): number {
-    return getCachedWidgetHeight(this.heightCacheKey, 140);
+    const body = this.block.codeBody;
+    const lineCount = body.length === 0 ? 0 : body.split('\n').length;
+    const fallback = Math.min(900, Math.max(96, 52 + lineCount * 22));
+    return getCachedWidgetHeight(this.heightCacheKey, fallback);
   }
 
   eq(other: RichFenceBlockWidget): boolean {
     return (
+      this.filePath === other.filePath &&
       this.block.richKind === other.block.richKind &&
       this.block.lang === other.block.lang &&
       this.block.codeBody === other.block.codeBody
@@ -4037,7 +4099,7 @@ function buildBlockDecorations(
       }
       case 'code': {
         if (block.richKind !== undefined && !selectionOverlaps(selection, block.from, block.to)) {
-          pushBlockReplace(new RichFenceBlockWidget(block), block.from, block.to);
+          pushBlockReplace(new RichFenceBlockWidget(block, filePath), block.from, block.to);
           break;
         }
         const noWrap = noWrapCodeKeys.has(block.key);
@@ -4060,7 +4122,7 @@ function buildBlockDecorations(
         if (rawOverrideKeys.has(block.key)) {
           pushRawBar(block.key, block.rawLabel, block.from, block.to);
         } else if (!selectionOverlaps(selection, block.from, block.to)) {
-          pushBlockReplace(new DiagramBlockWidget(block, colorMode), block.from, block.to);
+          pushBlockReplace(new DiagramBlockWidget(block, colorMode, filePath), block.from, block.to);
         }
         break;
       }

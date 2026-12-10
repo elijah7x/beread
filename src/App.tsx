@@ -930,8 +930,11 @@ export const App: React.FC = () => {
       if (scrollers.length === 0) return;
       let primaryScrollTop = 0;
       for (let i = 0; i < scrollers.length; i += 1) {
-        const st = Math.max(0, scrollers[i].scrollTop);
-        lastScrollTopByElRef.current.set(scrollers[i], st);
+        const scroller = scrollers[i];
+        const hasLayout = scroller.scrollHeight > 0 || scroller.clientHeight > 0;
+        const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const st = hasLayout ? Math.max(0, Math.min(scroller.scrollTop, maxScroll)) : Math.max(0, scroller.scrollTop);
+        lastScrollTopByElRef.current.set(scroller, st);
         if (i === 0) primaryScrollTop = st;
       }
       setIsScrolled(primaryScrollTop > 8);
@@ -963,7 +966,10 @@ export const App: React.FC = () => {
         rafId = null;
         const el = latestTarget;
         if (!el) return;
-        const st = el.scrollTop;
+        const rawScrollTop = el.scrollTop;
+        const hasLayout = el.scrollHeight > 0 || el.clientHeight > 0;
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        const st = hasLayout ? Math.max(0, Math.min(rawScrollTop, maxScroll)) : Math.max(0, rawScrollTop);
         const prevScrollTop = lastScrollTopByElRef.current.get(el);
         setIsScrolled(st > 8);
         if (topBarAutoHideRef.current) {
@@ -974,7 +980,9 @@ export const App: React.FC = () => {
             setTopBarHidden(false);
           }
         }
-        lastScrollTopByElRef.current.set(el, Math.max(0, st));
+        if (prevScrollTop === undefined || st <= 8 || Math.abs(st - prevScrollTop) > 4) {
+          lastScrollTopByElRef.current.set(el, st);
+        }
       });
     };
 
@@ -1533,7 +1541,9 @@ export const App: React.FC = () => {
     !searchOpen &&
     !settingsOpen &&
     !isVaultSwitcherOpen &&
-    !topBarContextMenuOpen;
+    !topBarContextMenuOpen &&
+    !hasExternalConflict &&
+    !showE2eeMigrationBanner;
 
   const shellClassName = [
     'beread-shell',

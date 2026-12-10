@@ -466,8 +466,10 @@ export function scheduleRestoreScrollAnchor(
 ): () => void {
   let cancelled = false;
   const wasConnected = view.dom?.isConnected === true;
+  let cleanupListeners = () => {};
   const cancel = () => {
     cancelled = true;
+    cleanupListeners();
   };
 
   if (!anchor.hasLayout) {
@@ -478,10 +480,36 @@ export function scheduleRestoreScrollAnchor(
     return cancel;
   }
 
+  const scrollDOM = view.scrollDOM;
+  const appliedScrollTop = scrollDOM.scrollTop;
+  let userScrolled = false;
+  let listenersAttached = false;
+
+  function markUserScrolled() {
+    userScrolled = true;
+    cleanupListeners();
+  }
+
+  cleanupListeners = () => {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    scrollDOM?.removeEventListener?.('wheel', markUserScrolled);
+    scrollDOM?.removeEventListener?.('touchmove', markUserScrolled);
+  };
+
+  if (scrollDOM?.addEventListener) {
+    listenersAttached = true;
+    scrollDOM.addEventListener('wheel', markUserScrolled, { passive: true, once: true });
+    scrollDOM.addEventListener('touchmove', markUserScrolled, { passive: true, once: true });
+  }
+
   view.requestMeasure<number | null>({
     key: EXTERNAL_RELOAD_SCROLL_MEASURE_KEY,
     read(v) {
-      if (cancelled || isEditorViewDestroyed(v, wasConnected)) return null;
+      if (cancelled || userScrolled || isEditorViewDestroyed(v, wasConnected)) {
+        cleanupListeners();
+        return null;
+      }
       if (anchor.atTop) return 0;
       try {
         const block = v.lineBlockAt(Math.max(0, Math.min(v.state.doc.length, mappedPos)));
@@ -493,7 +521,9 @@ export function scheduleRestoreScrollAnchor(
       }
     },
     write(nextScrollTop, v) {
+      cleanupListeners();
       if (nextScrollTop === null || cancelled || isEditorViewDestroyed(v, wasConnected)) return;
+      if (userScrolled || Math.abs(v.scrollDOM.scrollTop - appliedScrollTop) > 2) return;
       if (Math.abs(v.scrollDOM.scrollTop - nextScrollTop) > 0.5) v.scrollDOM.scrollTop = nextScrollTop;
       onScrollApplied?.(v.scrollDOM.scrollTop);
     },
@@ -985,10 +1015,38 @@ export function restoreModeSwitchViewportAnchor(options: {
   onAnchoredLine(modeAnchor.atTop ? 1 : Math.max(1, Math.min(view.state.doc.lines, Math.floor(modeAnchor.line))));
 
   let rafId: number | null = null;
+  let userCancelled = false;
+  const scrollDOM = view.scrollDOM;
+  let listenersAttached = false;
+
+  const cleanupListeners = () => {
+    if (!listenersAttached) return;
+    listenersAttached = false;
+    scrollDOM?.removeEventListener?.('wheel', cancelOnUserInput);
+    scrollDOM?.removeEventListener?.('touchmove', cancelOnUserInput);
+    scrollDOM?.removeEventListener?.('pointerdown', cancelOnUserInput);
+  };
+
+  function cancelOnUserInput() {
+    userCancelled = true;
+    cleanupListeners();
+    if (rafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
   if (typeof requestAnimationFrame === 'function') {
+    if (scrollDOM?.addEventListener) {
+      listenersAttached = true;
+      scrollDOM.addEventListener('wheel', cancelOnUserInput, { passive: true });
+      scrollDOM.addEventListener('touchmove', cancelOnUserInput, { passive: true });
+      scrollDOM.addEventListener('pointerdown', cancelOnUserInput, { passive: true });
+    }
     rafId = requestAnimationFrame(() => {
       rafId = null;
-      if (viewRef.current !== view) return;
+      cleanupListeners();
+      if (userCancelled || viewRef.current !== view) return;
       const livePending = useVaultStore.getState().pendingScrollTarget;
       if (livePending && livePending.path === mountedPath) return;
       saveAnchorState(
@@ -999,6 +1057,8 @@ export function restoreModeSwitchViewportAnchor(options: {
   }
 
   return () => {
+    userCancelled = true;
+    cleanupListeners();
     if (rafId !== null) {
       if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
       rafId = null;

@@ -101,6 +101,14 @@ export function findBlockByLine(
   return allowClosest ? (before ?? after) : null;
 }
 
+function containerOf(block: Element, articleEl: HTMLElement): Element | null {
+  let container: Element | null = block;
+  while (container && container.parentElement !== articleEl) {
+    container = container.parentElement;
+  }
+  return container;
+}
+
 /**
  * The first block between `top` and `bottom`, or the last one above. Parts that just came into
  * view are taken last: the text below them moves when they get their real height.
@@ -117,8 +125,7 @@ function findBlockAt(
     return isLaidOut(rect) && rect.bottom <= top;
   };
 
-  let start: Element | null = near;
-  while (start && start.parentElement !== articleEl) start = start.parentElement;
+  let start: Element | null = near ? containerOf(near, articleEl) : null;
   start ??= articleEl.firstElementChild;
   for (let el = start?.previousElementSibling; el; el = el.previousElementSibling) {
     if (!el.matches(CONTAINERS)) continue;
@@ -230,7 +237,13 @@ export class ScrollAnchor {
             this.block?.isConnected ? this.block : null
           )
         : null;
-    if (this.block) this.offset = this.block.getBoundingClientRect().top - viewTop;
+    if (this.block) {
+      const container = containerOf(this.block, articleEl);
+      if (container && !hasRealHeight(container)) {
+        revealChunk(this.block);
+      }
+      this.offset = this.block.getBoundingClientRect().top - viewTop;
+    }
   }
 
   /** Scrolls the block to `offset` and keeps it there. */
@@ -279,9 +292,13 @@ export class ScrollAnchor {
     const top =
       this.block.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top;
     const moved = Math.round(top - this.offset);
-    if (moved !== 0) scrollEl.scrollTop += moved;
+    if (Math.abs(moved) <= 1) {
+      this.scrollTop = scrollEl.scrollTop;
+      return false;
+    }
+    scrollEl.scrollTop += moved;
     this.scrollTop = scrollEl.scrollTop;
-    return moved !== 0;
+    return true;
   }
 
   save(): SavedAnchor | null {

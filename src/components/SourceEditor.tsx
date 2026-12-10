@@ -570,16 +570,50 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
       savedViewState.scrollTop > 0
     ) {
       const targetScrollTop = Math.max(0, savedViewState.scrollTop);
-      view.scrollDOM.scrollTop = targetScrollTop;
-      lastProgrammaticScrollTopRef.current = view.scrollDOM.scrollTop;
-      let restoreScrollRaf: number | null = window.requestAnimationFrame(() => {
-        restoreScrollRaf = null;
-        if (viewRef.current === view) {
-          view.scrollDOM.scrollTop = targetScrollTop;
-          lastProgrammaticScrollTopRef.current = view.scrollDOM.scrollTop;
+      const scrollDOM = view.scrollDOM;
+      scrollDOM.scrollTop = targetScrollTop;
+      const appliedScrollTop = scrollDOM.scrollTop;
+      lastProgrammaticScrollTopRef.current = appliedScrollTop;
+
+      let userScrolled = false;
+      let restoreScrollRaf: number | null = null;
+      let listenersAttached = false;
+
+      const cleanupListeners = () => {
+        if (!listenersAttached) return;
+        listenersAttached = false;
+        scrollDOM.removeEventListener('wheel', handleUserScrollIntent);
+        scrollDOM.removeEventListener('touchmove', handleUserScrollIntent);
+        scrollDOM.removeEventListener('pointerdown', handleUserScrollIntent);
+      };
+
+      function handleUserScrollIntent() {
+        userScrolled = true;
+        cleanupListeners();
+        if (restoreScrollRaf !== null) {
+          window.cancelAnimationFrame(restoreScrollRaf);
+          restoreScrollRaf = null;
         }
+      }
+
+      listenersAttached = true;
+      scrollDOM.addEventListener('wheel', handleUserScrollIntent, { passive: true });
+      scrollDOM.addEventListener('touchmove', handleUserScrollIntent, { passive: true });
+      scrollDOM.addEventListener('pointerdown', handleUserScrollIntent, { passive: true });
+
+      restoreScrollRaf = window.requestAnimationFrame(() => {
+        restoreScrollRaf = null;
+        cleanupListeners();
+        if (userScrolled || viewRef.current !== view) return;
+        const livePending = useVaultStore.getState().pendingScrollTarget;
+        if (livePending && livePending.path === mountedPath) return;
+        if (Math.abs(scrollDOM.scrollTop - appliedScrollTop) > 2) return;
+        scrollDOM.scrollTop = targetScrollTop;
+        lastProgrammaticScrollTopRef.current = scrollDOM.scrollTop;
       });
       cancelRestoreScroll = () => {
+        userScrolled = true;
+        cleanupListeners();
         if (restoreScrollRaf !== null) {
           window.cancelAnimationFrame(restoreScrollRaf);
           restoreScrollRaf = null;
@@ -993,6 +1027,14 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
     closeInPageFind();
   }, [clearFindQueryTimer, closeInPageFind]);
 
+  const getScrollElement = useCallback(
+    () =>
+      viewRef.current?.scrollDOM ??
+      hostRef.current?.querySelector<HTMLElement>('.cm-scroller') ??
+      null,
+    []
+  );
+
   if (!activeFilePath) {
     return (
       <div className="beread-empty-state">
@@ -1004,13 +1046,7 @@ const SourceEditorInner: React.FC<SourceEditorProps> = ({ colorMode }) => {
   return (
     <div className="beread-source-wrap">
       <div className="beread-codemirror-host" ref={hostRef} />
-      <OverlayScrollbar
-        getScrollElement={() =>
-          viewRef.current?.scrollDOM ??
-          hostRef.current?.querySelector<HTMLElement>('.cm-scroller') ??
-          null
-        }
-      />
+      <OverlayScrollbar getScrollElement={getScrollElement} />
       <EditorOutlineHost
         activePath={activeFilePath}
         cursorLineChannel={cursorLineChannel}

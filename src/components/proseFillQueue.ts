@@ -18,6 +18,7 @@ export class ProseFillQueue {
   private readonly pending = new Map<HTMLElement, QueueEntry>();
   private last: HTMLElement | null = null;
   private unsorted = false;
+  private focusIndex = 0;
 
   get size(): number {
     return this.pending.size;
@@ -96,6 +97,8 @@ export class ProseFillQueue {
       }
     }
 
+    this.focusIndex = lo;
+
     for (const el of toWrite) {
       this.write(el);
     }
@@ -145,11 +148,21 @@ export class ProseFillQueue {
     if (this.pending.size === 0) return;
     this.ensureSorted();
 
+    const elements = Array.from(this.pending.keys());
+    let start = this.focusIndex;
+    if (start < 0 || start >= elements.length) {
+      start = 0;
+      this.focusIndex = 0;
+    }
+
     const deadline = performance.now() + budgetMs;
     let wrote = 0;
-    for (const el of Array.from(this.pending.keys())) {
+    for (let offset = 0; offset < elements.length; offset++) {
+      const idx = (start + offset) % elements.length;
+      const el = elements[idx];
       if (!this.pending.has(el)) continue;
       if (wrote > 0 && performance.now() >= deadline) break;
+      if (idx < start) this.focusIndex = 0;
       this.write(el);
       wrote++;
     }
@@ -172,6 +185,7 @@ export class ProseFillQueue {
     if (this.pending.size === 0) {
       this.last = null;
       this.unsorted = false;
+      this.focusIndex = 0;
     } else if (this.last === el) {
       this.last = null;
     }

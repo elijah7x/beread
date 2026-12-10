@@ -4,6 +4,8 @@ import {
   ReadingSurface,
   isPointOverSelectableTextGlyph,
 } from './ReadingSurface';
+import { ProseFillQueue } from './proseFillQueue';
+import { ScrollAnchor } from './readingAnchor';
 import { useAgentStore, type AgentMessage } from '../stores/agentStore';
 import {
   consumeModeSwitchViewportAnchor,
@@ -2712,6 +2714,48 @@ describe('ReadingSurface deferred prose fill & precise jumps', () => {
     return restore;
   };
 
+  const captureArticleResizeObserver = () => {
+    const OrigResizeObserver = globalThis.ResizeObserver;
+    const active = new Map<ResizeObserver, { cb: ResizeObserverCallback; targets: Set<Element> }>();
+    globalThis.ResizeObserver = class MockResizeObserver implements ResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        active.set(this, { cb, targets: new Set() });
+      }
+      observe(target: Element) {
+        active.get(this)?.targets.add(target);
+      }
+      unobserve(target: Element) {
+        active.get(this)?.targets.delete(target);
+      }
+      disconnect() {
+        active.delete(this);
+      }
+    };
+    onTestFinished(() => {
+      globalThis.ResizeObserver = OrigResizeObserver;
+    });
+    return (articleEl: HTMLElement, width = 700, height = 20000) => {
+      let triggered = 0;
+      for (const [observer, entry] of active) {
+        if (!entry.targets.has(articleEl)) continue;
+        triggered++;
+        entry.cb(
+          [
+            {
+              target: articleEl,
+              contentRect: makeRect(0, 0, width, height),
+              borderBoxSize: [],
+              contentBoxSize: [],
+              devicePixelContentBoxSize: [],
+            } as unknown as ResizeObserverEntry,
+          ],
+          observer
+        );
+      }
+      expect(triggered).toBeGreaterThan(0);
+    };
+  };
+
   const primeCachedLongNote = async (
     activePath: string,
     content: string
@@ -3215,5 +3259,210 @@ describe('ReadingSurface deferred prose fill & precise jumps', () => {
     expect(mathEl!.classList.contains('beread-math-pending')).toBe(false);
     expect(mathEl!.classList.contains('beread-math-rendered')).toBe(true);
     expect(mathEl!.innerHTML).toContain('katex');
+  });
+
+  it('suppresses backward scrollTop overwrites during an active wheel burst and re-tracks cleanly once wheel settles', async () => {
+    const path = '/DemoVault/wheel-burst-no-jump.md';
+    const content = buildLongNote(300);
+    let aboveChunkHeight = 500;
+    stubChunkGeometry({
+      getChunkHeight: (idx) => (idx < 4 ? aboveChunkHeight : 500),
+    });
+    const triggerArticleResize = captureArticleResizeObserver();
+
+    setupReadingStores({ activePath: path, content });
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const scrollEl = container.querySelector<HTMLElement>(
+      '.beread-reading-scroll'
+    )!;
+    const articleEl = container.querySelector<HTMLElement>(
+      '.beread-reading-column'
+    )!;
+
+    await waitFor(
+      () => {
+        expect(scrollEl.getAttribute('data-render-complete')).toBe('true');
+      },
+      { timeout: 10000 }
+    );
+
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    expect(chunks.length).toBeGreaterThanOrEqual(10);
+
+    // Anchor at chunk 4 child 0 (doc Y = 2000).
+    scrollEl.scrollTop = 2000;
+    fireEvent.scroll(scrollEl);
+
+    const trackSpy = vi.spyOn(ScrollAnchor.prototype, 'track');
+    onTestFinished(() => trackSpy.mockRestore());
+
+    // Start an active downward wheel burst while chunks above shrink.
+    fireEvent.wheel(scrollEl, { deltaY: 120 });
+    aboveChunkHeight = 400; // -400px above chunk 4
+    scrollEl.scrollTop = 2445;
+    fireEvent.scroll(scrollEl);
+    expect(scrollEl.scrollTop).toBe(2445);
+
+    // An <article> ResizeObserver height shift during the active wheel burst must not pull scrollTop backward.
+    aboveChunkHeight = 350; // another -200px above chunk 4
+    triggerArticleResize(articleEl);
+    expect(scrollEl.scrollTop).toBe(2445);
+
+    const trackCallsBeforeSettle = trackSpy.mock.calls.length;
+
+    // Wait for the 140ms wheel settle timer to fire and re-track at the settled viewport.
+    await waitFor(
+      () => {
+        expect(trackSpy.mock.calls.length).toBeGreaterThan(
+          trackCallsBeforeSettle
+        );
+      },
+      { timeout: 2000 }
+    );
+    expect(scrollEl.scrollTop).toBe(2445);
+
+    // At settled state (aboveChunkHeight = 350, scrollTop = 2445), chunk 6 starts at 2400 so child 2 is at offset -5.
+    // A subsequent stationary +200px growth above chunk 6 should compensate scrollTop to 2645.
+    aboveChunkHeight = 400;
+    triggerArticleResize(articleEl);
+    expect(scrollEl.scrollTop).toBe(2645);
+    const settledBlock = chunks[6]!.children[2] as HTMLElement;
+    expect(
+      settledBlock.getBoundingClientRect().top -
+        scrollEl.getBoundingClientRect().top
+    ).toBe(-5);
+  });
+
+  it('fills nearby deferred chunks via fillQueue.writeNear before scrollAnchor.track picks an anchor on scroll', async () => {
+    const path = '/DemoVault/defer-fill-scroll-order.md';
+    const content = buildLongNote(1200);
+    const cachedChunkCount = await primeCachedLongNote(path, content);
+    expect(cachedChunkCount).toBeGreaterThan(40);
+
+    stubChunkGeometry();
+    // Hold rAF so background batch filling does not populate distant chunks before scrolling.
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation(() => 1);
+    const cancelRafSpy = vi
+      .spyOn(window, 'cancelAnimationFrame')
+      .mockImplementation(() => {});
+    onTestFinished(() => {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    });
+
+    const events: string[] = [];
+    const origWriteNear = ProseFillQueue.prototype.writeNear;
+    const writeNearSpy = vi
+      .spyOn(ProseFillQueue.prototype, 'writeNear')
+      .mockImplementation(function (this: ProseFillQueue, sEl, margin) {
+        events.push('writeNear');
+        return origWriteNear.call(this, sEl, margin);
+      });
+
+    const origTrack = ScrollAnchor.prototype.track;
+    let trackedBlock: HTMLElement | null = null;
+    const trackSpy = vi
+      .spyOn(ScrollAnchor.prototype, 'track')
+      .mockImplementation(function (this: ScrollAnchor, sEl, aEl) {
+        events.push('track');
+        origTrack.call(this, sEl, aEl);
+        trackedBlock = this.block;
+      });
+    onTestFinished(() => {
+      writeNearSpy.mockRestore();
+      trackSpy.mockRestore();
+    });
+
+    setupReadingStores({ activePath: path, content });
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const scrollEl = container.querySelector<HTMLElement>(
+      '.beread-reading-scroll'
+    )!;
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    expect(chunks.length).toBe(cachedChunkCount);
+    expect(chunks[20]!.innerHTML).toBe('');
+
+    events.length = 0;
+    trackedBlock = null;
+
+    scrollEl.scrollTop = 10065;
+    fireEvent.scroll(scrollEl);
+
+    expect(events).toEqual(['writeNear', 'track']);
+    expect(chunks[20]!.innerHTML.length).toBeGreaterThan(0);
+    expect(trackedBlock).toBe(chunks[20]!.children[3]);
+  });
+
+  it('still compensates scrollTop via ScrollAnchor.keep on stationary ResizeObserver height changes when not wheel-scrolling', async () => {
+    const path = '/DemoVault/stationary-resize-anchor.md';
+    const content = buildLongNote(300);
+    let aboveChunkHeight = 500;
+    stubChunkGeometry({
+      getChunkHeight: (idx) => (idx < 4 ? aboveChunkHeight : 500),
+    });
+    const triggerArticleResize = captureArticleResizeObserver();
+
+    setupReadingStores({ activePath: path, content });
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const scrollEl = container.querySelector<HTMLElement>(
+      '.beread-reading-scroll'
+    )!;
+    const articleEl = container.querySelector<HTMLElement>(
+      '.beread-reading-column'
+    )!;
+
+    await waitFor(
+      () => {
+        expect(scrollEl.getAttribute('data-render-complete')).toBe('true');
+      },
+      { timeout: 10000 }
+    );
+
+    const chunks = Array.from(
+      container.querySelectorAll<HTMLElement>('.beread-prose-chunk')
+    );
+    expect(chunks.length).toBeGreaterThanOrEqual(10);
+
+    // Position chunk 4 child 2 at -5px from the top of scrollEl without a wheel gesture.
+    scrollEl.scrollTop = 2045;
+    fireEvent.scroll(scrollEl);
+    const anchoredBlock = chunks[4]!.children[2] as HTMLElement;
+    expect(
+      anchoredBlock.getBoundingClientRect().top -
+        scrollEl.getBoundingClientRect().top
+    ).toBe(-5);
+
+    // Stationary expansion (+300px total across chunks 0..3) compensates scrollTop forward.
+    aboveChunkHeight = 575;
+    triggerArticleResize(articleEl);
+    expect(scrollEl.scrollTop).toBe(2345);
+    expect(
+      anchoredBlock.getBoundingClientRect().top -
+        scrollEl.getBoundingClientRect().top
+    ).toBe(-5);
+
+    // Stationary contraction (-200px total across chunks 0..3) compensates scrollTop backward.
+    aboveChunkHeight = 525;
+    triggerArticleResize(articleEl);
+    expect(scrollEl.scrollTop).toBe(2145);
+    expect(
+      anchoredBlock.getBoundingClientRect().top -
+        scrollEl.getBoundingClientRect().top
+    ).toBe(-5);
   });
 });

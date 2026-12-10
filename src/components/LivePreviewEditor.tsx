@@ -1142,6 +1142,8 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
           return;
         }
 
+        if (isScrollingRef.current) return;
+
         const beforeCursor = line.text.slice(0, col);
         if (!linkPopoverRef.current && !imagePopoverRef.current && !isFocusInsideWidget(view)) {
           // 1a. Wikilink `[[` autocomplete
@@ -1845,19 +1847,44 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
       activeCursorLineRef.current = restoredLine;
       cursorLineChannel.emit(restoredLine);
       if (typeof requestAnimationFrame === 'function') {
-        let restoreScrollRafId: number | null = requestAnimationFrame(() => {
-          restoreScrollRafId = null;
-          if (viewRef.current !== view) return;
-          const livePending = useVaultStore.getState().pendingScrollTarget;
-          if (livePending && livePending.path === mountedPath) return;
-          view.scrollDOM.scrollTop = targetScrollTop;
-        });
-        cancelRestoreScroll = () => {
+        const appliedScrollTop = view.scrollDOM.scrollTop;
+        let userScrolled = false;
+        let restoreScrollRafId: number | null = null;
+        const detachRestoreListeners = () => {
+          view.scrollDOM.removeEventListener('wheel', handleRestoreWheel);
+          view.scrollDOM.removeEventListener('scroll', handleRestoreScroll);
+        };
+        const cancelPendingRestore = () => {
+          detachRestoreListeners();
           if (restoreScrollRafId !== null) {
             if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(restoreScrollRafId);
             restoreScrollRafId = null;
           }
         };
+        const handleRestoreWheel = () => {
+          userScrolled = true;
+          cancelPendingRestore();
+        };
+        const handleRestoreScroll = () => {
+          const cur = view.scrollDOM.scrollTop;
+          if (Math.abs(cur - appliedScrollTop) > 1 && Math.abs(cur - targetScrollTop) > 1) {
+            userScrolled = true;
+            cancelPendingRestore();
+          }
+        };
+        view.scrollDOM.addEventListener('wheel', handleRestoreWheel, { passive: true });
+        view.scrollDOM.addEventListener('scroll', handleRestoreScroll, { passive: true });
+        restoreScrollRafId = requestAnimationFrame(() => {
+          restoreScrollRafId = null;
+          detachRestoreListeners();
+          if (userScrolled || viewRef.current !== view) return;
+          const livePending = useVaultStore.getState().pendingScrollTarget;
+          if (livePending && livePending.path === mountedPath) return;
+          const cur = view.scrollDOM.scrollTop;
+          if (Math.abs(cur - appliedScrollTop) > 1 && Math.abs(cur - targetScrollTop) > 1) return;
+          view.scrollDOM.scrollTop = targetScrollTop;
+        });
+        cancelRestoreScroll = cancelPendingRestore;
       }
     }
 
@@ -2329,6 +2356,11 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
 
   const handleSelectOutlineHeading = useCallback((item: OutlineHeadingItem) => jumpToLineInView(item.line), [jumpToLineInView]);
 
+  const getScrollElement = useCallback(
+    () => viewRef.current?.scrollDOM ?? hostRef.current?.querySelector<HTMLElement>('.cm-scroller') ?? null,
+    []
+  );
+
   if (!activePath) {
     return (
       <div className="beread-empty-state">
@@ -2355,9 +2387,7 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
 
       <div className="beread-live-preview-host" ref={hostRef} />
 
-      <OverlayScrollbar
-        getScrollElement={() => viewRef.current?.scrollDOM ?? hostRef.current?.querySelector<HTMLElement>('.cm-scroller') ?? null}
-      />
+      <OverlayScrollbar getScrollElement={getScrollElement} />
 
       <EditorOutlineHost
         activePath={activePath}

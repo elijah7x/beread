@@ -1210,9 +1210,29 @@ class ImageInlineWidget extends WidgetType {
     img.alt = this.alt;
     img.loading = 'lazy';
     img.draggable = false;
-    if (this.widthPx && this.widthPx > 0) {
+    const hasWidth = Boolean(this.widthPx && this.widthPx > 0);
+    const hasHeight = Boolean(this.heightPx && this.heightPx > 0);
+    const natural = mediaNaturalSizeCache.get(this.resolvedSrc);
+    if (hasWidth && hasHeight) {
       img.style.width = `${this.widthPx}px`;
       img.style.maxWidth = '100%';
+      img.style.height = `${this.heightPx}px`;
+      img.style.aspectRatio = `${this.widthPx} / ${this.heightPx}`;
+    } else if (hasWidth) {
+      img.style.width = `${this.widthPx}px`;
+      img.style.maxWidth = '100%';
+      if (natural && natural.width > 0 && natural.height > 0) {
+        img.style.aspectRatio = `${natural.width} / ${natural.height}`;
+      }
+    } else if (hasHeight) {
+      img.style.height = `${this.heightPx}px`;
+      if (natural && natural.width > 0 && natural.height > 0) {
+        img.style.aspectRatio = `${natural.width} / ${natural.height}`;
+      }
+    } else if (natural && natural.width > 0 && natural.height > 0) {
+      img.width = natural.width;
+      img.height = natural.height;
+      img.style.aspectRatio = `${natural.width} / ${natural.height}`;
     }
     const recordNatural = () => {
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -3793,15 +3813,52 @@ function collectInlineDecorationsForRanges(
   return ranges;
 }
 
+function mergeVisibleAndSelectionRanges(
+  visibleRanges: ReadonlyArray<{ from: number; to: number }>,
+  selFrom: number,
+  selTo: number
+): ReadonlyArray<{ from: number; to: number }> {
+  for (let i = 0; i < visibleRanges.length; i++) {
+    const r = visibleRanges[i];
+    if (r.from <= selFrom && r.to >= selTo) return visibleRanges;
+  }
+  const combined: Array<{ from: number; to: number }> = [];
+  for (let i = 0; i < visibleRanges.length; i++) {
+    const r = visibleRanges[i];
+    combined.push({ from: r.from, to: r.to });
+  }
+  combined.push({ from: selFrom, to: selTo });
+  combined.sort((a, b) => a.from - b.from || a.to - b.to);
+
+  const merged: Array<{ from: number; to: number }> = [combined[0]];
+  for (let i = 1; i < combined.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = combined[i];
+    if (cur.from <= prev.to) {
+      if (cur.to > prev.to) prev.to = cur.to;
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
 function buildInlineLivePreviewDecorations(
   view: EditorView,
   config: InlineLivePreviewConfig,
   onMissingHljsLanguage?: (lang: string) => void
 ): DecorationSet {
+  const doc = view.state.doc;
+  const sel = view.state.selection.main;
+  const scanRanges = mergeVisibleAndSelectionRanges(
+    view.visibleRanges,
+    doc.lineAt(sel.from).from,
+    doc.lineAt(sel.to).to
+  );
   return Decoration.set(
     collectInlineDecorationsForRanges(
       view.state,
-      view.visibleRanges,
+      scanRanges,
       config,
       undefined,
       onMissingHljsLanguage

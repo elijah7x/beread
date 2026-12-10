@@ -92,6 +92,7 @@
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
+  overflow-anchor: none;
   padding: calc(var(--topbar-h, 54px) + 6px) 28px 56px;
   font-family: inherit;
   line-height: inherit;

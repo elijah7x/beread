@@ -117,6 +117,7 @@ import type {
   BlockDiffItem,
   ContextChip,
   HtmlBlockSlice,
+  PageWidth,
   SurgicalPatchRequest,
   TreeNode,
 } from '../types';
@@ -632,6 +633,7 @@ interface DocumentRenderPlan {
   docDefs: DocumentMarkdownDefs;
   reusableBySliceKey: Map<string, ReusableSliceEntry>;
   deferFill: boolean;
+  estimatedColumnWidthPx: number;
 }
 
 interface ReusableSliceEntry {
@@ -649,10 +651,17 @@ const HTML_BLOCK_WEIGHT = 4;
 const DIFF_SPLIT_WEIGHT = 8;
 const DEFER_FILL_MIN_CHUNKS = 40;
 const FILL_TIME_BUDGET_MS = 4;
+const WHEEL_GESTURE_SETTLE_MS = 140;
 const PROSE_RENDER_CACHE_MAX = 400;
 const DOC_PARSE_CACHE_MAX = 8;
 const MIN_CONTENT_CUT_BLOCKS = 12;
 const HEADING_CUT_MIN_BLOCKS = 6;
+
+function getEstimatedColumnWidthPx(pageWidth: PageWidth | undefined): number {
+  if (pageWidth === 'wide') return 892;
+  if (pageWidth === 'full') return 1040;
+  return 692;
+}
 
 function shouldDeferFill(isSameFile: boolean, items: readonly RenderedItem[]): boolean {
   if (isSameFile) return false;
@@ -721,6 +730,7 @@ interface CachedDocumentRenderedItems {
   content: string;
   assetScope: string;
   wikilinkScope: string;
+  estimatedColumnWidthPx: number;
   items: RenderedItem[];
   keyCounts: ReadonlyMap<string, number>;
   headingSlugger: HeadingSlugger;
@@ -1101,6 +1111,7 @@ interface ProseRenderContext {
   headingSlugger: HeadingSlugger;
   keyCounts: Map<string, number>;
   footnoteRefsSeen: Map<string, number>;
+  estimatedColumnWidthPx: number;
 }
 
 /** Shared slice-to-chunk emission helper used by both normal prose and diff-split unchanged prose. */
@@ -1130,7 +1141,8 @@ function emitProseSliceChunks<T>(
     }
   );
   const sliceStartLine = baseStartLine + slice.startLineOffset;
-  const sliceEstimatedHeightPx = chunks.length > 0 ? estimateProseHeight(slice.content) : 0;
+  const sliceEstimatedHeightPx =
+    chunks.length > 0 ? estimateProseHeight(slice.content, ctx.estimatedColumnWidthPx) : 0;
   let blockCount = 0;
   for (let i = 0; i < chunks.length; i++) blockCount += chunks[i].blockCount;
 
@@ -2961,6 +2973,8 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
   const pendingAnchorRef = useRef<SavedAnchor | null>(null);
   const pendingModeAnchorRef = useRef<ModeSwitchViewportAnchor | null>(null);
   const lastProgrammaticScrollTopRef = useRef(-1);
+  const wheelActiveUntilRef = useRef(0);
+  const wheelSettleTimerRef = useRef<number | null>(null);
   const shownRef = useRef<{ path: string | null; content: string }>({ path: null, content: '' });
   const prevReusableChunksRef = useRef<{ path: string | null; bySliceKey: Map<string, ReusableSliceEntry> }>({
     path: null,
@@ -3025,21 +3039,47 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
     return colorModeRef.current === 'dark' ? 'dark' : 'light';
   }, []);
 
+  const isWheelGestureActive = useCallback(() => {
+    return performance.now() < wheelActiveUntilRef.current;
+  }, []);
+
+  const markWheelGestureActive = useCallback(() => {
+    wheelActiveUntilRef.current = performance.now() + WHEEL_GESTURE_SETTLE_MS;
+    clearTimerRef(wheelSettleTimerRef);
+    wheelSettleTimerRef.current = window.setTimeout(() => {
+      wheelSettleTimerRef.current = null;
+      wheelActiveUntilRef.current = 0;
+      if (!isMountedRef.current) return;
+      const scrollEl = scrollContainerRef.current;
+      const articleEl = articleRef.current;
+      if (scrollEl && articleEl) {
+        scrollAnchor.track(scrollEl, articleEl);
+      }
+    }, WHEEL_GESTURE_SETTLE_MS);
+  }, [scrollAnchor]);
+
   const keepReadingPlace = useCallback(() => {
+    if (isWheelGestureActive()) return;
     const scrollEl = scrollContainerRef.current;
     if (scrollEl && scrollAnchor.keep(scrollEl)) {
       lastProgrammaticScrollTopRef.current = scrollEl.scrollTop;
     }
-  }, [scrollAnchor]);
+  }, [isWheelGestureActive, scrollAnchor]);
 
   const keepReadingPlaceIfLive = useCallback(
     (el: HTMLElement, expectedPath: string | null, isDisposed?: () => boolean) => {
-      if (!isMountedRef.current || isDisposed?.() || activeFilePathRef.current !== expectedPath || !el.isConnected) {
+      if (
+        isWheelGestureActive() ||
+        !isMountedRef.current ||
+        isDisposed?.() ||
+        activeFilePathRef.current !== expectedPath ||
+        !el.isConnected
+      ) {
         return;
       }
       keepReadingPlace();
     },
-    [keepReadingPlace]
+    [isWheelGestureActive, keepReadingPlace]
   );
 
   const recomputeActiveHeadingFromObserverState = useCallback(() => {
@@ -3957,6 +3997,8 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
       clearTimerRef(toastTimerRef);
       clearTimerRef(marqueeSnapTimerRef);
       clearTimerRef(spotlightSnapTimerRef);
+      clearTimerRef(wheelSettleTimerRef);
+      wheelActiveUntilRef.current = 0;
       cancelRafRef(selectionPillRafRef);
       cancelRafRef(activeHeadingRafRef);
       cancelHoverMove();
@@ -4043,6 +4085,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
 
   const renderPlan = useMemo<DocumentRenderPlan>(() => {
     const currentWikilinkScope = wikilinkScopeRef.current;
+    const currentEstimatedColumnWidthPx = getEstimatedColumnWidthPx(useVaultStore.getState().pageWidth);
     const isSameFile = Boolean(activeFilePath && prevReusableChunksRef.current.path === activeFilePath);
 
     // Fast path for tab switches: render cached complete HTML synchronously to avoid a 1-frame flash.
@@ -4052,7 +4095,8 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
         cachedDoc &&
         cachedDoc.content === renderContent &&
         cachedDoc.assetScope === assetScope &&
-        cachedDoc.wikilinkScope === currentWikilinkScope
+        cachedDoc.wikilinkScope === currentWikilinkScope &&
+        cachedDoc.estimatedColumnWidthPx === currentEstimatedColumnWidthPx
       ) {
         return {
           initialItems: cachedDoc.items,
@@ -4064,6 +4108,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
           docDefs: cachedDoc.docDefs,
           reusableBySliceKey: new Map(cachedDoc.reusableBySliceKey),
           deferFill: shouldDeferFill(isSameFile, cachedDoc.items),
+          estimatedColumnWidthPx: cachedDoc.estimatedColumnWidthPx,
         };
       }
     }
@@ -4084,12 +4129,14 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
       headingSlugger: docHeadingSlugger,
       keyCounts,
       footnoteRefsSeen: new Map(),
+      estimatedColumnWidthPx: currentEstimatedColumnWidthPx,
     };
 
+    const cachedForPath = !isSameFile && activeFilePath ? documentRenderedItemsCache.get(activeFilePath) : undefined;
     const prevReusableMap = isSameFile
       ? prevReusableChunksRef.current.bySliceKey
-      : activeFilePath
-        ? (documentRenderedItemsCache.get(activeFilePath)?.reusableBySliceKey ?? null)
+      : cachedForPath && cachedForPath.estimatedColumnWidthPx === currentEstimatedColumnWidthPx
+        ? cachedForPath.reusableBySliceKey
         : null;
 
     let syncChangedBlocks = 0;
@@ -4255,6 +4302,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
       docDefs,
       reusableBySliceKey: nextReusableBySliceKey,
       deferFill: shouldDeferFill(isSameFile, initialItems),
+      estimatedColumnWidthPx: currentEstimatedColumnWidthPx,
     };
   }, [
     activeFilePath, renderContent, segments, docDefs, activeFileDiffs,
@@ -4314,6 +4362,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
         content: renderContent,
         assetScope,
         wikilinkScope: wikilinkScopeRef.current,
+        estimatedColumnWidthPx: renderPlan.estimatedColumnWidthPx,
         items: itemBatches.length === 1 ? (itemBatches[0] as RenderedItem[]) : itemBatches.flat(),
         keyCounts: new Map(renderPlan.initialKeyCounts),
         headingSlugger: renderPlan.initialHeadingSlugger.clone(),
@@ -4348,6 +4397,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
       headingSlugger: renderPlan.initialHeadingSlugger.clone(),
       keyCounts: batchKeyCounts,
       footnoteRefsSeen: new Map(renderPlan.initialFootnoteRefsSeen),
+      estimatedColumnWidthPx: renderPlan.estimatedColumnWidthPx,
     };
     let cancelled = false;
     let taskIdx = 0;
@@ -5523,6 +5573,8 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
     }
 
     if (isOtherFile) {
+      clearTimerRef(wheelSettleTimerRef);
+      wheelActiveUntilRef.current = 0;
       pendingAnchorRef.current = readingAnchorByPath.get(activeFilePath) ?? null;
       scrollAnchor.clear();
       scrollEl.scrollTop = 0;
@@ -5561,6 +5613,16 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
       pendingModeAnchorRef.current = null;
     }
   }, [activeFilePath, debounceMs]);
+
+  const handleReadingWheel = useCallback(() => {
+    cancelPendingScrollRestore();
+    markWheelGestureActive();
+  }, [cancelPendingScrollRestore, markWheelGestureActive]);
+
+  const handleReadingTouchMove = useCallback(() => {
+    cancelPendingScrollRestore();
+    markWheelGestureActive();
+  }, [cancelPendingScrollRestore, markWheelGestureActive]);
 
   // Fallback heading scroll-spy used only when IntersectionObserver is unavailable (e.g. jsdom).
   const syncActiveHeadingNow = useCallback(() => {
@@ -5949,16 +6011,16 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
     const articleEl = articleRef.current;
     if (!scrollEl || !articleEl) return;
     const isUserScroll = Math.abs(scrollEl.scrollTop - lastProgrammaticScrollTopRef.current) > 1;
-    keepReadingPlace();
-    scrollAnchor.track(scrollEl, articleEl);
     if (fillQueue.size > 0) fillQueue.writeNear(scrollEl, scrollEl.clientHeight * 1.5);
+    if (!isWheelGestureActive()) keepReadingPlace();
+    scrollAnchor.track(scrollEl, articleEl);
     if (debounceMs === 0) scheduleActiveHeadingSync();
     if (isUserScroll) {
       if (textSelPillRef.current) setTextSelPill(null);
       lastProgrammaticScrollTopRef.current = -1;
       markViewportPaneInteracted('reading');
     }
-  }, [debounceMs, fillQueue, keepReadingPlace, scheduleActiveHeadingSync, scrollAnchor]);
+  }, [debounceMs, fillQueue, isWheelGestureActive, keepReadingPlace, scheduleActiveHeadingSync, scrollAnchor]);
 
   // Flush waiting chunks before copy or print reads the full DOM.
   useEffect(() => {
@@ -6535,8 +6597,9 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
         data-surface-mode="read"
         data-render-complete={isRenderComplete ? 'true' : undefined}
         onScroll={handleScroll}
-        onWheel={cancelPendingScrollRestore}
+        onWheel={handleReadingWheel}
         onTouchStart={cancelPendingScrollRestore}
+        onTouchMove={handleReadingTouchMove}
         onPointerDownCapture={() => {
           if (fillQueue.size > 0) fillQueue.writeAll();
           markViewportPaneInteracted('reading');

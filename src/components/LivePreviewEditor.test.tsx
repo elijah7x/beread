@@ -8,6 +8,7 @@ import {
   LivePreviewEditor,
   detectMarkdownLinkAtPos,
 } from './LivePreviewEditor';
+import { forceRefreshInlineEffect } from '../editor/livePreview/inlineDecorations';
 import {
   handleSmartBackspace,
   handleSmartEnter,
@@ -16,7 +17,11 @@ import {
 import { SLASH_MENU_ITEMS } from '../editor/livePreview/overlays';
 import { summarizeFrontmatterMeta } from '../editor/frontmatter';
 import { applySurgicalPatchInMemory } from '../html_blocks/writeback';
-import { clearTabEditorViewState, useVaultStore } from '../stores/vaultStore';
+import {
+  clearTabEditorViewState,
+  setTabEditorViewState,
+  useVaultStore,
+} from '../stores/vaultStore';
 import { useAgentStore } from '../stores/agentStore';
 import {
   decodeHashHeadingSlug,
@@ -2915,6 +2920,205 @@ describe('LivePreviewEditor', () => {
       );
     });
     expect(view.state.doc.toString()).toBe('1. a\n2. \n3. b');
+
+    unmount();
+  });
+
+  it('scales uncached TableBlockWidget estimatedHeight by rows and holds HtmlBlockWidget pending height without caching the 40px pre-commit shell', async () => {
+    const rows = Array.from({ length: 10 }, (_, i) => `| Row ${i + 1} | Val ${i + 1} |`);
+    const doc = [
+      'Caret anchor line',
+      '',
+      '| Col A | Col B |',
+      '| --- | --- |',
+      ...rows,
+      '',
+      '<div class="card"><p>Pending height regression</p></div>',
+    ].join('\n');
+
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    const captured: {
+      preCommitMinHeight: string | null;
+      preCommitPending: string | undefined;
+      htmlResizeCallback: ResizeObserverCallback | null;
+      htmlObserverInstance: ResizeObserver | null;
+    } = {
+      preCommitMinHeight: null,
+      preCommitPending: undefined,
+      htmlResizeCallback: null,
+      htmlObserverInstance: null,
+    };
+
+    class CapturingResizeObserver implements ResizeObserver {
+      private readonly cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element): void {
+        if (target instanceof HTMLElement && target.classList.contains('beread-lp-html-block')) {
+          captured.preCommitMinHeight = target.style.minHeight;
+          captured.preCommitPending = target.dataset.heightPending;
+          captured.htmlResizeCallback = this.cb;
+          captured.htmlObserverInstance = this;
+          this.cb(
+            [
+              {
+                target,
+                borderBoxSize: [{ blockSize: 40, inlineSize: 600 }],
+                contentRect: { height: 40 },
+              } as unknown as ResizeObserverEntry,
+            ],
+            this
+          );
+        }
+      }
+      unobserve(): void {}
+      disconnect(): void {}
+    }
+
+    const findWidget = (view: EditorView, className: string) => {
+      const matched: Array<{ estimatedHeight: number }> = [];
+      for (const source of view.state.facet(EditorView.decorations)) {
+        const set = typeof source === 'function' ? source(view) : source;
+        set.between(0, view.state.doc.length, (_from, _to, deco) => {
+          const widget = (deco.spec as { widget?: { estimatedHeight: number } }).widget;
+          if (widget && widget.constructor.name === className) {
+            matched.push(widget);
+          }
+        });
+      }
+      return matched[0] ?? null;
+    };
+
+    globalThis.ResizeObserver = CapturingResizeObserver;
+    try {
+      setupDocument(doc, '/DemoVault/widget-height-estimates-regression.md');
+      const { container, unmount } = render(<LivePreviewEditor colorMode="light" />);
+      const view = getEditorView(container);
+
+      const tableWidget = findWidget(view, 'TableBlockWidget');
+      expect(tableWidget).not.toBeNull();
+      expect(tableWidget!.estimatedHeight).toBe(Math.min(1200, 46 + (1 + 10) * 37));
+
+      expect(captured.preCommitMinHeight).toBe('180px');
+      expect(captured.preCommitPending).toBe('true');
+
+      await act(async () => {
+        vi.advanceTimersByTime(20);
+      });
+
+      const htmlWrapper = container.querySelector<HTMLElement>('.beread-lp-html-block');
+      expect(htmlWrapper).not.toBeNull();
+      expect(htmlWrapper!.style.minHeight).toBe('');
+      expect(htmlWrapper!.dataset.heightPending).toBeUndefined();
+
+      const htmlWidget = findWidget(view, 'HtmlBlockWidget');
+      expect(htmlWidget).not.toBeNull();
+      expect(htmlWidget!.estimatedHeight).toBe(180);
+
+      expect(captured.htmlResizeCallback).not.toBeNull();
+      act(() => {
+        captured.htmlResizeCallback!(
+          [
+            {
+              target: htmlWrapper!,
+              borderBoxSize: [{ blockSize: 312, inlineSize: 600 }],
+              contentRect: { height: 312 },
+            } as unknown as ResizeObserverEntry,
+          ],
+          captured.htmlObserverInstance!
+        );
+      });
+      expect(htmlWidget!.estimatedHeight).toBe(312);
+
+      unmount();
+    } finally {
+      globalThis.ResizeObserver = OriginalResizeObserver;
+    }
+  });
+
+  it('retains heading and list line decorations on an offscreen selection line when visibleRanges moves far down', () => {
+    const fillerLines = Array.from({ length: 120 }, (_, i) => `Body paragraph line ${i + 1}`);
+    const doc = ['# Top Heading', '- Top List Item', '', ...fillerLines].join('\n');
+
+    setupDocument(doc, '/DemoVault/offscreen-selection-line-deco.md');
+    const { container, unmount } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+
+    const line1 = view.state.doc.line(1);
+    const line2 = view.state.doc.line(2);
+    const farLine = view.state.doc.line(100);
+
+    const collectLineDecoClasses = (lineFrom: number): string[] => {
+      const classes: string[] = [];
+      for (const source of view.state.facet(EditorView.decorations)) {
+        const set = typeof source === 'function' ? source(view) : source;
+        set.between(lineFrom, lineFrom, (from, to, deco) => {
+          if (from === lineFrom && to === lineFrom) {
+            const spec = deco.spec as { class?: string; attributes?: { class?: string } };
+            if (spec.class) classes.push(spec.class);
+            if (spec.attributes?.class) classes.push(spec.attributes.class);
+          }
+        });
+      }
+      return classes;
+    };
+
+    const visibleRangesSpy = vi
+      .spyOn(view, 'visibleRanges', 'get')
+      .mockReturnValue([{ from: farLine.from, to: view.state.doc.length }]);
+
+    try {
+      act(() => {
+        view.dispatch({
+          selection: { anchor: line1.from + 2 },
+          effects: forceRefreshInlineEffect.of(null),
+        });
+      });
+      expect(
+        collectLineDecoClasses(line1.from).some((cls) => cls.includes('beread-lp-h1'))
+      ).toBe(true);
+
+      act(() => {
+        view.dispatch({
+          selection: { anchor: line2.from + 2 },
+          effects: forceRefreshInlineEffect.of(null),
+        });
+      });
+      expect(
+        collectLineDecoClasses(line2.from).some((cls) => cls.includes('beread-lp-list-line'))
+      ).toBe(true);
+    } finally {
+      visibleRangesSpy.mockRestore();
+      unmount();
+    }
+  });
+
+  it('skips the trailing mount scrollTop restore rAF when the user wheel-scrolls before it fires', () => {
+    const docPath = '/DemoVault/mount-scroll-restore-wheel.md';
+    const doc = Array.from({ length: 80 }, (_, i) => `Line ${i + 1} content`).join('\n');
+    setupDocument(doc, docPath);
+    setTabEditorViewState(docPath, {
+      scrollTop: 320,
+      selectionAnchor: 0,
+      selectionHead: 0,
+    });
+
+    const { container, unmount } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+
+    expect(view.scrollDOM.scrollTop).toBe(320);
+
+    act(() => {
+      fireEvent.wheel(view.scrollDOM, { deltaY: 160 });
+      view.scrollDOM.scrollTop = 640;
+      fireEvent.scroll(view.scrollDOM);
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(view.scrollDOM.scrollTop).toBe(640);
 
     unmount();
   });
