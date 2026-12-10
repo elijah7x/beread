@@ -1,3 +1,4 @@
+import { syntaxTree } from '@codemirror/language';
 import {
   EditorSelection,
   Prec,
@@ -490,16 +491,120 @@ function isLineInFrontmatterOrCodeFenceViaBlocks(
   return false;
 }
 
+function isPosInCodeOrFrontmatter(
+  state: EditorView['state'],
+  line: { from: number; to: number; number: number; text: string },
+  pos: number
+): boolean {
+  if (isLineInFrontmatterOrCodeFenceViaBlocks(state, line)) {
+    return true;
+  }
+  const tree = syntaxTree(state);
+  if (tree.length > 0) {
+    for (const resolved of [
+      tree.resolveInner(pos, -1),
+      tree.resolveInner(line.from, 1),
+    ]) {
+      for (let cur: typeof resolved | null = resolved; cur; cur = cur.parent) {
+        if (
+          cur.name === 'CodeBlock' ||
+          cur.name === 'FencedCode' ||
+          cur.name === 'CodeText' ||
+          cur.name === 'CodeMark' ||
+          cur.name === 'CodeInfo' ||
+          cur.name === 'HTMLBlock'
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  const { cleanText } = stripLineBom(line);
+  if (/^(?: {4,}|\t)/.test(cleanText)) {
+    if (line.number === 1) return true;
+    const prev = stripLineBom(state.doc.line(line.number - 1)).cleanText;
+    if (
+      prev.trim().length === 0 ||
+      !/^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+|>)/.test(prev)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const SMART_ENTER_TASK_RE =
   /^((?:[ \t]*>[ \t]?)*)([ \t]*)(?:([-*+])|(\d+)([.)]))[ \t]+\[[ xX]\](?:([ \t]+)|$)/;
-const SMART_ENTER_BULLET_RE = /^([ \t]*)([-*+])([ \t]+)$|^([ \t]*)([-*+])[ \t]+/;
-const SMART_ENTER_ORDERED_RE = /^([ \t]*)(\d+)([.)])([ \t]+)/;
+const SMART_ENTER_BULLET_RE =
+  /^((?:[ \t]*>[ \t]?)*)([ \t]*)([-*+])([ \t]+)/;
+const SMART_ENTER_ORDERED_RE =
+  /^((?:[ \t]*>[ \t]?)*)([ \t]*)(\d+)([.)])([ \t]+)/;
 const SMART_ENTER_QUOTE_RE = /^([ \t]*(?:>[ \t]?)+)/;
 
+function normalizeQuoteChain(raw: string): string {
+  return raw.replace(/[ \t]+/g, '');
+}
+
+function buildOrderedRenumberChanges(
+  doc: Text,
+  afterLineNumber: number,
+  quotePrefix: string,
+  indent: string,
+  delimiter: string,
+  expectedOldStart: number,
+  nextAssignedStart: number
+): ChangeSpec[] {
+  const changes: ChangeSpec[] = [];
+  const targetQuotes = normalizeQuoteChain(quotePrefix);
+  let expectedOld = expectedOldStart;
+  let assigned = nextAssignedStart;
+
+  for (let ln = afterLineNumber + 1; ln <= doc.lines; ln += 1) {
+    const nextLine = doc.line(ln);
+    const { cleanText, contentFrom } = stripLineBom(nextLine);
+    if (cleanText.trim().length === 0) break;
+
+    const sibling = cleanText.match(SMART_ENTER_ORDERED_RE);
+    if (sibling) {
+      const sibQuotes = normalizeQuoteChain(sibling[1]);
+      if (sibQuotes !== targetQuotes) break;
+      if (sibling[2].length > indent.length) continue;
+      if (sibling[2] !== indent || sibling[4] !== delimiter) break;
+      const oldNum = parseInt(sibling[3], 10);
+      if (oldNum !== expectedOld) break;
+      if (oldNum !== assigned) {
+        const digitsFrom = contentFrom + sibling[1].length + sibling[2].length;
+        changes.push({
+          from: digitsFrom,
+          to: digitsFrom + sibling[3].length,
+          insert: String(assigned),
+        });
+      }
+      expectedOld += 1;
+      assigned += 1;
+      continue;
+    }
+
+    const childLine = cleanText.match(/^((?:[ \t]*>[ \t]?)*)([ \t]*)\S/);
+    if (
+      childLine &&
+      normalizeQuoteChain(childLine[1]) === targetQuotes &&
+      childLine[2].length > indent.length
+    ) {
+      continue;
+    }
+    break;
+  }
+
+  return changes;
+}
+
 /**
- * Continues bullet, ordered (auto-incremented), task (always unchecked), and
- * blockquote lines on Enter; clears the prefix when Enter is pressed on an
- * empty prefix line.
+ * Continues bullet, ordered (auto-incremented + renumbered), task (always
+ * unchecked), and blockquote lines on Enter; clears or peels the prefix when
+ * Enter is pressed on an empty prefix line.
  */
 export function handleSmartEnter(view: EditorView): boolean {
   if (view.composing) return false;
@@ -509,24 +614,53 @@ export function handleSmartEnter(view: EditorView): boolean {
 
   const pos = range.head;
   const line = view.state.doc.lineAt(pos);
-  if (isLineInFrontmatterOrCodeFenceViaBlocks(view.state, line)) {
+  if (isPosInCodeOrFrontmatter(view.state, line, pos)) {
     return false;
   }
   const { cleanText: text, contentFrom } = stripLineBom(line);
   const col = pos - contentFrom;
   if (col < 0) return false;
 
-  const clearLine = () => {
+  const clearOrPeelQuote = (
+    quotePrefix = '',
+    extraChanges: ChangeSpec[] = []
+  ) => {
+    if (quotePrefix.length > 0) {
+      const normalizedQuote = quotePrefix.endsWith(' ')
+        ? quotePrefix
+        : `${quotePrefix} `;
+      view.dispatch({
+        changes: [
+          { from: contentFrom, to: line.to, insert: normalizedQuote },
+          ...extraChanges,
+        ],
+        selection: EditorSelection.cursor(
+          contentFrom + normalizedQuote.length
+        ),
+        userEvent: 'input',
+      });
+      return true;
+    }
     view.dispatch({
-      changes: { from: contentFrom, to: line.to, insert: '' },
+      changes: [
+        { from: contentFrom, to: line.to, insert: '' },
+        ...extraChanges,
+      ],
       selection: EditorSelection.cursor(contentFrom),
       userEvent: 'input',
     });
     return true;
   };
-  const continueLine = (insert: string, replaceTo = pos) => {
+  const continueLine = (
+    insert: string,
+    replaceTo = pos,
+    extraChanges: ChangeSpec[] = []
+  ) => {
     view.dispatch({
-      changes: { from: pos, to: replaceTo, insert },
+      changes: [
+        { from: pos, to: replaceTo, insert },
+        ...extraChanges,
+      ],
       selection: EditorSelection.cursor(pos + insert.length),
       scrollIntoView: true,
       userEvent: 'input',
@@ -540,40 +674,97 @@ export function handleSmartEnter(view: EditorView): boolean {
     const trailingSpaceLen = taskMatch[6]?.length ?? 0;
     const fullPrefixEnd = taskMatch[0].length;
     if (col >= fullPrefixEnd - trailingSpaceLen) {
-      if (text.slice(fullPrefixEnd).trim().length === 0) return clearLine();
+      const orderedNum = taskMatch[4] ? parseInt(taskMatch[4], 10) : null;
+      const orderedDelim = taskMatch[5] ?? '';
+      if (text.slice(fullPrefixEnd).trim().length === 0) {
+        const renumber =
+          orderedNum !== null
+            ? buildOrderedRenumberChanges(
+                view.state.doc,
+                line.number,
+                taskMatch[1],
+                taskMatch[2],
+                orderedDelim,
+                orderedNum + 1,
+                orderedNum
+              )
+            : [];
+        return clearOrPeelQuote(taskMatch[1], renumber);
+      }
       const nextMarker = taskMatch[3]
         ? taskMatch[3]
-        : `${parseInt(taskMatch[4], 10) + 1}${taskMatch[5]}`;
+        : `${orderedNum! + 1}${orderedDelim}`;
+      const renumber =
+        orderedNum !== null
+          ? buildOrderedRenumberChanges(
+              view.state.doc,
+              line.number,
+              taskMatch[1],
+              taskMatch[2],
+              orderedDelim,
+              orderedNum + 1,
+              orderedNum + 2
+            )
+          : [];
       const replaceTo = col < fullPrefixEnd ? contentFrom + fullPrefixEnd : pos;
       return continueLine(
         `\n${taskMatch[1]}${taskMatch[2]}${nextMarker} [ ] `,
-        replaceTo
+        replaceTo,
+        renumber
       );
     }
   }
 
-  // 2. Bullet list
+  // 2. Bullet list (including quoted bullet lists `> - item`)
   const bulletMatch = text.match(SMART_ENTER_BULLET_RE);
   if (bulletMatch && col >= bulletMatch[0].length) {
-    if (text.slice(bulletMatch[0].length).trim().length === 0) return clearLine();
-    const indent = bulletMatch[1] ?? bulletMatch[4] ?? '';
-    const marker = bulletMatch[2] ?? bulletMatch[5] ?? '-';
-    return continueLine(`\n${indent}${marker} `);
+    if (text.slice(bulletMatch[0].length).trim().length === 0) {
+      return clearOrPeelQuote(bulletMatch[1]);
+    }
+    return continueLine(
+      `\n${bulletMatch[1]}${bulletMatch[2]}${bulletMatch[3]} `
+    );
   }
 
-  // 3. Ordered list
+  // 3. Ordered list (including quoted ordered lists `> 1. item` + sibling renumbering)
   const orderedMatch = text.match(SMART_ENTER_ORDERED_RE);
   if (orderedMatch && col >= orderedMatch[0].length) {
-    if (text.slice(orderedMatch[0].length).trim().length === 0) return clearLine();
+    const curNum = parseInt(orderedMatch[3], 10);
+    const delim = orderedMatch[4];
+    if (text.slice(orderedMatch[0].length).trim().length === 0) {
+      const renumber = buildOrderedRenumberChanges(
+        view.state.doc,
+        line.number,
+        orderedMatch[1],
+        orderedMatch[2],
+        delim,
+        curNum + 1,
+        curNum
+      );
+      return clearOrPeelQuote(orderedMatch[1], renumber);
+    }
+    const renumber = buildOrderedRenumberChanges(
+      view.state.doc,
+      line.number,
+      orderedMatch[1],
+      orderedMatch[2],
+      delim,
+      curNum + 1,
+      curNum + 2
+    );
     return continueLine(
-      `\n${orderedMatch[1]}${parseInt(orderedMatch[2], 10) + 1}${orderedMatch[3]} `
+      `\n${orderedMatch[1]}${orderedMatch[2]}${curNum + 1}${delim} `,
+      pos,
+      renumber
     );
   }
 
   // 4. Blockquote
   const quoteMatch = text.match(SMART_ENTER_QUOTE_RE);
   if (quoteMatch && col >= quoteMatch[0].length) {
-    if (text.slice(quoteMatch[0].length).trim().length === 0) return clearLine();
+    if (text.slice(quoteMatch[0].length).trim().length === 0) {
+      return clearOrPeelQuote();
+    }
     const prefix = quoteMatch[1].endsWith(' ')
       ? quoteMatch[1]
       : `${quoteMatch[1]} `;
@@ -618,8 +809,8 @@ export function handleTabIndent(
 
 const BACKSPACE_TASK_RE =
   /^((?:[ \t]*>[ \t]?)*[ \t]*)((?:[-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]*)$/;
-const BACKSPACE_BULLET_RE = /^([ \t]*)([-*+][ \t]+)$/;
-const BACKSPACE_ORDERED_RE = /^([ \t]*)(\d+[.)][ \t]+)$/;
+const BACKSPACE_BULLET_RE = /^((?:[ \t]*>[ \t]?)*[ \t]*)([-*+][ \t]+)$/;
+const BACKSPACE_ORDERED_RE = /^((?:[ \t]*>[ \t]?)*[ \t]*)(\d+[.)][ \t]+)$/;
 const BACKSPACE_HEADING_RE = /^([ \t]{0,3})(#{1,6}[ \t]+)$/;
 const BACKSPACE_QUOTE_RE = /^([ \t]*(?:>[ \t]?)*)(>[ \t]?)$/;
 
@@ -638,7 +829,7 @@ export function handleSmartBackspace(view: EditorView): boolean {
   const { cleanText, contentFrom } = stripLineBom(line);
   const col = pos - contentFrom;
   if (col <= 0) return false;
-  if (isLineInFrontmatterOrCodeFenceViaBlocks(view.state, line)) {
+  if (isPosInCodeOrFrontmatter(view.state, line, pos)) {
     return false;
   }
 

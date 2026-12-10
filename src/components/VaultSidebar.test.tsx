@@ -1806,4 +1806,66 @@ describe('VaultSidebar context menus', () => {
       raf.restore();
     }
   });
+
+  it('suppresses sticky hover class on scroll, pointerleave, and window blur until next pointermove, and keeps header create anchored to activePath parent after toggling other folders', async () => {
+    ensurePointerEvent();
+    useVaultStore.setState({
+      vaultPath: VAULT_ROOT,
+      vaultName: 'Vault',
+      activePath: `${VAULT_ROOT}/1. Now/note-a.md`,
+      tree: [
+        {
+          name: '1. Now',
+          path: `${VAULT_ROOT}/1. Now`,
+          isDir: true,
+          children: [
+            { name: 'note-a.md', path: `${VAULT_ROOT}/1. Now/note-a.md`, isDir: false, isMarkdown: true },
+          ],
+        },
+        {
+          name: '2. Context',
+          path: `${VAULT_ROOT}/2. Context`,
+          isDir: true,
+          children: [
+            { name: 'ctx.md', path: `${VAULT_ROOT}/2. Context/ctx.md`, isDir: false, isMarkdown: true },
+          ],
+        },
+      ],
+    });
+
+    const { container } = render(<VaultSidebar open />);
+    const tree = container.querySelector('.beread-file-tree') as HTMLElement;
+    const otherFolderRow = container.querySelector(`[data-node-path="${VAULT_ROOT}/2. Context"]`) as HTMLElement;
+    expect(tree).toBeTruthy();
+    expect(otherFolderRow).toBeTruthy();
+
+    // Scroll suppresses hover until pointer moves inside tree
+    fireEvent.scroll(tree);
+    expect(tree.classList.contains('is-hover-suppressed')).toBe(true);
+    fireEvent.pointerMove(tree);
+    expect(tree.classList.contains('is-hover-suppressed')).toBe(false);
+
+    // Window blur and pointerleave also suppress hover until next pointermove
+    fireEvent(window, new Event('blur'));
+    expect(tree.classList.contains('is-hover-suppressed')).toBe(true);
+    fireEvent.pointerMove(tree);
+    expect(tree.classList.contains('is-hover-suppressed')).toBe(false);
+
+    fireEvent.pointerLeave(tree);
+    expect(tree.classList.contains('is-hover-suppressed')).toBe(true);
+    fireEvent.pointerMove(tree);
+    expect(tree.classList.contains('is-hover-suppressed')).toBe(false);
+
+    // Toggling `2. Context` does not apply a persistent folder selection or hijack header 新建笔记 away from `1. Now`
+    fireEvent.click(otherFolderRow);
+    expect(otherFolderRow.classList.contains('is-folder-selected')).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '文档树操作' }));
+    fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: '新建笔记' }));
+    const input = screen.getByLabelText('新建笔记名称');
+    fireEvent.change(input, { target: { value: 'stay-in-now.md' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => {
+      expect(createNoteMock).toHaveBeenCalledWith('1. Now/stay-in-now.md');
+    });
+  });
 });

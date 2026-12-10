@@ -7,7 +7,12 @@ import {
   keymap,
 } from '@codemirror/view';
 import { defaultKeymap, history } from '@codemirror/commands';
-import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
+import {
+  deleteMarkupBackward,
+  insertNewlineContinueMarkupCommand,
+  markdown,
+  markdownLanguage,
+} from '@codemirror/lang-markdown';
 import { syntaxHighlighting } from '@codemirror/language';
 import {
   consumeModeSwitchViewportAnchor,
@@ -254,8 +259,21 @@ const BASE_EXTENSIONS = [
   sourceFindHighlightExtension,
   markdown({
     base: markdownLanguage,
+    addKeymap: false,
     extensions: [{ remove: ['SetextHeading'] }],
   }),
+  Prec.high(
+    keymap.of([
+      {
+        key: 'Enter',
+        run: insertNewlineContinueMarkupCommand({ nonTightLists: false }),
+      },
+      {
+        key: 'Backspace',
+        run: deleteMarkupBackward,
+      },
+    ])
+  ),
   syntaxHighlighting(markdownHighlighter),
   EditorView.contentAttributes.of({
     spellcheck: 'false',

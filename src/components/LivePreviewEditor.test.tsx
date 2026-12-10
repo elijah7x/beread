@@ -2833,4 +2833,89 @@ describe('LivePreviewEditor', () => {
       });
     }
   });
+
+  it('exits a single-item bullet/ordered/task list cleanly on the 2nd Enter keypress via CM6 keymap without inserting a loose-list blank line', () => {
+    setupDocument('一\n- 1');
+    const { container, unmount } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+
+    // Place caret at end of `- 1`
+    act(() => {
+      view.dispatch({ selection: { anchor: view.state.doc.length } });
+    });
+
+    // 1st real Enter keydown -> continues bullet list (`一\n- 1\n- `)
+    act(() => {
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(view.state.doc.toString()).toBe('一\n- 1\n- ');
+    expect(view.state.selection.main.head).toBe(view.state.doc.length);
+
+    // 2nd real Enter keydown -> immediately clears `- ` to column 0 (`一\n- 1\n`) without sinking/inserting `\n` above `- `
+    act(() => {
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(view.state.doc.toString()).toBe('一\n- 1\n');
+    expect(view.state.selection.main.head).toBe(view.state.doc.length);
+
+    // Real Backspace keydown right after `- ` also hits handleSmartBackspace instead of default deleteMarkupBackward
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: '- [ ] item' },
+        selection: { anchor: 5 },
+      });
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Backspace', code: 'Backspace', bubbles: true, cancelable: true })
+      );
+    });
+    expect(view.state.doc.toString()).toBe('item');
+
+    // Indented code block `    - ` is NOT cleared as an empty list item on Enter
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: '正文\n\n    - ' },
+        selection: { anchor: 10 },
+      });
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(view.state.doc.toString()).toContain('    - \n');
+
+    // Quoted bullet list `> - item` continues `> - ` on 1st Enter and peels to `> ` on 2nd Enter
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: '> - item' },
+        selection: { anchor: 8 },
+      });
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(view.state.doc.toString()).toBe('> - item\n> - ');
+    act(() => {
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(view.state.doc.toString()).toBe('> - item\n> ');
+
+    // Mid-list ordered Enter on `1. a\n2. b` inserts `2. ` and renumbers `2. b` -> `3. b`
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: '1. a\n2. b' },
+        selection: { anchor: 4 },
+      });
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(view.state.doc.toString()).toBe('1. a\n2. \n3. b');
+
+    unmount();
+  });
 });

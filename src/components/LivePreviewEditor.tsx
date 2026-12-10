@@ -1713,6 +1713,7 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
         }),
         markdown({
           base: markdownLanguage,
+          addKeymap: false,
           extensions: [{ remove: ['SetextHeading'] }],
         }),
         themeCompartmentRef.current.of(colorModeRef.current === 'dark' ? DARK_LP_THEME : LIGHT_LP_THEME),

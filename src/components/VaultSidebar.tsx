@@ -398,17 +398,6 @@ export function sortTreeNodes(nodes: TreeNode[], sortOrder: TreeSortOrder, isRoo
   return sortLevel(nodes, isRoot);
 }
 
-function findDirInTree(nodes: TreeNode[], targetPath: string): boolean {
-  const normTarget = normalizePosixPath(targetPath);
-  if (!normTarget) return false;
-  for (const node of nodes) {
-    if (!isDirNode(node)) continue;
-    if (normalizePosixPath(node.path) === normTarget) return true;
-    if (node.children?.length && findDirInTree(node.children, normTarget)) return true;
-  }
-  return false;
-}
-
 function getParentFolderInsideVault(filePath: string, vaultPath: string): string {
   const normalizedVault = normalizePosixPath(vaultPath);
   const parent = getParentDir(filePath);
@@ -730,7 +719,6 @@ interface TreeRowProps {
   isIcloudPlaceholder: boolean;
   sidebarOpen: boolean;
   isSelected: boolean;
-  isFolderSelected: boolean;
   isOpenInTab: boolean;
   isAncestor: boolean;
   isCreatingInside?: boolean;
@@ -744,7 +732,6 @@ interface TreeRowProps {
   renameError: string | null;
   isRenamingSubmitting: boolean;
   onToggleDir: (path: string) => void;
-  onSelectEmptyDir: (path: string) => void;
   onSelectFile: (path: string, options?: { newTab?: boolean }) => void;
   onStartRename: (path: string) => void;
   onChangeRenameDraft: (value: string) => void;
@@ -768,7 +755,6 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
   isIcloudPlaceholder,
   sidebarOpen,
   isSelected,
-  isFolderSelected,
   isOpenInTab,
   isAncestor,
   isCreatingInside = false,
@@ -782,7 +768,6 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
   renameError,
   isRenamingSubmitting,
   onToggleDir,
-  onSelectEmptyDir,
   onSelectFile,
   onStartRename,
   onChangeRenameDraft,
@@ -814,8 +799,7 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
   const handleRowActivate = (newTab = false) => {
     if (isRenaming) return;
     if (isDir) {
-      if (isEmptyDir) onSelectEmptyDir(path);
-      else onToggleDir(path);
+      if (!isEmptyDir) onToggleDir(path);
     } else if (newTab) {
       onSelectFile(path, { newTab: true });
     } else {
@@ -830,7 +814,6 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
     effectivelyEmpty ? 'is-empty-folder' : '',
     isAncestor ? 'is-ancestor' : '',
     isSelected ? 'is-selected' : '',
-    isFolderSelected ? 'is-folder-selected' : '',
     isOpenInTab ? 'is-open-in-tab' : '',
     isRenaming ? 'is-renaming' : '',
     isDragSource ? 'is-drag-source' : '',
@@ -1061,7 +1044,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
 
   const expandedKey = vaultPath ? `${EXPANDED_DIRS_STORAGE_PREFIX}${vaultPath}` : null;
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>(() => loadExpandedDirs(expandedKey));
-  const [selectedFolderPath, setSelectedFolderPath] = useState<string | null>(null);
   const [creatingState, setCreatingState] = useState<CreatingState>(null);
   const [createDraft, setCreateDraft] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
@@ -1119,7 +1101,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
     flushExpandedDirsWrite();
     loadedExpandedKeyRef.current = expandedKey;
     setExpandedDirs(loadExpandedDirs(expandedKey));
-    setSelectedFolderPath(null);
     cancelCreate();
     cancelRename();
     setMovingNode(null);
@@ -1172,12 +1153,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
           }
         }
         return changed ? next : prev;
-      });
-
-      setSelectedFolderPath((prev) => {
-        if (!prev) return prev;
-        const remapped = remapIfMatched(prev);
-        return remapped !== prev ? remapped : prev;
       });
     });
     return () => {
@@ -1248,6 +1223,38 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const vaultTriggerRef = useRef<HTMLButtonElement>(null);
   const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const hoverSuppressedRef = useRef(false);
+  const wasContextMenuOpenRef = useRef(false);
+
+  const suppressTreeHover = useCallback(() => {
+    hoverSuppressedRef.current = true;
+    fileTreeRef.current?.classList.add('is-hover-suppressed');
+  }, []);
+
+  const restoreTreeHover = useCallback(() => {
+    if (!hoverSuppressedRef.current) return;
+    hoverSuppressedRef.current = false;
+    fileTreeRef.current?.classList.remove('is-hover-suppressed');
+  }, []);
+
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.hidden) suppressTreeHover();
+    };
+    window.addEventListener('blur', suppressTreeHover);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('blur', suppressTreeHover);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [suppressTreeHover]);
+
+  useEffect(() => {
+    if (wasContextMenuOpenRef.current && !contextMenu) {
+      suppressTreeHover();
+    }
+    wasContextMenuOpenRef.current = contextMenu !== null;
+  }, [contextMenu, suppressTreeHover]);
 
   // Git & S3 sync state
   const [isSyncingGit, setIsSyncingGit] = useState(false);
@@ -1278,7 +1285,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   useEffect(() => {
     if (!isScratchMode) return;
     clearTransientEditing();
-    setSelectedFolderPath(null);
   }, [isScratchMode, clearTransientEditing]);
 
   useEffect(() => {
@@ -1515,18 +1521,12 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
 
   const toggleDir = useCallback((path: string) => {
     if (suppressNextClickRef.current) return;
-    setSelectedFolderPath(path);
     setExpandedDirs((prev) => ({ ...prev, [path]: !(prev[path] ?? false) }));
-  }, []);
-
-  const handleSelectEmptyDir = useCallback((path: string) => {
-    if (!suppressNextClickRef.current) setSelectedFolderPath(path);
   }, []);
 
   const handleSelectFile = useCallback(
     (path: string, options?: { newTab?: boolean }) => {
       if (suppressNextClickRef.current) return;
-      setSelectedFolderPath(null);
       void (options?.newTab ? openFile(path, { newTab: true }) : openFile(path));
     },
     [openFile]
@@ -1565,7 +1565,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
       }
       if (key === 'ArrowRight') {
         if (item.isDir && !item.isExpanded) {
-          setSelectedFolderPath(item.node.path);
           if (!item.isEmptyDir) setExpandedDirs((prev) => ({ ...prev, [item.node.path]: true }));
         } else if (item.isDir && item.isExpanded && rowIndex + 1 < items.length && items[rowIndex + 1].depth > item.depth) {
           focusTreeRowAtIndex(rowIndex + 1);
@@ -1573,7 +1572,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
         return;
       }
       if (item.isDir && item.isExpanded) {
-        setSelectedFolderPath(item.node.path);
         setExpandedDirs((prev) => ({ ...prev, [item.node.path]: false }));
       } else if (item.depth > 0) {
         for (let j = rowIndex - 1; j >= 0; j--) {
@@ -1598,7 +1596,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
       );
       if (parentDirPath) {
         expandDirWithAncestors(parentDirPath);
-        setSelectedFolderPath(parentDirPath);
         const parentIdx = visibleItemIndexByPathRef.current.get(parentDirPath);
         if (parentIdx !== undefined) scrollTreeIndexIntoView(parentIdx, { align: 'center', virtualOnly: true });
       }
@@ -1609,12 +1606,9 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
   );
 
   const handleHeaderCreateClick = (mode: 'note' | 'folder') => {
-    const targetParent =
-      selectedFolderPath && findDirInTree(sortedTree, selectedFolderPath)
-        ? selectedFolderPath
-        : activeFilePath
-          ? getParentFolderInsideVault(activeFilePath, vaultPath)
-          : '';
+    const targetParent = activeFilePath
+      ? getParentFolderInsideVault(activeFilePath, vaultPath)
+      : '';
     openCreateInParent(mode, targetParent, true);
   };
 
@@ -2153,7 +2147,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
         onSyncGit: () => { void handleSyncGit(); },
         onSyncS3: () => { void handleSyncS3(); },
         onOpenNewTab: (path) => {
-          setSelectedFolderPath(null);
           void openFile(path, { newTab: true });
         },
         onRevealInFinder: (path) => { void handleRevealInFinder(path); },
@@ -2466,18 +2459,15 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
             ref={fileTreeRef}
             className={`beread-file-tree${renamingNode ? ' is-renaming' : ''}${dragVisual ? ' is-dragging' : ''}`}
             role="tree"
-            onClick={(e) => {
-              if (!(e.target as HTMLElement).closest('.beread-tree-row, .beread-tree-create-wrap')) {
-                setSelectedFolderPath(null);
-              }
-            }}
             onContextMenu={(e) => {
               if ((e.target as HTMLElement).closest('.beread-tree-row, .beread-tree-create-wrap')) return;
               e.preventDefault();
-              setSelectedFolderPath(null);
               setContextMenu({ kind: 'root', x: e.clientX, y: e.clientY });
             }}
+            onPointerMove={restoreTreeHover}
+            onPointerLeave={suppressTreeHover}
             onScroll={(e) => {
+              suppressTreeHover();
               if (contextMenu) setContextMenu(null);
               if (!isVirtualized) return;
               const nextTop = e.currentTarget.scrollTop;
@@ -2521,7 +2511,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
                         isIcloudPlaceholder={Boolean(item.node.isIcloudPlaceholder)}
                         sidebarOpen={open}
                         isSelected={!item.isDir && activeFilePath === item.node.path}
-                        isFolderSelected={item.isDir && selectedFolderPath === item.node.path}
                         isOpenInTab={!item.isDir && openTabSet.has(item.node.path)}
                         isAncestor={item.isDir && activeAncestorPaths.has(item.node.path)}
                         isCreatingInside={isNestedCreateHere}
@@ -2535,7 +2524,6 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({
                         renameError={isRowRenaming ? renameError : null}
                         isRenamingSubmitting={isRowRenaming ? isRenamingSubmitting : false}
                         onToggleDir={toggleDir}
-                        onSelectEmptyDir={handleSelectEmptyDir}
                         onSelectFile={handleSelectFile}
                         onStartRename={handleStartRenameByPath}
                         onChangeRenameDraft={handleChangeRenameDraft}

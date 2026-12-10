@@ -66,7 +66,7 @@
 
 .beread-scratch-workspace .beread-scratch-row:hover .beread-tree-row-actions,
 .beread-scratch-workspace .beread-scratch-row:focus-visible .beread-tree-row-actions,
-.beread-scratch-workspace .beread-scratch-row:focus-within .beread-tree-row-actions {
+.beread-scratch-workspace .beread-scratch-row:has(.beread-tree-row-action-btn:focus-visible) .beread-tree-row-actions {
   opacity: 1;
   pointer-events: auto;
 }
@@ -891,16 +891,16 @@ html[data-color-mode='dark'] .beread-ic-hier {
   color: var(--beread-text-leaf-soft);
 }
 
-.beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):hover {
+.beread-file-tree:not(.is-hover-suppressed) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):hover {
   background-color: var(--beread-row-hover);
   color: var(--beread-text-primary);
 }
 
-.beread-tree-item-wrap > .beread-tree-row.is-folder.is-empty-folder:not(.is-renaming):not(.is-drop-target):not(.is-folder-selected):hover {
+.beread-file-tree:not(.is-hover-suppressed) .beread-tree-item-wrap > .beread-tree-row.is-folder.is-empty-folder:not(.is-renaming):not(.is-drop-target):hover {
   background-color: transparent;
 }
 
-.beread-tree-item-wrap > .beread-tree-row.is-file:not(.is-renaming):hover {
+.beread-file-tree:not(.is-hover-suppressed) .beread-tree-item-wrap > .beread-tree-row.is-file:not(.is-renaming):hover {
   color: var(--beread-text-primary);
 }
 
@@ -910,12 +910,7 @@ html[data-color-mode='dark'] .beread-ic-hier {
   font-weight: 550;
 }
 
-.beread-tree-row.is-folder-selected {
-  background-color: var(--beread-row-hover);
-  color: var(--beread-text-primary);
-}
-
-.beread-tree-item-wrap > .beread-tree-row.is-selected:not(.is-renaming):hover {
+.beread-file-tree:not(.is-hover-suppressed) .beread-tree-item-wrap > .beread-tree-row.is-selected:not(.is-renaming):hover {
   background-color: var(--beread-row-active);
 }
 
@@ -993,17 +988,17 @@ html[data-color-mode='dark'] .beread-ic-hier {
 }
 
 .beread-file-tree:not(.is-dragging) .beread-tree-row-actions.is-visible,
-.beread-file-tree:not(.is-dragging) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):hover .beread-tree-row-actions,
+.beread-file-tree:not(.is-dragging):not(.is-hover-suppressed) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):hover .beread-tree-row-actions,
 .beread-file-tree:not(.is-dragging) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):focus-visible .beread-tree-row-actions,
-.beread-file-tree:not(.is-dragging) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):focus-within .beread-tree-row-actions {
+.beread-file-tree:not(.is-dragging) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):has(.beread-tree-row-action-btn:focus-visible) .beread-tree-row-actions {
   opacity: 1;
   pointer-events: auto;
 }
 
 .beread-file-tree:not(.is-dragging) .beread-tree-trail:has(> .beread-tree-row-actions.is-visible) .beread-tree-count,
-.beread-file-tree:not(.is-dragging) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):hover .beread-tree-count,
+.beread-file-tree:not(.is-dragging):not(.is-hover-suppressed) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):hover .beread-tree-count,
 .beread-file-tree:not(.is-dragging) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):focus-visible .beread-tree-count,
-.beread-file-tree:not(.is-dragging) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):focus-within .beread-tree-count {
+.beread-file-tree:not(.is-dragging) .beread-tree-item-wrap > .beread-tree-row:not(.is-renaming):has(.beread-tree-row-action-btn:focus-visible) .beread-tree-count {
   opacity: 0;
   pointer-events: none;
 }
