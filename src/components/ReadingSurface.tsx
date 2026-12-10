@@ -15,6 +15,7 @@ import {
   type DetectedDocumentSegment,
   type MarkdownDocumentSegment,
 } from '../html_blocks/detector';
+import { estimateHtmlBlockHeight } from '../html_blocks/htmlHeightEstimate';
 import {
   collectMarkdownFootnoteRefs,
   createMarkdownProseChunkRenderer,
@@ -2765,10 +2766,17 @@ const ReadingDocumentBody = React.memo<ReadingDocumentBodyProps>(
       }
 
       followsParagraph = false;
+      const fallbackHeight = estimateHtmlBlockHeight(item.slice.rawHtml);
       const htmlEl = (
         <LazyHtmlBlockElement
           key={item.key}
-          fallback={<div className="beread-html-block" data-block-id={item.slice.blockId} style={{ minHeight: 48 }} />}
+          fallback={
+            <div
+              className="beread-html-block"
+              data-block-id={item.slice.blockId}
+              style={{ minHeight: fallbackHeight }}
+            />
+          }
           filePath={activeFilePath}
           slice={item.slice}
           editable={false}
@@ -2872,6 +2880,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
   const applyHtmlBlockPatch = useVaultStore((s) => s.applyHtmlBlockPatch);
   const selectFile = useVaultStore((s) => s.selectFile);
   const colorMode = useVaultStore((s) => s.colorMode);
+  const pageWidth = useVaultStore((s) => s.pageWidth);
   const colorModeRef = useRef(colorMode);
   colorModeRef.current = colorMode;
   const openFolderPicker = useVaultStore((s) => s.openFolderPicker);
@@ -2976,8 +2985,13 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
   const wheelActiveUntilRef = useRef(0);
   const wheelSettleTimerRef = useRef<number | null>(null);
   const shownRef = useRef<{ path: string | null; content: string }>({ path: null, content: '' });
-  const prevReusableChunksRef = useRef<{ path: string | null; bySliceKey: Map<string, ReusableSliceEntry> }>({
+  const prevReusableChunksRef = useRef<{
+    path: string | null;
+    estimatedColumnWidthPx: number;
+    bySliceKey: Map<string, ReusableSliceEntry>;
+  }>({
     path: null,
+    estimatedColumnWidthPx: 0,
     bySliceKey: new Map(),
   });
   const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
@@ -4085,7 +4099,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
 
   const renderPlan = useMemo<DocumentRenderPlan>(() => {
     const currentWikilinkScope = wikilinkScopeRef.current;
-    const currentEstimatedColumnWidthPx = getEstimatedColumnWidthPx(useVaultStore.getState().pageWidth);
+    const currentEstimatedColumnWidthPx = getEstimatedColumnWidthPx(pageWidth);
     const isSameFile = Boolean(activeFilePath && prevReusableChunksRef.current.path === activeFilePath);
 
     // Fast path for tab switches: render cached complete HTML synchronously to avoid a 1-frame flash.
@@ -4133,11 +4147,12 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
     };
 
     const cachedForPath = !isSameFile && activeFilePath ? documentRenderedItemsCache.get(activeFilePath) : undefined;
-    const prevReusableMap = isSameFile
-      ? prevReusableChunksRef.current.bySliceKey
-      : cachedForPath && cachedForPath.estimatedColumnWidthPx === currentEstimatedColumnWidthPx
-        ? cachedForPath.reusableBySliceKey
-        : null;
+    const prevReusableMap =
+      isSameFile && prevReusableChunksRef.current.estimatedColumnWidthPx === currentEstimatedColumnWidthPx
+        ? prevReusableChunksRef.current.bySliceKey
+        : cachedForPath && cachedForPath.estimatedColumnWidthPx === currentEstimatedColumnWidthPx
+          ? cachedForPath.reusableBySliceKey
+          : null;
 
     let syncChangedBlocks = 0;
     const withinSyncBudget = () => syncChangedBlocks < INITIAL_SYNC_BLOCK_BUDGET;
@@ -4306,7 +4321,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
     };
   }, [
     activeFilePath, renderContent, segments, docDefs, activeFileDiffs,
-    getRenderLineByteIndex, resolveAssetUrl, resolveWikilinkAsset, isNoteResolved, assetScope,
+    getRenderLineByteIndex, resolveAssetUrl, resolveWikilinkAsset, isNoteResolved, assetScope, pageWidth,
   ]);
 
   useInsertionEffect(() => {
@@ -4353,10 +4368,14 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
 
   useLayoutEffect(() => {
     if (!activeFilePath) {
-      prevReusableChunksRef.current = { path: null, bySliceKey: new Map() };
+      prevReusableChunksRef.current = { path: null, estimatedColumnWidthPx: 0, bySliceKey: new Map() };
       return;
     }
-    prevReusableChunksRef.current = { path: activeFilePath, bySliceKey: renderPlan.reusableBySliceKey };
+    prevReusableChunksRef.current = {
+      path: activeFilePath,
+      estimatedColumnWidthPx: renderPlan.estimatedColumnWidthPx,
+      bySliceKey: renderPlan.reusableBySliceKey,
+    };
     if (isRenderComplete && activeFileDiffs.length === 0) {
       documentRenderedItemsCache.set(activeFilePath, {
         content: renderContent,

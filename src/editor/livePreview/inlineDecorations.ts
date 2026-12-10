@@ -1216,7 +1216,7 @@ class ImageInlineWidget extends WidgetType {
     if (hasWidth && hasHeight) {
       img.style.width = `${this.widthPx}px`;
       img.style.maxWidth = '100%';
-      img.style.height = `${this.heightPx}px`;
+      img.style.height = 'auto';
       img.style.aspectRatio = `${this.widthPx} / ${this.heightPx}`;
     } else if (hasWidth) {
       img.style.width = `${this.widthPx}px`;
@@ -1225,9 +1225,13 @@ class ImageInlineWidget extends WidgetType {
         img.style.aspectRatio = `${natural.width} / ${natural.height}`;
       }
     } else if (hasHeight) {
-      img.style.height = `${this.heightPx}px`;
       if (natural && natural.width > 0 && natural.height > 0) {
+        img.style.width = `${Math.round((this.heightPx! * natural.width) / natural.height)}px`;
+        img.style.maxWidth = '100%';
+        img.style.height = 'auto';
         img.style.aspectRatio = `${natural.width} / ${natural.height}`;
+      } else {
+        img.style.height = `${this.heightPx}px`;
       }
     } else if (natural && natural.width > 0 && natural.height > 0) {
       img.width = natural.width;

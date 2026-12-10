@@ -1,4 +1,4 @@
-import React, { useLayoutEffect } from 'react';
+import React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { redo, undo } from '@codemirror/commands';
 import {
@@ -52,6 +52,7 @@ import { useVaultStore } from '../../stores/vaultStore';
 import { attachSmartTableFrame } from '../../utils/smartTableLayout';
 import { segmentMarkdownDocument } from '../../html_blocks/detector';
 import { HtmlBlockElement } from '../../html_blocks/HtmlBlockElement';
+import { estimateHtmlBlockHeight } from '../../html_blocks/htmlHeightEstimate';
 import type { HtmlBlockSlice, SurgicalPatchRequest, TreeNode } from '../../types';
 import {
   cycleColumnAlignment,
@@ -484,24 +485,8 @@ function holdMeasuredHeight(dom: HTMLElement, cacheKey: string): boolean {
   return false;
 }
 
-const HeldHeight: React.FC<{ el: HTMLElement; children: React.ReactNode }> = ({
-  el: targetEl,
-  children,
-}) => {
-  useLayoutEffect(() => {
-    targetEl.style.minHeight = '';
-    delete targetEl.dataset.heightPending;
-  }, [targetEl]);
-  return children;
-};
-
-const WIDGET_RESIZE_WHEEL_QUIET_MS = 120;
-
 interface WidgetResizeTracker {
   observer: ResizeObserver;
-  measureTimer: ReturnType<typeof setTimeout> | null;
-  lastWheelAt: number;
-  onWheel: () => void;
   lastHeights: WeakMap<Element, number>;
   destroyed: boolean;
 }
@@ -520,29 +505,6 @@ function ensureWidgetResizeTracker(view: EditorView): WidgetResizeTracker | null
   if (typeof ResizeObserver === 'undefined') return null;
   const existing = widgetResizeTrackers.get(view);
   if (existing && !existing.destroyed) return existing;
-
-  const scheduleMeasure = () => {
-    if (tracker.destroyed) return;
-    const remaining = WIDGET_RESIZE_WHEEL_QUIET_MS - (performance.now() - tracker.lastWheelAt);
-    if (remaining > 0) {
-      if (tracker.measureTimer === null) {
-        tracker.measureTimer = setTimeout(() => {
-          tracker.measureTimer = null;
-          scheduleMeasure();
-        }, Math.ceil(remaining));
-      }
-      return;
-    }
-    if (tracker.measureTimer !== null) {
-      clearTimeout(tracker.measureTimer);
-      tracker.measureTimer = null;
-    }
-    view.requestMeasure();
-  };
-
-  const onWheel = () => {
-    tracker.lastWheelAt = performance.now();
-  };
 
   const tracker: WidgetResizeTracker = {
     observer: new ResizeObserver((entries) => {
@@ -564,15 +526,11 @@ function ensureWidgetResizeTracker(view: EditorView): WidgetResizeTracker | null
           heightChanged = true;
         }
       }
-      if (heightChanged) scheduleMeasure();
+      if (heightChanged) view.requestMeasure();
     }),
-    measureTimer: null,
-    lastWheelAt: -Infinity,
-    onWheel,
     lastHeights: new WeakMap<Element, number>(),
     destroyed: false,
   };
-  view.scrollDOM.addEventListener('wheel', onWheel, { passive: true });
   widgetResizeTrackers.set(view, tracker);
   return tracker;
 }
@@ -581,11 +539,6 @@ function destroyWidgetResizeTracker(view: EditorView): void {
   const tracker = widgetResizeTrackers.get(view);
   if (!tracker) return;
   tracker.destroyed = true;
-  if (tracker.measureTimer !== null) {
-    clearTimeout(tracker.measureTimer);
-    tracker.measureTimer = null;
-  }
-  view.scrollDOM.removeEventListener('wheel', tracker.onWheel);
   tracker.observer.disconnect();
   widgetResizeTrackers.delete(view);
 }
@@ -1665,6 +1618,7 @@ class HtmlBlockWidget extends WidgetType {
   private readonly filePath: string;
   private readonly colorMode: RichMediaColorMode;
   private readonly contentHash: string;
+  private readonly fallbackHeight: number;
 
   constructor(
     private slice: HtmlBlockSlice,
@@ -1676,6 +1630,7 @@ class HtmlBlockWidget extends WidgetType {
     this.filePath = config.getFilePath();
     this.colorMode = config.getColorMode();
     this.contentHash = hashStringFnv1a(slice.rawHtml);
+    this.fallbackHeight = estimateHtmlBlockHeight(slice.rawHtml);
   }
 
   private get heightCacheKey(): string {
@@ -1683,7 +1638,7 @@ class HtmlBlockWidget extends WidgetType {
   }
 
   get estimatedHeight(): number {
-    return getCachedWidgetHeight(this.heightCacheKey, 180);
+    return getCachedWidgetHeight(this.heightCacheKey, this.fallbackHeight);
   }
 
   eq(other: HtmlBlockWidget): boolean {
@@ -1746,8 +1701,24 @@ class HtmlBlockWidget extends WidgetType {
         );
       },
       onOpenLink: state.config.onOpenLink,
+      onContentMounted: () => {
+        const cacheKey = this.heightCacheKey;
+        const heldHeight = parseFloat(wrapper.style.minHeight) || 0;
+        wrapper.style.minHeight = '';
+        delete wrapper.dataset.heightPending;
+        if (!wrapper.isConnected) return;
+        const rectHeight = wrapper.getBoundingClientRect().height;
+        if (rectHeight > 0) {
+          const prevCached = measuredWidgetHeights.get(cacheKey);
+          cacheMeasuredWidgetHeight(cacheKey, rectHeight);
+          const baseline = prevCached ?? heldHeight;
+          if (Math.abs(rectHeight - baseline) > 1) {
+            state.view.requestMeasure();
+          }
+        }
+      },
     });
-    state.root.render(React.createElement(HeldHeight, { el: wrapper, children: block }));
+    state.root.render(block);
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -1755,8 +1726,8 @@ class HtmlBlockWidget extends WidgetType {
     wrapper.dataset.blockId = this.slice.blockId;
     if (!holdMeasuredHeight(wrapper, this.heightCacheKey)) {
       wrapper.style.minHeight = `${this.estimatedHeight}px`;
-      wrapper.dataset.heightPending = 'true';
     }
+    wrapper.dataset.heightPending = 'true';
 
     const state: HtmlBlockDomState = {
       root: createRoot(wrapper),
@@ -1775,7 +1746,7 @@ class HtmlBlockWidget extends WidgetType {
 
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
     const state = htmlBlockDomStates.get(dom);
-    if (!state) return false;
+    if (!state || state.slice.blockId !== this.slice.blockId) return false;
     state.view = view;
     state.config = this.config;
     state.slice = this.slice;
@@ -3654,7 +3625,7 @@ class DiagramBlockWidget extends WidgetType {
 
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
     const state = diagramDomStates.get(dom);
-    if (!state) return false;
+    if (!state || state.blockKey !== this.block.key) return false;
     const needsRender =
       state.diagramKind !== this.block.diagramKind ||
       state.code !== this.block.code ||

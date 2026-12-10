@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useLayoutEffect } from 'react';
 import { act } from '@testing-library/react';
 import { EditorSelection, EditorState, Text } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
@@ -41,6 +41,9 @@ vi.mock('../../html_blocks/HtmlBlockElement', () => {
   const MockHtmlBlockElement: React.FC<HtmlBlockElementProps> = (props) => {
     htmlBlockRenderCount.value += 1;
     latestHtmlPropsByDom.current.push(props);
+    useLayoutEffect(() => {
+      props.onContentMounted?.();
+    }, [props.slice.rawHtml]);
     useEffect(() => {
       htmlBlockMountCount.value += 1;
       return () => {
@@ -377,6 +380,48 @@ describe('blockWidgets: HTML block stability and patch byte-offset shifting (ste
       initialProps.slice.fileStartByte + 'Line 1\nLine 2\n'.length
     );
   });
+
+  it('clears pending minHeight on mount and does not cross-recycle DOM across distinct HTML blockIds', () => {
+    const config = createConfig();
+    const doc = '<div>Short badge</div>\n\nParagraph\n\n<div>Second card</div>\n';
+
+    let view!: EditorView;
+    let parent!: HTMLElement;
+    act(() => {
+      const mounted = mountView(doc, config, 12);
+      view = mounted.view;
+      parent = mounted.parent;
+    });
+
+    const blocksBefore = Array.from(
+      parent.querySelectorAll<HTMLElement>('.beread-lp-html-block')
+    );
+    expect(blocksBefore).toHaveLength(2);
+    expect(blocksBefore[0].dataset.blockId).toBe('blk-0');
+    expect(blocksBefore[0].style.minHeight).toBe('');
+    expect(blocksBefore[0].dataset.heightPending).toBeUndefined();
+    const firstBlockDom = blocksBefore[0];
+    const secondBlockDom = blocksBefore[1];
+    expect(secondBlockDom.dataset.blockId).toBe('blk-1');
+
+    // Collect live HtmlBlockWidget instances and verify cross-block updateDOM returns false
+    const htmlWidgets: Array<{ updateDOM: (dom: HTMLElement, view: EditorView) => boolean }> = [];
+    for (const source of view.state.facet(EditorView.decorations)) {
+      const set = typeof source === 'function' ? source(view) : source;
+      set.between(0, view.state.doc.length, (_from, _to, deco) => {
+        const w = (deco.spec as { widget?: { updateDOM?: (dom: HTMLElement, view: EditorView) => boolean } }).widget;
+        if (w && w.constructor.name === 'HtmlBlockWidget' && typeof w.updateDOM === 'function') {
+          htmlWidgets.push(w as { updateDOM: (dom: HTMLElement, view: EditorView) => boolean });
+        }
+      });
+    }
+    expect(htmlWidgets).toHaveLength(2);
+    expect(htmlWidgets[1].updateDOM(firstBlockDom, view)).toBe(false);
+    expect(firstBlockDom.dataset.blockId).toBe('blk-0');
+    act(() => {
+      expect(htmlWidgets[0].updateDOM(firstBlockDom, view)).toBe(true);
+    });
+  });
 });
 
 describe('blockWidgets: per-document scan cache and incremental block mapping (step 4)', () => {
@@ -672,7 +717,7 @@ describe('blockWidgets: tables width measurement, smart-table stability, and fil
       };
 
       expect(getFirstWidgetEstimatedHeight(stateA)).toBe(420);
-      expect(getFirstWidgetEstimatedHeight(stateB)).toBe(160);
+      expect(getFirstWidgetEstimatedHeight(stateB)).toBe(120);
     } finally {
       globalThis.ResizeObserver = OriginalRO;
     }

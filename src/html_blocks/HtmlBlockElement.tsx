@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVaultStore } from '../stores/vaultStore';
 import type {
   EditableCheckboxBinding,
@@ -11,6 +11,7 @@ import {
   parseHtmlBlockBindings,
   sanitizeHtmlBlockForDisplay,
 } from './astParser';
+import { estimateHtmlBlockHeight } from './htmlHeightEstimate';
 import { replaceUtf8ByteRange, utf8ByteLength } from './offsetMapper';
 import {
   escapeMinimalHtmlText,
@@ -31,6 +32,7 @@ export interface HtmlBlockElementProps {
   onAskAiForBlock: (slice: HtmlBlockSlice, focusedNodeText?: string | null) => void;
   onOpenLink?: (href: string) => void;
   onExitBlock?: (direction: 'before' | 'after' | 'escape') => void;
+  onContentMounted?: () => void;
 }
 
 const IME_POST_COMPOSITION_GUARD_MS = 100;
@@ -281,11 +283,28 @@ export const SHADOW_EDIT_CSS = `
   outline: 1.5px solid var(--beread-accent-primary, #3b82f6);
   outline-offset: 2px;
   background: var(--beread-accent-soft, rgba(59, 130, 246, 0.07));
+  caret-color: transparent;
 }
 :host([data-editable='true']) [data-beread-text-id][data-beread-stale-draft="true"] {
   outline: 1.5px solid var(--beread-status-danger, #dc2626);
   outline-offset: 2px;
   background: rgba(220, 38, 38, 0.08);
+}
+@keyframes beread-shadow-caret-blink {
+  0%, 54% { opacity: 1; }
+  55%, 100% { opacity: 0; }
+}
+.beread-shadow-caret {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1.5px;
+  border-radius: 1px;
+  pointer-events: none;
+  user-select: none;
+  z-index: 2147483647;
+  display: none;
+  animation: beread-shadow-caret-blink 1.06s step-end infinite;
 }
 `;
 
@@ -647,6 +666,266 @@ function collectTextNodes(span: HTMLElement, nonEmptyOnly = false): Text[] {
 function setSelectionRange(selection: Selection, range: Range): void {
   selection.removeAllRanges();
   selection.addRange(range);
+  if (
+    typeof ShadowRoot !== 'undefined' &&
+    range.startContainer.getRootNode() instanceof ShadowRoot
+  ) {
+    const applied = selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+    if (
+      !applied ||
+      applied.startContainer !== range.startContainer ||
+      applied.startOffset !== range.startOffset
+    ) {
+      const selWithBase = selection as Selection & {
+        setBaseAndExtent?: (
+          anchorNode: Node,
+          anchorOffset: number,
+          focusNode: Node,
+          focusOffset: number
+        ) => void;
+      };
+      if (typeof selWithBase.setBaseAndExtent === 'function') {
+        try {
+          selWithBase.setBaseAndExtent(
+            range.startContainer,
+            range.startOffset,
+            range.endContainer,
+            range.endOffset
+          );
+        } catch {
+          // Ignore when synthetic test nodes reject setBaseAndExtent
+        }
+      }
+    }
+  }
+}
+
+function measureCodePointRect(textNode: Text, idx: number): DOMRect | null {
+  const text = textNode.data;
+  if (idx < 0 || idx >= text.length) return null;
+  const [charStart, charEnd] = getCodePointSpan(text, idx);
+  const ch = text[charStart];
+  if (ch === '\n' || ch === '\r') return null;
+  const probe = document.createRange();
+  probe.setStart(textNode, charStart);
+  probe.setEnd(textNode, charEnd);
+  const rect =
+    Array.from(probe.getClientRects()).find((r) => r.height > 0) ?? probe.getBoundingClientRect();
+  return rect.height > 0 ? rect : null;
+}
+
+function isStrongRtlCodePoint(cp: number): boolean {
+  return (
+    cp === 0x061c ||
+    cp === 0x200f ||
+    (cp >= 0x0590 && cp <= 0x08ff) ||
+    (cp >= 0xfb1d && cp <= 0xfdff) ||
+    (cp >= 0xfe70 && cp <= 0xfefe) ||
+    (cp >= 0x10800 && cp <= 0x10fff) ||
+    (cp >= 0x1e800 && cp <= 0x1efff)
+  );
+}
+
+function isStrongLtrCodePoint(cp: number): boolean {
+  return (
+    cp === 0x200e ||
+    (cp >= 0x0041 && cp <= 0x005a) ||
+    (cp >= 0x0061 && cp <= 0x007a) ||
+    (cp >= 0x00c0 && cp <= 0x02b8) ||
+    (cp >= 0x0370 && cp <= 0x052f) ||
+    (cp >= 0x0900 && cp <= 0x1fff) ||
+    (cp >= 0x2e80 && cp <= 0xd7ff) ||
+    (cp >= 0xf900 && cp <= 0xfb17) ||
+    (cp >= 0x11000 && cp <= 0x1e7ff) ||
+    cp >= 0x1f000
+  );
+}
+
+function resolveCodePointRtl(text: string, charStart: number, baseRtl: boolean): boolean {
+  const cp = text.codePointAt(charStart) ?? 0;
+  if (isStrongRtlCodePoint(cp)) return true;
+  if (isStrongLtrCodePoint(cp)) return false;
+
+  for (let idx = charStart - 1; idx >= 0; ) {
+    const [prevIdx] = getCodePointSpan(text, idx);
+    const prevCh = text[prevIdx];
+    if (prevCh === '\n' || prevCh === '\r') break;
+    const prevCp = text.codePointAt(prevIdx) ?? 0;
+    if (isStrongRtlCodePoint(prevCp)) return true;
+    if (isStrongLtrCodePoint(prevCp)) return false;
+    idx = prevIdx - 1;
+  }
+  return baseRtl;
+}
+
+function clipCaretBoxToScrollAncestors(
+  box: { left: number; top: number; height: number },
+  span: HTMLElement,
+  stopRoot: HTMLElement
+): { left: number; top: number; height: number } | null {
+  let minX = -Infinity;
+  let maxX = Infinity;
+  let minY = -Infinity;
+  let maxY = Infinity;
+
+  for (
+    let el: HTMLElement | null = span.parentElement;
+    el && el !== stopRoot.parentElement;
+    el = el.parentElement
+  ) {
+    const style = getComputedStyle(el);
+    const clipX = style.overflowX && style.overflowX !== 'visible';
+    const clipY = style.overflowY && style.overflowY !== 'visible';
+    if (!clipX && !clipY) continue;
+
+    const r = el.getBoundingClientRect();
+    if (clipX && (r.width > 0 || el.clientWidth > 0)) {
+      const leftEdge = el.clientWidth > 0 ? r.left + el.clientLeft : r.left;
+      const rightEdge = el.clientWidth > 0 ? leftEdge + el.clientWidth : r.right;
+      minX = Math.max(minX, leftEdge);
+      maxX = Math.min(maxX, rightEdge);
+    }
+    if (clipY && (r.height > 0 || el.clientHeight > 0)) {
+      const topEdge = el.clientHeight > 0 ? r.top + el.clientTop : r.top;
+      const bottomEdge = el.clientHeight > 0 ? topEdge + el.clientHeight : r.bottom;
+      minY = Math.max(minY, topEdge);
+      maxY = Math.min(maxY, bottomEdge);
+    }
+  }
+
+  if (box.left < minX - 0.5 || box.left > maxX + 0.5) return null;
+  const clippedTop = Math.max(box.top, minY);
+  const clippedBottom = Math.min(box.top + box.height, maxY);
+  if (clippedBottom - clippedTop <= 1) return null;
+  return { left: box.left, top: clippedTop, height: clippedBottom - clippedTop };
+}
+
+export function computeShadowCaretBox(
+  shadow: ShadowRoot,
+  span: HTMLElement,
+  opts: { preferUpstream: boolean; lastPointerPt: { x: number; y: number } | null }
+): { left: number; top: number; height: number } | null {
+  const range = resolveRangeInSpan(shadow, span);
+  if (!range || !range.collapsed) return null;
+
+  const cs = getComputedStyle(span);
+  const baseRtl = cs.direction === 'rtl';
+  const fontSize = parseFloat(cs.fontSize) || 13;
+  const lineHeight = parseFloat(cs.lineHeight) || fontSize * 1.4;
+  const fallbackGlyphH = Math.round(fontSize * 1.18 * 10) / 10;
+
+  const resolveLineStartX = (rect: DOMRect): number => {
+    const padLeft = parseFloat(cs.paddingLeft) || 0;
+    const padRight = parseFloat(cs.paddingRight) || 0;
+    const align = cs.textAlign;
+    if (align === 'center') return rect.left + rect.width / 2;
+    const alignRight =
+      align === 'right' ||
+      (align === 'end' && !baseRtl) ||
+      ((align === 'start' || !align || align === 'auto') && baseRtl);
+    if (alignRight) {
+      return Math.max(rect.left + padLeft, rect.right - padRight);
+    }
+    return rect.left + padLeft;
+  };
+
+  let targetNode: Node = range.startContainer;
+  let targetOffset = range.startOffset;
+
+  if (targetNode.nodeType !== Node.TEXT_NODE) {
+    const nonEmptyTextNodes = collectTextNodes(span, true);
+    if (nonEmptyTextNodes.length > 0) {
+      if (targetOffset <= 0) {
+        targetNode = nonEmptyTextNodes[0];
+        targetOffset = 0;
+      } else {
+        const last = nonEmptyTextNodes[nonEmptyTextNodes.length - 1];
+        targetNode = last;
+        targetOffset = last.data.length;
+      }
+    } else {
+      const spanRect = span.getBoundingClientRect();
+      if (spanRect.height <= 0 && spanRect.width <= 0) return null;
+      return {
+        left: resolveLineStartX(spanRect),
+        top: spanRect.top + Math.max(0, (spanRect.height - fallbackGlyphH) / 2),
+        height: fallbackGlyphH,
+      };
+    }
+  }
+
+  const textNode = targetNode as Text;
+  const text = textNode.data;
+  const clampedOffset = alignUtf16Boundary(text, targetOffset);
+  const prevStart = clampedOffset > 0 ? getCodePointSpan(text, clampedOffset - 1)[0] : -1;
+  const prevCh = prevStart >= 0 ? text[prevStart] : '';
+  const nextCh = clampedOffset < text.length ? text[clampedOffset] : '';
+  const prevRect =
+    prevStart >= 0 && prevCh !== '\n' && prevCh !== '\r'
+      ? measureCodePointRect(textNode, prevStart)
+      : null;
+  const nextRect =
+    clampedOffset < text.length && nextCh !== '\n' && nextCh !== '\r'
+      ? measureCodePointRect(textNode, clampedOffset)
+      : null;
+  const prevIsRtl = prevStart >= 0 ? resolveCodePointRtl(text, prevStart, baseRtl) : baseRtl;
+  const nextIsRtl = clampedOffset < text.length ? resolveCodePointRtl(text, clampedOffset, baseRtl) : baseRtl;
+  const prevTrailingX = prevRect ? (prevIsRtl ? prevRect.left : prevRect.right) : 0;
+  const nextLeadingX = nextRect ? (nextIsRtl ? nextRect.right : nextRect.left) : 0;
+
+  if (prevRect && nextRect && Math.abs(nextRect.top - prevRect.top) > 4) {
+    let usePrev = opts.preferUpstream;
+    if (opts.lastPointerPt) {
+      const midY = (prevRect.bottom + nextRect.top) / 2;
+      usePrev = opts.lastPointerPt.y < midY;
+    }
+    return usePrev
+      ? { left: prevTrailingX, top: prevRect.top, height: prevRect.height }
+      : { left: nextLeadingX, top: nextRect.top, height: nextRect.height };
+  }
+
+  const cr =
+    Array.from(range.getClientRects()).find((r) => r.height > 0) ?? range.getBoundingClientRect();
+
+  if (prevRect && nextRect && prevIsRtl !== nextIsRtl) {
+    const bidiX =
+      cr.height > 0 && Math.abs(cr.top - nextRect.top) <= 4
+        ? cr.left
+        : prevIsRtl === baseRtl
+          ? prevTrailingX
+          : nextLeadingX;
+    return { left: bidiX, top: nextRect.top, height: nextRect.height };
+  }
+  if (nextRect) {
+    return { left: nextLeadingX, top: nextRect.top, height: nextRect.height };
+  }
+  if (prevRect && prevCh !== '\n' && prevCh !== '\r') {
+    return { left: prevTrailingX, top: prevRect.top, height: prevRect.height };
+  }
+
+  if (prevCh === '\n' || prevCh === '\r') {
+    const beforeNlIdx = prevStart > 0 ? getCodePointSpan(text, prevStart - 1)[0] : -1;
+    const beforeNlRect = beforeNlIdx >= 0 ? measureCodePointRect(textNode, beforeNlIdx) : null;
+    const spanRect = span.getBoundingClientRect();
+    return {
+      left: resolveLineStartX(spanRect),
+      top: beforeNlRect
+        ? beforeNlRect.top + lineHeight
+        : cr.height > 0
+          ? cr.bottom - fallbackGlyphH
+          : spanRect.top,
+      height: beforeNlRect ? beforeNlRect.height : fallbackGlyphH,
+    };
+  }
+  if (cr.height > 0) {
+    const cappedH = Math.min(cr.height, fallbackGlyphH);
+    return {
+      left: cr.left,
+      top: cr.height > fallbackGlyphH * 1.25 ? cr.bottom - cappedH : cr.top,
+      height: cappedH,
+    };
+  }
+  return null;
 }
 
 function setCollapsedCaret(selection: Selection, node: Node, offset: number): void {
@@ -759,6 +1038,25 @@ export function placeCaretAtPoint(
       if (pos && span.contains(pos.offsetNode)) {
         setCollapsedCaret(selection, pos.offsetNode, pos.offset);
         return;
+      }
+    }
+
+    const docWithCaretPos = document as Document & {
+      caretPositionFromPoint?: (
+        x: number,
+        y: number,
+        options?: { shadowRoots?: ShadowRoot[] }
+      ) => { offsetNode: Node; offset: number } | null;
+    };
+    if (typeof docWithCaretPos.caretPositionFromPoint === 'function') {
+      try {
+        const pos = docWithCaretPos.caretPositionFromPoint(clientX, clientY, { shadowRoots: [shadow] });
+        if (pos && span.contains(pos.offsetNode)) {
+          setCollapsedCaret(selection, pos.offsetNode, pos.offset);
+          return;
+        }
+      } catch {
+        // Fall through when options bag is unsupported
       }
     }
 
@@ -953,11 +1251,13 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
   onAskAiForBlock,
   onOpenLink,
   onExitBlock,
+  onContentMounted,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const shadowRef = useRef<ShadowRoot | null>(null);
   const rootContainerRef = useRef<HTMLDivElement | null>(null);
   const styleElRef = useRef<HTMLStyleElement | null>(null);
+  const syncShadowCaretRef = useRef<(() => void) | null>(null);
 
   const [showRaw, setShowRaw] = useState(false);
   const [rawDraft, setRawDraft] = useState(slice.rawHtml);
@@ -1008,7 +1308,9 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
   const onAskAiRef = useRef(onAskAiForBlock);
   const onOpenLinkRef = useRef(onOpenLink);
   const onExitBlockRef = useRef(onExitBlock);
+  const onContentMountedRef = useRef(onContentMounted);
   const editableRef = useRef(editable);
+  const estimatedHeight = useMemo(() => estimateHtmlBlockHeight(rawHtml), [rawHtml]);
 
   filePathRef.current = filePath;
   sliceRawHtmlRef.current = rawHtml;
@@ -1018,6 +1320,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
   onAskAiRef.current = onAskAiForBlock;
   onOpenLinkRef.current = onOpenLink;
   onExitBlockRef.current = onExitBlock;
+  onContentMountedRef.current = onContentMounted;
   editableRef.current = editable;
 
   useEffect(() => {
@@ -1030,7 +1333,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
     }
   }, [slice.rawHtml]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!editable) {
       isRawComposingRef.current = false;
       pendingSwitchTargetRef.current = null;
@@ -1047,16 +1350,17 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
         activeOriginalTextRef.current = null;
       }
       if (!staleDraftRef.current) setStaleDraftNotice(null);
+      syncShadowCaretRef.current?.();
     }
   }, [editable]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     bindingsRef.current = parsed.bindings;
     checkboxBindingsRef.current = parsed.checkboxBindings;
   }, [parsed]);
 
-  // Mount Shadow DOM once
-  useEffect(() => {
+  // Mount Shadow DOM synchronously before paint so CodeMirror never measures an empty host.
+  useLayoutEffect(() => {
     const host = hostRef.current;
     if (!host) return;
 
@@ -1075,6 +1379,64 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
     // :host containment and let `position: fixed` descendants escape over host chrome.
     rootEl.style.setProperty('contain', 'layout', 'important');
     rootContainerRef.current = rootEl;
+
+    let caretEl = shadow.querySelector('div.beread-shadow-caret') as HTMLDivElement | null;
+    if (!caretEl) {
+      caretEl = document.createElement('div');
+      caretEl.className = 'beread-shadow-caret';
+      caretEl.setAttribute('aria-hidden', 'true');
+      shadow.appendChild(caretEl);
+    }
+
+    let isWindowFocused =
+      typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+        ? document.hasFocus()
+        : true;
+    let preferUpstreamCaret = false;
+    let lastCaretPointerPt: { x: number; y: number } | null = null;
+
+    const hideShadowCaret = () => {
+      if (caretEl) caretEl.style.display = 'none';
+    };
+
+    const syncShadowCaret = (resetBlink = true) => {
+      if (!caretEl || !editableRef.current || !isWindowFocused) {
+        hideShadowCaret();
+        return;
+      }
+      const activeSpan = activeSpanRef.current;
+      if (
+        !activeSpan ||
+        !rootEl?.contains(activeSpan) ||
+        activeSpan.getAttribute('contenteditable') !== 'plaintext-only' ||
+        (shadow.activeElement && shadow.activeElement !== activeSpan)
+      ) {
+        hideShadowCaret();
+        return;
+      }
+      const rawBox = computeShadowCaretBox(shadow, activeSpan, {
+        preferUpstream: preferUpstreamCaret,
+        lastPointerPt: lastCaretPointerPt,
+      });
+      const box = rawBox && rootEl ? clipCaretBoxToScrollAncestors(rawBox, activeSpan, rootEl) : rawBox;
+      if (!box || box.height <= 0) {
+        hideShadowCaret();
+        return;
+      }
+      const hostRect = host.getBoundingClientRect();
+      const spanColor = getComputedStyle(activeSpan).color;
+      caretEl.style.backgroundColor = spanColor || 'var(--beread-text-primary, #1d1f23)';
+      caretEl.style.left = `${box.left - hostRect.left - 0.5}px`;
+      caretEl.style.top = `${box.top - hostRect.top}px`;
+      caretEl.style.height = `${box.height}px`;
+      caretEl.style.display = 'block';
+      if (resetBlink) {
+        caretEl.style.animation = 'none';
+        void caretEl.offsetWidth;
+        caretEl.style.animation = '';
+      }
+    };
+    syncShadowCaretRef.current = () => syncShadowCaret(true);
 
     const queueOwnExpectedRawHtml = (localStartByte: number, localEndByte: number, newUtf8: string): string | null => {
       try {
@@ -1164,6 +1526,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
       }
       span.removeAttribute('data-beread-stale-draft');
       span.removeAttribute('contenteditable');
+      hideShadowCaret();
     };
 
     const commitSpan = (span: HTMLElement): boolean => {
@@ -1179,6 +1542,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
         span.setAttribute('data-beread-stale-draft', 'true');
         if (activeSpanRef.current === span) activeSpanRef.current = null;
         span.removeAttribute('contenteditable');
+        hideShadowCaret();
         reportExternalWriteConflict();
         return false;
       }
@@ -1189,6 +1553,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
         activeOriginalTextRef.current = null;
       }
       span.removeAttribute('contenteditable');
+      hideShadowCaret();
       if (!textId) return true;
 
       const bindingIndex = bindingsRef.current.findIndex((b) => b.nodeId === textId);
@@ -1287,6 +1652,9 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
     };
 
     const handlePointerDown = (e: PointerEvent) => {
+      isWindowFocused = true;
+      lastCaretPointerPt = { x: e.clientX, y: e.clientY };
+      preferUpstreamCaret = false;
       if (!editableRef.current || e.button !== 0 || e.metaKey || e.ctrlKey) {
         pendingSwitchTargetRef.current = null;
         return;
@@ -1364,6 +1732,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
         span.focus({ preventScroll: true });
         placeCaretAtPoint(shadow, span, e.clientX, e.clientY);
       }
+      syncShadowCaret();
     };
 
     const handleAuxClick = (e: MouseEvent) => {
@@ -1400,7 +1769,13 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      isWindowFocused = true;
+      lastCaretPointerPt = null;
       const span = activeSpanRef.current;
+      const isRtlSpan = span ? getComputedStyle(span).direction === 'rtl' : false;
+      preferUpstreamCaret =
+        e.key === 'End' ||
+        (e.metaKey && (isRtlSpan ? e.key === 'ArrowLeft' : e.key === 'ArrowRight'));
       if (!span || e.isComposing || isComposingRef.current || e.keyCode === 229) return;
 
       if (e.key === 'Escape') {
@@ -1459,13 +1834,57 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
       if (activeSpanRef.current !== target) return;
       if (isComposingRef.current) {
         pendingCommitAfterCompositionRef.current = target;
+        hideShadowCaret();
         return;
       }
       commitSpan(target);
+      hideShadowCaret();
     };
+
+    const handleInputOrKeyUp = () => {
+      isWindowFocused = true;
+      syncShadowCaret();
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      lastCaretPointerPt = { x: e.clientX, y: e.clientY };
+      syncShadowCaret();
+    };
+
+    const handleFocusIn = () => {
+      isWindowFocused = true;
+      syncShadowCaret();
+    };
+
+    const handleSelectionChange = () => {
+      if (activeSpanRef.current) syncShadowCaret();
+    };
+
+    const handleWindowFocus = () => {
+      isWindowFocused = true;
+      if (activeSpanRef.current) syncShadowCaret();
+    };
+
+    const handleWindowBlur = () => {
+      isWindowFocused = false;
+      hideShadowCaret();
+    };
+
+    const handleInnerScroll = () => {
+      if (activeSpanRef.current) syncShadowCaret(false);
+    };
+
+    const caretResizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            if (activeSpanRef.current) syncShadowCaret(false);
+          })
+        : null;
+    caretResizeObserver?.observe(host);
 
     const listeners: Array<[string, EventListener]> = [
       ['pointerdown', handlePointerDown as EventListener],
+      ['pointerup', handlePointerUp as EventListener],
       ['click', handleClick as EventListener],
       ['auxclick', handleAuxClick as EventListener],
       ['submit', handleSubmit],
@@ -1474,19 +1893,32 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
       ['compositionend', handleCompositionEnd],
       ['paste', handlePaste as EventListener],
       ['keydown', handleKeyDown as EventListener],
+      ['keyup', handleInputOrKeyUp],
+      ['input', handleInputOrKeyUp],
+      ['focusin', handleFocusIn],
       ['focusout', handleFocusOut as EventListener],
     ];
     for (const [ev, fn] of listeners) rootEl.addEventListener(ev, fn);
+    rootEl.addEventListener('scroll', handleInnerScroll, { capture: true, passive: true });
+    document.addEventListener('selectionchange', handleSelectionChange);
+    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('blur', handleWindowBlur);
 
     return () => {
       cleanupColorModeSync();
       commitSpanRef.current = null;
+      syncShadowCaretRef.current = null;
+      caretResizeObserver?.disconnect();
+      document.removeEventListener('selectionchange', handleSelectionChange);
+      window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('blur', handleWindowBlur);
+      rootEl?.removeEventListener('scroll', handleInnerScroll, true);
       for (const [ev, fn] of listeners) rootEl?.removeEventListener(ev, fn);
     };
   }, []);
 
-  // Update bridge CSS inside Shadow DOM (prefer shared adoptedStyleSheets, fallback to <style>)
-  useEffect(() => {
+  // Update bridge CSS inside Shadow DOM synchronously before paint
+  useLayoutEffect(() => {
     const shadow = shadowRef.current;
     if (!shadow) return;
 
@@ -1519,8 +1951,8 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
     styleEl.textContent = cssParts.join('\n');
   }, [bridgeCss, editable]);
 
-  // Update sanitized HTML inside Shadow DOM, preserving in-flight self-edits and surfacing external conflicts.
-  useEffect(() => {
+  // Update sanitized HTML inside Shadow DOM synchronously before paint, preserving in-flight self-edits.
+  useLayoutEffect(() => {
     const rootEl = rootContainerRef.current;
     if (!rootEl) return;
 
@@ -1667,6 +2099,9 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
       }
     }
 
+    syncShadowCaretRef.current?.();
+    onContentMountedRef.current?.();
+
     return () => {
       if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(rafId);
@@ -1698,6 +2133,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
       }
       span.blur();
     }
+    syncShadowCaretRef.current?.();
   };
 
   const resetRawDraft = (nextRaw: string, nextShowRaw?: boolean) => {
@@ -1812,7 +2248,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
         ref={hostRef}
         className="beread-html-shadow-host"
         data-editable={editable ? 'true' : 'false'}
-        style={{ contain: 'layout' }}
+        style={{ contain: 'layout', ['--beread-html-est-h' as string]: `${estimatedHeight}px` }}
       />
 
       {staleDraftNotice && (

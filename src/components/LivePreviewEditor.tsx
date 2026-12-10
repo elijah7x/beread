@@ -884,12 +884,29 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
   const applyWikilinkSuggestion = useCallback(
     (view: EditorView, index: number): boolean => {
       const current = wikilinkMenuRef.current;
-      if (!current || current.items.length === 0) return false;
-      const item = current.items[((index % current.items.length) + current.items.length) % current.items.length];
-      if (!item) return false;
+      if (!current) return false;
       const doc = view.state.doc;
+      const sel = view.state.selection.main;
+      const liveLine = sel.empty ? doc.lineAt(sel.head) : null;
+      const liveMatch =
+        liveLine && current.from >= liveLine.from && sel.head >= current.from
+          ? liveLine.text.slice(0, sel.head - liveLine.from).match(/\[\[([^\[\]|\r\n]*)$/)
+          : null;
+      if (!liveLine || !liveMatch || sel.head - liveMatch[0].length !== current.from) {
+        closeWikilinkMenu(true);
+        return false;
+      }
+      const liveQuery = liveMatch[1] ?? '';
+      const items = liveQuery === current.query ? current.items : buildWikilinkSuggestItems(view, liveQuery);
+      if (items.length === 0) {
+        closeWikilinkMenu(true);
+        return false;
+      }
+      const effectiveIndex = liveQuery === current.query ? index : 0;
+      const item = items[((effectiveIndex % items.length) + items.length) % items.length];
+      if (!item) return false;
       const from = Math.max(0, Math.min(doc.length, current.from));
-      let to = Math.max(from, Math.min(doc.length, current.to));
+      let to = Math.max(from, Math.min(doc.length, sel.head));
       if (to + 2 <= doc.length && doc.sliceString(to, to + 2) === ']]') to += 2;
       view.dispatch({
         changes: { from, to, insert: item.insertText },
@@ -1142,7 +1159,13 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
           return;
         }
 
-        if (isScrollingRef.current) return;
+        if (isScrollingRef.current) {
+          cancelOverlayRaf();
+          if (slashMenuRef.current) closeSlashMenu();
+          if (wikilinkMenuRef.current) closeWikilinkMenu();
+          clearBubbleRect();
+          return;
+        }
 
         const beforeCursor = line.text.slice(0, col);
         if (!linkPopoverRef.current && !imagePopoverRef.current && !isFocusInsideWidget(view)) {
@@ -1159,6 +1182,18 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
               const wlFrom = sel.head - wikilinkMatch[0].length;
               const wlTo = sel.head;
               if (dismissedWikilinkFromRef.current !== wlFrom && !isPosInsideExcludedBlock(view.state, sel.head)) {
+                if (wikilinkMenuRef.current && wikilinkMenuRef.current.from === wlFrom) {
+                  const queryChanged = wikilinkMenuRef.current.query !== query;
+                  const nextSyncMenu: WikilinkMenuState = {
+                    ...wikilinkMenuRef.current,
+                    to: wlTo,
+                    query,
+                    items: queryChanged ? buildWikilinkSuggestItems(view, query) : wikilinkMenuRef.current.items,
+                  };
+                  wikilinkMenuRef.current = nextSyncMenu;
+                  setWikilinkMenu(nextSyncMenu);
+                  if (queryChanged) { wikilinkSelectedIndexRef.current = 0; setWikilinkSelectedIndex(0); }
+                }
                 scheduleMeasuredOverlay(
                   (v) => {
                     const cur = v.state.selection.main;
@@ -1198,6 +1233,17 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
               const slashFrom = sel.head - slashMatch[1].length;
               const slashTo = sel.head;
               if (dismissedSlashFromRef.current !== slashFrom && !isPosInsideExcludedBlock(view.state, sel.head)) {
+                if (slashMenuRef.current && slashMenuRef.current.slashFrom === slashFrom) {
+                  const queryChanged = slashMenuRef.current.query !== query;
+                  const nextSyncSlash: SlashMenuState = {
+                    ...slashMenuRef.current,
+                    slashTo,
+                    query,
+                  };
+                  slashMenuRef.current = nextSyncSlash;
+                  setSlashMenu(nextSyncSlash);
+                  if (queryChanged) { slashSelectedIndexRef.current = 0; setSlashSelectedIndex(0); }
+                }
                 scheduleMeasuredOverlay(
                   (v) => {
                     const cur = v.state.selection.main;
@@ -1468,11 +1514,23 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
             }
             const current = slashMenuRef.current;
             if (!current) return false;
-            const items = filterSlashItems(current.query);
+            const sel = view.state.selection.main;
+            const liveLine = sel.empty ? view.state.doc.lineAt(sel.head) : null;
+            const liveSlashMatch =
+              liveLine && current.slashFrom >= liveLine.from && sel.head >= current.slashFrom
+                ? liveLine.text.slice(0, sel.head - liveLine.from).match(/(?:^|[ \t])(\/([^\s/]*))$/)
+                : null;
+            if (!liveLine || !liveSlashMatch || sel.head - liveSlashMatch[1].length !== current.slashFrom) {
+              closeSlashMenu(true);
+              return false;
+            }
+            const liveQuery = liveSlashMatch[2] ?? '';
+            const items = filterSlashItems(liveQuery);
             if (items.length === 0) { closeSlashMenu(true); return false; }
-            const chosen = items[((slashSelectedIndexRef.current % items.length) + items.length) % items.length];
+            const effectiveIdx = liveQuery === current.query ? slashSelectedIndexRef.current : 0;
+            const chosen = items[((effectiveIdx % items.length) + items.length) % items.length];
             if (!chosen) return false;
-            chosen.apply(createSlashCommitView(view, current.slashFrom, chosen.id), current.slashFrom, current.slashTo);
+            chosen.apply(createSlashCommitView(view, current.slashFrom, chosen.id), current.slashFrom, sel.head);
             closeSlashMenu(false);
             return true;
           },
@@ -1771,6 +1829,10 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
           }
 
           const hasForceRefresh = update.transactions.some((tr) => tr.effects.some((e) => e.is(forceRefreshInlineEffect)));
+          if ((update.docChanged || update.selectionSet) && isScrollingRef.current) {
+            isScrollingRef.current = false;
+            clearTimer(scrollSettleTimerRef);
+          }
           if (update.docChanged || update.selectionSet || update.focusChanged || update.viewportChanged || update.geometryChanged || hasForceRefresh) {
             syncOverlaysFromView(update.view);
           }
@@ -1905,6 +1967,8 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
       }, SCROLL_BUBBLE_SETTLE_MS);
       closeLinkPopoverState();
       closeImagePopoverState();
+      if (slashMenuRef.current) closeSlashMenu();
+      if (wikilinkMenuRef.current) closeWikilinkMenu();
       if (scrollRafId !== null) return;
       const runScrollSync = () => {
         scrollRafId = null;
@@ -1916,7 +1980,6 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
           selectionAnchor: mainSel.anchor,
           selectionHead: mainSel.head,
         });
-        if (slashMenuRef.current || wikilinkMenuRef.current) syncOverlaysFromView(view);
         if (Math.abs(scrollTop - lastProgrammaticScrollTopRef.current) > 1) {
           lastProgrammaticScrollTopRef.current = -1;
           markViewportPaneInteracted('live-preview');

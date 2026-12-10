@@ -17,6 +17,7 @@ import {
 import { SLASH_MENU_ITEMS } from '../editor/livePreview/overlays';
 import { summarizeFrontmatterMeta } from '../editor/frontmatter';
 import { applySurgicalPatchInMemory } from '../html_blocks/writeback';
+import { estimateHtmlBlockHeight } from '../html_blocks/htmlHeightEstimate';
 import {
   clearTabEditorViewState,
   setTabEditorViewState,
@@ -3000,7 +3001,10 @@ describe('LivePreviewEditor', () => {
       expect(tableWidget).not.toBeNull();
       expect(tableWidget!.estimatedHeight).toBe(Math.min(1200, 46 + (1 + 10) * 37));
 
-      expect(captured.preCommitMinHeight).toBe('180px');
+      const expectedHtmlEstimate = estimateHtmlBlockHeight(
+        '<div class="card"><p>Pending height regression</p></div>'
+      );
+      expect(captured.preCommitMinHeight).toBe(`${expectedHtmlEstimate}px`);
       expect(captured.preCommitPending).toBe('true');
 
       await act(async () => {
@@ -3014,7 +3018,7 @@ describe('LivePreviewEditor', () => {
 
       const htmlWidget = findWidget(view, 'HtmlBlockWidget');
       expect(htmlWidget).not.toBeNull();
-      expect(htmlWidget!.estimatedHeight).toBe(180);
+      expect(htmlWidget!.estimatedHeight).toBe(expectedHtmlEstimate);
 
       expect(captured.htmlResizeCallback).not.toBeNull();
       act(() => {

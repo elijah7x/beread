@@ -8,9 +8,12 @@ import { useVaultStore } from '../stores/vaultStore';
 import type { HtmlBlockSlice, SurgicalPatchRequest } from '../types';
 import { parseHtmlBlockBindings } from './astParser';
 import {
+  computeShadowCaretBox,
   HtmlBlockElement,
+  SHADOW_EDIT_CSS,
   SHADOW_OBSIDIAN_BRIDGE_CSS,
 } from './HtmlBlockElement';
+import { estimateHtmlBlockHeight } from './htmlHeightEstimate';
 import { utf8ByteLength } from './offsetMapper';
 import { applySurgicalPatchInMemory } from './writeback';
 
@@ -719,6 +722,186 @@ describe('HtmlBlockElement', () => {
       expect(applySurgicalPatchInMemory(rawHtml, committed[0]).nextSource).toBe(
         '<div><label><input type="checkbox" checked> Item A</label></div>'
       );
+    });
+  });
+
+  describe('Step 7: synchronous layout mount, structural height estimate, and isolated shadow caret', () => {
+    it('populates Shadow DOM before firing onContentMounted and isolates .beread-shadow-caret outside .beread-html-root', () => {
+      const rawHtml =
+        '<div style="display:flex;align-items:baseline;gap:14px;"><span style="width:36px;">标签</span><div style="flex:1;font-size:12.5px;line-height:1.8;">第一行长文本自动换行后第二行光标保持字高对齐。</div></div>';
+      let shadowPopulatedAtMountCallback = false;
+
+      const { container } = render(
+        React.createElement(HtmlBlockElement, {
+          slice: makeSlice(rawHtml, 'blk-sync-caret'),
+          filePath: 'caret.md',
+          bridgeCss: '',
+          editable: true,
+          onCommitTextEdit: () => true,
+          onAskAiForBlock: () => {},
+          onContentMounted: () => {
+            const host = document.querySelector('.beread-html-shadow-host');
+            const root = host?.shadowRoot?.querySelector('div.beread-html-root');
+            shadowPopulatedAtMountCallback = Boolean(
+              root && root.querySelectorAll('[data-beread-text-id]').length === 2
+            );
+          },
+        })
+      );
+
+      expect(shadowPopulatedAtMountCallback).toBe(true);
+      expect(SHADOW_EDIT_CSS).toContain('caret-color: transparent;');
+
+      const host = container.querySelector('.beread-html-shadow-host') as HTMLElement;
+      expect(host.style.getPropertyValue('--beread-html-est-h')).toMatch(/^\d+px$/);
+      const shadow = host.shadowRoot!;
+      const userRoot = shadow.querySelector('div.beread-html-root')!;
+      const caretEl = shadow.querySelector('div.beread-shadow-caret') as HTMLElement;
+      expect(caretEl).toBeTruthy();
+      expect(userRoot.contains(caretEl)).toBe(false);
+    });
+
+    it('estimates compact badges vs tall multi-card HTML blocks accurately while ignoring inline <style> bulk', () => {
+      const tinyBadge = '<div style="text-align:right;font-size:11px;">v1.0 · 2026-12-10</div>';
+      const styledBadge = `<style>${'.card { color: red; }\n'.repeat(120)}</style>${tinyBadge}`;
+      const multiCard = `<div>${Array.from(
+        { length: 24 },
+        (_, i) =>
+          `<div style="display:flex;gap:12px;"><span>模块 ${i}</span><div>这是一段用于测试多卡片块结构高度估算的说明文字。</div></div>`
+      ).join('')}</div>`;
+
+      const tinyH = estimateHtmlBlockHeight(tinyBadge);
+      const styledH = estimateHtmlBlockHeight(styledBadge);
+      const tallH = estimateHtmlBlockHeight(multiCard);
+
+      expect(tinyH).toBeLessThan(100);
+      expect(styledH).toBe(tinyH);
+      expect(tallH).toBeGreaterThan(600);
+    });
+
+    it('repositions and clips .beread-shadow-caret on internal scroll containers and resolves RTL character edges', () => {
+      const rawHtml =
+        '<div id="scroller" style="overflow-x:auto;width:120px;"><span dir="rtl">שלום</span></div>';
+      const { container } = render(
+        React.createElement(HtmlBlockElement, {
+          slice: makeSlice(rawHtml, 'blk-rtl-scroll'),
+          filePath: 'rtl.md',
+          bridgeCss: '',
+          editable: true,
+          onCommitTextEdit: () => true,
+          onAskAiForBlock: () => {},
+        })
+      );
+
+      const host = container.querySelector('.beread-html-shadow-host') as HTMLElement;
+      host.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, right: 200, bottom: 60, width: 200, height: 60, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      const shadow = host.shadowRoot!;
+      const scroller = shadow.querySelector('#scroller') as HTMLElement;
+      scroller.getBoundingClientRect = () =>
+        ({ left: 10, top: 10, right: 130, bottom: 40, width: 120, height: 30, x: 10, y: 10, toJSON: () => ({}) }) as DOMRect;
+
+      const span = shadow.querySelector('[data-beread-text-id]') as HTMLElement;
+      const textNode = span.firstChild as Text;
+      let scrollOffset = 0;
+
+      const origGetRects = Range.prototype.getClientRects;
+      const origGetBounding = Range.prototype.getBoundingClientRect;
+      const makeCharRect = (idx: number): DOMRect => {
+        // RTL visual order: index 0 ('ש') is rightmost [90..110], index 3 ('ם') is leftmost [30..50]
+        const right = 110 - idx * 20 - scrollOffset;
+        const left = right - 20;
+        return {
+          left,
+          right,
+          top: 14,
+          bottom: 28,
+          width: 20,
+          height: 14,
+          x: left,
+          y: 14,
+          toJSON: () => ({}),
+        } as DOMRect;
+      };
+      Range.prototype.getBoundingClientRect = function (this: Range) {
+        if (this.startContainer === textNode && !this.collapsed) {
+          return makeCharRect(this.startOffset);
+        }
+        return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      };
+      Range.prototype.getClientRects = function (this: Range) {
+        const r = this.getBoundingClientRect();
+        return (r.height > 0 ? [r] : []) as unknown as DOMRectList;
+      };
+
+      let activeStaticRange: StaticRange = {
+        startContainer: textNode,
+        startOffset: 0,
+        endContainer: textNode,
+        endOffset: 0,
+        collapsed: true,
+      };
+      const sel = window.getSelection() as unknown as {
+        getComposedRanges?: () => StaticRange[];
+      };
+      const origGetComposedRanges = sel.getComposedRanges;
+      sel.getComposedRanges = () => [activeStaticRange];
+
+      try {
+        fireEvent.pointerDown(span, { button: 0, clientX: 108, clientY: 20 });
+        fireEvent.click(span, { clientX: 108, clientY: 20 });
+
+        activeStaticRange = {
+          startContainer: textNode,
+          startOffset: 0,
+          endContainer: textNode,
+          endOffset: 0,
+          collapsed: true,
+        };
+
+        // RTL logical start (offset 0) must sit at the RIGHT edge (110) of 'ש', not its left edge (90)
+        const rtlStartBox = computeShadowCaretBox(shadow, span, {
+          preferUpstream: false,
+          lastPointerPt: null,
+        });
+        expect(rtlStartBox?.left).toBe(110);
+
+        // RTL logical end (offset 4) must sit at the LEFT edge (30) of 'ם', not its right edge (50)
+        activeStaticRange = {
+          startContainer: textNode,
+          startOffset: 4,
+          endContainer: textNode,
+          endOffset: 4,
+          collapsed: true,
+        };
+        const rtlEndBox = computeShadowCaretBox(shadow, span, {
+          preferUpstream: false,
+          lastPointerPt: null,
+        });
+        expect(rtlEndBox?.left).toBe(30);
+
+        // Trigger selectionchange to position .beread-shadow-caret at x=30 (inside scroller [10..130])
+        fireEvent(document, new Event('selectionchange'));
+        const caretEl = shadow.querySelector('.beread-shadow-caret') as HTMLElement;
+        expect(caretEl.style.display).toBe('block');
+        expect(caretEl.style.left).toBe('29.5px');
+
+        // Scroll inner container by 25px so caret moves to x=5 (outside scroller's left clip edge 10 -> clipped/hidden)
+        scrollOffset = 25;
+        fireEvent.scroll(scroller);
+        expect(caretEl.style.display).toBe('none');
+
+        // Scroll back to 10px so caret moves to x=20 (inside scroller [10..130] -> visible at 19.5px)
+        scrollOffset = 10;
+        fireEvent.scroll(scroller);
+        expect(caretEl.style.display).toBe('block');
+        expect(caretEl.style.left).toBe('19.5px');
+      } finally {
+        if (origGetComposedRanges) sel.getComposedRanges = origGetComposedRanges;
+        else delete sel.getComposedRanges;
+        Range.prototype.getClientRects = origGetRects;
+        Range.prototype.getBoundingClientRect = origGetBounding;
+      }
     });
   });
 });

@@ -2911,7 +2911,7 @@ html[data-panel-opacity-preview='true'] .beread-sidebar-tray {
    keeps normal margin collapsing and `.beread-html-toolbar` stays aligned to the card. */
 .beread-reading-column > .beread-html-block > .beread-html-shadow-host {
   content-visibility: auto;
-  contain-intrinsic-size: auto 240px;
+  contain-intrinsic-size: auto var(--beread-html-est-h, 240px);
   overflow-clip-margin: 4px;
 }
 
