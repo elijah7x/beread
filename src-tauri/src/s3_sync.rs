@@ -56,6 +56,7 @@ const SYNC_KEY_VERSION_V2: u32 = 2;
 const SYNC_KEY_PREFIX: &str = "bereadsync1:";
 const SYNC_KEY_PREFIX_V2: &str = "bereadsync2:";
 const VAULT_META_FILENAME: &str = "beread-vault.json";
+const MIGRATION_BEACON_FILENAME: &str = "beread-migration.beacon";
 const DEVICE_KEY_FILENAME: &str = "device-key.bin";
 const KEYSTORE_FILENAME: &str = "keystore.json";
 const TOMBSTONE_RETENTION_MS: u64 = 90 * 24 * 3600 * 1000;
@@ -208,6 +209,8 @@ pub struct S3VaultConfigView {
     pub vault_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_recovery_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_plaintext_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1425,6 +1428,25 @@ struct S3HttpResponse {
     body: Vec<u8>,
 }
 
+/// Returns `true` when an S3-compatible provider signals that conditional `PUT`
+/// (`If-None-Match: *`) is unsupported—either via HTTP `501 Not Implemented` or
+/// via a non-success HTTP status (such as Aliyun OSS's `400 Bad Request`) carrying
+/// an XML `<Code>NotImplemented</Code>` error.
+fn is_conditional_put_not_implemented(resp: &S3HttpResponse) -> bool {
+    if resp.status == StatusCode::NOT_IMPLEMENTED {
+        return true;
+    }
+    if resp.status.is_success() {
+        return false;
+    }
+    let body_str = String::from_utf8_lossy(&resp.body);
+    parse_s3_error_xml(&body_str)
+        .code
+        .as_deref()
+        .map(|c| c.trim().eq_ignore_ascii_case("NotImplemented"))
+        .unwrap_or(false)
+}
+
 #[derive(Clone)]
 struct S3Client {
     http: reqwest::Client,
@@ -1875,7 +1897,9 @@ impl S3Client {
                         continue;
                     }
                 }
-                if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                if status == StatusCode::TOO_MANY_REQUESTS
+                    || (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED)
+                {
                     tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
                     continue;
                 }
@@ -2066,16 +2090,10 @@ impl S3Client {
                 ),
             ));
         }
-        if resp.status == StatusCode::NOT_IMPLEMENTED {
-            if self.head_object(key).await?.is_some() {
-                return Err(CommandError::new(
-                    "E2EE_CONCURRENT_INIT_CONFLICT",
-                    format!(
-                        "Remote object '{key}' already exists (concurrent vault initialization detected); aborting to protect existing keys."
-                    ),
-                ));
-            }
-            return self.put_object(key, body, content_type).await;
+        if is_conditional_put_not_implemented(&resp) {
+            return self
+                .put_object_create_only_via_fenced_claim(key, body, content_type)
+                .await;
         }
         if !resp.status.is_success() {
             return Err(Self::format_http_error(
@@ -2090,6 +2108,61 @@ impl S3Client {
             .map(|s| s.trim().trim_matches('"').to_string())
             .filter(|s| !s.is_empty());
         Ok(etag)
+    }
+
+    async fn put_object_create_only_via_fenced_claim(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+    ) -> Result<Option<String>, CommandError> {
+        if self.head_object(key).await?.is_some() {
+            return Err(CommandError::new(
+                "E2EE_CONCURRENT_INIT_CONFLICT",
+                format!(
+                    "Remote object '{key}' already exists (concurrent vault initialization detected); aborting to protect existing keys."
+                ),
+            ));
+        }
+
+        // Fencing protocol for S3-compatible providers (e.g. Aliyun OSS over SigV4) that do not
+        // implement `If-None-Match: *`: write a unique immutable claim object first, then run
+        // `LIST(<key>.init-claim.)` strictly before `HEAD(<key>)`, and only delete the claim
+        // AFTER `PUT(<key>)` completes. Under strong read-after-write consistency, any concurrent
+        // or stalled peer MUST observe either our active claim in `LIST` or the committed `key`
+        // in `HEAD`, preventing late unconditional overwrites of an initialized vault's keys.
+        let claim_prefix = format!("{key}.init-claim.");
+        let claim_key = format!("{claim_prefix}{}", uuid::Uuid::new_v4());
+        self.put_object(
+            &claim_key,
+            b"{\"claim\":1}".to_vec(),
+            "application/json; charset=utf-8",
+        )
+        .await?;
+
+        let fence_check: Result<(), CommandError> = async {
+            let claims = self.list_objects_v2(&claim_prefix).await?;
+            let exclusive_claim = claims.len() == 1 && claims[0].key == claim_key;
+            if !exclusive_claim || self.head_object(key).await?.is_some() {
+                return Err(CommandError::new(
+                    "E2EE_CONCURRENT_INIT_CONFLICT",
+                    format!(
+                        "Remote object '{key}' already exists or is being initialized concurrently; aborting to protect existing keys."
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = fence_check {
+            let _ = self.delete_object(&claim_key).await;
+            return Err(err);
+        }
+
+        let put_result = self.put_object(key, body, content_type).await;
+        let _ = self.delete_object(&claim_key).await;
+        put_result
     }
 
     async fn delete_object(&self, key: &str) -> Result<(), CommandError> {
@@ -2143,6 +2216,8 @@ struct StoredVaultCredential {
     encryption_mode: S3EncryptionMode,
     #[serde(default = "default_true")]
     remember_device_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_plaintext_prefix: Option<String>,
     #[allow(dead_code)]
     updated_at_ms: u64,
 }
@@ -2242,6 +2317,20 @@ struct RemoteVaultMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct E2eeMigrationBeacon {
+    schema_version: u32,
+    target_mode: S3EncryptionMode,
+    from_prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_vault_id: Option<String>,
+    to_prefix: String,
+    to_vault_id: String,
+    migrated_at_ms: u64,
+    migrated_by_device_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CachedRemoteDevice {
     etag: String,
     manifest: RemoteDeviceManifest,
@@ -2292,6 +2381,14 @@ struct LocalSyncState {
     observed_remote_manifest_ms: BTreeMap<String, u64>,
     #[serde(default)]
     stat_cache: BTreeMap<String, CachedFileStat>,
+    #[serde(default)]
+    legacy_beacon_checked: bool,
+    #[serde(default)]
+    pending_legacy_beacon_publish: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_beacon_from_vault_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_follow_to_prefix: Option<String>,
 }
 
 fn default_s3_store_dir() -> PathBuf {
@@ -2621,6 +2718,10 @@ fn load_local_sync_state(
         remote_device_etags: BTreeMap::new(),
         observed_remote_manifest_ms: BTreeMap::new(),
         stat_cache: BTreeMap::new(),
+        legacy_beacon_checked: false,
+        pending_legacy_beacon_publish: false,
+        pending_beacon_from_vault_id: None,
+        pending_follow_to_prefix: None,
     };
     write_private_json(&path, &state)?;
     Ok(state)
@@ -4400,6 +4501,523 @@ fn recovery_key_envelope_key(prefix: &str) -> String {
     format!("{prefix}keys/recovery.json")
 }
 
+fn migration_beacon_key(prefix: &str) -> String {
+    format!("{prefix}devices/{MIGRATION_BEACON_FILENAME}")
+}
+
+fn derive_legacy_plaintext_prefix(e2ee_prefix: &str) -> Option<String> {
+    let trimmed = e2ee_prefix.trim_end_matches('/');
+    let base = trimmed.strip_suffix("-e2ee")?;
+    if base.is_empty() || base.ends_with('/') {
+        return None;
+    }
+    let candidate = format!("{base}/");
+    if prefixes_overlap(&candidate, e2ee_prefix) {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn validate_beacon_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let without_trailing = trimmed.trim_end_matches('/');
+    if without_trailing.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in without_trailing.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        segments.push(seg);
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let normalized = format!("{}/", segments.join("/"));
+    if normalized != trimmed && format!("{trimmed}/") != normalized {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn beacon_invalid_error() -> CommandError {
+    CommandError::new(
+        "E2EE_MIGRATION_BEACON_INVALID",
+        "检测到端到端加密迁移信标异常，已暂停明文同步以保护数据安全",
+    )
+}
+
+async fn write_migration_beacon(
+    client: &S3Client,
+    from_prefix: &str,
+    from_vault_id: Option<String>,
+    to_prefix: &str,
+    to_vault_id: &str,
+    migrated_by_device_id: &str,
+) -> Result<(), CommandError> {
+    let beacon = E2eeMigrationBeacon {
+        schema_version: SYNC_SCHEMA_VERSION_V2,
+        target_mode: S3EncryptionMode::E2ee,
+        from_prefix: from_prefix.to_string(),
+        from_vault_id: from_vault_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        to_prefix: to_prefix.to_string(),
+        to_vault_id: to_vault_id.to_string(),
+        migrated_at_ms: current_unix_ms(),
+        migrated_by_device_id: migrated_by_device_id.to_string(),
+    };
+    let bytes = serde_json::to_vec(&beacon).map_err(|e| {
+        CommandError::new(
+            "SERIALIZE_ERROR",
+            format!("Failed to serialize E2EE migration beacon: {e}"),
+        )
+    })?;
+    let key = migration_beacon_key(from_prefix);
+    client
+        .put_object(&key, bytes, "application/json; charset=utf-8")
+        .await?;
+    Ok(())
+}
+
+async fn follow_e2ee_migration_beacon(
+    store_dir: &Path,
+    canon_vault: &Path,
+    vault_key: &str,
+    cred: &StoredVaultCredential,
+    state: &mut LocalSyncState,
+    client: &S3Client,
+    beacon_key: &str,
+) -> CommandError {
+    let beacon_bytes = match client.get_object(beacon_key).await {
+        Ok(Some((bytes, _))) => bytes,
+        Ok(None) => return beacon_invalid_error(),
+        Err(err) => return err,
+    };
+
+    let beacon: E2eeMigrationBeacon = match serde_json::from_slice(&beacon_bytes) {
+        Ok(b) => b,
+        Err(err) => {
+            log::warn!(
+                "Failed to parse E2EE migration beacon '{}': {err}",
+                beacon_key
+            );
+            return beacon_invalid_error();
+        }
+    };
+
+    if beacon.schema_version != SYNC_SCHEMA_VERSION_V2
+        || beacon.target_mode != S3EncryptionMode::E2ee
+    {
+        log::warn!(
+            "Rejected E2EE migration beacon '{}': unexpected schemaVersion={} or targetMode={:?}",
+            beacon_key,
+            beacon.schema_version,
+            beacon.target_mode
+        );
+        return beacon_invalid_error();
+    }
+
+    let Some(norm_from) = validate_beacon_prefix(&beacon.from_prefix) else {
+        log::warn!(
+            "Rejected E2EE migration beacon '{}': invalid fromPrefix",
+            beacon_key
+        );
+        return beacon_invalid_error();
+    };
+    if norm_from != cred.prefix {
+        log::warn!(
+            "Rejected E2EE migration beacon '{}': fromPrefix '{}' does not match current prefix '{}'",
+            beacon_key,
+            norm_from,
+            cred.prefix
+        );
+        return beacon_invalid_error();
+    }
+
+    let Some(to_prefix) = validate_beacon_prefix(&beacon.to_prefix) else {
+        log::warn!(
+            "Rejected E2EE migration beacon '{}': invalid toPrefix",
+            beacon_key
+        );
+        return beacon_invalid_error();
+    };
+    if prefixes_overlap(&to_prefix, &cred.prefix) {
+        log::warn!(
+            "Rejected E2EE migration beacon '{}': toPrefix '{}' overlaps current prefix '{}'",
+            beacon_key,
+            to_prefix,
+            cred.prefix
+        );
+        return beacon_invalid_error();
+    }
+
+    let to_vault_id = beacon.to_vault_id.trim();
+    if to_vault_id.is_empty() {
+        log::warn!(
+            "Rejected E2EE migration beacon '{}': empty toVaultId",
+            beacon_key
+        );
+        return beacon_invalid_error();
+    }
+
+    if let (Some(local_vid), Some(beacon_from_vid)) = (
+        state
+            .bound_remote_vault_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        beacon
+            .from_vault_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        if local_vid != beacon_from_vid {
+            log::warn!(
+                "Rejected E2EE migration beacon '{}': fromVaultId '{}' does not match bound vaultId '{}'",
+                beacon_key,
+                beacon_from_vid,
+                local_vid
+            );
+            return beacon_invalid_error();
+        }
+    }
+
+    let target_meta_key = vault_meta_key(&to_prefix);
+    let target_meta_bytes = match client.get_object(&target_meta_key).await {
+        Ok(Some((bytes, _))) => bytes,
+        Ok(None) => {
+            log::warn!(
+                "Rejected E2EE migration beacon '{}': target metadata '{}' not found",
+                beacon_key,
+                target_meta_key
+            );
+            return beacon_invalid_error();
+        }
+        Err(err) => return err,
+    };
+    let target_meta: RemoteVaultMeta = match serde_json::from_slice(&target_meta_bytes) {
+        Ok(m) => m,
+        Err(err) => {
+            log::warn!(
+                "Rejected E2EE migration beacon '{}': target metadata '{}' invalid: {err}",
+                beacon_key,
+                target_meta_key
+            );
+            return beacon_invalid_error();
+        }
+    };
+    let target_meta_vid = target_meta
+        .vault_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_meta_valid = target_meta.schema_version == SYNC_SCHEMA_VERSION_V2
+        && target_meta.encryption == Some(S3EncryptionMode::E2ee)
+        && target_meta.cipher_suite.as_deref() == Some(CIPHER_SUITE_V2)
+        && target_meta
+            .header_mac_b64
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        && target_meta_vid == Some(to_vault_id);
+    if !target_meta_valid {
+        log::warn!(
+            "Rejected E2EE migration beacon '{}': target '{}' failed v2 E2EE metadata verification",
+            beacon_key,
+            target_meta_key
+        );
+        return beacon_invalid_error();
+    }
+
+    let has_pp = match client
+        .head_object(&passphrase_key_envelope_key(&to_prefix))
+        .await
+    {
+        Ok(res) => res.is_some(),
+        Err(err) => return err,
+    };
+    let has_key_envelope = if has_pp {
+        true
+    } else {
+        match client
+            .head_object(&recovery_key_envelope_key(&to_prefix))
+            .await
+        {
+            Ok(res) => res.is_some(),
+            Err(err) => return err,
+        }
+    };
+    if !has_key_envelope {
+        log::warn!(
+            "Rejected E2EE migration beacon '{}': target '{}' has neither passphrase.json nor recovery.json",
+            beacon_key,
+            to_prefix
+        );
+        return beacon_invalid_error();
+    }
+
+    if let Err(err) = clear_local_vmk(store_dir, vault_key) {
+        return err;
+    }
+
+    // Commit via forward-recovery journal (`pending_follow_to_prefix`) in `LocalSyncState` FIRST,
+    // then update `credentials.json`, and finally clear the journal marker. If the process crashes
+    // or fails mid-commit, either rollback restores the pre-follow v1 state or `reconcile_pending_e2ee_follow`
+    // deterministically completes the forward promotion to `(E2ee, to_prefix)` on the next access,
+    // avoiding a half-switched `(cred: E2ee, state: Standard)` deadlock.
+    let prev_state_backup = state.clone();
+    state.schema_version = SYNC_SCHEMA_VERSION_V2;
+    state.vault_id = to_vault_id.to_string();
+    state.bound_remote_vault_id = Some(to_vault_id.to_string());
+    state.encryption_mode = Some(S3EncryptionMode::E2ee);
+    state.manifest_published = false;
+    state.last_synced_at_ms = None;
+    state.legacy_beacon_checked = true;
+    state.pending_legacy_beacon_publish = false;
+    state.pending_beacon_from_vault_id = None;
+    state.pending_follow_to_prefix = Some(to_prefix.clone());
+    state.base_entries.clear();
+    state.remote_device_etags.clear();
+    state.observed_remote_manifest_ms.clear();
+    if let Err(err) = save_local_sync_state(store_dir, canon_vault, state) {
+        *state = prev_state_backup;
+        return err;
+    }
+
+    let mut switched_cred = cred.clone();
+    switched_cred.prefix = to_prefix;
+    switched_cred.encryption_mode = S3EncryptionMode::E2ee;
+    switched_cred.legacy_plaintext_prefix = None;
+    switched_cred.updated_at_ms = current_unix_ms();
+
+    if let Err(err) = save_vault_credential(store_dir, vault_key, switched_cred) {
+        let _ = save_local_sync_state(store_dir, canon_vault, &prev_state_backup);
+        *state = prev_state_backup;
+        return err;
+    }
+
+    state.pending_follow_to_prefix = None;
+    let _ = save_local_sync_state(store_dir, canon_vault, state);
+
+    CommandError::new(
+        "E2EE_MIGRATION_FOLLOWED_LOCKED",
+        "该工作库已在其他设备升级为端到端加密，已自动切换至加密同步，请输入加密密码完成解锁",
+    )
+}
+
+fn reconcile_pending_e2ee_follow(store_dir: &Path, canon_vault: &Path) -> Result<(), CommandError> {
+    let mut state = load_local_sync_state(store_dir, canon_vault)?;
+    let Some(raw_target) = state.pending_follow_to_prefix.clone() else {
+        return Ok(());
+    };
+    let Some(target_prefix) = validate_beacon_prefix(&raw_target) else {
+        state.pending_follow_to_prefix = None;
+        save_local_sync_state(store_dir, canon_vault, &state)?;
+        return Ok(());
+    };
+    if state.encryption_mode != Some(S3EncryptionMode::E2ee) {
+        state.pending_follow_to_prefix = None;
+        save_local_sync_state(store_dir, canon_vault, &state)?;
+        return Ok(());
+    }
+
+    let vault_key = canon_vault.to_string_lossy().into_owned();
+    let store = load_credentials_store(store_dir)?;
+    if let Some(mut cred) = store.vaults.get(&vault_key).cloned() {
+        if cred.encryption_mode != S3EncryptionMode::E2ee || cred.prefix != target_prefix {
+            let _ = clear_local_vmk(store_dir, &vault_key);
+            cred.prefix = target_prefix;
+            cred.encryption_mode = S3EncryptionMode::E2ee;
+            cred.legacy_plaintext_prefix = None;
+            cred.updated_at_ms = current_unix_ms();
+            save_vault_credential(store_dir, &vault_key, cred)?;
+        }
+    }
+
+    state.pending_follow_to_prefix = None;
+    save_local_sync_state(store_dir, canon_vault, &state)?;
+    Ok(())
+}
+
+async fn maybe_backfill_legacy_migration_beacon(
+    store_dir: &Path,
+    canon_vault: &Path,
+    vault_key: &str,
+    cred: &StoredVaultCredential,
+    state: &mut LocalSyncState,
+    client: &S3Client,
+    to_vault_id: &str,
+) {
+    let resolved_legacy_prefix = if state.pending_legacy_beacon_publish {
+        cred.legacy_plaintext_prefix
+            .as_deref()
+            .and_then(validate_beacon_prefix)
+            .or_else(|| derive_legacy_plaintext_prefix(&cred.prefix))
+    } else {
+        derive_legacy_plaintext_prefix(&cred.prefix)
+    };
+    let Some(legacy_prefix) = resolved_legacy_prefix else {
+        state.legacy_beacon_checked = true;
+        state.pending_legacy_beacon_publish = false;
+        state.pending_beacon_from_vault_id = None;
+        if let Err(err) = save_local_sync_state(store_dir, canon_vault, state) {
+            log::warn!("Failed to persist legacy_beacon_checked state: {err}");
+        }
+        return;
+    };
+    if prefixes_overlap(&cred.prefix, &legacy_prefix) {
+        state.legacy_beacon_checked = true;
+        state.pending_legacy_beacon_publish = false;
+        state.pending_beacon_from_vault_id = None;
+        let _ = save_local_sync_state(store_dir, canon_vault, state);
+        return;
+    }
+
+    let check_res: Result<(), CommandError> = async {
+        if state.pending_legacy_beacon_publish {
+            // Retry publishing a beacon for a verified migration executed on THIS device whose
+            // initial beacon write failed transiently.
+            write_migration_beacon(
+                client,
+                &legacy_prefix,
+                state.pending_beacon_from_vault_id.clone(),
+                &cred.prefix,
+                to_vault_id,
+                &state.device_id,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let legacy_objects = client.list_objects_v2(&legacy_prefix).await?;
+        if legacy_objects.is_empty() {
+            return Ok(());
+        }
+
+        let beacon_key = migration_beacon_key(&legacy_prefix);
+        let beacon_exists = legacy_objects.iter().any(|o| o.key == beacon_key);
+        let has_other_legacy_objects = legacy_objects.iter().any(|o| o.key != beacon_key);
+        if beacon_exists && !has_other_legacy_objects {
+            return Ok(());
+        }
+
+        let legacy_pp_key = passphrase_key_envelope_key(&legacy_prefix);
+        let legacy_rk_key = recovery_key_envelope_key(&legacy_prefix);
+        if legacy_objects
+            .iter()
+            .any(|o| o.key == legacy_pp_key || o.key == legacy_rk_key)
+        {
+            return Ok(());
+        }
+
+        // Verify causal migration provenance before writing any beacon or marking `legacy_prefix`
+        // as cleanable: THIS exact device (`state.device_id`) must have previously published a
+        // valid v1 device manifest under `<legacy_prefix>devices/<device_id>.json`. An unrelated
+        // vault that merely shares the `<stem>` vs `<stem>-e2ee` naming pattern will not contain
+        // this device's v1 manifest and is left completely untouched.
+        let own_legacy_manifest_key = device_manifest_key(&legacy_prefix, &state.device_id);
+        if !legacy_objects.iter().any(|o| o.key == own_legacy_manifest_key) {
+            return Ok(());
+        }
+        let Some((own_dev_bytes, _)) = client.get_object(&own_legacy_manifest_key).await? else {
+            return Ok(());
+        };
+        let Ok(own_dev_manifest) = serde_json::from_slice::<RemoteDeviceManifest>(&own_dev_bytes)
+        else {
+            return Ok(());
+        };
+        if own_dev_manifest.schema_version != SYNC_SCHEMA_VERSION
+            || own_dev_manifest.device_id != state.device_id
+        {
+            return Ok(());
+        }
+
+        let legacy_meta_key = vault_meta_key(&legacy_prefix);
+        let mut from_vault_id: Option<String> = None;
+        if let Some((meta_bytes, _)) = client.get_object(&legacy_meta_key).await? {
+            if let Ok(probe) = serde_json::from_slice::<SchemaVersionProbe>(&meta_bytes) {
+                if probe
+                    .schema_version
+                    .is_some_and(|v| v >= SYNC_SCHEMA_VERSION_V2)
+                {
+                    return Ok(());
+                }
+            }
+            let Ok(meta) = serde_json::from_slice::<RemoteVaultMeta>(&meta_bytes) else {
+                return Ok(());
+            };
+            if meta.schema_version != SYNC_SCHEMA_VERSION
+                || meta.encryption == Some(S3EncryptionMode::E2ee)
+            {
+                return Ok(());
+            }
+            from_vault_id = meta
+                .vault_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+
+        if !beacon_exists {
+            write_migration_beacon(
+                client,
+                &legacy_prefix,
+                from_vault_id,
+                &cred.prefix,
+                to_vault_id,
+                &state.device_id,
+            )
+            .await?;
+        }
+
+        if has_other_legacy_objects {
+            let store = load_credentials_store(store_dir)?;
+            if let Some(mut latest_cred) = store.vaults.get(vault_key).cloned() {
+                if latest_cred.encryption_mode == S3EncryptionMode::E2ee
+                    && latest_cred.prefix == cred.prefix
+                    && latest_cred.legacy_plaintext_prefix.as_deref()
+                        != Some(legacy_prefix.as_str())
+                {
+                    latest_cred.legacy_plaintext_prefix = Some(legacy_prefix);
+                    latest_cred.updated_at_ms = current_unix_ms();
+                    save_vault_credential(store_dir, vault_key, latest_cred)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+    .await;
+
+    match check_res {
+        Ok(()) => {
+            state.legacy_beacon_checked = true;
+            state.pending_legacy_beacon_publish = false;
+            state.pending_beacon_from_vault_id = None;
+            if let Err(err) = save_local_sync_state(store_dir, canon_vault, state) {
+                log::warn!("Failed to persist legacy_beacon_checked state: {err}");
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                "Self-healing legacy migration beacon check for '{}' failed (will retry on next sync): {}",
+                cred.prefix,
+                err
+            );
+        }
+    }
+}
+
 fn validate_new_e2ee_passphrase(passphrase: Option<&str>) -> Result<&str, CommandError> {
     let raw = passphrase.unwrap_or("");
     if raw.is_empty() {
@@ -5516,6 +6134,7 @@ async fn sync_vault_with_store(
     suppression: &SuppressionRegistry,
     protected_snapshot_turns: Option<&HashSet<String>>,
 ) -> Result<S3SyncResult, CommandError> {
+    reconcile_pending_e2ee_follow(store_dir, canon_vault)?;
     let vault_key = canon_vault.to_string_lossy().into_owned();
     let store = load_credentials_store(store_dir)?;
     let cred = store.vaults.get(&vault_key).cloned().ok_or_else(|| {
@@ -5641,6 +6260,21 @@ async fn sync_vault_with_store(
     // 1. ETag-cached remote device manifest listing & bounded parallel fail-closed fetch
     let devices_prefix = format!("{prefix}devices/");
     let device_objects = client.list_objects_v2(&devices_prefix).await?;
+    if !is_e2ee {
+        let beacon_key = migration_beacon_key(&prefix);
+        if device_objects.iter().any(|o| o.key == beacon_key) {
+            return Err(follow_e2ee_migration_beacon(
+                store_dir,
+                canon_vault,
+                &vault_key,
+                &cred,
+                &mut state,
+                &client,
+                &beacon_key,
+            )
+            .await);
+        }
+    }
     let mut next_remote_etags: BTreeMap<String, CachedRemoteDevice> = BTreeMap::new();
     let mut next_observed_manifest_ms: BTreeMap<String, u64> =
         state.observed_remote_manifest_ms.clone();
@@ -6939,6 +7573,23 @@ async fn sync_vault_with_store(
     }
     save_local_sync_state(store_dir, canon_vault, &state)?;
 
+    if let Some((ref e2ee_vid, _)) = e2ee_ctx {
+        if (cred.prefix.ends_with("-e2ee/") && !state.legacy_beacon_checked)
+            || state.pending_legacy_beacon_publish
+        {
+            maybe_backfill_legacy_migration_beacon(
+                store_dir,
+                canon_vault,
+                &vault_key,
+                &cred,
+                &mut state,
+                &client,
+                e2ee_vid,
+            )
+            .await;
+        }
+    }
+
     if snapshot_session.saved_count > 0 {
         if let Err(err) =
             crate::snapshots::prune_disk_snapshots(canon_vault, protected_snapshot_turns)
@@ -7044,6 +7695,7 @@ fn build_vault_config_view(
     store_dir: &Path,
     canon_vault: &Path,
 ) -> Result<S3VaultConfigView, CommandError> {
+    reconcile_pending_e2ee_follow(store_dir, canon_vault)?;
     let vault_key = canon_vault.to_string_lossy().into_owned();
     let store = load_credentials_store(store_dir)?;
     let state = load_local_sync_state(store_dir, canon_vault)?;
@@ -7078,6 +7730,7 @@ fn build_vault_config_view(
             remember_device_key: cred.remember_device_key,
             vault_id: effective_vault_id,
             generated_recovery_key: None,
+            legacy_plaintext_prefix: cred.legacy_plaintext_prefix.clone(),
         })
     } else {
         Ok(S3VaultConfigView {
@@ -7101,6 +7754,7 @@ fn build_vault_config_view(
             remember_device_key: true,
             vault_id: effective_vault_id,
             generated_recovery_key: None,
+            legacy_plaintext_prefix: None,
         })
     }
 }
@@ -7184,6 +7838,14 @@ fn save_vault_config_with_store(
         }
     });
 
+    let legacy_plaintext_prefix = if same_target && encryption_mode == S3EncryptionMode::E2ee {
+        existing_cred
+            .as_ref()
+            .and_then(|c| c.legacy_plaintext_prefix.clone())
+    } else {
+        None
+    };
+
     let next_cred = StoredVaultCredential {
         provider: effective_provider,
         endpoint: normalized.endpoint_str.clone(),
@@ -7196,6 +7858,7 @@ fn save_vault_config_with_store(
         auto_sync_enabled,
         encryption_mode,
         remember_device_key,
+        legacy_plaintext_prefix,
         updated_at_ms: current_unix_ms(),
     };
 
@@ -7214,6 +7877,10 @@ fn save_vault_config_with_store(
             state.remote_device_etags.clear();
             state.observed_remote_manifest_ms.clear();
             state.last_synced_at_ms = None;
+            state.legacy_beacon_checked = false;
+            state.pending_legacy_beacon_publish = false;
+            state.pending_beacon_from_vault_id = None;
+            state.pending_follow_to_prefix = None;
             save_local_sync_state(store_dir, canon_vault, &state)?;
         }
     }
@@ -7508,8 +8175,11 @@ async fn verify_and_save_vault_config_with_store(
     let store_owned = store_dir.to_path_buf();
     let vault_owned = canon_vault.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let mut view = save_vault_config_with_store(&store_owned, &vault_owned, cfg)?;
         let vault_key_owned = vault_owned.to_string_lossy().into_owned();
+        if e2ee_vmk_to_store.is_some() {
+            ensure_vmk_epoch_unchanged(&store_owned, &vault_key_owned, save_start_epoch)?;
+        }
+        let mut view = save_vault_config_with_store(&store_owned, &vault_owned, cfg)?;
 
         if confirmed_remote_vault_id.is_some() || target_encryption_mode.is_some() {
             let mut state = load_local_sync_state(&store_owned, &vault_owned)?;
@@ -7527,12 +8197,13 @@ async fn verify_and_save_vault_config_with_store(
         }
 
         if let Some((vmk, remember)) = e2ee_vmk_to_store {
+            let post_save_epoch = current_vmk_lock_epoch(&store_owned, &vault_key_owned);
             store_local_vmk_checked(
                 &store_owned,
                 &vault_key_owned,
                 &vmk,
                 remember,
-                Some(save_start_epoch),
+                Some(post_save_epoch),
             )?;
             view = build_vault_config_view(&store_owned, &vault_owned)?;
         }
@@ -8182,6 +8853,7 @@ async fn unlock_e2ee_vault_with_store(
     recovery_key: Option<String>,
     remember_device_key: Option<bool>,
 ) -> Result<S3VaultConfigView, CommandError> {
+    reconcile_pending_e2ee_follow(store_dir, canon_vault)?;
     let vault_key = canon_vault.to_string_lossy().into_owned();
     let unlock_start_epoch = current_vmk_lock_epoch(store_dir, &vault_key);
     let store = load_credentials_store(store_dir)?;
@@ -8590,7 +9262,7 @@ async fn migrate_vault_to_e2ee_with_store(
     .await?;
 
     let remember = remember_device_key.unwrap_or(true);
-    let migrated_cred = StoredVaultCredential {
+    let mut migrated_cred = StoredVaultCredential {
         provider: old_cred.provider,
         endpoint: old_cred.endpoint,
         region: old_cred.region,
@@ -8602,6 +9274,7 @@ async fn migrate_vault_to_e2ee_with_store(
         auto_sync_enabled: old_cred.auto_sync_enabled,
         encryption_mode: S3EncryptionMode::E2ee,
         remember_device_key: remember,
+        legacy_plaintext_prefix: None,
         updated_at_ms: current_unix_ms(),
     };
 
@@ -8611,12 +9284,13 @@ async fn migrate_vault_to_e2ee_with_store(
     state.encryption_mode = Some(S3EncryptionMode::E2ee);
     state.manifest_published = false;
     state.last_synced_at_ms = None;
+    state.legacy_beacon_checked = true;
     state.base_entries.clear();
     state.remote_device_etags.clear();
     state.observed_remote_manifest_ms.clear();
 
     let switch_and_sync_res: Result<S3SyncResult, CommandError> = async {
-        save_vault_credential(store_dir, &vault_key, migrated_cred)?;
+        save_vault_credential(store_dir, &vault_key, migrated_cred.clone())?;
         save_local_sync_state(store_dir, canon_vault, &state)?;
         store_local_vmk_checked(
             store_dir,
@@ -8647,7 +9321,7 @@ async fn migrate_vault_to_e2ee_with_store(
     }
     .await;
 
-    let sync_result = match switch_and_sync_res {
+    let mut sync_result = match switch_and_sync_res {
         Ok(res) => res,
         Err(err) => {
             let mut rb_errors: Vec<String> = Vec::new();
@@ -8689,6 +9363,49 @@ async fn migrate_vault_to_e2ee_with_store(
         }
     };
 
+    migrated_cred.legacy_plaintext_prefix = Some(previous_prefix.clone());
+    migrated_cred.updated_at_ms = current_unix_ms();
+    save_vault_credential(store_dir, &vault_key, migrated_cred)?;
+
+    let mut post_commit_state = load_local_sync_state(store_dir, canon_vault)?;
+    let from_vault_id = rollback_state
+        .bound_remote_vault_id
+        .clone()
+        .filter(|s| !s.trim().is_empty());
+    match write_migration_beacon(
+        &client,
+        &previous_prefix,
+        from_vault_id.clone(),
+        &target_prefix,
+        &new_vault_id,
+        &post_commit_state.device_id,
+    )
+    .await
+    {
+        Ok(()) => {
+            post_commit_state.legacy_beacon_checked = true;
+            post_commit_state.pending_legacy_beacon_publish = false;
+            post_commit_state.pending_beacon_from_vault_id = None;
+            save_local_sync_state(store_dir, canon_vault, &post_commit_state)?;
+        }
+        Err(beacon_err) => {
+            log::warn!(
+                "E2EE migration succeeded for '{}', but failed to write migration beacon at '{}' (queued for retry): {}",
+                target_prefix,
+                migration_beacon_key(&previous_prefix),
+                beacon_err
+            );
+            post_commit_state.legacy_beacon_checked = false;
+            post_commit_state.pending_legacy_beacon_publish = true;
+            post_commit_state.pending_beacon_from_vault_id = from_vault_id;
+            save_local_sync_state(store_dir, canon_vault, &post_commit_state)?;
+            sync_result.summary = format!(
+                "{}（注意：旧目录迁移信标暂未写入成功，下次同步将自动重试；在此之前其他设备暂未收到自动切换通知）",
+                sync_result.summary
+            );
+        }
+    }
+
     let mut config = build_vault_config_view(store_dir, canon_vault)?;
     config.generated_recovery_key = Some(recovery_key.clone());
 
@@ -8699,6 +9416,208 @@ async fn migrate_vault_to_e2ee_with_store(
         recovery_key,
         sync_result,
     })
+}
+
+async fn cleanup_legacy_plaintext_with_store(
+    store_dir: &Path,
+    canon_vault: &Path,
+) -> Result<S3VaultConfigView, CommandError> {
+    reconcile_pending_e2ee_follow(store_dir, canon_vault)?;
+    let vault_key = canon_vault.to_string_lossy().into_owned();
+    let store = load_credentials_store(store_dir)?;
+    let mut cred = store.vaults.get(&vault_key).cloned().ok_or_else(|| {
+        CommandError::new(
+            "S3_NOT_CONFIGURED",
+            "S3 sync is not configured for this vault",
+        )
+    })?;
+    if cred.encryption_mode != S3EncryptionMode::E2ee {
+        return Err(CommandError::new(
+            "E2EE_MODE_MISMATCH",
+            "End-to-end encryption is not enabled for this vault",
+        ));
+    }
+    let (vmk_opt, start_epoch) = load_local_vmk_with_epoch(store_dir, &vault_key)?;
+    if vmk_opt.is_none() {
+        return Err(CommandError::new(
+            "E2EE_KEY_LOCKED",
+            "Encrypted vault is locked. Please unlock with your passphrase or recovery key before cleaning up legacy plaintext files.",
+        ));
+    }
+
+    let raw_old_prefix = cred
+        .legacy_plaintext_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CommandError::new("S3_NO_LEGACY_PREFIX", "没有需要清理的旧版明文同步副本")
+        })?;
+    let old_prefix = validate_beacon_prefix(raw_old_prefix).ok_or_else(|| {
+        CommandError::new(
+            "INVALID_PREFIX",
+            format!("无效的旧版明文前缀: {raw_old_prefix}"),
+        )
+    })?;
+    if prefixes_overlap(&cred.prefix, &old_prefix) {
+        return Err(CommandError::new(
+            "E2EE_PREFIX_OVERLAP",
+            format!(
+                "旧明文前缀 \"{old_prefix}\" 与当前加密前缀 \"{}\" 重叠，已拒绝清理以保护加密数据。",
+                cred.prefix
+            ),
+        ));
+    }
+
+    let normalized = normalize_endpoint(&cred.endpoint, cred.provider, &cred.bucket)?;
+    let client = S3Client::new(
+        &normalized,
+        cred.provider,
+        cred.bucket.clone(),
+        cred.region.clone(),
+        cred.addressing_style,
+        cred.access_key_id.clone(),
+        cred.secret_access_key.clone(),
+    )?;
+
+    let old_meta_key = vault_meta_key(&old_prefix);
+    let mut from_vault_id: Option<String> = None;
+    if let Some((meta_bytes, _)) = client.get_object(&old_meta_key).await? {
+        if let Ok(probe) = serde_json::from_slice::<SchemaVersionProbe>(&meta_bytes) {
+            if probe
+                .schema_version
+                .is_some_and(|v| v >= SYNC_SCHEMA_VERSION_V2)
+            {
+                return Err(CommandError::new(
+                    "E2EE_LEGACY_CLEANUP_REFUSED",
+                    format!(
+                        "目标前缀 \"{old_prefix}\" 检测到端到端加密库元数据，已拒绝清理以防误删。"
+                    ),
+                ));
+            }
+        }
+        if let Ok(meta) = serde_json::from_slice::<RemoteVaultMeta>(&meta_bytes) {
+            if meta.schema_version >= SYNC_SCHEMA_VERSION_V2
+                || meta.encryption == Some(S3EncryptionMode::E2ee)
+            {
+                return Err(CommandError::new(
+                    "E2EE_LEGACY_CLEANUP_REFUSED",
+                    format!(
+                        "目标前缀 \"{old_prefix}\" 检测到端到端加密库元数据，已拒绝清理以防误删。"
+                    ),
+                ));
+            }
+            from_vault_id = meta
+                .vault_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+    }
+
+    let objects = client.list_objects_v2(&old_prefix).await?;
+
+    let old_pp_key = passphrase_key_envelope_key(&old_prefix);
+    let old_rk_key = recovery_key_envelope_key(&old_prefix);
+    if objects
+        .iter()
+        .any(|o| o.key == old_pp_key || o.key == old_rk_key)
+    {
+        return Err(CommandError::new(
+            "E2EE_LEGACY_CLEANUP_REFUSED",
+            format!(
+                "目标前缀 \"{old_prefix}\" 检测到端到端加密密钥文件，已拒绝清理以防误删。"
+            ),
+        ));
+    }
+
+    let beacon_key = migration_beacon_key(&old_prefix);
+    if from_vault_id.is_none() && objects.iter().any(|o| o.key == beacon_key) {
+        if let Ok(Some((existing_beacon_bytes, _))) = client.get_object(&beacon_key).await {
+            if let Ok(existing_beacon) =
+                serde_json::from_slice::<E2eeMigrationBeacon>(&existing_beacon_bytes)
+            {
+                from_vault_id = existing_beacon
+                    .from_vault_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+    }
+
+    let state = load_local_sync_state(store_dir, canon_vault)?;
+    let to_vault_id = state
+        .bound_remote_vault_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(state.vault_id.as_str())
+        .to_string();
+
+    ensure_vmk_epoch_unchanged(store_dir, &vault_key, start_epoch)?;
+
+    write_migration_beacon(
+        &client,
+        &old_prefix,
+        from_vault_id,
+        &cred.prefix,
+        &to_vault_id,
+        &state.device_id,
+    )
+    .await?;
+
+    let keys_to_delete: Vec<String> = objects
+        .into_iter()
+        .map(|o| o.key)
+        .filter(|k| k.starts_with(&old_prefix) && k != &beacon_key)
+        .collect();
+
+    if !keys_to_delete.is_empty() {
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFERS));
+        let mut handles = Vec::with_capacity(keys_to_delete.len());
+        for key in keys_to_delete {
+            let sem_clone = Arc::clone(&sem);
+            let client_clone = client.clone();
+            handles.push(tokio::spawn(async move {
+                let _permit = sem_clone.acquire_owned().await.map_err(|_| {
+                    CommandError::new(
+                        "TASK_ERROR",
+                        "S3 legacy cleanup semaphore closed unexpectedly",
+                    )
+                })?;
+                client_clone.delete_object(&key).await.map_err(|e| {
+                    CommandError::new(
+                        "S3_LEGACY_CLEANUP_FAILED",
+                        format!("Failed to delete legacy object {key}: {}", e.message),
+                    )
+                })
+            }));
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+        for handle in handles {
+            match handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => errors.push(err.message),
+                Err(join_err) => errors.push(format!("delete task failed: {join_err}")),
+            }
+        }
+        if !errors.is_empty() {
+            let preview = errors.iter().take(3).cloned().collect::<Vec<_>>().join("; ");
+            return Err(CommandError::new(
+                "S3_LEGACY_CLEANUP_FAILED",
+                format!(
+                    "清理旧明文副本时有 {} 个对象删除失败（已保留加密迁移信标，可稍后重试）：{}",
+                    errors.len(),
+                    preview
+                ),
+            ));
+        }
+    }
+
+    cred.legacy_plaintext_prefix = None;
+    cred.updated_at_ms = current_unix_ms();
+    save_vault_credential(store_dir, &vault_key, cred)?;
+    build_vault_config_view(store_dir, canon_vault)
 }
 
 fn export_sync_key_with_store(
@@ -8723,7 +9642,7 @@ fn export_sync_key_with_store(
 }
 
 // ============================================================================
-// Tauri Commands (13 commands)
+// Tauri Commands (14 commands)
 // ============================================================================
 
 #[tauri::command]
@@ -8875,6 +9794,7 @@ pub async fn s3_get_vault_status(
     tokio::task::spawn_blocking(move || {
         let canon_vault = resolve_target_vault_root(vault_path.as_deref(), active)?;
         let store_dir = default_s3_store_dir();
+        reconcile_pending_e2ee_follow(&store_dir, &canon_vault)?;
         let vault_key = canon_vault.to_string_lossy().into_owned();
         let store = load_credentials_store(&store_dir)?;
         let state = load_local_sync_state(&store_dir, &canon_vault)?;
@@ -9031,6 +9951,20 @@ pub async fn s3_migrate_vault_to_e2ee(
     .await
 }
 
+#[tauri::command]
+pub async fn s3_cleanup_legacy_plaintext(
+    app: tauri::AppHandle,
+    s3: tauri::State<'_, S3SyncManager>,
+    vault: tauri::State<'_, VaultState>,
+    vault_path: Option<String>,
+) -> Result<S3VaultConfigView, CommandError> {
+    let _ = &app;
+    let canon_vault = resolve_target_vault_root(vault_path.as_deref(), vault.try_get_root())?;
+    let lock = s3.lock_for_vault(&canon_vault);
+    let _guard = lock.lock().await;
+    cleanup_legacy_plaintext_with_store(&default_s3_store_dir(), &canon_vault).await
+}
+
 // ============================================================================
 // Unit & Local Mock-TCP/HTTP S3 Server Integration Tests
 // ============================================================================
@@ -9177,6 +10111,7 @@ mod tests {
             auto_sync_enabled: true,
             encryption_mode: S3EncryptionMode::Standard,
             remember_device_key: true,
+            legacy_plaintext_prefix: None,
             updated_at_ms: 1_700_000_000_000,
         };
 
@@ -9432,15 +10367,24 @@ S3_PREFIX=notes/team
     // Minimal in-process TCP/HTTP mock S3 server for integration tests
     // ------------------------------------------------------------------------
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MockConditionalPutMode {
+        Supported,
+        Reject400NotImplemented,
+        Reject501NotImplemented,
+    }
+
     struct MockS3State {
         objects: StdMutex<BTreeMap<String, (Vec<u8>, String)>>,
         content_types: StdMutex<BTreeMap<String, String>>,
         put_count: AtomicUsize,
+        conditional_put_count: AtomicUsize,
         get_count: AtomicUsize,
         head_count: AtomicUsize,
         list_count: AtomicUsize,
         simulated_server_offset_secs: AtomicI64,
         skew_rejections: AtomicUsize,
+        conditional_put_mode: StdMutex<MockConditionalPutMode>,
     }
 
     impl MockS3State {
@@ -9449,11 +10393,13 @@ S3_PREFIX=notes/team
                 objects: StdMutex::new(BTreeMap::new()),
                 content_types: StdMutex::new(BTreeMap::new()),
                 put_count: AtomicUsize::new(0),
+                conditional_put_count: AtomicUsize::new(0),
                 get_count: AtomicUsize::new(0),
                 head_count: AtomicUsize::new(0),
                 list_count: AtomicUsize::new(0),
                 simulated_server_offset_secs: AtomicI64::new(0),
                 skew_rejections: AtomicUsize::new(0),
+                conditional_put_mode: StdMutex::new(MockConditionalPutMode::Supported),
             }
         }
     }
@@ -9634,6 +10580,31 @@ S3_PREFIX=notes/team
         match method {
             "PUT" => {
                 state.put_count.fetch_add(1, Ordering::Relaxed);
+                if if_none_match.as_deref() == Some("*") {
+                    state.conditional_put_count.fetch_add(1, Ordering::Relaxed);
+                    let mode = *state.conditional_put_mode.lock().unwrap();
+                    match mode {
+                        MockConditionalPutMode::Supported => {}
+                        MockConditionalPutMode::Reject400NotImplemented => {
+                            let err_xml = "<Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented.</Message></Error>";
+                            let resp = format!(
+                                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_xml}",
+                                err_xml.len()
+                            );
+                            stream.write_all(resp.as_bytes())?;
+                            return Ok(());
+                        }
+                        MockConditionalPutMode::Reject501NotImplemented => {
+                            let err_xml = "<Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented.</Message></Error>";
+                            let resp = format!(
+                                "HTTP/1.1 501 Not Implemented\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_xml}",
+                                err_xml.len()
+                            );
+                            stream.write_all(resp.as_bytes())?;
+                            return Ok(());
+                        }
+                    }
+                }
                 let etag = sha256_hex(&body)[..32].to_string();
                 {
                     let mut objs = state.objects.lock().unwrap();
@@ -11963,5 +12934,1252 @@ S3_PREFIX=notes/team
                 .unwrap_err();
         assert_eq!(stale_store_err.code, "E2EE_KEY_LOCKED");
         assert!(!has_local_vmk(&store_a, &vk_a));
+    }
+
+    #[tokio::test]
+    async fn conditional_put_fallback_for_aliyun_oss_400_not_implemented() {
+        // Unit-check the helper across status/body variants.
+        assert!(is_conditional_put_not_implemented(&S3HttpResponse {
+            status: StatusCode::NOT_IMPLEMENTED,
+            headers: HeaderMap::new(),
+            body: Vec::new(),
+        }));
+        assert!(is_conditional_put_not_implemented(&S3HttpResponse {
+            status: StatusCode::BAD_REQUEST,
+            headers: HeaderMap::new(),
+            body: b"<Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented.</Message></Error>".to_vec(),
+        }));
+        assert!(is_conditional_put_not_implemented(&S3HttpResponse {
+            status: StatusCode::BAD_REQUEST,
+            headers: HeaderMap::new(),
+            body: b"<Error><Code>notimplemented</Code></Error>".to_vec(),
+        }));
+        assert!(!is_conditional_put_not_implemented(&S3HttpResponse {
+            status: StatusCode::BAD_REQUEST,
+            headers: HeaderMap::new(),
+            body: b"<Error><Code>InvalidArgument</Code><Message>Bad request</Message></Error>".to_vec(),
+        }));
+        assert!(!is_conditional_put_not_implemented(&S3HttpResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: b"<Error><Code>NotImplemented</Code></Error>".to_vec(),
+        }));
+
+        let server = MockS3Server::start();
+        *server.state.conditional_put_mode.lock().unwrap() =
+            MockConditionalPutMode::Reject400NotImplemented;
+
+        let norm = normalize_endpoint(
+            &server.endpoint(),
+            S3ProviderPreset::Custom,
+            "test-bucket",
+        )
+        .unwrap();
+        let client = S3Client::new(
+            &norm,
+            S3ProviderPreset::Custom,
+            "test-bucket".to_string(),
+            "us-east-1".to_string(),
+            S3AddressingStyle::Path,
+            "AKIAIOSFODNN7EXAMPLE".to_string(),
+            "secret-key-for-test".to_string(),
+        )
+        .unwrap();
+
+        // 1. Key absent: 400 NotImplemented triggers fenced claim + LIST + HEAD + PUT + claim DELETE and succeeds.
+        let key = "beread/oss-400/keys/passphrase.json";
+        let first_payload = b"{\"creator\":\"device-a\"}".to_vec();
+        let etag = client
+            .put_object_create_only(key, first_payload.clone(), "application/json; charset=utf-8")
+            .await
+            .unwrap();
+        assert!(etag.is_some());
+        assert_eq!(server.state.conditional_put_count.load(Ordering::Relaxed), 1);
+        assert_eq!(server.state.head_count.load(Ordering::Relaxed), 2);
+        assert_eq!(server.state.put_count.load(Ordering::Relaxed), 3);
+        let (stored, _) = client.get_object(key).await.unwrap().unwrap();
+        assert_eq!(stored, first_payload);
+        assert!(
+            client
+                .list_objects_v2("beread/oss-400/keys/passphrase.json.init-claim.")
+                .await
+                .unwrap()
+                .is_empty(),
+            "temporary claim object must be cleaned up after create-only completes"
+        );
+
+        // 2. Key already exists: initial HEAD check detects conflict immediately without creating a claim or overwriting.
+        let conflict_err = client
+            .put_object_create_only(
+                key,
+                b"{\"creator\":\"device-b\"}".to_vec(),
+                "application/json; charset=utf-8",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(conflict_err.code, "E2EE_CONCURRENT_INIT_CONFLICT");
+        assert_eq!(server.state.conditional_put_count.load(Ordering::Relaxed), 2);
+        assert_eq!(server.state.head_count.load(Ordering::Relaxed), 3);
+        assert_eq!(server.state.put_count.load(Ordering::Relaxed), 4);
+        let (still_first, _) = client.get_object(key).await.unwrap().unwrap();
+        assert_eq!(still_first, first_payload);
+
+        // 3. Concurrent race under 400 NotImplemented: at most one writer wins, losers abort with conflict,
+        //    and a winning payload is never overwritten by a racing peer.
+        let race_key = "beread/oss-400-race/keys/passphrase.json";
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for idx in 0..6usize {
+            let b = barrier.clone();
+            let ep = server.endpoint();
+            handles.push(tokio::spawn(async move {
+                let n = normalize_endpoint(&ep, S3ProviderPreset::Custom, "test-bucket").unwrap();
+                let c = S3Client::new(
+                    &n,
+                    S3ProviderPreset::Custom,
+                    "test-bucket".to_string(),
+                    "us-east-1".to_string(),
+                    S3AddressingStyle::Path,
+                    "AKIAIOSFODNN7EXAMPLE".to_string(),
+                    "secret-key-for-test".to_string(),
+                )
+                .unwrap();
+                let payload = format!("{{\"winner\":{idx}}}").into_bytes();
+                b.wait().await;
+                (
+                    idx,
+                    payload.clone(),
+                    c.put_object_create_only(race_key, payload, "application/json; charset=utf-8")
+                        .await,
+                )
+            }));
+        }
+        let mut winners = Vec::new();
+        for h in handles {
+            let (idx, payload, res) = h.await.unwrap();
+            match res {
+                Ok(_) => winners.push((idx, payload)),
+                Err(err) => assert_eq!(err.code, "E2EE_CONCURRENT_INIT_CONFLICT"),
+            }
+        }
+        assert!(
+            winners.len() <= 1,
+            "at most one concurrent racer may succeed without atomic server-side If-None-Match"
+        );
+        if let Some((_idx, winning_payload)) = winners.first() {
+            let (remote_race_bytes, _) = client.get_object(race_key).await.unwrap().unwrap();
+            assert_eq!(
+                &remote_race_bytes, winning_payload,
+                "winning initialization object must never be overwritten by a racing device"
+            );
+        }
+
+        // 4. Full E2EE vault initialization succeeds end-to-end under Aliyun OSS 400 NotImplemented.
+        let cond_before_init = server.state.conditional_put_count.load(Ordering::Relaxed);
+        let prefix = "beread/oss-400-vault/";
+        let vault_id = uuid::Uuid::new_v4().to_string();
+        let (_vmk, recovery_key) = initialize_remote_e2ee_vault(
+            &client,
+            prefix,
+            &vault_id,
+            "OssVault",
+            "device-oss",
+            "aliyun-oss-passphrase-123",
+        )
+        .await
+        .unwrap();
+        assert!(!recovery_key.is_empty());
+        assert_eq!(client.list_objects_v2(prefix).await.unwrap().len(), 3);
+        assert_eq!(
+            server.state.conditional_put_count.load(Ordering::Relaxed) - cond_before_init,
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn conditional_put_fallback_for_501_not_implemented_without_retry() {
+        let server = MockS3Server::start();
+        *server.state.conditional_put_mode.lock().unwrap() =
+            MockConditionalPutMode::Reject501NotImplemented;
+
+        let norm = normalize_endpoint(
+            &server.endpoint(),
+            S3ProviderPreset::Custom,
+            "test-bucket",
+        )
+        .unwrap();
+        let client = S3Client::new(
+            &norm,
+            S3ProviderPreset::Custom,
+            "test-bucket".to_string(),
+            "us-east-1".to_string(),
+            S3AddressingStyle::Path,
+            "AKIAIOSFODNN7EXAMPLE".to_string(),
+            "secret-key-for-test".to_string(),
+        )
+        .unwrap();
+
+        // 1. Key absent: 501 MUST NOT be retried; falls back directly via fenced claim without retry.
+        let key = "beread/s3-501/keys/passphrase.json";
+        let first_payload = b"{\"creator\":\"device-501-a\"}".to_vec();
+        let etag = client
+            .put_object_create_only(key, first_payload.clone(), "application/json; charset=utf-8")
+            .await
+            .unwrap();
+        assert!(etag.is_some());
+        assert_eq!(
+            server.state.conditional_put_count.load(Ordering::Relaxed),
+            1,
+            "501 Not Implemented must not trigger transient retries"
+        );
+        assert_eq!(server.state.head_count.load(Ordering::Relaxed), 2);
+        assert_eq!(server.state.put_count.load(Ordering::Relaxed), 3);
+        let (stored, _) = client.get_object(key).await.unwrap().unwrap();
+        assert_eq!(stored, first_payload);
+
+        // 2. Key already exists: 501 falls back to initial HEAD without retry and returns conflict.
+        let conflict_err = client
+            .put_object_create_only(
+                key,
+                b"{\"creator\":\"device-501-b\"}".to_vec(),
+                "application/json; charset=utf-8",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(conflict_err.code, "E2EE_CONCURRENT_INIT_CONFLICT");
+        assert_eq!(server.state.conditional_put_count.load(Ordering::Relaxed), 2);
+        assert_eq!(server.state.head_count.load(Ordering::Relaxed), 3);
+        assert_eq!(server.state.put_count.load(Ordering::Relaxed), 4);
+        let (still_first, _) = client.get_object(key).await.unwrap().unwrap();
+        assert_eq!(still_first, first_payload);
+
+        // 3. Full E2EE vault initialization succeeds with exactly 1 conditional PUT per object (no 501 retries).
+        let prefix = "beread/s3-501-vault/";
+        let vault_id = uuid::Uuid::new_v4().to_string();
+        let (_vmk, recovery_key) = initialize_remote_e2ee_vault(
+            &client,
+            prefix,
+            &vault_id,
+            "Vault501",
+            "device-501",
+            "provider-501-passphrase-123",
+        )
+        .await
+        .unwrap();
+        assert!(!recovery_key.is_empty());
+        assert_eq!(client.list_objects_v2(prefix).await.unwrap().len(), 3);
+        assert_eq!(server.state.conditional_put_count.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn e2ee_migration_publishes_beacon_and_sets_legacy_plaintext_prefix() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new().unwrap();
+        let store_a = tmp.path().join("store-a");
+        let vault_a = tmp.path().join("BeaconPubVault");
+        std_fs::create_dir_all(&vault_a).unwrap();
+        let canon_a = std_fs::canonicalize(&vault_a).unwrap();
+        let suppression = SuppressionRegistry::default();
+
+        let old_prefix = "beread/beacon-pub/";
+        let passphrase = "beacon-pub-passphrase-2026";
+
+        verify_and_save_vault_config_with_store(
+            &store_a,
+            &canon_a,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                old_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                None,
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        std_fs::write(canon_a.join("alpha.md"), "# Alpha\n\nPlaintext v1 note.\n").unwrap();
+        sync_vault_with_store(&store_a, &canon_a, &suppression, None)
+            .await
+            .unwrap();
+        let v1_state = load_local_sync_state(&store_a, &canon_a).unwrap();
+        let expected_from_vid = v1_state
+            .bound_remote_vault_id
+            .clone()
+            .expect("v1 sync must bind remote vault id");
+
+        let mig = migrate_vault_to_e2ee_with_store(
+            &store_a,
+            &canon_a,
+            passphrase,
+            Some(true),
+            None,
+            &suppression,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mig.previous_prefix, old_prefix);
+        assert_eq!(mig.new_prefix, "beread/beacon-pub-e2ee/");
+        assert_eq!(
+            mig.config.legacy_plaintext_prefix.as_deref(),
+            Some(old_prefix)
+        );
+        let reread_view = build_vault_config_view(&store_a, &canon_a).unwrap();
+        assert_eq!(
+            reread_view.legacy_plaintext_prefix.as_deref(),
+            Some(old_prefix)
+        );
+        let v2_state = load_local_sync_state(&store_a, &canon_a).unwrap();
+        assert!(v2_state.legacy_beacon_checked);
+
+        let beacon_key = migration_beacon_key(old_prefix);
+        let beacon_bytes = server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .get(&beacon_key)
+            .map(|(b, _)| b.clone())
+            .expect("migration must write devices/beread-migration.beacon under old prefix");
+        let beacon_json: serde_json::Value = serde_json::from_slice(&beacon_bytes).unwrap();
+        assert_eq!(beacon_json["schemaVersion"], 2);
+        assert_eq!(beacon_json["targetMode"], "e2ee");
+        assert_eq!(beacon_json["fromPrefix"], old_prefix);
+        assert_eq!(beacon_json["fromVaultId"], expected_from_vid);
+        assert_eq!(beacon_json["toPrefix"], mig.new_prefix);
+        assert_eq!(beacon_json["toVaultId"], mig.config.vault_id);
+        assert_eq!(beacon_json["migratedByDeviceId"], v1_state.device_id);
+        assert!(beacon_json["migratedAtMs"].as_u64().unwrap_or(0) > 0);
+
+        // Because migration already set legacy_beacon_checked = true, a subsequent idle E2EE sync
+        // issues only 1 LIST and 0 PUTs (no extra legacy prefix check).
+        let lists_before = server.state.list_count.load(Ordering::Relaxed);
+        let puts_before = server.state.put_count.load(Ordering::Relaxed);
+        sync_vault_with_store(&store_a, &canon_a, &suppression, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.state.list_count.load(Ordering::Relaxed) - lists_before,
+            1
+        );
+        assert_eq!(
+            server.state.put_count.load(Ordering::Relaxed) - puts_before,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn e2ee_migration_beacon_auto_follow_zero_plaintext_upload_and_lossless_merge() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new().unwrap();
+        let store_a = tmp.path().join("store-a");
+        let store_b = tmp.path().join("store-b");
+        let vault_a = tmp.path().join("FollowVaultA");
+        let vault_b = tmp.path().join("FollowVaultB");
+        std_fs::create_dir_all(&vault_a).unwrap();
+        std_fs::create_dir_all(&vault_b).unwrap();
+        let canon_a = std_fs::canonicalize(&vault_a).unwrap();
+        let canon_b = std_fs::canonicalize(&vault_b).unwrap();
+        let suppression = SuppressionRegistry::default();
+
+        let old_prefix = "beread/auto-follow/";
+        let passphrase = "follow-passphrase-2026";
+
+        verify_and_save_vault_config_with_store(
+            &store_a,
+            &canon_a,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                old_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                None,
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        std_fs::write(canon_a.join("shared.md"), "Shared v1 base\n").unwrap();
+        std_fs::write(canon_a.join("unchanged.md"), "Unchanged base\n").unwrap();
+        sync_vault_with_store(&store_a, &canon_a, &suppression, None)
+            .await
+            .unwrap();
+
+        verify_and_save_vault_config_with_store(
+            &store_b,
+            &canon_b,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                old_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                Some(true),
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        sync_vault_with_store(&store_b, &canon_b, &suppression, None)
+            .await
+            .unwrap();
+        let state_b_before = load_local_sync_state(&store_b, &canon_b).unwrap();
+        assert!(!state_b_before.stat_cache.is_empty());
+
+        // Device A creates a note and upgrades to E2EE.
+        std_fs::write(canon_a.join("from-a.md"), "From A before upgrade\n").unwrap();
+        let mig = migrate_vault_to_e2ee_with_store(
+            &store_a,
+            &canon_a,
+            passphrase,
+            Some(true),
+            None,
+            &suppression,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Offline Device B (still configured on v1) creates a brand new file and edits shared.md.
+        let b_new_content = "Secret B note: B-LOCAL-NEEDLE-777\n";
+        let b_shared_content = "Shared B offline edit: B-SHARED-NEEDLE-888\n";
+        std_fs::write(canon_b.join("from-b.md"), b_new_content).unwrap();
+        std_fs::write(canon_b.join("shared.md"), b_shared_content).unwrap();
+
+        let puts_before_b = server.state.put_count.load(Ordering::Relaxed);
+        let follow_err = sync_vault_with_store(&store_b, &canon_b, &suppression, None)
+            .await
+            .unwrap_err();
+        assert_eq!(follow_err.code, "E2EE_MIGRATION_FOLLOWED_LOCKED");
+        assert_eq!(
+            server.state.put_count.load(Ordering::Relaxed),
+            puts_before_b,
+            "auto-following Device B must perform zero PUT requests (no plaintext upload)"
+        );
+
+        {
+            let objects = server.state.objects.lock().unwrap();
+            for (k, (bytes, _)) in objects.iter() {
+                let lossy = String::from_utf8_lossy(bytes);
+                assert!(
+                    !lossy.contains("B-LOCAL-NEEDLE-777") && !lossy.contains("B-SHARED-NEEDLE-888"),
+                    "object {k} leaked Device B plaintext during migration auto-follow"
+                );
+            }
+        }
+
+        let view_b = build_vault_config_view(&store_b, &canon_b).unwrap();
+        assert_eq!(view_b.prefix, mig.new_prefix);
+        assert_eq!(view_b.encryption_mode, S3EncryptionMode::E2ee);
+        assert!(!view_b.e2ee_unlocked);
+        assert!(view_b.legacy_plaintext_prefix.is_none());
+        assert_eq!(view_b.vault_id, mig.config.vault_id);
+
+        let state_b_after = load_local_sync_state(&store_b, &canon_b).unwrap();
+        assert_eq!(state_b_after.schema_version, SYNC_SCHEMA_VERSION_V2);
+        assert_eq!(state_b_after.vault_id, mig.config.vault_id);
+        assert_eq!(
+            state_b_after.bound_remote_vault_id.as_deref(),
+            Some(mig.config.vault_id.as_str())
+        );
+        assert_eq!(state_b_after.encryption_mode, Some(S3EncryptionMode::E2ee));
+        assert!(!state_b_after.manifest_published);
+        assert!(state_b_after.last_synced_at_ms.is_none());
+        assert!(state_b_after.legacy_beacon_checked);
+        assert!(state_b_after.base_entries.is_empty());
+        assert!(state_b_after.remote_device_etags.is_empty());
+        assert!(state_b_after.observed_remote_manifest_ms.is_empty());
+        assert_eq!(state_b_after.device_id, state_b_before.device_id);
+        assert!(!state_b_after.stat_cache.is_empty());
+
+        // Unlock Device B with passphrase and sync again -> lossless bidirectional merge with zero plaintext leak.
+        let unlocked_b = unlock_e2ee_vault_with_store(
+            &store_b,
+            &canon_b,
+            Some(passphrase.to_string()),
+            None,
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert!(unlocked_b.e2ee_unlocked);
+
+        let res_b = sync_vault_with_store(&store_b, &canon_b, &suppression, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std_fs::read_to_string(canon_b.join("from-a.md")).unwrap(),
+            "From A before upgrade\n"
+        );
+        assert_eq!(
+            std_fs::read_to_string(canon_b.join("from-b.md")).unwrap(),
+            b_new_content
+        );
+        assert_eq!(
+            std_fs::read_to_string(canon_b.join("unchanged.md")).unwrap(),
+            "Unchanged base\n"
+        );
+        assert_eq!(
+            res_b.conflict_count, 1,
+            "divergent shared.md must preserve both versions side-by-side"
+        );
+        let shared_main_b = std_fs::read_to_string(canon_b.join("shared.md")).unwrap();
+        let shared_conflict_b =
+            std_fs::read_to_string(canon_b.join(&res_b.conflict_paths[0])).unwrap();
+        let both_versions_b: HashSet<String> =
+            [shared_main_b, shared_conflict_b].into_iter().collect();
+        assert!(both_versions_b.contains("Shared v1 base\n"));
+        assert!(both_versions_b.contains(b_shared_content));
+
+        // Verify zero plaintext leakage anywhere under the new E2EE prefix (or anywhere for B's edits).
+        {
+            let objects = server.state.objects.lock().unwrap();
+            for (k, (bytes, _)) in objects.iter() {
+                let lossy = String::from_utf8_lossy(bytes);
+                assert!(
+                    !lossy.contains("B-LOCAL-NEEDLE-777") && !lossy.contains("B-SHARED-NEEDLE-888"),
+                    "object {k} leaked Device B plaintext after E2EE unlock and sync"
+                );
+                if k.starts_with(&mig.new_prefix) {
+                    assert!(
+                        !lossy.contains("From A before upgrade")
+                            && !lossy.contains("from-b.md")
+                            && !lossy.contains("from-a.md"),
+                        "E2EE object {k} leaked plaintext content or filename"
+                    );
+                }
+            }
+        }
+
+        // Device A syncs and receives Device B's new file and conflict copy seamlessly.
+        sync_vault_with_store(&store_a, &canon_a, &suppression, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std_fs::read_to_string(canon_a.join("from-b.md")).unwrap(),
+            b_new_content
+        );
+        let shared_main_a = std_fs::read_to_string(canon_a.join("shared.md")).unwrap();
+        let shared_conflict_a =
+            std_fs::read_to_string(canon_a.join(&res_b.conflict_paths[0])).unwrap();
+        let both_versions_a: HashSet<String> =
+            [shared_main_a, shared_conflict_a].into_iter().collect();
+        assert!(both_versions_a.contains("Shared v1 base\n"));
+        assert!(both_versions_a.contains(b_shared_content));
+    }
+
+    #[tokio::test]
+    async fn e2ee_migration_beacon_forged_or_invalid_fails_closed_without_switching_or_uploading() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new().unwrap();
+        let store_a = tmp.path().join("store-a");
+        let store_b = tmp.path().join("store-b");
+        let store_target = tmp.path().join("store-target");
+        let vault_a = tmp.path().join("ForgedVaultA");
+        let vault_b = tmp.path().join("ForgedVaultB");
+        let vault_target = tmp.path().join("RealE2eeTarget");
+        std_fs::create_dir_all(&vault_a).unwrap();
+        std_fs::create_dir_all(&vault_b).unwrap();
+        std_fs::create_dir_all(&vault_target).unwrap();
+        let canon_a = std_fs::canonicalize(&vault_a).unwrap();
+        let canon_b = std_fs::canonicalize(&vault_b).unwrap();
+        let canon_target = std_fs::canonicalize(&vault_target).unwrap();
+        let suppression = SuppressionRegistry::default();
+
+        let old_prefix = "beread/forged-guard/";
+        let target_prefix = "beread/real-target-e2ee/";
+
+        verify_and_save_vault_config_with_store(
+            &store_a,
+            &canon_a,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                old_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                None,
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        std_fs::write(canon_a.join("base.md"), "Base v1\n").unwrap();
+        sync_vault_with_store(&store_a, &canon_a, &suppression, None)
+            .await
+            .unwrap();
+
+        verify_and_save_vault_config_with_store(
+            &store_b,
+            &canon_b,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                old_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                Some(true),
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        sync_vault_with_store(&store_b, &canon_b, &suppression, None)
+            .await
+            .unwrap();
+        let state_b = load_local_sync_state(&store_b, &canon_b).unwrap();
+        let valid_from_vid = state_b.bound_remote_vault_id.clone().unwrap();
+
+        // Initialize a real v2 E2EE target vault for verifying specific anti-hijacking checks.
+        let target_view = verify_and_save_vault_config_with_store(
+            &store_target,
+            &canon_target,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                target_prefix,
+                S3EncryptionMode::E2ee,
+                Some("target-passphrase-2026"),
+                None,
+                None,
+                Some(true),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Device B writes a local unsynced secret that must NEVER be uploaded when beacon is invalid.
+        std_fs::write(
+            canon_b.join("local-secret.md"),
+            "FORGED-TEST-PLAINTEXT-MUST-NOT-LEAK\n",
+        )
+        .unwrap();
+        let beacon_key = migration_beacon_key(old_prefix);
+
+        let check_forged = |label: &str, payload: Vec<u8>| {
+            server
+                .state
+                .objects
+                .lock()
+                .unwrap()
+                .insert(beacon_key.clone(), (payload, format!("etag-{label}")));
+        };
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("corrupt-json", b"{not-valid-json".to_vec()),
+            (
+                "overlapping-prefix",
+                serde_json::to_vec(&E2eeMigrationBeacon {
+                    schema_version: SYNC_SCHEMA_VERSION_V2,
+                    target_mode: S3EncryptionMode::E2ee,
+                    from_prefix: old_prefix.to_string(),
+                    from_vault_id: Some(valid_from_vid.clone()),
+                    to_prefix: "beread/forged-guard/nested/".to_string(),
+                    to_vault_id: target_view.vault_id.clone(),
+                    migrated_at_ms: current_unix_ms(),
+                    migrated_by_device_id: "attacker".to_string(),
+                })
+                .unwrap(),
+            ),
+            (
+                "nonexistent-target",
+                serde_json::to_vec(&E2eeMigrationBeacon {
+                    schema_version: SYNC_SCHEMA_VERSION_V2,
+                    target_mode: S3EncryptionMode::E2ee,
+                    from_prefix: old_prefix.to_string(),
+                    from_vault_id: Some(valid_from_vid.clone()),
+                    to_prefix: "beread/nonexistent-e2ee/".to_string(),
+                    to_vault_id: target_view.vault_id.clone(),
+                    migrated_at_ms: current_unix_ms(),
+                    migrated_by_device_id: "attacker".to_string(),
+                })
+                .unwrap(),
+            ),
+            (
+                "mismatched-from-vault-id",
+                serde_json::to_vec(&E2eeMigrationBeacon {
+                    schema_version: SYNC_SCHEMA_VERSION_V2,
+                    target_mode: S3EncryptionMode::E2ee,
+                    from_prefix: old_prefix.to_string(),
+                    from_vault_id: Some("wrong-source-vault-id".to_string()),
+                    to_prefix: target_prefix.to_string(),
+                    to_vault_id: target_view.vault_id.clone(),
+                    migrated_at_ms: current_unix_ms(),
+                    migrated_by_device_id: "attacker".to_string(),
+                })
+                .unwrap(),
+            ),
+            (
+                "mismatched-to-vault-id",
+                serde_json::to_vec(&E2eeMigrationBeacon {
+                    schema_version: SYNC_SCHEMA_VERSION_V2,
+                    target_mode: S3EncryptionMode::E2ee,
+                    from_prefix: old_prefix.to_string(),
+                    from_vault_id: Some(valid_from_vid.clone()),
+                    to_prefix: target_prefix.to_string(),
+                    to_vault_id: "wrong-target-vault-id".to_string(),
+                    migrated_at_ms: current_unix_ms(),
+                    migrated_by_device_id: "attacker".to_string(),
+                })
+                .unwrap(),
+            ),
+        ];
+
+        for (label, payload) in cases {
+            check_forged(label, payload);
+            let puts_before = server.state.put_count.load(Ordering::Relaxed);
+            let err = sync_vault_with_store(&store_b, &canon_b, &suppression, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code, "E2EE_MIGRATION_BEACON_INVALID",
+                "forged beacon case '{label}' must fail closed"
+            );
+            assert_eq!(
+                server.state.put_count.load(Ordering::Relaxed),
+                puts_before,
+                "forged beacon case '{label}' must issue zero PUTs"
+            );
+            let view_b = build_vault_config_view(&store_b, &canon_b).unwrap();
+            assert_eq!(view_b.prefix, old_prefix);
+            assert_eq!(view_b.encryption_mode, S3EncryptionMode::Standard);
+        }
+
+        // Case 6: Target E2EE metadata matches, but BOTH passphrase.json and recovery.json are missing.
+        {
+            let mut objs = server.state.objects.lock().unwrap();
+            objs.remove(&passphrase_key_envelope_key(target_prefix));
+            objs.remove(&recovery_key_envelope_key(target_prefix));
+        }
+        check_forged(
+            "missing-key-envelopes",
+            serde_json::to_vec(&E2eeMigrationBeacon {
+                schema_version: SYNC_SCHEMA_VERSION_V2,
+                target_mode: S3EncryptionMode::E2ee,
+                from_prefix: old_prefix.to_string(),
+                from_vault_id: Some(valid_from_vid),
+                to_prefix: target_prefix.to_string(),
+                to_vault_id: target_view.vault_id,
+                migrated_at_ms: current_unix_ms(),
+                migrated_by_device_id: "attacker".to_string(),
+            })
+            .unwrap(),
+        );
+        let puts_before = server.state.put_count.load(Ordering::Relaxed);
+        let missing_keys_err = sync_vault_with_store(&store_b, &canon_b, &suppression, None)
+            .await
+            .unwrap_err();
+        assert_eq!(missing_keys_err.code, "E2EE_MIGRATION_BEACON_INVALID");
+        assert_eq!(server.state.put_count.load(Ordering::Relaxed), puts_before);
+
+        let objects = server.state.objects.lock().unwrap();
+        for (k, (bytes, _)) in objects.iter() {
+            let lossy = String::from_utf8_lossy(bytes);
+            assert!(
+                !lossy.contains("FORGED-TEST-PLAINTEXT-MUST-NOT-LEAK"),
+                "object {k} leaked local plaintext despite invalid migration beacon"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn e2ee_cleanup_legacy_plaintext_deletes_old_objects_keeps_beacon_and_offline_device_c_follows() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new().unwrap();
+        let store_a = tmp.path().join("store-a");
+        let store_c = tmp.path().join("store-c");
+        let store_other = tmp.path().join("store-other");
+        let vault_a = tmp.path().join("CleanupVaultA");
+        let vault_c = tmp.path().join("CleanupVaultC");
+        let vault_other = tmp.path().join("OtherE2eeVault");
+        std_fs::create_dir_all(&vault_a).unwrap();
+        std_fs::create_dir_all(&vault_c).unwrap();
+        std_fs::create_dir_all(&vault_other).unwrap();
+        let canon_a = std_fs::canonicalize(&vault_a).unwrap();
+        let canon_c = std_fs::canonicalize(&vault_c).unwrap();
+        let canon_other = std_fs::canonicalize(&vault_other).unwrap();
+        let suppression = SuppressionRegistry::default();
+
+        let old_prefix = "beread/cleanup-vault/";
+        let passphrase = "cleanup-passphrase-2026";
+
+        // 1. Both Device A and Device C sync v1 on old_prefix.
+        verify_and_save_vault_config_with_store(
+            &store_a,
+            &canon_a,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                old_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                None,
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        std_fs::write(canon_a.join("doc.md"), "Shared initial note\n").unwrap();
+        sync_vault_with_store(&store_a, &canon_a, &suppression, None)
+            .await
+            .unwrap();
+
+        verify_and_save_vault_config_with_store(
+            &store_c,
+            &canon_c,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                old_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                Some(true),
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        sync_vault_with_store(&store_c, &canon_c, &suppression, None)
+            .await
+            .unwrap();
+
+        // 2. Device A migrates to E2EE and adds a post-migration note.
+        let mig = migrate_vault_to_e2ee_with_store(
+            &store_a,
+            &canon_a,
+            passphrase,
+            Some(true),
+            None,
+            &suppression,
+            None,
+        )
+        .await
+        .unwrap();
+        std_fs::write(canon_a.join("a-after.md"), "Added after E2EE upgrade\n").unwrap();
+        sync_vault_with_store(&store_a, &canon_a, &suppression, None)
+            .await
+            .unwrap();
+
+        // Locked vault must refuse legacy cleanup.
+        lock_e2ee_vault_with_store(&store_a, &canon_a).unwrap();
+        let locked_clean_err = cleanup_legacy_plaintext_with_store(&store_a, &canon_a)
+            .await
+            .unwrap_err();
+        assert_eq!(locked_clean_err.code, "E2EE_KEY_LOCKED");
+
+        unlock_e2ee_vault_with_store(
+            &store_a,
+            &canon_a,
+            Some(passphrase.to_string()),
+            None,
+            Some(true),
+        )
+        .await
+        .unwrap();
+
+        // 3. Guard check: pointing legacy_plaintext_prefix at an E2EE vault must be refused.
+        let other_e2ee_prefix = "beread/other-protected-e2ee/";
+        verify_and_save_vault_config_with_store(
+            &store_other,
+            &canon_other,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                other_e2ee_prefix,
+                S3EncryptionMode::E2ee,
+                Some("other-passphrase-2026"),
+                None,
+                None,
+                Some(true),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        let vk_a = canon_a.to_string_lossy().into_owned();
+        let orig_cred_a = load_credentials_store(&store_a)
+            .unwrap()
+            .vaults
+            .get(&vk_a)
+            .cloned()
+            .unwrap();
+        let mut wrong_legacy_cred = orig_cred_a.clone();
+        wrong_legacy_cred.legacy_plaintext_prefix = Some(other_e2ee_prefix.to_string());
+        save_vault_credential(&store_a, &vk_a, wrong_legacy_cred).unwrap();
+        let refuse_err = cleanup_legacy_plaintext_with_store(&store_a, &canon_a)
+            .await
+            .unwrap_err();
+        assert_eq!(refuse_err.code, "E2EE_LEGACY_CLEANUP_REFUSED");
+        assert!(
+            server
+                .state
+                .objects
+                .lock()
+                .unwrap()
+                .contains_key(&vault_meta_key(other_e2ee_prefix)),
+            "refused cleanup must not delete any objects under E2EE prefix"
+        );
+        save_vault_credential(&store_a, &vk_a, orig_cred_a).unwrap();
+
+        // 4. Real cleanup deletes all old plaintext objects under old_prefix EXCEPT the migration beacon.
+        let cleaned_view = cleanup_legacy_plaintext_with_store(&store_a, &canon_a)
+            .await
+            .unwrap();
+        assert!(cleaned_view.legacy_plaintext_prefix.is_none());
+
+        let second_clean_err = cleanup_legacy_plaintext_with_store(&store_a, &canon_a)
+            .await
+            .unwrap_err();
+        assert_eq!(second_clean_err.code, "S3_NO_LEGACY_PREFIX");
+
+        {
+            let objects = server.state.objects.lock().unwrap();
+            let remaining_old: Vec<String> = objects
+                .keys()
+                .filter(|k| k.starts_with(old_prefix))
+                .cloned()
+                .collect();
+            assert_eq!(
+                remaining_old,
+                vec![migration_beacon_key(old_prefix)],
+                "cleanup must delete all legacy plaintext objects while keeping beread-migration.beacon"
+            );
+            assert!(objects.contains_key(&vault_meta_key(&mig.new_prefix)));
+            assert!(objects.contains_key(&passphrase_key_envelope_key(&mig.new_prefix)));
+        }
+
+        // 5. Long-offline Device C comes back online AFTER cleanup and still auto-follows via the kept beacon!
+        std_fs::write(canon_c.join("c-offline.md"), "Written offline on C\n").unwrap();
+        let puts_before_c = server.state.put_count.load(Ordering::Relaxed);
+        let follow_c = sync_vault_with_store(&store_c, &canon_c, &suppression, None)
+            .await
+            .unwrap_err();
+        assert_eq!(follow_c.code, "E2EE_MIGRATION_FOLLOWED_LOCKED");
+        assert_eq!(server.state.put_count.load(Ordering::Relaxed), puts_before_c);
+
+        unlock_e2ee_vault_with_store(
+            &store_c,
+            &canon_c,
+            Some(passphrase.to_string()),
+            None,
+            Some(true),
+        )
+        .await
+        .unwrap();
+        sync_vault_with_store(&store_c, &canon_c, &suppression, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std_fs::read_to_string(canon_c.join("a-after.md")).unwrap(),
+            "Added after E2EE upgrade\n"
+        );
+        assert_eq!(
+            std_fs::read_to_string(canon_c.join("c-offline.md")).unwrap(),
+            "Written offline on C\n"
+        );
+
+        sync_vault_with_store(&store_a, &canon_a, &suppression, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            std_fs::read_to_string(canon_a.join("c-offline.md")).unwrap(),
+            "Written offline on C\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn e2ee_existing_suffix_vault_self_heals_missing_legacy_beacon_once() {
+        let server = MockS3Server::start();
+        let tmp = TempDir::new().unwrap();
+        let store_v1_a = tmp.path().join("store-v1-a");
+        let store_v1_b = tmp.path().join("store-v1-b");
+        let store_e2ee = tmp.path().join("store-e2ee");
+        let vault_v1_a = tmp.path().join("TritonV1A");
+        let vault_v1_b = tmp.path().join("TritonV1B");
+        let vault_e2ee = tmp.path().join("TritonE2ee");
+        std_fs::create_dir_all(&vault_v1_a).unwrap();
+        std_fs::create_dir_all(&vault_v1_b).unwrap();
+        std_fs::create_dir_all(&vault_e2ee).unwrap();
+        let canon_v1_a = std_fs::canonicalize(&vault_v1_a).unwrap();
+        let canon_v1_b = std_fs::canonicalize(&vault_v1_b).unwrap();
+        let canon_e2ee = std_fs::canonicalize(&vault_e2ee).unwrap();
+        let suppression = SuppressionRegistry::default();
+
+        let legacy_prefix = "beread/triton/";
+        let e2ee_prefix = "beread/triton-e2ee/";
+        let passphrase = "triton-e2ee-passphrase-2026";
+
+        // 1. Existing v1 plaintext vault under `beread/triton/` synced by Device A and Device B.
+        verify_and_save_vault_config_with_store(
+            &store_v1_a,
+            &canon_v1_a,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                legacy_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                None,
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        std_fs::write(canon_v1_a.join("legacy.md"), "Triton v1 content\n").unwrap();
+        sync_vault_with_store(&store_v1_a, &canon_v1_a, &suppression, None)
+            .await
+            .unwrap();
+        let legacy_vid = load_local_sync_state(&store_v1_a, &canon_v1_a)
+            .unwrap()
+            .bound_remote_vault_id
+            .unwrap();
+
+        verify_and_save_vault_config_with_store(
+            &store_v1_b,
+            &canon_v1_b,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                legacy_prefix,
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                Some(true),
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        sync_vault_with_store(&store_v1_b, &canon_v1_b, &suppression, None)
+            .await
+            .unwrap();
+
+        // 2a. An UNRELATED vault on a different device/store that merely shares `beread/triton-e2ee/`
+        //     naming MUST NOT write a beacon or claim `legacy_plaintext_prefix` on `beread/triton/`.
+        let store_unrelated = tmp.path().join("store-unrelated");
+        let vault_unrelated = tmp.path().join("UnrelatedVault");
+        std_fs::create_dir_all(&vault_unrelated).unwrap();
+        let canon_unrelated = std_fs::canonicalize(&vault_unrelated).unwrap();
+        verify_and_save_vault_config_with_store(
+            &store_unrelated,
+            &canon_unrelated,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                "beread/other-unrelated-e2ee/",
+                S3EncryptionMode::E2ee,
+                Some(passphrase),
+                None,
+                None,
+                Some(true),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        // Seed an unrelated v1 vault at `beread/other-unrelated/` owned by `store_v1_b`.
+        let vault_other_v1 = tmp.path().join("OtherV1");
+        std_fs::create_dir_all(&vault_other_v1).unwrap();
+        let canon_other_v1 = std_fs::canonicalize(&vault_other_v1).unwrap();
+        verify_and_save_vault_config_with_store(
+            &store_v1_b,
+            &canon_other_v1,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                "beread/other-unrelated/",
+                S3EncryptionMode::Standard,
+                None,
+                None,
+                None,
+                None,
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        std_fs::write(canon_other_v1.join("foreign.md"), "Foreign vault\n").unwrap();
+        sync_vault_with_store(&store_v1_b, &canon_other_v1, &suppression, None)
+            .await
+            .unwrap();
+        sync_vault_with_store(&store_unrelated, &canon_unrelated, &suppression, None)
+            .await
+            .unwrap();
+        assert!(
+            !server
+                .state
+                .objects
+                .lock()
+                .unwrap()
+                .contains_key(&migration_beacon_key("beread/other-unrelated/")),
+            "unrelated *-e2ee/ vault must never write a beacon into a foreign plaintext prefix"
+        );
+        assert!(
+            build_vault_config_view(&store_unrelated, &canon_unrelated)
+                .unwrap()
+                .legacy_plaintext_prefix
+                .is_none()
+        );
+
+        // 2b. Existing upgraded `beread/triton-e2ee/` vault on the SAME migrating device (`store_v1_a`,
+        //     preserving `device_id` from `beread/triton/devices/<device_id>.json`) created BEFORE beacon support existed
+        //     (no beacon in `beread/triton/devices/`, legacy_plaintext_prefix == None, legacy_beacon_checked == false).
+        let _ = store_e2ee;
+        let _ = canon_e2ee;
+        let store_e2ee = store_v1_a.clone();
+        let canon_e2ee = canon_v1_a.clone();
+        let e2ee_view_init = verify_and_save_vault_config_with_store(
+            &store_e2ee,
+            &canon_e2ee,
+            make_test_e2ee_input(
+                &server.endpoint(),
+                e2ee_prefix,
+                S3EncryptionMode::E2ee,
+                Some(passphrase),
+                None,
+                None,
+                Some(true),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        std_fs::write(canon_e2ee.join("legacy.md"), "Triton v1 content\n").unwrap();
+
+        let beacon_key = migration_beacon_key(legacy_prefix);
+        assert!(
+            !server.state.objects.lock().unwrap().contains_key(&beacon_key),
+            "beacon must not exist prior to self-healing sync"
+        );
+        assert!(
+            !load_local_sync_state(&store_e2ee, &canon_e2ee)
+                .unwrap()
+                .legacy_beacon_checked
+        );
+
+        // Pure local config read must issue zero network requests.
+        let lists_before_cfg = server.state.list_count.load(Ordering::Relaxed);
+        let gets_before_cfg = server.state.get_count.load(Ordering::Relaxed);
+        let puts_before_cfg = server.state.put_count.load(Ordering::Relaxed);
+        let cfg_before = build_vault_config_view(&store_e2ee, &canon_e2ee).unwrap();
+        assert!(cfg_before.legacy_plaintext_prefix.is_none());
+        assert_eq!(server.state.list_count.load(Ordering::Relaxed), lists_before_cfg);
+        assert_eq!(server.state.get_count.load(Ordering::Relaxed), gets_before_cfg);
+        assert_eq!(server.state.put_count.load(Ordering::Relaxed), puts_before_cfg);
+
+        // 3. First E2EE sync self-heals the missing beacon and records legacy_plaintext_prefix.
+        sync_vault_with_store(&store_e2ee, &canon_e2ee, &suppression, None)
+            .await
+            .unwrap();
+        let beacon_bytes = server
+            .state
+            .objects
+            .lock()
+            .unwrap()
+            .get(&beacon_key)
+            .map(|(b, _)| b.clone())
+            .expect("first E2EE sync on *-e2ee/ must backfill missing legacy migration beacon");
+        let beacon: E2eeMigrationBeacon = serde_json::from_slice(&beacon_bytes).unwrap();
+        assert_eq!(beacon.schema_version, SYNC_SCHEMA_VERSION_V2);
+        assert_eq!(beacon.target_mode, S3EncryptionMode::E2ee);
+        assert_eq!(beacon.from_prefix, legacy_prefix);
+        assert_eq!(beacon.from_vault_id.as_deref(), Some(legacy_vid.as_str()));
+        assert_eq!(beacon.to_prefix, e2ee_prefix);
+        assert_eq!(beacon.to_vault_id, e2ee_view_init.vault_id);
+
+        let cfg_after = build_vault_config_view(&store_e2ee, &canon_e2ee).unwrap();
+        assert_eq!(
+            cfg_after.legacy_plaintext_prefix.as_deref(),
+            Some(legacy_prefix)
+        );
+        assert!(
+            load_local_sync_state(&store_e2ee, &canon_e2ee)
+                .unwrap()
+                .legacy_beacon_checked
+        );
+
+        // 4. Second (idle) E2EE sync must NOT re-check legacy_prefix (exactly 1 LIST, 0 PUTs).
+        let lists_before_second = server.state.list_count.load(Ordering::Relaxed);
+        let puts_before_second = server.state.put_count.load(Ordering::Relaxed);
+        sync_vault_with_store(&store_e2ee, &canon_e2ee, &suppression, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            server.state.list_count.load(Ordering::Relaxed) - lists_before_second,
+            1
+        );
+        assert_eq!(
+            server.state.put_count.load(Ordering::Relaxed) - puts_before_second,
+            0
+        );
+
+        // 5. Device B on old v1 prefix now automatically follows the self-healed beacon!
+        let follow_b = sync_vault_with_store(&store_v1_b, &canon_v1_b, &suppression, None)
+            .await
+            .unwrap_err();
+        assert_eq!(follow_b.code, "E2EE_MIGRATION_FOLLOWED_LOCKED");
+        let view_b_after = build_vault_config_view(&store_v1_b, &canon_v1_b).unwrap();
+        assert_eq!(view_b_after.prefix, e2ee_prefix);
+        assert_eq!(view_b_after.encryption_mode, S3EncryptionMode::E2ee);
+
+        // 6. Simulate mid-follow crash where `LocalSyncState` persisted `pending_follow_to_prefix`
+        //    (`encryption_mode = Some(E2ee)`) while `credentials.json` was still `Standard` on `legacy_prefix`:
+        //    next sync/view must deterministically complete the forward promotion instead of hitting `E2EE_DOWNGRADE_DETECTED`.
+        let vk_b = canon_v1_b.to_string_lossy().into_owned();
+        let mut stale_cred_b = load_credentials_store(&store_v1_b)
+            .unwrap()
+            .vaults
+            .get(&vk_b)
+            .cloned()
+            .unwrap();
+        stale_cred_b.prefix = legacy_prefix.to_string();
+        stale_cred_b.encryption_mode = S3EncryptionMode::Standard;
+        save_vault_credential(&store_v1_b, &vk_b, stale_cred_b).unwrap();
+        let mut crashed_state_b = load_local_sync_state(&store_v1_b, &canon_v1_b).unwrap();
+        crashed_state_b.pending_follow_to_prefix = Some(e2ee_prefix.to_string());
+        save_local_sync_state(&store_v1_b, &canon_v1_b, &crashed_state_b).unwrap();
+
+        let locked_after_recovery =
+            sync_vault_with_store(&store_v1_b, &canon_v1_b, &suppression, None)
+                .await
+                .unwrap_err();
+        assert_eq!(locked_after_recovery.code, "E2EE_KEY_LOCKED");
+        let recovered_view_b = build_vault_config_view(&store_v1_b, &canon_v1_b).unwrap();
+        assert_eq!(recovered_view_b.prefix, e2ee_prefix);
+        assert_eq!(recovered_view_b.encryption_mode, S3EncryptionMode::E2ee);
+        assert!(
+            load_local_sync_state(&store_v1_b, &canon_v1_b)
+                .unwrap()
+                .pending_follow_to_prefix
+                .is_none()
+        );
+
+        // 7. Pending beacon retry: if beacon write initially failed (`pending_legacy_beacon_publish = true`,
+        //    `legacy_beacon_checked = false`), the next E2EE sync retries and republishes the beacon.
+        server.state.objects.lock().unwrap().remove(&beacon_key);
+        let mut pending_beacon_state = load_local_sync_state(&store_e2ee, &canon_e2ee).unwrap();
+        pending_beacon_state.legacy_beacon_checked = false;
+        pending_beacon_state.pending_legacy_beacon_publish = true;
+        pending_beacon_state.pending_beacon_from_vault_id = Some(legacy_vid.clone());
+        save_local_sync_state(&store_e2ee, &canon_e2ee, &pending_beacon_state).unwrap();
+
+        sync_vault_with_store(&store_e2ee, &canon_e2ee, &suppression, None)
+            .await
+            .unwrap();
+        assert!(
+            server.state.objects.lock().unwrap().contains_key(&beacon_key),
+            "pending_legacy_beacon_publish must retry and write the missing beacon on next sync"
+        );
+        let cleared_state = load_local_sync_state(&store_e2ee, &canon_e2ee).unwrap();
+        assert!(cleared_state.legacy_beacon_checked);
+        assert!(!cleared_state.pending_legacy_beacon_publish);
     }
 }

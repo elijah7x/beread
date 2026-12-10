@@ -2,36 +2,41 @@
 //! reversion.
 
 use crate::agent_bridge::{TurnDiffsPayload, AGENT_TURN_DIFFS_EVENT};
-use crate::chat_sessions::{clear_dir_contents, compute_dir_usage, StorageUsageInfo};
+use crate::chat_sessions::{
+    clear_dir_contents, compute_dir_usage, normalize_vault_path, StorageUsageInfo,
+};
 use crate::fs::{
     atomic_write_bytes, is_markdown_name, normalize_rel_path, require_active_vault_root,
     resolve_vault_path, sha256_hex, should_skip_entry_name, system_time_to_ms, vault_write_guard,
     ExternalFileRegistry, VaultState, WriteResult,
 };
+use crate::logging::app_support_dir;
 use crate::watcher::SuppressionRegistry;
 use crate::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs as std_fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
+use tempfile::NamedTempFile;
 
 const MAX_RETAINED_TURNS: usize = 20;
 const MAX_SNAPSHOT_FILES: usize = 10_000;
 const MAX_SNAPSHOT_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
-const MAX_DISK_COPY_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRACKED_EXISTING_FILES: usize = 50_000;
 const MAX_DISK_SNAPSHOT_TURNS: usize = 20;
 const MAX_DISK_SNAPSHOT_AGE_SECS: u64 = 7 * 24 * 3600;
 const MAX_DISK_SNAPSHOT_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_DIFF_LCS_CELLS: usize = 2_000_000;
+const TURN_SNAPSHOTS_SUBDIR: &str = "turn-snapshots";
+const BLOBS_SUBDIR: &str = "blobs";
+const TURNS_SUBDIR: &str = "turns";
+const PERSISTED_TURN_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +169,18 @@ struct TurnSnapshot {
     accepted_block_fingerprints: HashSet<String>,
     accepted_whole_files: HashSet<String>,
     cached_diffs: Option<Vec<FileBlockDiffs>>,
+    persist_pending_gen: u64,
+    persisted_gen: u64,
+}
+
+impl TurnSnapshot {
+    fn mark_persist_dirty(&mut self) {
+        self.persist_pending_gen = self.persist_pending_gen.saturating_add(1);
+    }
+
+    fn has_pending_persistence(&self) -> bool {
+        self.persist_pending_gen > self.persisted_gen
+    }
 }
 
 fn canonicalize_vault_root(vault_root: &Path) -> PathBuf {
@@ -243,146 +260,58 @@ fn is_block_accepted(
     accepted_fps.contains(&accepted_block_fingerprint(rel_path, block))
 }
 
-enum DiskWorkItem {
-    WriteTurn {
-        vault_root: PathBuf,
-        turn_id: String,
-        generation: u64,
-    },
-    RemoveTurnDirs {
-        dirs: Vec<(PathBuf, String)>,
-    },
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedTurnFile {
+    existed_before: bool,
+    pre_sha256: Option<String>,
+    pre_bytes_len: usize,
+    post_turn_sha256: String,
 }
 
-struct DiskWriterShared {
-    turns: Arc<Mutex<SnapshotTable>>,
-    vault_generations: Mutex<HashMap<PathBuf, u64>>,
-    pending: (Mutex<usize>, Condvar),
-    closing: AtomicBool,
+fn default_manifest_finalized() -> bool {
+    true
 }
 
-impl DiskWriterShared {
-    fn decrement_pending(&self) {
-        let (lock, cvar) = &self.pending;
-        if let Ok(mut count) = lock.lock() {
-            *count = count.saturating_sub(1);
-            cvar.notify_all();
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedTurnManifest {
+    version: u32,
+    vault_root: String,
+    turn_id: String,
+    created_ms: u64,
+    existing_scan_complete: bool,
+    #[serde(default = "default_manifest_finalized")]
+    finalized: bool,
+    #[serde(default)]
+    existing_files_rel: Vec<String>,
+    #[serde(default)]
+    existing_dirs_rel: Vec<String>,
+    files: BTreeMap<String, PersistedTurnFile>,
+    #[serde(default)]
+    accepted_block_fingerprints: Vec<String>,
+    #[serde(default)]
+    accepted_whole_files: Vec<String>,
 }
 
-struct DiskWriterWorker {
-    tx: mpsc::Sender<DiskWorkItem>,
-    handle: Option<thread::JoinHandle<()>>,
+struct PersistTurnPayload {
+    vault_root: PathBuf,
+    turn_id: String,
+    manifest: Option<PersistedTurnManifest>,
+    blobs_to_write: Vec<(String, Arc<[u8]>)>,
 }
 
-struct DiskWriterHandle {
-    shared: Arc<DiskWriterShared>,
-    worker: Mutex<Option<DiskWriterWorker>>,
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-impl DiskWriterHandle {
-    fn new(turns: Arc<Mutex<SnapshotTable>>) -> Self {
-        Self {
-            shared: Arc::new(DiskWriterShared {
-                turns,
-                vault_generations: Mutex::new(HashMap::new()),
-                pending: (Mutex::new(0), Condvar::new()),
-                closing: AtomicBool::new(false),
-            }),
-            worker: Mutex::new(None),
+fn is_safe_rel_path(rel_path: &str) -> bool {
+    let mut has_any = false;
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(_) => has_any = true,
+            _ => return false,
         }
     }
-
-    fn current_generation(&self, vault_root: &Path) -> u64 {
-        self.shared
-            .vault_generations
-            .lock()
-            .map(|m| m.get(vault_root).copied().unwrap_or(0))
-            .unwrap_or(0)
-    }
-
-    fn bump_generation(&self, vault_root: &Path) -> u64 {
-        if let Ok(mut map) = self.shared.vault_generations.lock() {
-            let entry = map.entry(vault_root.to_path_buf()).or_insert(0);
-            *entry = entry.wrapping_add(1);
-            *entry
-        } else {
-            0
-        }
-    }
-
-    fn enqueue(&self, item: DiskWorkItem) {
-        if self.shared.closing.load(Ordering::SeqCst) {
-            return;
-        }
-        {
-            let (lock, _) = &self.shared.pending;
-            if let Ok(mut count) = lock.lock() {
-                *count += 1;
-            }
-        }
-        let sent = {
-            let Ok(mut guard) = self.worker.lock() else {
-                self.shared.decrement_pending();
-                return;
-            };
-            if guard.is_none() {
-                let (tx, rx) = mpsc::channel::<DiskWorkItem>();
-                let shared = Arc::clone(&self.shared);
-                match thread::Builder::new()
-                    .name("beread-snapshot-disk".to_string())
-                    .spawn(move || run_disk_writer_loop(shared, rx))
-                {
-                    Ok(handle) => {
-                        *guard = Some(DiskWriterWorker { tx, handle: Some(handle) });
-                    }
-                    Err(err) => {
-                        log::warn!("snapshots: failed to spawn background disk writer: {err}");
-                        self.shared.decrement_pending();
-                        return;
-                    }
-                }
-            }
-            guard.as_ref().map(|w| w.tx.send(item).is_ok()).unwrap_or(false)
-        };
-        if !sent {
-            self.shared.decrement_pending();
-        }
-    }
-
-    fn flush(&self) {
-        let (lock, cvar) = &self.shared.pending;
-        if let Ok(mut count) = lock.lock() {
-            while *count > 0 {
-                match cvar.wait(count) {
-                    Ok(next) => count = next,
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-}
-
-impl Drop for DiskWriterHandle {
-    fn drop(&mut self) {
-        self.shared.closing.store(true, Ordering::SeqCst);
-        let worker = self.worker.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut w) = worker {
-            drop(w.tx);
-            if let Some(handle) = w.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-}
-
-struct PendingGuard<'a>(&'a DiskWriterShared);
-
-impl Drop for PendingGuard<'_> {
-    fn drop(&mut self) {
-        self.0.decrement_pending();
-    }
+    has_any
 }
 
 fn is_non_symlink_dir(path: &Path) -> bool {
@@ -391,74 +320,860 @@ fn is_non_symlink_dir(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn ensure_safe_subpath(root: &Path, rel_path: &str, create_parents: bool) -> Option<PathBuf> {
-    let rel = Path::new(rel_path);
-    let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(c) => comps.push(c),
-            _ => return None,
+fn normalized_vault_path_string(vault_root: &Path) -> String {
+    let raw = vault_root.to_string_lossy();
+    normalize_vault_path(&raw)
+        .unwrap_or_else(|_| canonicalize_vault_root(vault_root).to_string_lossy().into_owned())
+}
+
+fn vault_snapshot_dir(storage_root: &Path, vault_root: &Path) -> PathBuf {
+    let normalized = normalized_vault_path_string(vault_root);
+    let hash = sha256_hex(normalized.as_bytes());
+    storage_root.join(TURN_SNAPSHOTS_SUBDIR).join(&hash[..16])
+}
+
+fn inspect_safe_dir_if_exists(dir: &Path, label: &str) -> Result<bool, CommandError> {
+    match std_fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(CommandError::new(
+            "UNSAFE_SNAPSHOT_PATH",
+            format!("Refusing to access symlinked {label} directory"),
+        )),
+        Ok(meta) if !meta.is_dir() => Err(CommandError::new(
+            "UNSAFE_SNAPSHOT_PATH",
+            format!("Refusing to access non-directory {label} path"),
+        )),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(CommandError::io(&format!("Failed to inspect {label} directory"), e)),
+    }
+}
+
+fn ensure_cas_dirs_if_exist(
+    storage_root: &Path,
+    vault_root: &Path,
+) -> Result<Option<(PathBuf, PathBuf, PathBuf)>, CommandError> {
+    if !inspect_safe_dir_if_exists(storage_root, "snapshot storage root")? {
+        return Ok(None);
+    }
+    let turn_snapshots_root = storage_root.join(TURN_SNAPSHOTS_SUBDIR);
+    if !inspect_safe_dir_if_exists(&turn_snapshots_root, "turn-snapshots")? {
+        return Ok(None);
+    }
+    let vault_snap_dir = vault_snapshot_dir(storage_root, vault_root);
+    if !inspect_safe_dir_if_exists(&vault_snap_dir, "vault turn snapshots")? {
+        return Ok(None);
+    }
+    let blobs_dir = vault_snap_dir.join(BLOBS_SUBDIR);
+    let turns_dir = vault_snap_dir.join(TURNS_SUBDIR);
+    let _ = inspect_safe_dir_if_exists(&blobs_dir, "snapshot blobs")?;
+    let _ = inspect_safe_dir_if_exists(&turns_dir, "snapshot turns")?;
+    Ok(Some((vault_snap_dir, blobs_dir, turns_dir)))
+}
+
+fn ensure_cas_dirs_created(
+    storage_root: &Path,
+    vault_root: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf), CommandError> {
+    let turn_snapshots_root = storage_root.join(TURN_SNAPSHOTS_SUBDIR);
+    let vault_snap_dir = vault_snapshot_dir(storage_root, vault_root);
+    let blobs_dir = vault_snap_dir.join(BLOBS_SUBDIR);
+    let turns_dir = vault_snap_dir.join(TURNS_SUBDIR);
+    for (dir, label) in [
+        (storage_root, "snapshot storage root"),
+        (turn_snapshots_root.as_path(), "turn-snapshots"),
+        (vault_snap_dir.as_path(), "vault turn snapshots"),
+        (blobs_dir.as_path(), "snapshot blobs"),
+        (turns_dir.as_path(), "snapshot turns"),
+    ] {
+        ensure_safe_dir(dir, label)?;
+    }
+    Ok((vault_snap_dir, blobs_dir, turns_dir))
+}
+
+fn atomic_write_cas_file(target_path: &Path, payload: &[u8]) -> Result<(), CommandError> {
+    let parent = target_path.parent().ok_or_else(|| {
+        CommandError::new("INVALID_PATH", "Snapshot file path has no parent directory")
+    })?;
+    if let Ok(meta) = std_fs::symlink_metadata(target_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CommandError::new(
+                "UNSAFE_SNAPSHOT_PATH",
+                format!("Refusing to overwrite unsafe snapshot path: {}", target_path.display()),
+            ));
         }
     }
-    if comps.is_empty() {
+    let canon_parent = std_fs::canonicalize(parent)
+        .map_err(|e| CommandError::io("Failed to canonicalize snapshot directory", e))?;
+    let file_name = target_path.file_name().ok_or_else(|| {
+        CommandError::new("INVALID_PATH", "Snapshot file path has no file name")
+    })?;
+    let canon_target = canon_parent.join(file_name);
+
+    let mut tmp = NamedTempFile::new_in(&canon_parent)
+        .map_err(|e| CommandError::io("Failed to create temp snapshot file", e))?;
+    tmp.write_all(payload)
+        .map_err(|e| CommandError::io("Failed to write temp snapshot file", e))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| CommandError::io("Failed to fsync temp snapshot file", e))?;
+    tmp.persist(&canon_target)
+        .map_err(|e| CommandError::io("Failed to atomically persist snapshot file", e.error))?;
+    Ok(())
+}
+
+fn extract_persist_payload(snap: &TurnSnapshot) -> Option<PersistTurnPayload> {
+    if validate_turn_id(&snap.turn_id).is_err() {
         return None;
     }
-    let mut cursor = root.to_path_buf();
-    for &part in &comps[..comps.len() - 1] {
-        cursor.push(part);
-        if create_parents {
-            ensure_safe_dir(&cursor, "snapshot subdirectory").ok()?;
-        } else if !is_non_symlink_dir(&cursor) {
-            return None;
+
+    let mut accepted_block_fingerprints: Vec<String> =
+        snap.accepted_block_fingerprints.iter().cloned().collect();
+    accepted_block_fingerprints.sort();
+    let mut accepted_whole_files: Vec<String> =
+        snap.accepted_whole_files.iter().cloned().collect();
+    accepted_whole_files.sort();
+
+    let Some(manifest) = snap.post_turn_manifest.as_ref() else {
+        // Pre-turn baseline (unfinalized): persist all captured pre-turn baseline files,
+        // CAS blobs, and existing file/dir sets so mid-turn crashes remain recoverable.
+        let mut files = BTreeMap::new();
+        let mut blobs_to_write: Vec<(String, Arc<[u8]>)> = Vec::new();
+        let mut queued_blobs: HashSet<String> = HashSet::new();
+
+        for base in snap.files.values() {
+            if !is_safe_rel_path(&base.rel_path) {
+                continue;
+            }
+            let pre_sha = sha256_hex(base.bytes.as_ref());
+            if queued_blobs.insert(pre_sha.clone()) {
+                blobs_to_write.push((pre_sha.clone(), Arc::clone(&base.bytes)));
+            }
+            files.insert(
+                base.rel_path.clone(),
+                PersistedTurnFile {
+                    existed_before: true,
+                    pre_sha256: Some(pre_sha),
+                    pre_bytes_len: base.bytes.len(),
+                    post_turn_sha256: String::new(),
+                },
+            );
+        }
+
+        let mut existing_files_rel_set = BTreeSet::new();
+        for existing_file in snap.existing_files.iter() {
+            if existing_file.starts_with(&snap.vault_root) && existing_file != &snap.vault_root {
+                let rel = normalize_rel_path(&snap.vault_root, existing_file);
+                if is_safe_rel_path(&rel) {
+                    existing_files_rel_set.insert(rel);
+                }
+            }
+        }
+
+        let mut existing_dirs_rel_set = BTreeSet::new();
+        for existing_dir in snap.existing_dirs.iter() {
+            if existing_dir.starts_with(&snap.vault_root) && existing_dir != &snap.vault_root {
+                let rel = normalize_rel_path(&snap.vault_root, existing_dir);
+                if is_safe_rel_path(&rel) {
+                    existing_dirs_rel_set.insert(rel);
+                }
+            }
+        }
+
+        return Some(PersistTurnPayload {
+            vault_root: snap.vault_root.clone(),
+            turn_id: snap.turn_id.clone(),
+            manifest: Some(PersistedTurnManifest {
+                version: PERSISTED_TURN_VERSION,
+                vault_root: normalized_vault_path_string(&snap.vault_root),
+                turn_id: snap.turn_id.clone(),
+                created_ms: snap.created_ms,
+                existing_scan_complete: snap.existing_scan_complete,
+                finalized: false,
+                existing_files_rel: existing_files_rel_set.into_iter().collect(),
+                existing_dirs_rel: existing_dirs_rel_set.into_iter().collect(),
+                files,
+                accepted_block_fingerprints,
+                accepted_whole_files,
+            }),
+            blobs_to_write,
+        });
+    };
+
+    if manifest.is_empty() {
+        return Some(PersistTurnPayload {
+            vault_root: snap.vault_root.clone(),
+            turn_id: snap.turn_id.clone(),
+            manifest: None,
+            blobs_to_write: Vec::new(),
+        });
+    }
+
+    let mut files = BTreeMap::new();
+    let mut existing_dirs_rel_set = BTreeSet::new();
+    let mut blobs_to_write: Vec<(String, Arc<[u8]>)> = Vec::new();
+    let mut queued_blobs: HashSet<String> = HashSet::new();
+
+    for (rel_path, state) in manifest {
+        if !is_safe_rel_path(rel_path) {
+            continue;
+        }
+        let abs_path = snap.vault_root.join(rel_path);
+        if state.existed_before {
+            if let Some(base) = snap.files.get(&abs_path) {
+                let pre_sha = sha256_hex(base.bytes.as_ref());
+                if queued_blobs.insert(pre_sha.clone()) {
+                    blobs_to_write.push((pre_sha.clone(), Arc::clone(&base.bytes)));
+                }
+                files.insert(
+                    rel_path.clone(),
+                    PersistedTurnFile {
+                        existed_before: true,
+                        pre_sha256: Some(pre_sha),
+                        pre_bytes_len: base.bytes.len(),
+                        post_turn_sha256: state.post_turn_sha256.clone(),
+                    },
+                );
+            } else {
+                files.insert(
+                    rel_path.clone(),
+                    PersistedTurnFile {
+                        existed_before: true,
+                        pre_sha256: None,
+                        pre_bytes_len: 0,
+                        post_turn_sha256: state.post_turn_sha256.clone(),
+                    },
+                );
+            }
+        } else {
+            let mut cursor = abs_path.parent().map(Path::to_path_buf);
+            while let Some(dir) = cursor {
+                if dir == snap.vault_root || !dir.starts_with(&snap.vault_root) {
+                    break;
+                }
+                if snap.existing_dirs.contains(&dir) {
+                    let rel_dir = normalize_rel_path(&snap.vault_root, &dir);
+                    if is_safe_rel_path(&rel_dir) {
+                        existing_dirs_rel_set.insert(rel_dir);
+                    }
+                }
+                cursor = dir.parent().map(Path::to_path_buf);
+            }
+            files.insert(
+                rel_path.clone(),
+                PersistedTurnFile {
+                    existed_before: false,
+                    pre_sha256: None,
+                    pre_bytes_len: 0,
+                    post_turn_sha256: state.post_turn_sha256.clone(),
+                },
+            );
         }
     }
-    cursor.push(comps[comps.len() - 1]);
-    if let Ok(meta) = std_fs::symlink_metadata(&cursor) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
-        }
+
+    if files.is_empty() {
+        return Some(PersistTurnPayload {
+            vault_root: snap.vault_root.clone(),
+            turn_id: snap.turn_id.clone(),
+            manifest: None,
+            blobs_to_write: Vec::new(),
+        });
     }
-    Some(cursor)
+
+    Some(PersistTurnPayload {
+        vault_root: snap.vault_root.clone(),
+        turn_id: snap.turn_id.clone(),
+        manifest: Some(PersistedTurnManifest {
+            version: PERSISTED_TURN_VERSION,
+            vault_root: normalized_vault_path_string(&snap.vault_root),
+            turn_id: snap.turn_id.clone(),
+            created_ms: snap.created_ms,
+            existing_scan_complete: snap.existing_scan_complete,
+            finalized: true,
+            existing_files_rel: Vec::new(),
+            existing_dirs_rel: existing_dirs_rel_set.into_iter().collect(),
+            files,
+            accepted_block_fingerprints,
+            accepted_whole_files,
+        }),
+        blobs_to_write,
+    })
 }
 
-fn safe_turn_dir_if_exists(vault_root: &Path, turn_id: &str) -> Option<PathBuf> {
-    let snapshots_dir = ensure_safe_snapshots_dir(vault_root).ok()??;
-    let turn_dir = snapshots_dir.join(turn_id);
-    is_non_symlink_dir(&turn_dir).then_some(turn_dir)
-}
-
-fn remove_disk_turn_dir(vault_root: &Path, old_turn_id: &str) {
-    if let Some(old_dir) = safe_turn_dir_if_exists(vault_root, old_turn_id) {
-        let _ = std_fs::remove_dir_all(old_dir);
-    }
-}
-
-fn is_disk_job_active(
-    shared: &DiskWriterShared,
+fn delete_persisted_turn_locked(
+    storage_root: &Path,
     vault_root: &Path,
     turn_id: &str,
-    generation: u64,
-) -> bool {
-    if shared.closing.load(Ordering::SeqCst) {
-        return false;
+) -> Result<(), CommandError> {
+    if validate_turn_id(turn_id).is_err() {
+        return Ok(());
     }
-    let gen_ok = shared
-        .vault_generations
-        .lock()
-        .map(|m| m.get(vault_root).copied().unwrap_or(0) == generation)
-        .unwrap_or(false);
-    if !gen_ok {
-        return false;
-    }
-    let key = TurnSnapshotKey {
-        vault_root: vault_root.to_path_buf(),
-        turn_id: turn_id.to_string(),
+    let Some((_, _, turns_dir)) = ensure_cas_dirs_if_exist(storage_root, vault_root)? else {
+        return Ok(());
     };
-    shared
-        .turns
-        .lock()
-        .map(|table| table.entries.contains_key(&key))
-        .unwrap_or(false)
+    let turn_file = turns_dir.join(format!("{turn_id}.json"));
+    match std_fs::symlink_metadata(&turn_file) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            if let Err(e) = std_fs::remove_file(&turn_file) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(CommandError::io("Failed to remove persisted turn manifest", e));
+                }
+            }
+        }
+        Ok(_) => {
+            return Err(CommandError::new(
+                "UNSAFE_SNAPSHOT_PATH",
+                format!("Refusing to remove unsafe persisted turn path: {}", turn_file.display()),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CommandError::io("Failed to inspect persisted turn manifest", e)),
+    }
+    Ok(())
+}
+
+fn persist_turn_payload_locked(
+    storage_root: &Path,
+    payload: &PersistTurnPayload,
+) -> Result<(), CommandError> {
+    let Some(ref manifest) = payload.manifest else {
+        return delete_persisted_turn_locked(storage_root, &payload.vault_root, &payload.turn_id);
+    };
+
+    let (_, blobs_dir, turns_dir) = ensure_cas_dirs_created(storage_root, &payload.vault_root)?;
+    for (sha, bytes) in &payload.blobs_to_write {
+        if !is_valid_sha256_hex(sha) {
+            continue;
+        }
+        let blob_path = blobs_dir.join(sha);
+        match std_fs::symlink_metadata(&blob_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+                if meta.len() == bytes.len() as u64 {
+                    continue;
+                }
+            }
+            Ok(_) => {
+                return Err(CommandError::new(
+                    "UNSAFE_SNAPSHOT_PATH",
+                    format!("Refusing to write unsafe snapshot blob path: {}", blob_path.display()),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CommandError::io("Failed to inspect snapshot blob", e)),
+        }
+        atomic_write_cas_file(&blob_path, bytes.as_ref())?;
+    }
+
+    let turn_file = turns_dir.join(format!("{}.json", payload.turn_id));
+    let json_bytes = serde_json::to_vec(manifest).map_err(|e| {
+        CommandError::new(
+            "SERIALIZE_ERROR",
+            format!("Failed to serialize turn snapshot '{}': {e}", payload.turn_id),
+        )
+    })?;
+    atomic_write_cas_file(&turn_file, &json_bytes)
+}
+
+fn hydrate_turn_snapshot_locked(
+    storage_root: &Path,
+    vault_root: &Path,
+    turn_id: &str,
+) -> Result<Option<TurnSnapshot>, CommandError> {
+    if validate_turn_id(turn_id).is_err() {
+        return Ok(None);
+    }
+    let canon_root = canonicalize_vault_root(vault_root);
+    let Some((_, blobs_dir, turns_dir)) = ensure_cas_dirs_if_exist(storage_root, &canon_root)? else {
+        return Ok(None);
+    };
+    let turn_file = turns_dir.join(format!("{turn_id}.json"));
+    let meta = match std_fs::symlink_metadata(&turn_file) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CommandError::io("Failed to inspect persisted turn manifest", e)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        log::warn!(
+            "snapshots: refusing unsafe persisted turn manifest path {}",
+            turn_file.display()
+        );
+        return Ok(None);
+    }
+    let raw = match std_fs::read(&turn_file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            log::warn!("snapshots: failed to read persisted turn manifest {turn_id}: {e}");
+            return Ok(None);
+        }
+    };
+    let persisted: PersistedTurnManifest = match serde_json::from_slice(&raw) {
+        Ok(m) => m,
+        Err(e) => {
+            log::warn!("snapshots: failed to parse persisted turn manifest {turn_id}: {e}");
+            return Ok(None);
+        }
+    };
+    if persisted.version != PERSISTED_TURN_VERSION || persisted.turn_id != turn_id {
+        log::warn!("snapshots: incompatible persisted turn manifest metadata for {turn_id}");
+        return Ok(None);
+    }
+    let expected_vault_norm = normalized_vault_path_string(&canon_root);
+    let persisted_vault_norm =
+        normalize_vault_path(&persisted.vault_root).unwrap_or_else(|_| persisted.vault_root.clone());
+    if persisted_vault_norm != expected_vault_norm {
+        log::warn!(
+            "snapshots: vault_root mismatch in persisted turn manifest {turn_id} (expected {}, found {})",
+            expected_vault_norm,
+            persisted_vault_norm
+        );
+        return Ok(None);
+    }
+
+    let mut files: HashMap<PathBuf, FileBaseline> = HashMap::new();
+    let mut post_turn_manifest: HashMap<String, PostTurnFileState> = HashMap::new();
+    let mut attributed_paths: HashSet<PathBuf> = HashSet::new();
+    let mut existing_files: HashSet<PathBuf> = HashSet::new();
+
+    for (rel_path, pfile) in persisted.files {
+        if !is_safe_rel_path(&rel_path) {
+            log::warn!("snapshots: unsafe rel_path '{rel_path}' in persisted turn {turn_id}");
+            return Ok(None);
+        }
+        let abs_path = canon_root.join(&rel_path);
+        if pfile.existed_before {
+            let Some(ref pre_sha) = pfile.pre_sha256 else {
+                log::warn!(
+                    "snapshots: missing pre_sha256 for '{rel_path}' in persisted turn {turn_id}"
+                );
+                return Ok(None);
+            };
+            if !is_valid_sha256_hex(pre_sha) {
+                log::warn!(
+                    "snapshots: invalid pre_sha256 for '{rel_path}' in persisted turn {turn_id}"
+                );
+                return Ok(None);
+            }
+            let blob_path = blobs_dir.join(pre_sha);
+            let Ok(blob_meta) = std_fs::symlink_metadata(&blob_path) else {
+                log::warn!("snapshots: missing blob {pre_sha} for persisted turn {turn_id}");
+                return Ok(None);
+            };
+            if blob_meta.file_type().is_symlink() || !blob_meta.is_file() {
+                log::warn!(
+                    "snapshots: unsafe blob path {} for persisted turn {turn_id}",
+                    blob_path.display()
+                );
+                return Ok(None);
+            }
+            let Ok(blob_bytes) = std_fs::read(&blob_path) else {
+                log::warn!("snapshots: failed to read blob {pre_sha} for persisted turn {turn_id}");
+                return Ok(None);
+            };
+            if sha256_hex(&blob_bytes) != *pre_sha || blob_bytes.len() != pfile.pre_bytes_len {
+                log::warn!(
+                    "snapshots: blob integrity mismatch for {pre_sha} in persisted turn {turn_id}"
+                );
+                return Ok(None);
+            }
+            if !persisted.finalized {
+                existing_files.insert(abs_path.clone());
+            }
+            files.insert(
+                abs_path,
+                FileBaseline {
+                    rel_path: rel_path.clone(),
+                    bytes: Arc::<[u8]>::from(blob_bytes),
+                    stat: None,
+                },
+            );
+        } else {
+            attributed_paths.insert(abs_path);
+        }
+        if persisted.finalized {
+            post_turn_manifest.insert(
+                rel_path,
+                PostTurnFileState {
+                    existed_before: pfile.existed_before,
+                    post_turn_sha256: pfile.post_turn_sha256,
+                },
+            );
+        }
+    }
+
+    for rel_file in persisted.existing_files_rel {
+        if is_safe_rel_path(&rel_file) {
+            existing_files.insert(canon_root.join(rel_file));
+        }
+    }
+
+    let mut existing_dirs: HashSet<PathBuf> = HashSet::new();
+    for rel_dir in persisted.existing_dirs_rel {
+        if is_safe_rel_path(&rel_dir) {
+            existing_dirs.insert(canon_root.join(rel_dir));
+        }
+    }
+
+    Ok(Some(TurnSnapshot {
+        turn_id: persisted.turn_id,
+        vault_root: canon_root,
+        created_ms: persisted.created_ms,
+        warning: None,
+        files: Arc::new(files),
+        existing_files: Arc::new(existing_files),
+        existing_dirs: Arc::new(existing_dirs),
+        existing_scan_complete: persisted.existing_scan_complete,
+        attributed_paths: (!attributed_paths.is_empty()).then_some(attributed_paths),
+        post_turn_manifest: persisted.finalized.then_some(post_turn_manifest),
+        accepted_block_fingerprints: persisted.accepted_block_fingerprints.into_iter().collect(),
+        accepted_whole_files: persisted.accepted_whole_files.into_iter().collect(),
+        cached_diffs: None,
+        persist_pending_gen: 0,
+        persisted_gen: 0,
+    }))
+}
+
+fn prune_cas_snapshots_locked(
+    storage_root: &Path,
+    vault_root: &Path,
+    protected_turn_ids: Option<&HashSet<String>>,
+    now: SystemTime,
+) -> Result<Vec<String>, CommandError> {
+    let Some((_, blobs_dir, turns_dir)) = ensure_cas_dirs_if_exist(storage_root, vault_root)? else {
+        return Ok(Vec::new());
+    };
+
+    let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+    if is_non_symlink_dir(&blobs_dir) {
+        if let Ok(entries) = std_fs::read_dir(&blobs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std_fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with('.') {
+                    blob_sizes.insert(name, meta.len());
+                }
+            }
+        }
+    }
+
+    struct CasTurnEntry {
+        turn_id: String,
+        path: PathBuf,
+        manifest_bytes: u64,
+        created_ms: u64,
+        referenced_blobs: Vec<String>,
+    }
+
+    let mut turn_entries: Vec<CasTurnEntry> = Vec::new();
+    if is_non_symlink_dir(&turns_dir) {
+        let entries = std_fs::read_dir(&turns_dir)
+            .map_err(|e| CommandError::io("Failed to read persisted turns directory", e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std_fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !name.ends_with(".json") {
+                continue;
+            }
+            let raw = match std_fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            let parsed: PersistedTurnManifest = match serde_json::from_slice::<PersistedTurnManifest>(&raw) {
+                Ok(m) if m.version == PERSISTED_TURN_VERSION && validate_turn_id(&m.turn_id).is_ok() => m,
+                _ => {
+                    log::warn!("snapshots: removing corrupt persisted turn manifest {}", path.display());
+                    let _ = std_fs::remove_file(&path);
+                    continue;
+                }
+            };
+            let created_ms = if parsed.created_ms > 0 {
+                parsed.created_ms
+            } else {
+                meta.modified()
+                    .ok()
+                    .and_then(system_time_to_ms)
+                    .unwrap_or(0)
+            };
+            let mut ref_set = BTreeSet::new();
+            for f in parsed.files.values() {
+                if let Some(ref sha) = f.pre_sha256 {
+                    if is_valid_sha256_hex(sha) {
+                        ref_set.insert(sha.clone());
+                    }
+                }
+            }
+            turn_entries.push(CasTurnEntry {
+                turn_id: parsed.turn_id,
+                path,
+                manifest_bytes: meta.len(),
+                created_ms,
+                referenced_blobs: ref_set.into_iter().collect(),
+            });
+        }
+    }
+
+    turn_entries.sort_by(|a, b| {
+        b.created_ms
+            .cmp(&a.created_ms)
+            .then_with(|| b.turn_id.cmp(&a.turn_id))
+    });
+
+    let now_ms = system_time_to_ms(now).unwrap_or(0);
+    let max_age_ms = MAX_DISK_SNAPSHOT_AGE_SECS.saturating_mul(1000);
+    let mut kept_turns = 0usize;
+    let mut kept_bytes = 0u64;
+    let mut kept_blobs: HashSet<String> = HashSet::new();
+    let mut removed_turn_ids: Vec<String> = Vec::new();
+
+    for item in turn_entries {
+        let additional_blob_bytes: u64 = item
+            .referenced_blobs
+            .iter()
+            .filter(|sha| !kept_blobs.contains(*sha))
+            .map(|sha| blob_sizes.get(sha).copied().unwrap_or(0))
+            .fold(0u64, u64::saturating_add);
+        let incremental_bytes = item.manifest_bytes.saturating_add(additional_blob_bytes);
+        let over_size =
+            kept_bytes.saturating_add(incremental_bytes) > MAX_DISK_SNAPSHOT_TOTAL_BYTES;
+
+        let is_protected = protected_turn_ids
+            .map(|set| set.contains(&item.turn_id))
+            .unwrap_or(false);
+        if is_protected && !over_size {
+            kept_turns += 1;
+            kept_bytes = kept_bytes.saturating_add(incremental_bytes);
+            kept_blobs.extend(item.referenced_blobs);
+            continue;
+        }
+
+        let expired = now_ms.saturating_sub(item.created_ms) > max_age_ms;
+        let over_count = kept_turns >= MAX_DISK_SNAPSHOT_TURNS;
+
+        if expired || over_count || over_size {
+            match std_fs::remove_file(&item.path) {
+                Ok(()) => removed_turn_ids.push(item.turn_id),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    removed_turn_ids.push(item.turn_id);
+                }
+                Err(err) => {
+                    log::warn!(
+                        "snapshots: failed to remove pruned turn manifest {}: {err}",
+                        item.path.display()
+                    );
+                }
+            }
+        } else {
+            kept_turns += 1;
+            kept_bytes = kept_bytes.saturating_add(incremental_bytes);
+            kept_blobs.extend(item.referenced_blobs);
+        }
+    }
+
+    if is_non_symlink_dir(&blobs_dir) {
+        if let Ok(entries) = std_fs::read_dir(&blobs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = std_fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if !kept_blobs.contains(&name) {
+                    if let Err(err) = std_fs::remove_file(&path) {
+                        log::warn!(
+                            "snapshots: failed to sweep unreferenced blob {}: {err}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(removed_turn_ids)
+}
+
+fn remap_disk_only_turns_locked(
+    storage_root: &Path,
+    canon_vault_root: &Path,
+    from_path: &Path,
+    to_path: &Path,
+    already_handled_turn_ids: &HashSet<String>,
+) {
+    let Ok(Some((_, _, turns_dir))) = ensure_cas_dirs_if_exist(storage_root, canon_vault_root) else {
+        return;
+    };
+    if !is_non_symlink_dir(&turns_dir) {
+        return;
+    }
+    let Ok(entries) = std_fs::read_dir(&turns_dir) else {
+        return;
+    };
+    let expected_vault_norm = normalized_vault_path_string(canon_vault_root);
+    let remap_rel = |old_rel: &str| {
+        remap_path_prefix(&canon_vault_root.join(old_rel), from_path, to_path)
+            .map(|mapped| normalize_rel_path(canon_vault_root, &mapped))
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std_fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(turn_id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if turn_id.starts_with('.') || already_handled_turn_ids.contains(turn_id) {
+            continue;
+        }
+        let Ok(raw) = std_fs::read(&path) else {
+            continue;
+        };
+        let Ok(mut manifest) = serde_json::from_slice::<PersistedTurnManifest>(&raw) else {
+            continue;
+        };
+        if manifest.version != PERSISTED_TURN_VERSION || manifest.turn_id != turn_id {
+            continue;
+        }
+        let persisted_vault_norm =
+            normalize_vault_path(&manifest.vault_root).unwrap_or_else(|_| manifest.vault_root.clone());
+        if persisted_vault_norm != expected_vault_norm {
+            continue;
+        }
+
+        let has_collision = manifest.files.keys().any(|old_rel| {
+            remap_rel(old_rel)
+                .is_some_and(|next_rel| next_rel != *old_rel && manifest.files.contains_key(&next_rel))
+        });
+        if has_collision {
+            let _ = std_fs::remove_file(&path);
+            continue;
+        }
+
+        let mut changed = false;
+        let mut added_ancestors: HashSet<PathBuf> = HashSet::new();
+        let mut next_files = BTreeMap::new();
+        for (old_rel, state) in manifest.files {
+            if let Some(next_rel) = remap_rel(&old_rel) {
+                if next_rel != old_rel {
+                    changed = true;
+                    if !state.existed_before || !manifest.finalized {
+                        collect_vault_ancestors(
+                            canon_vault_root,
+                            &canon_vault_root.join(&next_rel),
+                            &mut added_ancestors,
+                        );
+                    }
+                }
+                next_files.insert(next_rel, state);
+            } else {
+                next_files.insert(old_rel, state);
+            }
+        }
+        manifest.files = next_files;
+
+        if !manifest.existing_files_rel.is_empty() {
+            let mut next_existing_files: BTreeSet<String> = BTreeSet::new();
+            for old_file in manifest.existing_files_rel {
+                if let Some(next_file) = remap_rel(&old_file) {
+                    if next_file != old_file {
+                        changed = true;
+                        collect_vault_ancestors(
+                            canon_vault_root,
+                            &canon_vault_root.join(&next_file),
+                            &mut added_ancestors,
+                        );
+                    }
+                    next_existing_files.insert(next_file);
+                } else {
+                    next_existing_files.insert(old_file);
+                }
+            }
+            manifest.existing_files_rel = next_existing_files.into_iter().collect();
+        }
+
+        let mut next_dirs_set: BTreeSet<String> = BTreeSet::new();
+        for old_dir in manifest.existing_dirs_rel {
+            if let Some(next_dir) = remap_rel(&old_dir) {
+                if next_dir != old_dir {
+                    changed = true;
+                }
+                next_dirs_set.insert(next_dir);
+            } else {
+                next_dirs_set.insert(old_dir);
+            }
+        }
+        for anc in added_ancestors {
+            let rel_dir = normalize_rel_path(canon_vault_root, &anc);
+            if is_safe_rel_path(&rel_dir) && next_dirs_set.insert(rel_dir) {
+                changed = true;
+            }
+        }
+        manifest.existing_dirs_rel = next_dirs_set.into_iter().collect();
+
+        if !manifest.accepted_block_fingerprints.is_empty() {
+            let mut next_fps: Vec<String> = manifest
+                .accepted_block_fingerprints
+                .iter()
+                .map(|entry| match entry.split_once("::") {
+                    Some((old_rel, rest)) => match remap_rel(old_rel) {
+                        Some(next_rel) if next_rel != old_rel => {
+                            changed = true;
+                            format!("{next_rel}::{rest}")
+                        }
+                        _ => entry.clone(),
+                    },
+                    None => entry.clone(),
+                })
+                .collect();
+            next_fps.sort();
+            next_fps.dedup();
+            manifest.accepted_block_fingerprints = next_fps;
+        }
+
+        if !manifest.accepted_whole_files.is_empty() {
+            let mut next_whole: Vec<String> = manifest
+                .accepted_whole_files
+                .iter()
+                .map(|old_rel| match remap_rel(old_rel) {
+                    Some(next_rel) if next_rel != *old_rel => {
+                        changed = true;
+                        next_rel
+                    }
+                    _ => old_rel.clone(),
+                })
+                .collect();
+            next_whole.sort();
+            next_whole.dedup();
+            manifest.accepted_whole_files = next_whole;
+        }
+
+        if changed {
+            if let Ok(json_bytes) = serde_json::to_vec(&manifest) {
+                let _ = atomic_write_cas_file(&path, &json_bytes);
+            }
+        }
+    }
 }
 
 fn turn_ids_for_vault_from_table(turns: &Mutex<SnapshotTable>, vault_root: &Path) -> HashSet<String> {
@@ -474,158 +1189,61 @@ fn turn_ids_for_vault_from_table(turns: &Mutex<SnapshotTable>, vault_root: &Path
         .collect()
 }
 
-fn write_turn_disk_copy_and_prune(
-    shared: &DiskWriterShared,
-    vault_root: &Path,
-    turn_id: &str,
-    generation: u64,
-) {
-    if !is_disk_job_active(shared, vault_root, turn_id, generation) {
-        return;
-    }
-
-    let files = {
-        let key = TurnSnapshotKey {
-            vault_root: vault_root.to_path_buf(),
-            turn_id: turn_id.to_string(),
-        };
-        let Ok(table) = shared.turns.lock() else {
-            return;
-        };
-        table.entries.get(&key).map(|s| Arc::clone(&s.files))
+fn insert_turn_locked(table: &mut SnapshotTable, mut snapshot: TurnSnapshot) {
+    snapshot.vault_root = canonicalize_vault_root(&snapshot.vault_root);
+    let key = TurnSnapshotKey {
+        vault_root: snapshot.vault_root.clone(),
+        turn_id: snapshot.turn_id.clone(),
     };
-    let Some(files) = files else {
-        return;
-    };
-
-    let snapshots_dir = match ensure_safe_snapshots_dir(vault_root) {
-        Ok(Some(dir)) => dir,
-        Ok(None) => vault_root.join(".beread").join("snapshots"),
-        Err(err) => {
-            log::warn!("Snapshot background disk copy skipped for turn {turn_id}: {err}");
-            return;
-        }
-    };
-    let snap_dir = snapshots_dir.join(turn_id);
-    if let Err(e) = ensure_safe_dir(&snap_dir, "turn snapshot") {
-        log::warn!("Snapshot background disk copy skipped for turn {turn_id}: {e}");
-        return;
+    if table.entries.contains_key(&key) {
+        table.order.retain(|k| k != &key);
     }
-    if !matches!(ensure_safe_snapshots_dir(vault_root), Ok(Some(_))) {
-        return;
-    }
-
-    let mut md_entries: Vec<(&str, &Arc<[u8]>)> = files
-        .iter()
-        .filter(|(path, _)| is_markdown_path(path))
-        .map(|(_, base)| (base.rel_path.as_str(), &base.bytes))
-        .collect();
-    md_entries.sort_by(|a, b| a.0.cmp(b.0));
-
-    let mut disk_written_bytes = 0usize;
-    let mut write_failures = 0usize;
-
-    for (rel_path, bytes) in md_entries {
-        if !is_disk_job_active(shared, vault_root, turn_id, generation) {
-            let _ = std_fs::remove_dir_all(&snap_dir);
-            return;
-        }
-        if disk_written_bytes.saturating_add(bytes.len()) > MAX_DISK_COPY_TOTAL_BYTES {
-            continue;
-        }
-        let Some(disk_copy) = ensure_safe_subpath(&snap_dir, rel_path, true) else {
-            write_failures += 1;
-            continue;
-        };
-        if std_fs::write(&disk_copy, bytes.as_ref()).is_err() {
-            write_failures += 1;
-        } else {
-            disk_written_bytes += bytes.len();
-        }
-    }
-
-    if write_failures > 0 {
-        log::warn!(
-            "Snapshot capture for turn {turn_id} encountered {write_failures} disk copy write failure(s)"
-        );
-    }
-
-    if !is_disk_job_active(shared, vault_root, turn_id, generation) {
-        let _ = std_fs::remove_dir_all(&snap_dir);
-        return;
-    }
-
-    // Only run full recursive disk pruning when on-disk turn directories exceed
-    // `MAX_DISK_SNAPSHOT_TURNS`, avoiding an expensive snapshot-tree walk on every capture.
-    match count_disk_snapshot_turn_dirs(vault_root) {
-        Ok(dir_count) if dir_count > MAX_DISK_SNAPSHOT_TURNS => {
-            let protected = turn_ids_for_vault_from_table(&shared.turns, vault_root);
-            if let Err(err) = prune_disk_snapshots(vault_root, Some(&protected)) {
-                log::warn!("Snapshot disk pruning failed for turn {turn_id}: {err}");
-            }
-        }
-        Ok(_) => {}
-        Err(err) => {
-            log::warn!("Snapshot directory count check failed for turn {turn_id}: {err}");
+    table.entries.insert(key.clone(), snapshot);
+    table.order.push_back(key);
+    while table.order.len() > MAX_RETAINED_TURNS {
+        if let Some(evicted_key) = table.order.pop_front() {
+            table.entries.remove(&evicted_key);
         }
     }
 }
 
-fn run_disk_writer_loop(shared: Arc<DiskWriterShared>, rx: mpsc::Receiver<DiskWorkItem>) {
-    while let Ok(item) = rx.recv() {
-        let _guard = PendingGuard(&shared);
-        if shared.closing.load(Ordering::SeqCst) {
-            continue;
-        }
-        match item {
-            DiskWorkItem::WriteTurn {
-                vault_root,
-                turn_id,
-                generation,
-            } => {
-                write_turn_disk_copy_and_prune(&shared, &vault_root, &turn_id, generation);
-            }
-            DiskWorkItem::RemoveTurnDirs { dirs } => {
-                for (vault_root, old_turn_id) in dirs {
-                    if shared.closing.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let key = TurnSnapshotKey {
-                        vault_root: vault_root.clone(),
-                        turn_id: old_turn_id.clone(),
-                    };
-                    let still_active = shared
-                        .turns
-                        .lock()
-                        .map(|t| t.entries.contains_key(&key))
-                        .unwrap_or(false);
-                    if !still_active {
-                        remove_disk_turn_dir(&vault_root, &old_turn_id);
-                    }
-                }
-            }
-        }
-    }
+#[derive(Default)]
+struct DiskIoState {
+    written_gens: HashMap<TurnSnapshotKey, u64>,
 }
 
-/// LRU-bounded store of pre-AI-turn baselines, keyed by `(vault_root, turn_id)`.
+/// LRU-bounded store of pre-AI-turn baselines, keyed by `(vault_root, turn_id)`,
+/// backed by content-addressed persistence under `<storage_root>/turn-snapshots/<vault_hash_16>/`.
 #[derive(Clone)]
 pub struct SnapshotStore {
     turns: Arc<Mutex<SnapshotTable>>,
-    disk_writer: Arc<DiskWriterHandle>,
+    storage_root: PathBuf,
+    disk_io_lock: Arc<Mutex<DiskIoState>>,
 }
 
 impl Default for SnapshotStore {
     fn default() -> Self {
-        let turns = Arc::new(Mutex::new(SnapshotTable::default()));
-        let disk_writer = Arc::new(DiskWriterHandle::new(Arc::clone(&turns)));
-        Self { turns, disk_writer }
+        Self::with_storage_root(app_support_dir())
     }
 }
 
 impl SnapshotStore {
-    pub fn flush_disk_writes(&self) {
-        self.disk_writer.flush();
+    pub fn with_storage_root(storage_root: PathBuf) -> Self {
+        Self {
+            turns: Arc::new(Mutex::new(SnapshotTable::default())),
+            storage_root,
+            disk_io_lock: Arc::new(Mutex::new(DiskIoState::default())),
+        }
+    }
+
+    pub(crate) fn storage_root(&self) -> &Path {
+        &self.storage_root
+    }
+
+    fn lock_disk_io(&self) -> std::sync::MutexGuard<'_, DiskIoState> {
+        self.disk_io_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock_turns(&self) -> Result<std::sync::MutexGuard<'_, SnapshotTable>, CommandError> {
@@ -634,21 +1252,144 @@ impl SnapshotStore {
             .map_err(|_| CommandError::new("LOCK_POISONED", "Snapshot store lock poisoned"))
     }
 
+    fn hydrate_turn_from_disk(
+        &self,
+        vault_root: &Path,
+        turn_id: &str,
+    ) -> Result<Option<TurnSnapshot>, CommandError> {
+        let io = self.lock_disk_io();
+        let mut hydrated = hydrate_turn_snapshot_locked(&self.storage_root, vault_root, turn_id)?;
+        if let Some(ref mut snap) = hydrated {
+            let key = TurnSnapshotKey::new(&snap.vault_root, &snap.turn_id);
+            let base_gen = io.written_gens.get(&key).copied().unwrap_or(0);
+            snap.persist_pending_gen = base_gen;
+            snap.persisted_gen = base_gen;
+        }
+        Ok(hydrated)
+    }
+
+    fn persist_turn_payload_for_gen_locked(
+        storage_root: &Path,
+        io: &mut DiskIoState,
+        target_gen: u64,
+        payload: &PersistTurnPayload,
+    ) -> Result<bool, CommandError> {
+        let key = TurnSnapshotKey::new(&payload.vault_root, &payload.turn_id);
+        let written_gen = io.written_gens.get(&key).copied().unwrap_or(0);
+        if target_gen <= written_gen {
+            return Ok(false);
+        }
+        persist_turn_payload_locked(storage_root, payload)?;
+        io.written_gens.insert(key, target_gen);
+        Ok(true)
+    }
+
+    fn persist_turn_payload_for_gen(
+        &self,
+        target_gen: u64,
+        payload: &PersistTurnPayload,
+    ) -> Result<bool, CommandError> {
+        let mut io = self.lock_disk_io();
+        Self::persist_turn_payload_for_gen_locked(&self.storage_root, &mut io, target_gen, payload)
+    }
+
+    fn flush_turn_persistence(
+        &self,
+        vault_root: &Path,
+        turn_id: &str,
+    ) -> Result<bool, CommandError> {
+        let mut io = self.lock_disk_io();
+        let mut pending: Option<(u64, PersistTurnPayload)> = None;
+        self.try_with_turn_mut(vault_root, turn_id, |snap| {
+            if snap.has_pending_persistence() {
+                if let Some(payload) = extract_persist_payload(snap) {
+                    pending = Some((snap.persist_pending_gen, payload));
+                } else {
+                    snap.persisted_gen = snap.persisted_gen.max(snap.persist_pending_gen);
+                }
+            }
+        });
+        let Some((target_gen, payload)) = pending else {
+            return Ok(false);
+        };
+        let wrote = Self::persist_turn_payload_for_gen_locked(
+            &self.storage_root,
+            &mut io,
+            target_gen,
+            &payload,
+        )?;
+        self.try_with_turn_mut(vault_root, turn_id, |snap| {
+            snap.persisted_gen = snap.persisted_gen.max(target_gen);
+        });
+        Ok(wrote)
+    }
+
+    fn flush_all_pending_for_vault(&self, vault_root: &Path) {
+        let canon = canonicalize_vault_root(vault_root);
+        let pending_turn_ids: Vec<String> = self
+            .turns
+            .lock()
+            .map(|table| {
+                table
+                    .entries
+                    .iter()
+                    .filter(|(k, snap)| k.vault_root == canon && snap.has_pending_persistence())
+                    .map(|(k, _)| k.turn_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tid in pending_turn_ids {
+            if let Err(err) = self.flush_turn_persistence(&canon, &tid) {
+                log::warn!("snapshots: retry persistence failed for turn {tid}: {err}");
+            }
+        }
+    }
+
+    fn prune_cas_snapshots_at(
+        &self,
+        vault_root: &Path,
+        protected_turn_ids: Option<&HashSet<String>>,
+        now: SystemTime,
+    ) -> Result<(), CommandError> {
+        let canon = canonicalize_vault_root(vault_root);
+        let mut io = self.lock_disk_io();
+        let removed_turn_ids =
+            prune_cas_snapshots_locked(&self.storage_root, &canon, protected_turn_ids, now)?;
+        for turn_id in removed_turn_ids {
+            io.written_gens.remove(&TurnSnapshotKey {
+                vault_root: canon.clone(),
+                turn_id,
+            });
+        }
+        Ok(())
+    }
+
     fn with_turn_mut<R>(
         &self,
         vault_root: &Path,
         turn_id: &str,
         f: impl FnOnce(&mut TurnSnapshot) -> R,
     ) -> Result<R, CommandError> {
-        let key = TurnSnapshotKey {
-            vault_root: vault_root.to_path_buf(),
-            turn_id: turn_id.to_string(),
-        };
-        let mut table = self.lock_turns()?;
-        let snap = table.entries.get_mut(&key).ok_or_else(|| {
-            CommandError::new("SNAPSHOT_NOT_FOUND", format!("Unknown turn snapshot: {turn_id}"))
-        })?;
-        Ok(f(snap))
+        let key = TurnSnapshotKey::new(vault_root, turn_id);
+        {
+            let mut table = self.lock_turns()?;
+            if let Some(snap) = table.entries.get_mut(&key) {
+                return Ok(f(snap));
+            }
+        }
+        if let Some(hydrated) = self.hydrate_turn_from_disk(&key.vault_root, turn_id)? {
+            let mut table = self.lock_turns()?;
+            if !table.entries.contains_key(&key) {
+                insert_turn_locked(&mut table, hydrated);
+            }
+            if let Some(snap) = table.entries.get_mut(&key) {
+                return Ok(f(snap));
+            }
+        }
+        Err(CommandError::new(
+            "SNAPSHOT_NOT_FOUND",
+            format!("Unknown turn snapshot: {turn_id}"),
+        ))
     }
 
     fn try_with_turn_mut(
@@ -657,10 +1398,7 @@ impl SnapshotStore {
         turn_id: &str,
         f: impl FnOnce(&mut TurnSnapshot),
     ) {
-        let key = TurnSnapshotKey {
-            vault_root: vault_root.to_path_buf(),
-            turn_id: turn_id.to_string(),
-        };
+        let key = TurnSnapshotKey::new(vault_root, turn_id);
         if let Ok(mut table) = self.turns.lock() {
             if let Some(snap) = table.entries.get_mut(&key) {
                 f(snap);
@@ -684,32 +1422,80 @@ impl SnapshotStore {
         }))
     }
 
-    fn insert_turn(&self, mut snapshot: TurnSnapshot) {
-        snapshot.vault_root = canonicalize_vault_root(&snapshot.vault_root);
-        let key = TurnSnapshotKey {
-            vault_root: snapshot.vault_root.clone(),
-            turn_id: snapshot.turn_id.clone(),
-        };
-        let mut evicted_dirs = Vec::new();
-        if let Ok(mut table) = self.turns.lock() {
-            if table.entries.contains_key(&key) {
-                table.order.retain(|k| k != &key);
-            }
-            table.entries.insert(key.clone(), snapshot);
-            table.order.push_back(key);
-            while table.order.len() > MAX_RETAINED_TURNS {
-                if let Some(evicted_key) = table.order.pop_front() {
-                    table.entries.remove(&evicted_key);
-                    if validate_turn_id(&evicted_key.turn_id).is_ok() {
-                        evicted_dirs.push((evicted_key.vault_root, evicted_key.turn_id));
+    fn insert_turn(&self, snapshot: TurnSnapshot) {
+        let mut evict_flush: Option<(PathBuf, String)> = None;
+        if let Ok(table) = self.turns.lock() {
+            let new_key = TurnSnapshotKey::new(&snapshot.vault_root, &snapshot.turn_id);
+            if !table.entries.contains_key(&new_key) && table.order.len() >= MAX_RETAINED_TURNS {
+                if let Some(oldest_key) = table.order.front() {
+                    if table
+                        .entries
+                        .get(oldest_key)
+                        .is_some_and(TurnSnapshot::has_pending_persistence)
+                    {
+                        evict_flush = Some((oldest_key.vault_root.clone(), oldest_key.turn_id.clone()));
                     }
                 }
             }
         }
-        if !evicted_dirs.is_empty() {
-            self.disk_writer
-                .enqueue(DiskWorkItem::RemoveTurnDirs { dirs: evicted_dirs });
+        if let Some((evict_root, evict_tid)) = evict_flush {
+            let _ = self.flush_turn_persistence(&evict_root, &evict_tid);
         }
+        if let Ok(mut table) = self.turns.lock() {
+            insert_turn_locked(&mut table, snapshot);
+        }
+    }
+
+    fn insert_turn_if_absent(&self, snapshot: TurnSnapshot) -> Result<SnapshotSummary, CommandError> {
+        let mut evict_flush: Option<(PathBuf, String)> = None;
+        {
+            let table = self.lock_turns()?;
+            let new_key = TurnSnapshotKey::new(&snapshot.vault_root, &snapshot.turn_id);
+            if let Some(existing) = table.entries.get(&new_key) {
+                return Ok(SnapshotSummary {
+                    turn_id: existing.turn_id.clone(),
+                    file_count: existing.files.len(),
+                    total_bytes: existing.files.values().map(|f| f.bytes.len()).sum(),
+                    created_ms: existing.created_ms,
+                    warning: existing.warning.clone(),
+                });
+            }
+            if table.order.len() >= MAX_RETAINED_TURNS {
+                if let Some(oldest_key) = table.order.front() {
+                    if table
+                        .entries
+                        .get(oldest_key)
+                        .is_some_and(TurnSnapshot::has_pending_persistence)
+                    {
+                        evict_flush =
+                            Some((oldest_key.vault_root.clone(), oldest_key.turn_id.clone()));
+                    }
+                }
+            }
+        }
+        if let Some((evict_root, evict_tid)) = evict_flush {
+            let _ = self.flush_turn_persistence(&evict_root, &evict_tid);
+        }
+        let mut table = self.lock_turns()?;
+        let key = TurnSnapshotKey::new(&snapshot.vault_root, &snapshot.turn_id);
+        if let Some(existing) = table.entries.get(&key) {
+            return Ok(SnapshotSummary {
+                turn_id: existing.turn_id.clone(),
+                file_count: existing.files.len(),
+                total_bytes: existing.files.values().map(|f| f.bytes.len()).sum(),
+                created_ms: existing.created_ms,
+                warning: existing.warning.clone(),
+            });
+        }
+        let summary = SnapshotSummary {
+            turn_id: snapshot.turn_id.clone(),
+            file_count: snapshot.files.len(),
+            total_bytes: snapshot.files.values().map(|f| f.bytes.len()).sum(),
+            created_ms: snapshot.created_ms,
+            warning: snapshot.warning.clone(),
+        };
+        insert_turn_locked(&mut table, snapshot);
+        Ok(summary)
     }
 
     pub fn turn_ids_for_vault(&self, vault_root: &Path) -> HashSet<String> {
@@ -718,7 +1504,8 @@ impl SnapshotStore {
 
     pub fn clear_vault(&self, vault_root: &Path) -> usize {
         let canon = canonicalize_vault_root(vault_root);
-        self.disk_writer.bump_generation(&canon);
+        let mut io = self.lock_disk_io();
+        io.written_gens.retain(|k, _| k.vault_root != canon);
         let Ok(mut table) = self.turns.lock() else {
             return 0;
         };
@@ -733,24 +1520,18 @@ impl SnapshotStore {
     ///
     /// If `to_path` collides with a distinct pre-turn baseline in a turn (e.g. a file
     /// deleted during that turn whose path is now reused), that turn's snapshot is
-    /// evicted so reverting cannot overwrite or delete the wrong file.
+    /// evicted (from both RAM and persisted disk manifest) so reverting cannot overwrite
+    /// or delete the wrong file.
     pub fn remap_entry_paths(&self, vault_root: &Path, from_path: &Path, to_path: &Path) {
         if from_path == to_path {
             return;
         }
         let canon = canonicalize_vault_root(vault_root);
-        let has_vault_turns = self
-            .turns
-            .lock()
-            .map(|table| table.entries.keys().any(|k| k.vault_root == canon))
-            .unwrap_or(false);
-        if !has_vault_turns {
-            return;
-        }
-        self.disk_writer.flush();
+        let mut handled_turn_ids: HashSet<String> = HashSet::new();
+        let mut evicted_turn_ids: Vec<String> = Vec::new();
+        let mut updated_payloads: Vec<(u64, PersistTurnPayload)> = Vec::new();
 
-        let mut disk_rel_moves: Vec<(PathBuf, String, Vec<(String, String)>)> = Vec::new();
-        let mut evicted_turn_dirs: Vec<(PathBuf, String)> = Vec::new();
+        let mut io = self.lock_disk_io();
 
         if let Ok(mut table) = self.turns.lock() {
             let mut retained_order = VecDeque::with_capacity(table.order.len());
@@ -762,6 +1543,7 @@ impl SnapshotStore {
                 let Some(mut snap) = table.entries.remove(&key) else {
                     continue;
                 };
+                handled_turn_ids.insert(snap.turn_id.clone());
 
                 let mut any_file_match = false;
                 let mut has_collision = false;
@@ -789,22 +1571,20 @@ impl SnapshotStore {
 
                 if has_collision {
                     if validate_turn_id(&snap.turn_id).is_ok() {
-                        evicted_turn_dirs.push((snap.vault_root, snap.turn_id));
+                        evicted_turn_ids.push(snap.turn_id);
                     }
                     continue;
                 }
 
+                let mut snap_changed = false;
                 let mut added_ancestor_dirs: HashSet<PathBuf> = HashSet::new();
 
                 if any_file_match {
+                    snap_changed = true;
                     let mut next_files = HashMap::with_capacity(snap.files.len());
-                    let mut turn_moves = Vec::new();
                     for (old_key, base) in snap.files.iter() {
                         if let Some(new_key) = remap_path_prefix(old_key, from_path, to_path) {
                             let next_rel = normalize_rel_path(&snap.vault_root, &new_key);
-                            if base.rel_path != next_rel {
-                                turn_moves.push((base.rel_path.clone(), next_rel.clone()));
-                            }
                             collect_vault_ancestors(&snap.vault_root, &new_key, &mut added_ancestor_dirs);
                             next_files.insert(
                                 new_key,
@@ -815,22 +1595,22 @@ impl SnapshotStore {
                         }
                     }
                     snap.files = Arc::new(next_files);
-                    if !turn_moves.is_empty() {
-                        disk_rel_moves.push((snap.vault_root.clone(), snap.turn_id.clone(), turn_moves));
-                    }
                 }
 
                 if let Some(next_existing) = remap_path_set(
                     &snap.existing_files, from_path, to_path, Some(&snap.vault_root), &mut added_ancestor_dirs,
                 ) {
+                    snap_changed = true;
                     snap.existing_files = Arc::new(next_existing);
                 }
                 if let Some(mut next_dirs) = remap_path_set(
                     &snap.existing_dirs, from_path, to_path, Some(&snap.vault_root), &mut added_ancestor_dirs,
                 ) {
+                    snap_changed = true;
                     next_dirs.extend(added_ancestor_dirs);
                     snap.existing_dirs = Arc::new(next_dirs);
                 } else if !added_ancestor_dirs.is_empty() {
+                    snap_changed = true;
                     let mut next_dirs = (*snap.existing_dirs).clone();
                     next_dirs.extend(added_ancestor_dirs);
                     snap.existing_dirs = Arc::new(next_dirs);
@@ -840,16 +1620,19 @@ impl SnapshotStore {
                     remap_path_set(attributed, from_path, to_path, None, &mut ignored)
                 });
                 if let Some(next_attr) = next_attr {
+                    snap_changed = true;
                     snap.attributed_paths = Some(next_attr);
                 }
                 let next_manifest = snap.post_turn_manifest.as_ref().map(|manifest| {
                     manifest
                         .iter()
                         .map(|(old_rel, state)| {
-                            (
-                                remap_rel(&snap.vault_root, old_rel).unwrap_or_else(|| old_rel.clone()),
-                                state.clone(),
-                            )
+                            let mapped = remap_rel(&snap.vault_root, old_rel)
+                                .unwrap_or_else(|| old_rel.clone());
+                            if mapped != *old_rel {
+                                snap_changed = true;
+                            }
+                            (mapped, state.clone())
                         })
                         .collect()
                 });
@@ -861,10 +1644,13 @@ impl SnapshotStore {
                         .accepted_block_fingerprints
                         .iter()
                         .map(|entry| match entry.split_once("::") {
-                            Some((old_rel, rest)) => format!(
-                                "{}::{rest}",
-                                remap_rel(&snap.vault_root, old_rel).unwrap_or_else(|| old_rel.to_string())
-                            ),
+                            Some((old_rel, rest)) => match remap_rel(&snap.vault_root, old_rel) {
+                                Some(next_rel) if next_rel != old_rel => {
+                                    snap_changed = true;
+                                    format!("{next_rel}::{rest}")
+                                }
+                                _ => entry.clone(),
+                            },
                             None => entry.clone(),
                         })
                         .collect();
@@ -873,10 +1659,23 @@ impl SnapshotStore {
                     snap.accepted_whole_files = snap
                         .accepted_whole_files
                         .iter()
-                        .map(|old_rel| remap_rel(&snap.vault_root, old_rel).unwrap_or_else(|| old_rel.clone()))
+                        .map(|old_rel| match remap_rel(&snap.vault_root, old_rel) {
+                            Some(next_rel) if next_rel != *old_rel => {
+                                snap_changed = true;
+                                next_rel
+                            }
+                            _ => old_rel.clone(),
+                        })
                         .collect();
                 }
                 snap.cached_diffs = None;
+
+                if snap_changed {
+                    snap.mark_persist_dirty();
+                    if let Some(payload) = extract_persist_payload(&snap) {
+                        updated_payloads.push((snap.persist_pending_gen, payload));
+                    }
+                }
 
                 table.entries.insert(key.clone(), snap);
                 retained_order.push_back(key);
@@ -884,39 +1683,98 @@ impl SnapshotStore {
             table.order = retained_order;
         }
 
-        for (evicted_vault_root, evicted_turn_id) in evicted_turn_dirs {
-            remove_disk_turn_dir(&evicted_vault_root, &evicted_turn_id);
-        }
-
-        for (snap_vault_root, turn_id, moves) in disk_rel_moves {
-            if validate_turn_id(&turn_id).is_err() {
-                continue;
+        let mut succeeded_gens: Vec<(String, u64)> = Vec::new();
+        for evicted_turn_id in evicted_turn_ids {
+            io.written_gens.remove(&TurnSnapshotKey {
+                vault_root: canon.clone(),
+                turn_id: evicted_turn_id.clone(),
+            });
+            if let Err(err) = delete_persisted_turn_locked(&self.storage_root, &canon, &evicted_turn_id) {
+                log::warn!("snapshots: failed to delete evicted turn manifest {evicted_turn_id}: {err}");
             }
-            let Some(turn_dir) = safe_turn_dir_if_exists(&snap_vault_root, &turn_id) else {
-                continue;
-            };
-            for (old_rel, new_rel) in moves {
-                if old_rel == new_rel {
-                    continue;
+        }
+        for (target_gen, payload) in updated_payloads {
+            match Self::persist_turn_payload_for_gen_locked(
+                &self.storage_root,
+                &mut io,
+                target_gen,
+                &payload,
+            ) {
+                Ok(_) => succeeded_gens.push((payload.turn_id, target_gen)),
+                Err(err) => {
+                    log::warn!("snapshots: failed to persist remapped turn manifest {}: {err}", payload.turn_id);
                 }
-                let Some(src_copy) = ensure_safe_subpath(&turn_dir, &old_rel, false) else {
-                    continue;
+            }
+        }
+        remap_disk_only_turns_locked(
+            &self.storage_root,
+            &canon,
+            from_path,
+            to_path,
+            &handled_turn_ids,
+        );
+        for (tid, target_gen) in succeeded_gens {
+            self.try_with_turn_mut(&canon, &tid, |snap| {
+                snap.persisted_gen = snap.persisted_gen.max(target_gen);
+            });
+        }
+    }
+}
+
+/// Returns all turn IDs for `vault_root` that are currently available for diff/revert,
+/// either in RAM (unfinalized or with a non-empty `post_turn_manifest`) or persisted in
+/// `<vault_snap_dir>/turns/*.json`.
+pub(crate) fn available_turn_ids_for_vault(
+    store: &SnapshotStore,
+    vault_root: &Path,
+) -> HashSet<String> {
+    let canon = canonicalize_vault_root(vault_root);
+    let mut out = HashSet::new();
+    let mut empty_in_ram = HashSet::new();
+
+    if let Ok(table) = store.turns.lock() {
+        for (key, snap) in &table.entries {
+            if key.vault_root == canon {
+                let has_available_data = match snap.post_turn_manifest.as_ref() {
+                    None => true,
+                    Some(manifest) => !manifest.is_empty(),
                 };
-                if !std_fs::symlink_metadata(&src_copy)
-                    .map(|m| !m.file_type().is_symlink() && m.is_file())
-                    .unwrap_or(false)
-                {
-                    continue;
-                }
-                let Some(dst_copy) = ensure_safe_subpath(&turn_dir, &new_rel, true) else {
-                    continue;
-                };
-                if std_fs::rename(&src_copy, &dst_copy).is_ok() {
-                    remove_empty_parents_until(&turn_dir, &src_copy, None);
+                if has_available_data {
+                    out.insert(key.turn_id.clone());
+                } else {
+                    empty_in_ram.insert(key.turn_id.clone());
                 }
             }
         }
     }
+
+    let _io = store.lock_disk_io();
+    if let Ok(Some((_, _, turns_dir))) = ensure_cas_dirs_if_exist(&store.storage_root, vault_root) {
+        if is_non_symlink_dir(&turns_dir) {
+            if let Ok(entries) = std_fs::read_dir(&turns_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(meta) = std_fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if let Some(stem) = name.strip_suffix(".json") {
+                        if !stem.starts_with('.')
+                            && validate_turn_id(stem).is_ok()
+                            && !empty_in_ram.contains(stem)
+                        {
+                            out.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
 }
 
 fn remap_path_set(
@@ -1118,32 +1976,6 @@ fn prune_disk_snapshots_at(
     Ok(())
 }
 
-/// Counts non-symlink turn subdirectories directly under `<vault_root>/.beread/snapshots`,
-/// stopping once the count exceeds `MAX_DISK_SNAPSHOT_TURNS`.
-fn count_disk_snapshot_turn_dirs(vault_root: &Path) -> Result<usize, CommandError> {
-    let Some(snapshots_dir) = ensure_safe_snapshots_dir(vault_root)? else {
-        return Ok(0);
-    };
-    let entries = std_fs::read_dir(&snapshots_dir)
-        .map_err(|e| CommandError::io("Failed to read snapshots directory", e))?;
-    let mut count = 0usize;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        if ft.is_dir() {
-            count += 1;
-            if count > MAX_DISK_SNAPSHOT_TURNS {
-                break;
-            }
-        }
-    }
-    Ok(count)
-}
-
 fn is_known_binary_extension(name: &str) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
@@ -1320,12 +2152,12 @@ fn within_capture_budget(
     true
 }
 
-/// Captures a pre-AI-turn baseline for text/markdown vault files under the per-file size cap,
-/// reusing unchanged baselines from the previous turn and offloading the disk copy to a
-/// background worker so AI turns never block or fail due to vault size or binary assets.
+/// Captures and immediately persists a pre-AI-turn baseline for text/markdown vault files under
+/// the per-file size cap, reusing unchanged in-memory baselines and CAS blobs on disk.
 ///
-/// If a snapshot already exists for `(vault_root, turn_id)`, returns its summary
-/// immediately without duplicating disk I/O or overwriting the earlier baseline.
+/// Fails closed if the initial baseline cannot be persisted to disk so the agent never starts
+/// modifying files without a crash-recoverable baseline. If a snapshot already exists for
+/// `(vault_root, turn_id)`, returns its summary immediately without overwriting the earlier baseline.
 pub fn capture_pre_turn_internal(
     store: &SnapshotStore,
     vault_root: &Path,
@@ -1361,19 +2193,8 @@ fn capture_pre_turn_with_limits(
     if let Some(existing) = store.get_summary(&canon_root, turn_id)? {
         return Ok(existing);
     }
-
-    // Fast symlink safety validation on `.beread` / `.beread/snapshots/<turn_id>` without
-    // creating directories or writing files on the turn's critical path.
-    if let Some(snapshots_dir) = ensure_safe_snapshots_dir(&canon_root)? {
-        let snap_dir = snapshots_dir.join(turn_id);
-        if let Ok(meta) = std_fs::symlink_metadata(&snap_dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(CommandError::new(
-                    "UNSAFE_SNAPSHOT_PATH",
-                    "Refusing to write into symlinked or non-directory turn snapshot path",
-                ));
-            }
-        }
+    if let Some(hydrated) = store.hydrate_turn_from_disk(&canon_root, turn_id)? {
+        return store.insert_turn_if_absent(hydrated);
     }
 
     let scan = scan_vault_for_capture(
@@ -1548,13 +2369,12 @@ fn capture_pre_turn_with_limits(
     });
 
     let created_ms = system_time_to_ms(SystemTime::now()).unwrap_or(0);
-    let file_count = files.len();
 
-    store.insert_turn(TurnSnapshot {
+    let mut snapshot = TurnSnapshot {
         turn_id: turn_id.to_string(),
-        vault_root: canon_root.clone(),
+        vault_root: canon_root,
         created_ms,
-        warning: warning.clone(),
+        warning,
         files: Arc::new(files),
         existing_files: Arc::new(scan.existing_files),
         existing_dirs: Arc::new(scan.existing_dirs),
@@ -1564,24 +2384,27 @@ fn capture_pre_turn_with_limits(
         accepted_block_fingerprints: HashSet::new(),
         accepted_whole_files: HashSet::new(),
         cached_diffs: None,
-    });
+        persist_pending_gen: 1,
+        persisted_gen: 0,
+    };
 
-    // Write the `.beread/snapshots/<turn_id>` disk copy and run pruning in the background
-    // so AI turns start immediately without blocking on snapshot disk I/O.
-    let generation = store.disk_writer.current_generation(&canon_root);
-    store.disk_writer.enqueue(DiskWorkItem::WriteTurn {
-        vault_root: canon_root,
-        turn_id: turn_id.to_string(),
-        generation,
-    });
+    let initial_payload = extract_persist_payload(&snapshot).ok_or_else(|| {
+        CommandError::new(
+            "SNAPSHOT_PERSIST_FAILED",
+            format!("Failed to build initial baseline payload for turn '{turn_id}'"),
+        )
+    })?;
+    store
+        .persist_turn_payload_for_gen(snapshot.persist_pending_gen, &initial_payload)
+        .map_err(|err| {
+            log::error!(
+                "Snapshot capture failed persisting initial baseline for turn {turn_id}: {err}"
+            );
+            err
+        })?;
+    snapshot.persisted_gen = snapshot.persist_pending_gen;
 
-    Ok(SnapshotSummary {
-        turn_id: turn_id.to_string(),
-        file_count,
-        total_bytes,
-        created_ms,
-        warning,
-    })
+    store.insert_turn_if_absent(snapshot)
 }
 
 #[derive(Debug, Clone)]
@@ -2089,40 +2912,8 @@ impl TurnDiffSnapshotView {
     }
 }
 
-fn get_turn_snapshot_view(
-    store: &SnapshotStore,
-    turn_id: &str,
-    active_vault_root: Option<&Path>,
-) -> Result<TurnDiffSnapshotView, CommandError> {
-    let table = store.lock_turns()?;
-    let snap = match active_vault_root {
-        Some(active_root) => {
-            let key = TurnSnapshotKey::new(active_root, turn_id);
-            if let Some(found) = table.entries.get(&key) {
-                found
-            } else if table.entries.keys().any(|k| k.turn_id == turn_id) {
-                return Err(CommandError::new(
-                    "VAULT_MISMATCH",
-                    "该 AI 回合快照属于其他仓库，请先切回对应仓库后再操作。",
-                ));
-            } else {
-                return Err(CommandError::new(
-                    "SNAPSHOT_NOT_FOUND",
-                    format!("Unknown turn snapshot: {turn_id}"),
-                ));
-            }
-        }
-        None => table
-            .order
-            .iter()
-            .rev()
-            .find(|k| k.turn_id == turn_id)
-            .and_then(|k| table.entries.get(k))
-            .ok_or_else(|| {
-                CommandError::new("SNAPSHOT_NOT_FOUND", format!("Unknown turn snapshot: {turn_id}"))
-            })?,
-    };
-    Ok(TurnDiffSnapshotView {
+fn make_snapshot_view(snap: &TurnSnapshot) -> TurnDiffSnapshotView {
+    TurnDiffSnapshotView {
         vault_root: snap.vault_root.clone(),
         baseline_files: Arc::clone(&snap.files),
         existing_files: Arc::clone(&snap.existing_files),
@@ -2134,7 +2925,60 @@ fn get_turn_snapshot_view(
         accepted_block_fingerprints: snap.accepted_block_fingerprints.clone(),
         accepted_whole_files: snap.accepted_whole_files.clone(),
         has_cached_diffs: snap.cached_diffs.is_some(),
-    })
+    }
+}
+
+fn get_turn_snapshot_view(
+    store: &SnapshotStore,
+    turn_id: &str,
+    active_vault_root: Option<&Path>,
+) -> Result<TurnDiffSnapshotView, CommandError> {
+    match active_vault_root {
+        Some(active_root) => {
+            let key = TurnSnapshotKey::new(active_root, turn_id);
+            {
+                let table = store.lock_turns()?;
+                if let Some(found) = table.entries.get(&key) {
+                    return Ok(make_snapshot_view(found));
+                }
+            }
+            if let Some(hydrated) = store.hydrate_turn_from_disk(&key.vault_root, turn_id)? {
+                let view = make_snapshot_view(&hydrated);
+                store.insert_turn(hydrated);
+                return Ok(view);
+            }
+            let table = store.lock_turns()?;
+            if let Some(found) = table.entries.get(&key) {
+                return Ok(make_snapshot_view(found));
+            }
+            if table.entries.keys().any(|k| k.turn_id == turn_id) {
+                return Err(CommandError::new(
+                    "VAULT_MISMATCH",
+                    "该 AI 回合快照属于其他仓库，请先切回对应仓库后再操作。",
+                ));
+            }
+            Err(CommandError::new(
+                "SNAPSHOT_NOT_FOUND",
+                format!("Unknown turn snapshot: {turn_id}"),
+            ))
+        }
+        None => {
+            let table = store.lock_turns()?;
+            let snap = table
+                .order
+                .iter()
+                .rev()
+                .find(|k| k.turn_id == turn_id)
+                .and_then(|k| table.entries.get(k))
+                .ok_or_else(|| {
+                    CommandError::new(
+                        "SNAPSHOT_NOT_FOUND",
+                        format!("Unknown turn snapshot: {turn_id}"),
+                    )
+                })?;
+            Ok(make_snapshot_view(snap))
+        }
+    }
 }
 
 fn resolve_safe_vault_target(vault_root: &Path, raw: &str) -> Option<PathBuf> {
@@ -2407,14 +3251,34 @@ pub fn compute_turn_diffs_internal(
         .filter_map(|path| evaluate_file_diff_for_view(&view, path, manifest_to_record.as_mut()))
         .collect();
 
+    let mut newly_finalized = false;
     store.try_with_turn_mut(vault_root, turn_id, |snap| {
         if let Some(manifest) = manifest_to_record {
             if snap.post_turn_manifest.is_none() {
                 snap.post_turn_manifest = Some(manifest);
+                newly_finalized = true;
+                snap.mark_persist_dirty();
             }
         }
         snap.cached_diffs = Some(out.clone());
     });
+
+    match store.flush_turn_persistence(vault_root, turn_id) {
+        Ok(true) => {
+            if let Err(err) = store.prune_cas_snapshots_at(vault_root, None, SystemTime::now()) {
+                log::warn!("snapshots: failed to prune CAS snapshots after turn {turn_id}: {err}");
+            }
+        }
+        Ok(false) if newly_finalized => {
+            if let Err(err) = store.prune_cas_snapshots_at(vault_root, None, SystemTime::now()) {
+                log::warn!("snapshots: failed to prune CAS snapshots after turn {turn_id}: {err}");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            log::warn!("snapshots: failed to persist turn {turn_id} (retained as pending for retry): {err}");
+        }
+    }
 
     Ok(out)
 }
@@ -2832,6 +3696,7 @@ fn reject_block_diff_internal(
         snapshots.try_with_turn_mut(&vault_root, turn_id, |snap| {
             if let Some(ref mut manifest) = snap.post_turn_manifest {
                 manifest.remove(&rel_path);
+                snap.mark_persist_dirty();
             }
         });
         log::info!("Rejected only added block and deleted newly created file: turn={turn_id}, block={block_id}, file={rel_path}");
@@ -2856,6 +3721,7 @@ fn reject_block_diff_internal(
                         existed_before: !is_newly_created,
                         post_turn_sha256: meta.sha256.clone(),
                     });
+                snap.mark_persist_dirty();
             }
         });
         log::info!("Rejected block diff: turn={turn_id}, block={block_id}, file={rel_path}");
@@ -2869,6 +3735,9 @@ fn reject_block_diff_internal(
     };
 
     drop(write_guard);
+    if let Err(err) = snapshots.flush_turn_persistence(&vault_root, turn_id) {
+        log::warn!("snapshots: failed to update persisted turn {turn_id} after block reject (retained as pending): {err}");
+    }
     let remaining_diffs = recompute_single_file_or_full_turn_diffs(
         snapshots, turn_id, &vault_root, &target, &write_result.rel_path,
     )?;
@@ -2942,8 +3811,15 @@ pub fn accept_block_diff_internal(
         })?;
 
     snapshots.with_turn_mut(&vault_root, turn_id, |snap| {
-        snap.accepted_block_fingerprints.insert(matched_fp);
+        if snap.accepted_block_fingerprints.insert(matched_fp) {
+            snap.mark_persist_dirty();
+        }
     })?;
+    if let Err(err) = snapshots.flush_turn_persistence(&vault_root, turn_id) {
+        log::warn!(
+            "snapshots: failed to update persisted turn {turn_id} after block accept (retained as pending): {err}"
+        );
+    }
 
     let remaining_diffs = recompute_single_file_or_full_turn_diffs(
         snapshots, turn_id, &vault_root, &target, &rel_path,
@@ -2986,18 +3862,28 @@ pub fn accept_all_block_diffs_internal(
     let computed = compute_turn_diffs_internal(snapshots, turn_id, Some(&vault_root))?;
 
     snapshots.with_turn_mut(&vault_root, turn_id, |snap| {
+        let mut changed = false;
         for file_diff in &computed {
             if file_diff.blocks.is_empty() {
-                snap.accepted_whole_files.insert(file_diff.rel_path.clone());
+                changed |= snap.accepted_whole_files.insert(file_diff.rel_path.clone());
             } else {
                 for block in &file_diff.blocks {
-                    snap.accepted_block_fingerprints
+                    changed |= snap
+                        .accepted_block_fingerprints
                         .insert(accepted_block_fingerprint(&file_diff.rel_path, block));
                 }
             }
         }
         snap.cached_diffs = None;
+        if changed {
+            snap.mark_persist_dirty();
+        }
     })?;
+    if let Err(err) = snapshots.flush_turn_persistence(&vault_root, turn_id) {
+        log::warn!(
+            "snapshots: failed to update persisted turn {turn_id} after accept all (retained as pending): {err}"
+        );
+    }
 
     Ok(vault_root)
 }
@@ -3135,14 +4021,46 @@ pub async fn revert_ai_turn(
     .await
 }
 
-fn snapshot_storage_usage_for_root(vault_root: &Path) -> Result<StorageUsageInfo, CommandError> {
-    let (dir, total_bytes, file_count) = match ensure_safe_snapshots_dir(vault_root)? {
-        Some(safe_dir) => {
-            let (bytes, count) = compute_dir_usage(&safe_dir);
-            (safe_dir, bytes, count)
-        }
-        None => (vault_root.join(".beread").join("snapshots"), 0, 0),
+fn clean_legacy_vault_turn_dirs(vault_root: &Path) -> Result<(), CommandError> {
+    let Some(snapshots_dir) = ensure_safe_snapshots_dir(vault_root)? else {
+        return Ok(());
     };
+    let entries = std_fs::read_dir(&snapshots_dir)
+        .map_err(|e| CommandError::io("Failed to read legacy snapshots directory", e))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std_fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("unsaved-") || name.starts_with("s3-sync-") {
+            continue;
+        }
+        if let Err(err) = std_fs::remove_dir_all(&path) {
+            log::warn!(
+                "snapshots: failed to remove legacy vault turn directory {}: {err}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_storage_usage_for_root(
+    vault_root: &Path,
+    snapshots: &SnapshotStore,
+) -> Result<StorageUsageInfo, CommandError> {
+    let (dir, total_bytes, file_count) =
+        match ensure_cas_dirs_if_exist(snapshots.storage_root(), vault_root)? {
+            Some((vault_snap_dir, _, _)) => {
+                let (bytes, count) = compute_dir_usage(&vault_snap_dir);
+                (vault_snap_dir, bytes, count)
+            }
+            None => (vault_snapshot_dir(snapshots.storage_root(), vault_root), 0, 0),
+        };
     Ok(StorageUsageInfo {
         dir_path: dir.to_string_lossy().into_owned(),
         total_bytes,
@@ -3156,32 +4074,40 @@ fn clear_snapshot_storage_for_root(
     vault_root: &Path,
     snapshots: &SnapshotStore,
 ) -> Result<StorageUsageInfo, CommandError> {
-    let _ = ensure_safe_snapshots_dir(vault_root)?;
+    clean_legacy_vault_turn_dirs(vault_root)?;
     snapshots.clear_vault(vault_root);
-    snapshots.flush_disk_writes();
-    if let Some(dir) = ensure_safe_snapshots_dir(vault_root)? {
-        clear_dir_contents(&dir)?;
+    let canon = canonicalize_vault_root(vault_root);
+    {
+        let mut io = snapshots.lock_disk_io();
+        if let Some((vault_snap_dir, _, _)) =
+            ensure_cas_dirs_if_exist(snapshots.storage_root(), vault_root)?
+        {
+            clear_dir_contents(&vault_snap_dir)?;
+        }
+        io.written_gens.retain(|k, _| k.vault_root != canon);
     }
-    snapshot_storage_usage_for_root(vault_root)
+    snapshot_storage_usage_for_root(vault_root, snapshots)
 }
 
 fn prune_vault_snapshots_for_root(
     vault_root: &Path,
     snapshots: &SnapshotStore,
 ) -> Result<StorageUsageInfo, CommandError> {
-    snapshots.flush_disk_writes();
-    let protected = snapshots.turn_ids_for_vault(vault_root);
-    prune_disk_snapshots(vault_root, Some(&protected))?;
-    snapshot_storage_usage_for_root(vault_root)
+    snapshots.flush_all_pending_for_vault(vault_root);
+    prune_disk_snapshots(vault_root, None)?;
+    snapshots.prune_cas_snapshots_at(vault_root, None, SystemTime::now())?;
+    snapshot_storage_usage_for_root(vault_root, snapshots)
 }
 
 #[tauri::command]
 pub async fn get_snapshot_storage_usage(
     vault_path: Option<String>,
     vault: State<'_, VaultState>,
+    snapshots: State<'_, SnapshotStore>,
 ) -> Result<StorageUsageInfo, CommandError> {
     let root = require_active_vault_root(&vault, vault_path.as_deref())?;
-    run_blocking(move || snapshot_storage_usage_for_root(&root)).await
+    let store = snapshots.inner().clone();
+    run_blocking(move || snapshot_storage_usage_for_root(&root, &store)).await
 }
 
 #[tauri::command]
@@ -3218,6 +4144,12 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn test_store() -> (TempDir, SnapshotStore) {
+        let tmp = TempDir::new().unwrap();
+        let store = SnapshotStore::with_storage_root(tmp.path().to_path_buf());
+        (tmp, store)
+    }
+
     #[test]
     fn splits_and_diffs_html_and_markdown_blocks() {
         let old = "# Title\n\n<div class=\"card\">\n  <strong>48ms</strong>\n</div>\n\nEnd.\n";
@@ -3237,7 +4169,7 @@ mod tests {
         std_fs::write(dir.path().join("note.md"), "# Original\n").unwrap();
         std_fs::write(dir.path().join("keep.txt"), "keep me\n").unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let suppression = SuppressionRegistry::default();
 
         let first = capture_pre_turn_internal(&store, dir.path(), "turn-1", None).unwrap();
@@ -3302,7 +4234,7 @@ mod tests {
         let vault_b = TempDir::new().unwrap();
         std_fs::write(vault_a.path().join("note.md"), "# Vault A Original\n").unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let suppression = SuppressionRegistry::default();
         capture_pre_turn_internal(&store, vault_a.path(), "turn-a", None).unwrap();
 
@@ -3341,7 +4273,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_restart_disk_pruning_enforces_turn_count_age_size_and_unsaved_limits() {
+    fn legacy_vault_disk_pruning_enforces_turn_count_age_size_and_preserves_unsaved() {
         let vault = TempDir::new().unwrap();
         let snap_root = vault.path().join(".beread").join("snapshots");
         std_fs::create_dir_all(&snap_root).unwrap();
@@ -3349,9 +4281,9 @@ mod tests {
 
         let base_time = SystemTime::now();
 
-        // Simulate 23 pre-existing turn directories from prior restarts.
+        // Simulate 23 pre-existing s3-sync / legacy turn directories inside `.beread/snapshots`.
         for idx in 0..23u64 {
-            let turn_dir = snap_root.join(format!("old-turn-{idx:02}"));
+            let turn_dir = snap_root.join(format!("s3-sync-{idx:02}"));
             std_fs::create_dir_all(&turn_dir).unwrap();
             let file_path = turn_dir.join("note.md");
             std_fs::write(&file_path, format!("turn {idx}")).unwrap();
@@ -3367,19 +4299,15 @@ mod tests {
             set_file_mtime(&backup_path, mtime);
         }
 
-        // Capture a fresh turn using a fresh SnapshotStore (simulating app restart).
-        let restarted_store = SnapshotStore::default();
-        capture_pre_turn_internal(&restarted_store, vault.path(), "fresh-turn", None).unwrap();
-        restarted_store.flush_disk_writes();
+        prune_disk_snapshots_at(vault.path(), None, base_time).unwrap();
 
-        // 20 turns total retained: fresh-turn + newest 19 old turns (04..=22); 00..=03 pruned.
-        for idx in 0..4u64 {
-            assert!(!snap_root.join(format!("old-turn-{idx:02}")).exists());
+        // 20 newest directories retained (03..=22); 00..=02 pruned.
+        for idx in 0..3u64 {
+            assert!(!snap_root.join(format!("s3-sync-{idx:02}")).exists());
         }
-        for idx in 4..23u64 {
-            assert!(snap_root.join(format!("old-turn-{idx:02}")).exists());
+        for idx in 3..23u64 {
+            assert!(snap_root.join(format!("s3-sync-{idx:02}")).exists());
         }
-        assert!(snap_root.join("fresh-turn").exists());
 
         // Unsaved conflict backups must never be removed by automatic pruning.
         for idx in 0..23u64 {
@@ -3389,11 +4317,11 @@ mod tests {
         // Age pruning: at +8 days, unprotected turns (>7 days) are pruned while protected
         // turns survive; unsaved backups are always preserved.
         let mut protected = HashSet::new();
-        protected.insert("old-turn-04".to_string());
+        protected.insert("s3-sync-04".to_string());
         let after_8_days = base_time + Duration::from_secs(8 * 24 * 3600);
         prune_disk_snapshots_at(vault.path(), Some(&protected), after_8_days).unwrap();
-        assert!(snap_root.join("old-turn-04").exists());
-        assert!(!snap_root.join("old-turn-05").exists());
+        assert!(snap_root.join("s3-sync-04").exists());
+        assert!(!snap_root.join("s3-sync-05").exists());
         assert!(snap_root.join("unsaved-00-note.md").exists());
         assert!(snap_root.join("unsaved-22-note.md").exists());
 
@@ -3402,7 +4330,7 @@ mod tests {
         prune_disk_snapshots_at(vault.path(), Some(&protected), after_30_days).unwrap();
         assert!(snap_root.join("unsaved-00-note.md").exists());
         assert!(snap_root.join("unsaved-22-note.md").exists());
-        assert!(snap_root.join("old-turn-04").exists());
+        assert!(snap_root.join("s3-sync-04").exists());
     }
 
     #[cfg(unix)]
@@ -3421,7 +4349,7 @@ mod tests {
         let prune_err = prune_disk_snapshots(vault.path(), None).unwrap_err();
         assert_eq!(prune_err.code, "UNSAFE_SNAPSHOT_PATH");
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let clear_err = clear_snapshot_storage_for_root(vault.path(), &store).unwrap_err();
         assert_eq!(clear_err.code, "UNSAFE_SNAPSHOT_PATH");
         assert!(outside_snaps.join("turn-outside").join("keep.md").exists());
@@ -3435,10 +4363,10 @@ mod tests {
         std_fs::create_dir_all(&snap_root_a).unwrap();
 
         let now = SystemTime::now();
-        // Create three 40 MiB turns (total 120 MiB > 100 MiB cap).
+        // Create three 40 MiB legacy s3-sync directories (total 120 MiB > 100 MiB cap).
         let big_payload = vec![b'x'; 40 * 1024 * 1024];
         for (idx, age_mins) in [(1u64, 30u64), (2, 20), (3, 10)] {
-            let dir = snap_root_a.join(format!("big-{idx}"));
+            let dir = snap_root_a.join(format!("s3-sync-big-{idx}"));
             std_fs::create_dir_all(&dir).unwrap();
             let file_path = dir.join("blob.md");
             std_fs::write(&file_path, &big_payload).unwrap();
@@ -3446,16 +4374,36 @@ mod tests {
         }
 
         prune_disk_snapshots_at(vault_a.path(), None, now).unwrap();
-        // Oldest big-1 is pruned; big-2 and big-3 (80 MiB total <= 100 MiB) stay.
-        assert!(!snap_root_a.join("big-1").exists());
-        assert!(snap_root_a.join("big-2").exists());
-        assert!(snap_root_a.join("big-3").exists());
+        // Oldest s3-sync-big-1 is pruned; big-2 and big-3 (80 MiB total <= 100 MiB) stay.
+        assert!(!snap_root_a.join("s3-sync-big-1").exists());
+        assert!(snap_root_a.join("s3-sync-big-2").exists());
+        assert!(snap_root_a.join("s3-sync-big-3").exists());
 
-        let usage = snapshot_storage_usage_for_root(vault_a.path()).unwrap();
+        // Also seed a leftover legacy flat AI turn folder and an unsaved backup file.
+        let legacy_ai_turn = snap_root_a.join("legacy-ai-turn");
+        std_fs::create_dir_all(&legacy_ai_turn).unwrap();
+        std_fs::write(legacy_ai_turn.join("note.md"), "old flat copy").unwrap();
+        let unsaved_backup = snap_root_a.join("unsaved-01-note.md");
+        std_fs::write(&unsaved_backup, "unsaved draft").unwrap();
+
+        // Populate CAS SnapshotStore for both vaults, then report usage and clear only vault A.
+        let (_snap_tmp, store) = test_store();
+        std_fs::write(vault_a.path().join("a.md"), "# A Original\n").unwrap();
+        std_fs::write(vault_b.path().join("b.md"), "# B Original\n").unwrap();
+        capture_pre_turn_internal(&store, vault_a.path(), "turn-a", None).unwrap();
+        capture_pre_turn_internal(&store, vault_b.path(), "turn-b", None).unwrap();
+        std_fs::write(vault_a.path().join("a.md"), "# A Edited\n").unwrap();
+        std_fs::write(vault_b.path().join("b.md"), "# B Edited\n").unwrap();
+        compute_turn_diffs_internal(&store, "turn-a", Some(vault_a.path())).unwrap();
+        compute_turn_diffs_internal(&store, "turn-b", Some(vault_b.path())).unwrap();
+
+        let usage = snapshot_storage_usage_for_root(vault_a.path(), &store).unwrap();
+        // 1 blob + 1 turn manifest in <storage_root>/turn-snapshots/<vault_hash_16>/
         assert_eq!(usage.file_count, 2);
         assert_eq!(usage.cleanable_count, 2);
-        assert_eq!(usage.total_bytes, 80 * 1024 * 1024);
+        assert!(usage.total_bytes > "# A Original\n".len() as u64);
         assert_eq!(usage.cleanable_bytes, usage.total_bytes);
+        assert!(usage.dir_path.contains(TURN_SNAPSHOTS_SUBDIR));
 
         let usage_json = serde_json::to_value(&usage).unwrap();
         assert!(usage_json.get("dirPath").is_some());
@@ -3464,20 +4412,20 @@ mod tests {
         assert!(usage_json.get("cleanableBytes").is_some());
         assert!(usage_json.get("cleanableCount").is_some());
 
-        // Populate SnapshotStore for both vaults, then clear only vault A.
-        let store = SnapshotStore::default();
-        std_fs::write(vault_a.path().join("a.md"), "a").unwrap();
-        std_fs::write(vault_b.path().join("b.md"), "b").unwrap();
-        capture_pre_turn_internal(&store, vault_a.path(), "turn-a", None).unwrap();
-        capture_pre_turn_internal(&store, vault_b.path(), "turn-b", None).unwrap();
-
         let cleared = clear_snapshot_storage_for_root(vault_a.path(), &store).unwrap();
         assert_eq!(cleared.total_bytes, 0);
         assert_eq!(cleared.file_count, 0);
         assert_eq!(cleared.cleanable_bytes, 0);
         assert_eq!(cleared.cleanable_count, 0);
         assert!(store.turn_ids_for_vault(vault_a.path()).is_empty());
+        assert!(available_turn_ids_for_vault(&store, vault_a.path()).is_empty());
         assert!(store.turn_ids_for_vault(vault_b.path()).contains("turn-b"));
+        assert!(available_turn_ids_for_vault(&store, vault_b.path()).contains("turn-b"));
+
+        // Clearing vault A removed legacy flat AI turn folder while preserving s3-sync-* and unsaved-*.md.
+        assert!(!legacy_ai_turn.exists());
+        assert!(snap_root_a.join("s3-sync-big-2").exists());
+        assert!(unsaved_backup.exists());
     }
 
     #[test]
@@ -3487,7 +4435,7 @@ mod tests {
         std_fs::write(dir.path().join("untouched.md"), "# Keep Me\n").unwrap();
         std_fs::write(dir.path().join("asset.png"), b"png-bytes").unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let suppression = SuppressionRegistry::default();
         capture_pre_turn_internal(&store, dir.path(), "turn-move", None).unwrap();
 
@@ -3639,7 +4587,7 @@ mod tests {
         let note = dir.path().join("note.md");
         std_fs::write(&note, "# Original\n").unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let suppression = SuppressionRegistry::default();
         capture_pre_turn_internal(&store, dir.path(), "turn-ext", None).unwrap();
 
@@ -3705,7 +4653,7 @@ mod tests {
         existing_set.insert(tracked.clone());
         existing_set.insert(existing_unbaselined.clone());
 
-        let store2 = SnapshotStore::default();
+        let (_snap_tmp2, store2) = test_store();
         store2.insert_turn(TurnSnapshot {
             turn_id: "turn-incomplete".to_string(),
             vault_root: canon2.clone(),
@@ -3720,6 +4668,8 @@ mod tests {
             accepted_block_fingerprints: HashSet::new(),
             accepted_whole_files: HashSet::new(),
             cached_diffs: None,
+            persist_pending_gen: 0,
+            persisted_gen: 0,
         });
 
         std_fs::write(&tracked, "# Tracked AI\n").unwrap();
@@ -3740,7 +4690,7 @@ mod tests {
         let original = "# Title\n\nPara A.\n\nAnchor 1.\n\nAnchor 2.\n\nTail para.\n";
         std_fs::write(&doc, original).unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let suppression = SuppressionRegistry::default();
         capture_pre_turn_internal(&store, dir.path(), "turn-blocks", None).unwrap();
 
@@ -3866,7 +4816,7 @@ mod tests {
     #[test]
     fn capture_verifies_bytes_even_when_size_and_mtime_match() {
         let dir = TempDir::new().unwrap();
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let suppression = SuppressionRegistry::default();
         let doc = dir.path().join("note.md");
 
@@ -3909,7 +4859,7 @@ mod tests {
         std_fs::write(&doc_a, "# A\n\nPara 1.\n\nPara 2.\n").unwrap();
         std_fs::write(&doc_b, "# B\n\nOriginal.\n").unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         capture_pre_turn_internal(&store, dir.path(), "turn-accept-all", None).unwrap();
 
         std_fs::write(&doc_a, "# A\n\nPara 1 edited.\n\nPara 2 edited.\n").unwrap();
@@ -3949,7 +4899,7 @@ mod tests {
         let doc = dir.path().join("doc.md");
         std_fs::write(&doc, "# Title\n\nPara 1.\n\nPara 2.\n").unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         capture_pre_turn_internal(&store, dir.path(), "turn-shift", None).unwrap();
 
         // AI edits Para 2 -> cached_diffs has 1 diff (blk-0 for Para 2).
@@ -3978,7 +4928,7 @@ mod tests {
     fn rejects_invalid_turn_id_traversal_characters() {
         let dir = TempDir::new().unwrap();
         std_fs::write(dir.path().join("note.md"), "# Note\n").unwrap();
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
 
         for bad_id in ["", ".", "..", "../escape", "sub/turn", "sub\\turn", "turn 1", "turn:1"] {
             let err = capture_pre_turn_internal(&store, dir.path(), bad_id, None).unwrap_err();
@@ -4006,12 +4956,13 @@ mod tests {
             &canon_vault.join("link_out/secret.md"),
         ));
 
-        // 2. Symlinked .beread directory must fail capture_pre_turn_internal and save_unsaved_backup_inner.
+        // 2. Symlinked .beread directory must fail save_unsaved_backup_inner and clear_snapshot_storage_for_root,
+        //    and symlinked turn-snapshots root must fail CAS storage usage inspection.
         let outside_beread = TempDir::new().unwrap();
         symlink(outside_beread.path(), canon_vault.join(".beread")).unwrap();
-        let store = SnapshotStore::default();
-        let cap_err = capture_pre_turn_internal(&store, &canon_vault, "turn-sym", None).unwrap_err();
-        assert_eq!(cap_err.code, "UNSAFE_SNAPSHOT_PATH");
+        let (_snap_tmp, store) = test_store();
+        let clear_err = clear_snapshot_storage_for_root(&canon_vault, &store).unwrap_err();
+        assert_eq!(clear_err.code, "UNSAFE_SNAPSHOT_PATH");
         let bak_err = save_unsaved_backup_inner(
             Some(&canon_vault),
             canon_vault.as_path(),
@@ -4021,6 +4972,13 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(bak_err.code, "UNSAFE_SNAPSHOT_PATH");
+
+        let sym_storage = TempDir::new().unwrap();
+        let outside_cas = TempDir::new().unwrap();
+        symlink(outside_cas.path(), sym_storage.path().join(TURN_SNAPSHOTS_SUBDIR)).unwrap();
+        let sym_store = SnapshotStore::with_storage_root(sym_storage.path().to_path_buf());
+        let cas_err = snapshot_storage_usage_for_root(&canon_vault, &sym_store).unwrap_err();
+        assert_eq!(cas_err.code, "UNSAFE_SNAPSHOT_PATH");
 
         // 3. Manifest rel_path escaping vault via traversal or symlink must be rejected in revert_ai_turn_internal.
         let suppression = SuppressionRegistry::default();
@@ -4046,6 +5004,8 @@ mod tests {
             accepted_block_fingerprints: HashSet::new(),
             accepted_whole_files: HashSet::new(),
             cached_diffs: None,
+            persist_pending_gen: 0,
+            persisted_gen: 0,
         });
         let revert_err =
             revert_ai_turn_internal(&store, &suppression, "turn-bad-manifest", Some(&canon_vault))
@@ -4073,7 +5033,7 @@ mod tests {
         let fixed_mtime = SystemTime::now() - Duration::from_secs(60);
         set_file_mtime(&untouched, fixed_mtime);
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let suppression = SuppressionRegistry::default();
         capture_pre_turn_internal(&store, dir.path(), "turn-abc", None).unwrap();
 
@@ -4183,7 +5143,7 @@ mod tests {
         assert!(after_all.is_empty());
 
         // Same-length same-mtime modification is still detected by compute_turn_diffs_internal.
-        let store_fast = SnapshotStore::default();
+        let (_snap_tmp_fast, store_fast) = test_store();
         let fast_doc = dir.path().join("fast.md");
         std_fs::write(&fast_doc, "aaaa\n").unwrap();
         set_file_mtime(&fast_doc, fixed_mtime);
@@ -4236,7 +5196,7 @@ mod tests {
         )
         .unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let summary = capture_pre_turn_internal(&store, dir.path(), "turn-oversized", None)
             .expect("oversized and binary files must never fail a turn");
         assert_eq!(summary.file_count, 2);
@@ -4293,35 +5253,331 @@ mod tests {
     }
 
     #[test]
-    fn background_disk_copy_writes_and_respects_clear_without_blocking() {
-        let dir = TempDir::new().unwrap();
-        std_fs::write(dir.path().join("note.md"), "# Background Copy\n").unwrap();
-        let store = SnapshotStore::default();
+    fn post_turn_cas_persists_only_modified_blobs_skips_zero_diff_and_never_writes_into_vault() {
+        let vault = TempDir::new().unwrap();
+        let snap_root = TempDir::new().unwrap();
+        let store = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
 
-        capture_pre_turn_internal(&store, dir.path(), "turn-bg", None).unwrap();
-        store.flush_disk_writes();
+        std_fs::create_dir_all(vault.path().join("existing_dir")).unwrap();
+        std_fs::write(vault.path().join("untouched.md"), "# Untouched\n").unwrap();
+        std_fs::write(vault.path().join("edited.md"), "# Original Edited\n").unwrap();
 
-        let disk_copy = dir
-            .path()
-            .join(".beread")
-            .join("snapshots")
-            .join("turn-bg")
-            .join("note.md");
-        assert_eq!(std_fs::read_to_string(&disk_copy).unwrap(), "# Background Copy\n");
-        let usage = snapshot_storage_usage_for_root(dir.path()).unwrap();
-        assert_eq!(usage.file_count, 1);
-        assert_eq!(usage.total_bytes, "# Background Copy\n".len() as u64);
+        // 1. Pre-turn baseline persists outside the vault; 0-diff finalize deletes the turn
+        // manifest and sweeps unreferenced blobs while never creating <vault>/.beread.
+        capture_pre_turn_internal(&store, vault.path(), "turn-noop", None).unwrap();
+        let cas_dir = vault_snapshot_dir(snap_root.path(), vault.path());
+        assert!(cas_dir.join(TURNS_SUBDIR).join("turn-noop.json").is_file());
+        let noop_diffs = compute_turn_diffs_internal(&store, "turn-noop", Some(vault.path())).unwrap();
+        assert!(noop_diffs.is_empty());
+        assert!(!vault.path().join(".beread").exists());
+        assert!(!cas_dir.join(TURNS_SUBDIR).join("turn-noop.json").exists());
+        let noop_usage = snapshot_storage_usage_for_root(vault.path(), &store).unwrap();
+        assert_eq!(noop_usage.file_count, 0);
+        assert!(!available_turn_ids_for_vault(&store, vault.path()).contains("turn-noop"));
 
-        capture_pre_turn_internal(&store, dir.path(), "turn-bg-clear", None).unwrap();
-        let cleared = clear_snapshot_storage_for_root(dir.path(), &store).unwrap();
-        assert_eq!(cleared.total_bytes, 0);
-        assert_eq!(cleared.file_count, 0);
-        assert!(!dir
-            .path()
-            .join(".beread")
-            .join("snapshots")
-            .join("turn-bg-clear")
-            .exists());
+        // 2. Modified + newly created turn persists pre-turn baseline immediately, then post-turn
+        // finalize shrinks disk state to only modified/created entries and sweeps untouched blobs.
+        capture_pre_turn_internal(&store, vault.path(), "turn-edit", None).unwrap();
+        let turn_json_path = cas_dir.join(TURNS_SUBDIR).join("turn-edit.json");
+        assert!(turn_json_path.is_file());
+
+        std_fs::write(vault.path().join("edited.md"), "# Updated Edited\n").unwrap();
+        std_fs::create_dir_all(vault.path().join("fresh_dir")).unwrap();
+        std_fs::write(vault.path().join("fresh_dir/new.md"), "# Created\n").unwrap();
+        std_fs::write(vault.path().join("existing_dir/child.md"), "# Child\n").unwrap();
+        record_turn_attributed_paths(
+            &store,
+            vault.path(),
+            "turn-edit",
+            &[
+                "edited.md".to_string(),
+                "fresh_dir/new.md".to_string(),
+                "existing_dir/child.md".to_string(),
+            ],
+        );
+
+        let diffs = compute_turn_diffs_internal(&store, "turn-edit", Some(vault.path())).unwrap();
+        assert_eq!(diffs.len(), 3);
+        assert!(!vault.path().join(".beread").exists());
+
+        assert!(turn_json_path.is_file());
+
+        let persisted: PersistedTurnManifest =
+            serde_json::from_slice(&std_fs::read(&turn_json_path).unwrap()).unwrap();
+        assert_eq!(persisted.version, PERSISTED_TURN_VERSION);
+        assert!(persisted.finalized);
+        assert_eq!(persisted.turn_id, "turn-edit");
+        assert!(persisted.existing_scan_complete);
+        assert_eq!(persisted.existing_dirs_rel, vec!["existing_dir".to_string()]);
+        assert_eq!(persisted.files.len(), 3);
+        assert!(!persisted.files.contains_key("untouched.md"));
+
+        let expected_blob_sha = sha256_hex(b"# Original Edited\n");
+        let edited_meta = &persisted.files["edited.md"];
+        assert!(edited_meta.existed_before);
+        assert_eq!(edited_meta.pre_sha256.as_deref(), Some(expected_blob_sha.as_str()));
+        assert_eq!(edited_meta.pre_bytes_len, "# Original Edited\n".len());
+        assert_eq!(edited_meta.post_turn_sha256, sha256_hex(b"# Updated Edited\n"));
+
+        assert!(!persisted.files["fresh_dir/new.md"].existed_before);
+        assert!(persisted.files["fresh_dir/new.md"].pre_sha256.is_none());
+
+        // Only 1 blob exists (for edited.md; untouched.md was never written).
+        let blob_entries: Vec<_> = std_fs::read_dir(cas_dir.join(BLOBS_SUBDIR))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(blob_entries.len(), 1);
+        assert_eq!(
+            std_fs::read(cas_dir.join(BLOBS_SUBDIR).join(&expected_blob_sha)).unwrap(),
+            b"# Original Edited\n"
+        );
+        assert!(available_turn_ids_for_vault(&store, vault.path()).contains("turn-edit"));
+    }
+
+    #[test]
+    fn cross_restart_hydration_supports_diffs_accept_reject_full_revert_and_tamper_detection() {
+        let vault = TempDir::new().unwrap();
+        let snap_root = TempDir::new().unwrap();
+        let suppression = SuppressionRegistry::default();
+
+        std_fs::create_dir_all(vault.path().join("keep_dir")).unwrap();
+        let doc = vault.path().join("doc.md");
+        std_fs::write(&doc, "# Title\n\nPara 1.\n\nAnchor.\n\nPara 2.\n").unwrap();
+
+        // Session 1: capture, edit, create files in both new and pre-existing dirs, accept block 1.
+        {
+            let store1 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+            capture_pre_turn_internal(&store1, vault.path(), "turn-restart", None).unwrap();
+
+            std_fs::write(&doc, "# Title\n\nPara 1 AI.\n\nAnchor.\n\nPara 2 AI.\n").unwrap();
+            std_fs::create_dir_all(vault.path().join("fresh_dir/nested")).unwrap();
+            std_fs::write(vault.path().join("fresh_dir/nested/created.md"), "# Fresh\n").unwrap();
+            std_fs::write(vault.path().join("keep_dir/created2.md"), "# KeepDir\n").unwrap();
+            record_turn_attributed_paths(
+                &store1,
+                vault.path(),
+                "turn-restart",
+                &[
+                    "doc.md".to_string(),
+                    "fresh_dir/nested/created.md".to_string(),
+                    "keep_dir/created2.md".to_string(),
+                ],
+            );
+
+            let diffs =
+                compute_turn_diffs_internal(&store1, "turn-restart", Some(vault.path())).unwrap();
+            let doc_diff = diffs.iter().find(|d| d.rel_path == "doc.md").unwrap();
+            assert_eq!(doc_diff.blocks.len(), 2);
+            let blk1_id = doc_diff.blocks[0].block_id.clone();
+
+            accept_block_diff_internal(&store1, vault.path(), "turn-restart", "doc.md", &blk1_id)
+                .unwrap();
+        }
+
+        // Session 2 (fresh empty-RAM SnapshotStore simulating app restart):
+        // Hydrates diffs with block 1 still accepted, and supports surgical block reject.
+        {
+            let store2 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+            assert!(store2.turn_ids_for_vault(vault.path()).is_empty());
+            assert!(available_turn_ids_for_vault(&store2, vault.path()).contains("turn-restart"));
+
+            let hydrated_diffs =
+                compute_turn_diffs_internal(&store2, "turn-restart", Some(vault.path())).unwrap();
+            let doc_diff = hydrated_diffs.iter().find(|d| d.rel_path == "doc.md").unwrap();
+            assert_eq!(doc_diff.blocks.len(), 1);
+            assert_eq!(doc_diff.blocks[0].new_text.as_deref(), Some("Para 2 AI.\n"));
+            assert!(hydrated_diffs.iter().any(|d| d.rel_path == "fresh_dir/nested/created.md"));
+            assert!(hydrated_diffs.iter().any(|d| d.rel_path == "keep_dir/created2.md"));
+
+            let blk2_id = doc_diff.blocks[0].block_id.clone();
+            let (_, rem_diffs, _) = reject_block_diff_internal(
+                &store2,
+                &suppression,
+                vault.path(),
+                "turn-restart",
+                "doc.md",
+                &blk2_id,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                std_fs::read_to_string(&doc).unwrap(),
+                "# Title\n\nPara 1 AI.\n\nAnchor.\n\nPara 2.\n"
+            );
+            assert!(!rem_diffs.iter().any(|d| d.rel_path == "doc.md"));
+        }
+
+        // Session 3 (another fresh restart): full turn revert restores doc.md to exact pre-turn
+        // baseline, removes created files + newly-created empty dirs, and keeps pre-existing dir.
+        {
+            let store3 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+            let reverted = revert_ai_turn_internal(
+                &store3,
+                &suppression,
+                "turn-restart",
+                Some(vault.path()),
+            )
+            .unwrap();
+            assert!(reverted.contains(&"doc.md".to_string()));
+            assert!(reverted.contains(&"fresh_dir/nested/created.md".to_string()));
+            assert!(reverted.contains(&"keep_dir/created2.md".to_string()));
+
+            assert_eq!(
+                std_fs::read_to_string(&doc).unwrap(),
+                "# Title\n\nPara 1.\n\nAnchor.\n\nPara 2.\n"
+            );
+            assert!(!vault.path().join("fresh_dir/nested/created.md").exists());
+            assert!(!vault.path().join("fresh_dir").exists());
+            assert!(!vault.path().join("keep_dir/created2.md").exists());
+            assert!(vault.path().join("keep_dir").is_dir());
+        }
+
+        // Blob integrity check: corrupting a blob on disk causes fresh hydration to fail cleanly.
+        let cas_dir = vault_snapshot_dir(snap_root.path(), vault.path());
+        let orig_sha = sha256_hex(b"# Title\n\nPara 1.\n\nAnchor.\n\nPara 2.\n");
+        std_fs::write(cas_dir.join(BLOBS_SUBDIR).join(&orig_sha), b"tampered!").unwrap();
+        let store4 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+        let err = compute_turn_diffs_internal(&store4, "turn-restart", Some(vault.path())).unwrap_err();
+        assert_eq!(err.code, "SNAPSHOT_NOT_FOUND");
+    }
+
+    #[test]
+    fn cas_pruning_enforces_count_age_size_and_sweeps_unreferenced_blobs_keeping_shared() {
+        let vault = TempDir::new().unwrap();
+        let snap_root = TempDir::new().unwrap();
+        let store = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+        let cas_dir = vault_snapshot_dir(snap_root.path(), vault.path());
+        let blobs_dir = cas_dir.join(BLOBS_SUBDIR);
+        let turns_dir = cas_dir.join(TURNS_SUBDIR);
+        std_fs::create_dir_all(&blobs_dir).unwrap();
+        std_fs::create_dir_all(&turns_dir).unwrap();
+
+        let now = SystemTime::now();
+        let now_ms = system_time_to_ms(now).unwrap();
+        let vault_norm = normalized_vault_path_string(vault.path());
+
+        let write_cas_turn = |turn_id: &str, created_ms: u64, blob_bytes: &[u8]| -> String {
+            let sha = sha256_hex(blob_bytes);
+            std_fs::write(blobs_dir.join(&sha), blob_bytes).unwrap();
+            let mut files = BTreeMap::new();
+            files.insert(
+                "note.md".to_string(),
+                PersistedTurnFile {
+                    existed_before: true,
+                    pre_sha256: Some(sha.clone()),
+                    pre_bytes_len: blob_bytes.len(),
+                    post_turn_sha256: sha256_hex(b"after"),
+                },
+            );
+            let manifest = PersistedTurnManifest {
+                version: PERSISTED_TURN_VERSION,
+                vault_root: vault_norm.clone(),
+                turn_id: turn_id.to_string(),
+                created_ms,
+                existing_scan_complete: true,
+                finalized: true,
+                existing_files_rel: Vec::new(),
+                existing_dirs_rel: Vec::new(),
+                files,
+                accepted_block_fingerprints: Vec::new(),
+                accepted_whole_files: Vec::new(),
+            };
+            std_fs::write(
+                turns_dir.join(format!("{turn_id}.json")),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            sha
+        };
+
+        // 1. Count limit (20): seed 22 turns; turn-00 and turn-21 share a blob, plus an orphan blob.
+        let shared_blob = b"shared-pre-turn-content";
+        let shared_sha = write_cas_turn("t-00", now_ms - 22_000, shared_blob);
+        let evicted_unique_sha = write_cas_turn("t-01", now_ms - 21_000, b"evicted-only-t01");
+        for idx in 2..21u64 {
+            let payload = format!("unique-payload-{idx}");
+            write_cas_turn(&format!("t-{idx:02}"), now_ms - (22 - idx) * 1_000, payload.as_bytes());
+        }
+        write_cas_turn("t-21", now_ms - 1_000, shared_blob);
+        let orphan_sha = sha256_hex(b"orphan-blob");
+        std_fs::write(blobs_dir.join(&orphan_sha), b"orphan-blob").unwrap();
+
+        store.prune_cas_snapshots_at(vault.path(), None, now).unwrap();
+        assert!(!turns_dir.join("t-00.json").exists());
+        assert!(!turns_dir.join("t-01.json").exists());
+        assert!(turns_dir.join("t-02.json").exists());
+        assert!(turns_dir.join("t-21.json").exists());
+        // Shared blob survives because t-21 still references it; unique evicted & orphan blobs are swept.
+        assert!(blobs_dir.join(&shared_sha).is_file());
+        assert!(!blobs_dir.join(&evicted_unique_sha).exists());
+        assert!(!blobs_dir.join(&orphan_sha).exists());
+
+        // 2. Age limit (7 days) with protected turn override.
+        let mut protected = HashSet::new();
+        protected.insert("t-02".to_string());
+        let after_8_days = now + Duration::from_secs(8 * 24 * 3600);
+        store
+            .prune_cas_snapshots_at(vault.path(), Some(&protected), after_8_days)
+            .unwrap();
+        assert!(turns_dir.join("t-02.json").is_file());
+        assert!(!turns_dir.join("t-21.json").exists());
+        assert!(!blobs_dir.join(&shared_sha).exists());
+
+        // 3. 100 MiB size budget: three distinct 40 MiB blobs -> oldest turn + its blob are swept.
+        clear_dir_contents(&cas_dir).unwrap();
+        std_fs::create_dir_all(&blobs_dir).unwrap();
+        std_fs::create_dir_all(&turns_dir).unwrap();
+        let sha1 = write_cas_turn("big-1", now_ms - 3_000, &vec![b'1'; 40 * 1024 * 1024]);
+        let sha2 = write_cas_turn("big-2", now_ms - 2_000, &vec![b'2'; 40 * 1024 * 1024]);
+        let sha3 = write_cas_turn("big-3", now_ms - 1_000, &vec![b'3'; 40 * 1024 * 1024]);
+
+        store.prune_cas_snapshots_at(vault.path(), None, now).unwrap();
+        assert!(!turns_dir.join("big-1.json").exists());
+        assert!(!blobs_dir.join(&sha1).exists());
+        assert!(turns_dir.join("big-2.json").is_file());
+        assert!(turns_dir.join("big-3.json").is_file());
+        assert!(blobs_dir.join(&sha2).is_file());
+        assert!(blobs_dir.join(&sha3).is_file());
+    }
+
+    #[test]
+    fn remap_entry_paths_updates_disk_only_persisted_turn_after_restart() {
+        let vault = TempDir::new().unwrap();
+        let snap_root = TempDir::new().unwrap();
+        let suppression = SuppressionRegistry::default();
+        std_fs::write(vault.path().join("note.md"), "# Original\n").unwrap();
+
+        {
+            let store1 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+            capture_pre_turn_internal(&store1, vault.path(), "turn-disk-move", None).unwrap();
+            std_fs::write(vault.path().join("note.md"), "# Edited\n").unwrap();
+            compute_turn_diffs_internal(&store1, "turn-disk-move", Some(vault.path())).unwrap();
+        }
+
+        // Fresh store (turn not in RAM): rename note.md -> archive/note.md, then hydrate and revert.
+        let store2 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+        crate::fs::create_vault_folder_internal(vault.path(), "archive").unwrap();
+        crate::fs::rename_vault_entry_with_snapshots(
+            vault.path(),
+            "note.md",
+            "archive/note.md",
+            Some(&store2),
+        )
+        .unwrap();
+
+        let diffs =
+            compute_turn_diffs_internal(&store2, "turn-disk-move", Some(vault.path())).unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].rel_path, "archive/note.md");
+
+        revert_ai_turn_internal(&store2, &suppression, "turn-disk-move", Some(vault.path()))
+            .unwrap();
+        assert_eq!(
+            std_fs::read_to_string(vault.path().join("archive/note.md")).unwrap(),
+            "# Original\n"
+        );
+        assert!(!vault.path().join("note.md").exists());
     }
 
     #[test]
@@ -4332,7 +5588,7 @@ mod tests {
         std_fs::write(&unchanged, "# Stable Content\n").unwrap();
         std_fs::write(&changed, "# Version 1\n").unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         capture_pre_turn_internal(&store, dir.path(), "turn-r1", None).unwrap();
 
         std_fs::write(&changed, "# Version 2 (longer)\n").unwrap();
@@ -4366,7 +5622,7 @@ mod tests {
         std_fs::write(vault_a.path().join("note.md"), "# Vault A Original\n").unwrap();
         std_fs::write(vault_b.path().join("note.md"), "# Vault B Original\n").unwrap();
 
-        let store = SnapshotStore::default();
+        let (_snap_tmp, store) = test_store();
         let suppression = SuppressionRegistry::default();
 
         capture_pre_turn_internal(&store, vault_a.path(), "shared-turn", None).unwrap();
@@ -4541,6 +5797,427 @@ mod tests {
             assert!(
                 resolve_safe_vault_target(&canon_vault, escape).is_none(),
                 "expected fail-closed None for symlink escape {escape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_vault_snapshots_preserves_recent_legacy_turn_backups_and_retries_pending_persistence() {
+        let vault = TempDir::new().unwrap();
+        let snap_tmp = TempDir::new().unwrap();
+        let legacy_turn_dir = vault.path().join(".beread/snapshots/legacy-turn-01");
+        std_fs::create_dir_all(&legacy_turn_dir).unwrap();
+        std_fs::write(legacy_turn_dir.join("note.md"), "# Legacy backup\n").unwrap();
+        std_fs::write(vault.path().join("note.md"), "# Before\n").unwrap();
+
+        // Block CAS directory creation with a regular file at storage_root/turn-snapshots so
+        // pre-turn capture fails closed instead of letting an agent modify files unprotected.
+        let blocker = snap_tmp.path().join(TURN_SNAPSHOTS_SUBDIR);
+        std_fs::write(&blocker, b"block-dir").unwrap();
+        let store = SnapshotStore::with_storage_root(snap_tmp.path().to_path_buf());
+
+        let blocked_err = capture_pre_turn_internal(&store, vault.path(), "turn-blocked", None)
+            .unwrap_err();
+        assert_eq!(blocked_err.code, "UNSAFE_SNAPSHOT_PATH");
+        assert!(store.turn_ids_for_vault(vault.path()).is_empty());
+
+        // Remove blocker so pre-turn capture succeeds, then transiently block post-turn persistence.
+        std_fs::remove_file(&blocker).unwrap();
+        capture_pre_turn_internal(&store, vault.path(), "turn-retry", None).unwrap();
+        std_fs::remove_dir_all(&blocker).unwrap();
+        std_fs::write(&blocker, b"block-dir").unwrap();
+
+        std_fs::write(vault.path().join("note.md"), "# After\n").unwrap();
+        let diffs = compute_turn_diffs_internal(&store, "turn-retry", Some(vault.path())).unwrap();
+        assert_eq!(diffs.len(), 1);
+
+        // Remove transient blocker; vault prune retries pending persistence and keeps recent legacy backup.
+        std_fs::remove_file(&blocker).unwrap();
+        let usage = prune_vault_snapshots_for_root(vault.path(), &store).unwrap();
+        assert_eq!(usage.file_count, 2);
+        assert!(legacy_turn_dir.join("note.md").is_file());
+
+        // Fresh SnapshotStore after restart can now hydrate and revert turn-retry.
+        let restarted = SnapshotStore::with_storage_root(snap_tmp.path().to_path_buf());
+        let suppression = SuppressionRegistry::default();
+        let reverted =
+            revert_ai_turn_internal(&restarted, &suppression, "turn-retry", Some(vault.path()))
+                .unwrap();
+        assert_eq!(reverted, vec!["note.md".to_string()]);
+        assert_eq!(
+            std_fs::read_to_string(vault.path().join("note.md")).unwrap(),
+            "# Before\n"
+        );
+    }
+
+    #[test]
+    fn cas_100_mib_disk_limit_is_enforced_independently_of_in_memory_retention() {
+        let vault = TempDir::new().unwrap();
+        let snap_tmp = TempDir::new().unwrap();
+        let store = SnapshotStore::with_storage_root(snap_tmp.path().to_path_buf());
+
+        // Run 3 turns in the same active session, each replacing a distinct ~3.5 MiB file? No, MAX_SNAPSHOT_FILE_BYTES is 4 MiB,
+        // so seed 28 files of 3.8 MiB or test prune_cas_snapshots_at with protected_turn_ids containing three 40 MiB turns.
+        let cas_dir = vault_snapshot_dir(snap_tmp.path(), vault.path());
+        let blobs_dir = cas_dir.join(BLOBS_SUBDIR);
+        let turns_dir = cas_dir.join(TURNS_SUBDIR);
+        std_fs::create_dir_all(&blobs_dir).unwrap();
+        std_fs::create_dir_all(&turns_dir).unwrap();
+        let now = SystemTime::now();
+        let now_ms = system_time_to_ms(now).unwrap();
+        let vault_norm = normalized_vault_path_string(vault.path());
+
+        let mut protected = HashSet::new();
+        for (idx, fill) in [(1u64, b'a'), (2, b'b'), (3, b'c')] {
+            let tid = format!("mem-big-{idx}");
+            protected.insert(tid.clone());
+            let blob = vec![fill; 40 * 1024 * 1024];
+            let sha = sha256_hex(&blob);
+            std_fs::write(blobs_dir.join(&sha), &blob).unwrap();
+            let mut files = BTreeMap::new();
+            files.insert(
+                format!("f{idx}.md"),
+                PersistedTurnFile {
+                    existed_before: true,
+                    pre_sha256: Some(sha),
+                    pre_bytes_len: blob.len(),
+                    post_turn_sha256: sha256_hex(b"after"),
+                },
+            );
+            let manifest = PersistedTurnManifest {
+                version: PERSISTED_TURN_VERSION,
+                vault_root: vault_norm.clone(),
+                turn_id: tid.clone(),
+                created_ms: now_ms - (4 - idx) * 1_000,
+                existing_scan_complete: true,
+                finalized: true,
+                existing_files_rel: Vec::new(),
+                existing_dirs_rel: Vec::new(),
+                files,
+                accepted_block_fingerprints: Vec::new(),
+                accepted_whole_files: Vec::new(),
+            };
+            std_fs::write(
+                turns_dir.join(format!("{tid}.json")),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // Even when all 3 turns are marked protected, 100 MiB disk cap evicts the oldest 40 MiB turn.
+        store
+            .prune_cas_snapshots_at(vault.path(), Some(&protected), now)
+            .unwrap();
+        assert!(!turns_dir.join("mem-big-1.json").exists());
+        assert!(turns_dir.join("mem-big-2.json").is_file());
+        assert!(turns_dir.join("mem-big-3.json").is_file());
+        let usage = snapshot_storage_usage_for_root(vault.path(), &store).unwrap();
+        assert!(usage.total_bytes <= MAX_DISK_SNAPSHOT_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn pre_turn_baseline_persists_immediately_and_recovers_after_crash_before_finalize() {
+        let vault_a = TempDir::new().unwrap();
+        let vault_b = TempDir::new().unwrap();
+        let snap_root = TempDir::new().unwrap();
+        let suppression = SuppressionRegistry::default();
+
+        let note_a = vault_a.path().join("note.md");
+        std_fs::write(&note_a, "# Original\n\nBody line.\n").unwrap();
+
+        // 1. Fail-closed: if pre-turn persistence fails, capture returns an error and does not
+        // admit the turn into memory.
+        let blocked_snap = TempDir::new().unwrap();
+        std_fs::write(blocked_snap.path().join(TURN_SNAPSHOTS_SUBDIR), b"blocker").unwrap();
+        let blocked_store = SnapshotStore::with_storage_root(blocked_snap.path().to_path_buf());
+        let err = capture_pre_turn_internal(&blocked_store, vault_a.path(), "turn-fail", None)
+            .unwrap_err();
+        assert_eq!(err.code, "UNSAFE_SNAPSHOT_PATH");
+        assert!(blocked_store.turn_ids_for_vault(vault_a.path()).is_empty());
+
+        // 2. Capture persists initial baseline immediately before returning; external edit + crash
+        // (new SnapshotStore without calling finalize) can still hydrate and restore via block reject.
+        {
+            let store1 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+            capture_pre_turn_internal(&store1, vault_a.path(), "turn-crash-direct", None).unwrap();
+
+            let cas_dir = vault_snapshot_dir(snap_root.path(), vault_a.path());
+            let turn_json = cas_dir.join(TURNS_SUBDIR).join("turn-crash-direct.json");
+            assert!(turn_json.is_file());
+            let persisted: PersistedTurnManifest =
+                serde_json::from_slice(&std_fs::read(&turn_json).unwrap()).unwrap();
+            assert!(!persisted.finalized);
+            assert_eq!(persisted.files.len(), 1);
+            assert_eq!(
+                persisted.files["note.md"].pre_sha256.as_deref(),
+                Some(sha256_hex(b"# Original\n\nBody line.\n").as_str())
+            );
+
+            let key = TurnSnapshotKey::new(vault_a.path(), "turn-crash-direct");
+            let table = store1.turns.lock().unwrap();
+            let snap = table.entries.get(&key).unwrap();
+            assert_eq!(snap.persist_pending_gen, 1);
+            assert_eq!(snap.persisted_gen, 1);
+            assert!(!snap.has_pending_persistence());
+        }
+
+        // Simulate mid-turn file modification followed by crash before turn finalization.
+        std_fs::write(&note_a, "# Original\n\nMid-turn edit before crash.\n").unwrap();
+
+        let store2 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+        assert!(store2.turn_ids_for_vault(vault_a.path()).is_empty());
+        assert!(available_turn_ids_for_vault(&store2, vault_a.path()).contains("turn-crash-direct"));
+
+        reject_block_diff_internal(
+            &store2,
+            &suppression,
+            vault_a.path(),
+            "turn-crash-direct",
+            "note.md",
+            "diff-1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            std_fs::read_to_string(&note_a).unwrap(),
+            "# Original\n\nBody line.\n"
+        );
+
+        // 3. Mid-turn crash with both modified and deleted files recovers both originals after restart.
+        let note_b = vault_b.path().join("note.md");
+        let deleted_b = vault_b.path().join("deleted.md");
+        std_fs::write(&note_b, "# Note B\n\nOriginal paragraph.\n").unwrap();
+        std_fs::write(&deleted_b, "# Deleted Mid-Turn\n").unwrap();
+
+        {
+            let store_b1 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+            capture_pre_turn_internal(&store_b1, vault_b.path(), "turn-crash-full", None).unwrap();
+        }
+        std_fs::write(&note_b, "# Note B\n\nRewritten before crash.\n").unwrap();
+        std_fs::remove_file(&deleted_b).unwrap();
+
+        let store_b2 = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+        let hydrated = store_b2
+            .hydrate_turn_from_disk(vault_b.path(), "turn-crash-full")
+            .unwrap()
+            .expect("expected unfinalized pre-turn baseline to hydrate from disk");
+        assert!(hydrated.post_turn_manifest.is_none());
+        let canon_b = canonicalize_vault_root(vault_b.path());
+        assert_eq!(
+            hydrated.files[&canon_b.join("note.md")].bytes.as_ref(),
+            b"# Note B\n\nOriginal paragraph.\n"
+        );
+        assert_eq!(
+            hydrated.files[&canon_b.join("deleted.md")].bytes.as_ref(),
+            b"# Deleted Mid-Turn\n"
+        );
+
+        let diffs =
+            compute_turn_diffs_internal(&store_b2, "turn-crash-full", Some(vault_b.path())).unwrap();
+        assert_eq!(diffs.len(), 2);
+        let reverted =
+            revert_ai_turn_internal(&store_b2, &suppression, "turn-crash-full", Some(vault_b.path()))
+                .unwrap();
+        assert!(reverted.contains(&"note.md".to_string()));
+        assert!(reverted.contains(&"deleted.md".to_string()));
+        assert_eq!(
+            std_fs::read_to_string(&note_b).unwrap(),
+            "# Note B\n\nOriginal paragraph.\n"
+        );
+        assert_eq!(
+            std_fs::read_to_string(&deleted_b).unwrap(),
+            "# Deleted Mid-Turn\n"
+        );
+    }
+
+    #[test]
+    fn concurrent_diff_persistence_and_late_stale_generation_never_overwrite_newer_disk_state() {
+        // Part 1: Deterministic simulation of an older generation payload arriving late at the
+        // disk write path after newer accept + reject generations have already persisted.
+        let vault = TempDir::new().unwrap();
+        let snap_root = TempDir::new().unwrap();
+        let store = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+        let suppression = SuppressionRegistry::default();
+
+        let doc = vault.path().join("doc.md");
+        let original = "Block A.\n\nAnchor 1.\n\nBlock B.\n\nAnchor 2.\n\nBlock C.\n";
+        std_fs::write(&doc, original).unwrap();
+        capture_pre_turn_internal(&store, vault.path(), "turn-gen", None).unwrap();
+
+        std_fs::write(
+            &doc,
+            "Block A AI.\n\nAnchor 1.\n\nBlock B AI.\n\nAnchor 2.\n\nBlock C AI.\n",
+        )
+        .unwrap();
+        let diffs = compute_turn_diffs_internal(&store, "turn-gen", Some(vault.path())).unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].blocks.len(), 3);
+        let id_a = diffs[0].blocks[0].block_id.clone();
+        let id_b = diffs[0].blocks[1].block_id.clone();
+
+        // Generation 3: accept Block A and capture its payload to replay late.
+        accept_block_diff_internal(&store, vault.path(), "turn-gen", "doc.md", &id_a).unwrap();
+        let (stale_gen, stale_payload) = {
+            let key = TurnSnapshotKey::new(vault.path(), "turn-gen");
+            let table = store.turns.lock().unwrap();
+            let snap = table.entries.get(&key).unwrap();
+            (snap.persist_pending_gen, extract_persist_payload(snap).unwrap())
+        };
+        assert_eq!(stale_gen, 3);
+
+        // Generation 4: accept Block B.
+        let (_, after_b) =
+            accept_block_diff_internal(&store, vault.path(), "turn-gen", "doc.md", &id_b).unwrap();
+        let doc_after_b = after_b.iter().find(|d| d.rel_path == "doc.md").unwrap();
+        assert_eq!(doc_after_b.blocks.len(), 1);
+        let id_c = doc_after_b.blocks[0].block_id.clone();
+
+        // Generation 5: reject Block C (mutates doc.md on disk and updates post_turn_sha256).
+        let (wr_c, _, _) = reject_block_diff_internal(
+            &store,
+            &suppression,
+            vault.path(),
+            "turn-gen",
+            "doc.md",
+            &id_c,
+            None,
+        )
+        .unwrap();
+
+        let (latest_gen, expected_fps) = {
+            let key = TurnSnapshotKey::new(vault.path(), "turn-gen");
+            let table = store.turns.lock().unwrap();
+            let snap = table.entries.get(&key).unwrap();
+            assert_eq!(snap.persist_pending_gen, snap.persisted_gen);
+            assert!(snap.persist_pending_gen > stale_gen);
+            (snap.persisted_gen, snap.accepted_block_fingerprints.clone())
+        };
+        assert_eq!(expected_fps.len(), 2);
+
+        // Replay stale generation 3 late: disk write must be skipped and persisted_gen must not regress.
+        let wrote_stale = store
+            .persist_turn_payload_for_gen(stale_gen, &stale_payload)
+            .unwrap();
+        assert!(!wrote_stale);
+        store.try_with_turn_mut(vault.path(), "turn-gen", |snap| {
+            snap.persisted_gen = snap.persisted_gen.max(stale_gen);
+            assert_eq!(snap.persisted_gen, latest_gen);
+            assert!(!snap.has_pending_persistence());
+        });
+
+        let cas_dir = vault_snapshot_dir(snap_root.path(), vault.path());
+        let persisted: PersistedTurnManifest = serde_json::from_slice(
+            &std_fs::read(cas_dir.join(TURNS_SUBDIR).join("turn-gen.json")).unwrap(),
+        )
+        .unwrap();
+        let disk_fps: HashSet<String> = persisted.accepted_block_fingerprints.into_iter().collect();
+        assert_eq!(disk_fps, expected_fps);
+        assert_eq!(persisted.files["doc.md"].post_turn_sha256, wr_c.sha256);
+
+        let restarted = SnapshotStore::with_storage_root(snap_root.path().to_path_buf());
+        let hydrated = restarted
+            .hydrate_turn_from_disk(vault.path(), "turn-gen")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hydrated.accepted_block_fingerprints, expected_fps);
+        assert_eq!(
+            hydrated.post_turn_manifest.as_ref().unwrap()["doc.md"].post_turn_sha256,
+            wr_c.sha256
+        );
+        assert!(compute_turn_diffs_internal(&restarted, "turn-gen", Some(vault.path()))
+            .unwrap()
+            .is_empty());
+        revert_ai_turn_internal(&restarted, &suppression, "turn-gen", Some(vault.path())).unwrap();
+        assert_eq!(std_fs::read_to_string(&doc).unwrap(), original);
+
+        // Part 2: Real concurrent accepts and rejects across threads on the same turn never drop
+        // accepted fingerprints or revert post_turn_sha256 to an older generation.
+        let vault2 = TempDir::new().unwrap();
+        let snap_root2 = TempDir::new().unwrap();
+        let store2 = SnapshotStore::with_storage_root(snap_root2.path().to_path_buf());
+        let suppression2 = SuppressionRegistry::default();
+
+        for i in 0..6 {
+            std_fs::write(
+                vault2.path().join(format!("f{i}.md")),
+                format!("# File {i}\n\nOriginal.\n"),
+            )
+            .unwrap();
+        }
+        capture_pre_turn_internal(&store2, vault2.path(), "turn-concurrent", None).unwrap();
+        for i in 0..6 {
+            std_fs::write(
+                vault2.path().join(format!("f{i}.md")),
+                format!("# File {i}\n\nAI Edited.\n"),
+            )
+            .unwrap();
+        }
+        let initial_diffs =
+            compute_turn_diffs_internal(&store2, "turn-concurrent", Some(vault2.path())).unwrap();
+        assert_eq!(initial_diffs.len(), 6);
+
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let s = store2.clone();
+            let sup = suppression2.clone();
+            let v = vault2.path().to_path_buf();
+            let b = Arc::clone(&barrier);
+            let rel = format!("f{i}.md");
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                if i < 4 {
+                    accept_block_diff_internal(&s, &v, "turn-concurrent", &rel, "diff-1").unwrap();
+                } else {
+                    reject_block_diff_internal(&s, &sup, &v, "turn-concurrent", &rel, "diff-1", None)
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let expected_concurrent_fps = {
+            let key = TurnSnapshotKey::new(vault2.path(), "turn-concurrent");
+            let table = store2.turns.lock().unwrap();
+            let snap = table.entries.get(&key).unwrap();
+            assert!(!snap.has_pending_persistence());
+            assert_eq!(snap.accepted_block_fingerprints.len(), 4);
+            snap.accepted_block_fingerprints.clone()
+        };
+
+        let restarted2 = SnapshotStore::with_storage_root(snap_root2.path().to_path_buf());
+        let hydrated2 = restarted2
+            .hydrate_turn_from_disk(vault2.path(), "turn-concurrent")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hydrated2.accepted_block_fingerprints, expected_concurrent_fps);
+        let manifest2 = hydrated2.post_turn_manifest.as_ref().unwrap();
+        for i in 0..4 {
+            let rel = format!("f{i}.md");
+            let expected_sha = sha256_hex(format!("# File {i}\n\nAI Edited.\n").as_bytes());
+            assert_eq!(manifest2[&rel].post_turn_sha256, expected_sha);
+        }
+        for i in 4..6 {
+            let rel = format!("f{i}.md");
+            let expected_sha = sha256_hex(format!("# File {i}\n\nOriginal.\n").as_bytes());
+            assert_eq!(manifest2[&rel].post_turn_sha256, expected_sha);
+            assert_eq!(
+                std_fs::read_to_string(vault2.path().join(&rel)).unwrap(),
+                format!("# File {i}\n\nOriginal.\n")
+            );
+        }
+        assert!(compute_turn_diffs_internal(&restarted2, "turn-concurrent", Some(vault2.path()))
+            .unwrap()
+            .is_empty());
+        revert_ai_turn_internal(&restarted2, &suppression2, "turn-concurrent", Some(vault2.path()))
+            .unwrap();
+        for i in 0..6 {
+            let rel = format!("f{i}.md");
+            assert_eq!(
+                std_fs::read_to_string(vault2.path().join(&rel)).unwrap(),
+                format!("# File {i}\n\nOriginal.\n")
             );
         }
     }

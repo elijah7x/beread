@@ -62,9 +62,13 @@ import {
   isSafeLocalFileUrl,
   resolveRelativeMarkdownLink,
   resolveWikilinkTarget,
-  slugifyHeading,
   type ParsedWikilink,
 } from '../utils/markdownLink';
+import {
+  buildHtmlBlockChip,
+  decodeHashHeadingSlug,
+  resolveVaultWikilinkAsset,
+} from '../editor/navigationAndAssets';
 import { extractDocumentOutline, type OutlineHeadingItem } from '../utils/outlineParser';
 import { notifyAiTypingActivity } from '../utils/aiTypingActivity';
 import {
@@ -77,7 +81,6 @@ import {
   useVaultStore,
 } from '../stores/vaultStore';
 import { useAgentStore } from '../stores/agentStore';
-import { utf8ByteLength } from '../html_blocks/offsetMapper';
 import {
   EditorOutlineHost,
   FIND_DEBOUNCE_MIN_CHARS,
@@ -120,7 +123,6 @@ export {
   type LineEnding,
 } from '../editor/cmShared';
 
-const HTML_BLOCK_EXCERPT_LIMIT = 8000;
 const WIKILINK_SUGGEST_LIMIT = 12;
 const LINE_FLASH_DURATION_MS = 1600;
 const ACTIVE_LINE_THROTTLE_MS = 110;
@@ -141,12 +143,6 @@ const BLOCK_LEVEL_SLASH_IDS = new Set([
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'code', 'quote', 'hr',
   'callout', 'math', 'mermaid', 'task', 'bullet', 'ordered',
 ]);
-
-function formatHtmlBlockExcerpt(rawHtml: string): string {
-  return rawHtml.length <= HTML_BLOCK_EXCERPT_LIMIT
-    ? rawHtml
-    : `${rawHtml.slice(0, HTML_BLOCK_EXCERPT_LIMIT)}\n<!-- ... truncated ... -->`;
-}
 
 export interface LivePreviewEditorProps {
   colorMode: 'light' | 'dark';
@@ -618,17 +614,6 @@ function isSameRect(a: DOMRect | null, b: DOMRect | null): boolean {
   );
 }
 
-function decodeHashHeadingSlug(rawHref: string): string {
-  const hashIdx = rawHref.indexOf('#');
-  if (hashIdx === -1) return '';
-  const rawHash = rawHref.slice(hashIdx + 1);
-  try {
-    return rawHash ? slugifyHeading(decodeURIComponent(rawHash)) : '';
-  } catch {
-    return rawHash ? slugifyHeading(rawHash) : '';
-  }
-}
-
 const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
   colorMode,
   beforeModeChangeRef,
@@ -1020,18 +1005,9 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
   const handleAskAiForHtmlBlock = useCallback((slice: HtmlBlockSlice, focusedNodeText?: string | null) => {
     const currentPath = useVaultStore.getState().activePath;
     if (!currentPath) return;
-    const fileName = currentPath.split('/').pop() ?? currentPath;
-    useAgentStore.getState().addContextChip({
-      id: `html_block:${currentPath}:${slice.startLine}-${slice.endLine}:${slice.blockId}`,
-      kind: 'html_block',
-      label: `${fileName} L${slice.startLine}-${slice.endLine}`,
-      path: currentPath,
-      startLine: slice.startLine,
-      endLine: slice.endLine,
-      excerpt: formatHtmlBlockExcerpt(slice.rawHtml),
-      rawHtmlByteLen: utf8ByteLength(slice.rawHtml),
-      ...(focusedNodeText ? { focusedNodeText } : {}),
-    });
+    useAgentStore.getState().addContextChip(
+      buildHtmlBlockChip(currentPath, slice, focusedNodeText)
+    );
     if (onOpenAiSidebarRef.current) onOpenAiSidebarRef.current();
     else useAgentStore.getState().openAssistant();
   }, []);
@@ -1446,21 +1422,8 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
     };
 
     const resolveWikilinkAsset = (target: string): string => {
-      const cleaned = target.trim();
-      if (!cleaned) return '';
-      if (/^(https?:\/\/|data:|blob:|asset:|tauri:)/i.test(cleaned)) return cleaned;
       const state = useVaultStore.getState();
-      const active = state.activePath ?? '';
-      const resolved = resolveWikilinkTarget(cleaned, '', state.tree, active, state.vaultPath);
-      if (resolved.exists && resolved.path) return resolveLocalAssetUrl(resolved.path, active, state.vaultPath);
-      const normalizedTarget = cleaned.replace(/^\.\//, '').replace(/^\/+/, '');
-      const fallbackSrc =
-        normalizedTarget.startsWith('assets/') || cleaned.startsWith('/') || cleaned.startsWith('../')
-          ? cleaned
-          : state.vaultPath
-            ? `${state.vaultPath.replace(/\/+$/, '')}/assets/${normalizedTarget}`
-            : `assets/${normalizedTarget}`;
-      return resolveLocalAssetUrl(fallbackSrc, active, state.vaultPath);
+      return resolveVaultWikilinkAsset(target, state.tree, state.activePath ?? '', state.vaultPath);
     };
 
     const readBinaryBase64 = async (targetOrPath: string): Promise<{ base64: string; mime: string } | null> => {

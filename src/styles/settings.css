@@ -347,8 +347,8 @@
 .beread-settings-nav-label,
 .beread-settings-footer-text,
 .beread-vault-path-chip,
-.beread-vault-mgr-name,
-.beread-vault-mgr-path,
+.beread-vault-popover-name,
+.beread-vault-popover-path,
 .beread-asset-name,
 .beread-asset-relpath,
 .beread-asset-ref-chip,
@@ -394,6 +394,10 @@
   overflow: hidden;
 }
 
+.beread-settings-card:has(.beread-vault-picker-anchor) {
+  overflow: visible;
+}
+
 .beread-settings-row {
   position: relative;
   display: flex;
@@ -410,9 +414,15 @@
   align-items: flex-start;
 }
 
+.beread-s3-flat-block {
+  position: relative;
+  padding: 14px 16px;
+}
+
 /* Shared Inset Hairline Dividers */
 .beread-settings-row + .beread-settings-row::before,
-.beread-sync-mode-wrap + .beread-settings-row::before,
+.beread-s3-flat-block::before,
+.beread-s3-flat-block + .beread-settings-row::before,
 .beread-changelog-disclosure:not(:first-child)::before,
 .beread-changelog-disclosure:not(:last-child)::after,
 .beread-log-toolbar::after {
@@ -426,9 +436,14 @@
 }
 
 .beread-settings-row + .beread-settings-row::before,
-.beread-sync-mode-wrap + .beread-settings-row::before,
+.beread-s3-flat-block::before,
+.beread-s3-flat-block + .beread-settings-row::before,
 .beread-changelog-disclosure:not(:first-child)::before {
   top: 0;
+}
+
+.beread-s3-flat-block:first-child::before {
+  display: none;
 }
 
 .beread-changelog-disclosure:not(:last-child)::after,
@@ -502,7 +517,6 @@
   justify-content: space-between;
 }
 
-.beread-vault-mgr-main,
 .beread-asset-info {
   min-width: 0;
   flex: 1;
@@ -511,7 +525,6 @@
   gap: 3px;
 }
 
-.beread-vault-mgr-title-row,
 .beread-asset-name-row {
   display: flex;
   align-items: center;
@@ -520,7 +533,6 @@
   min-width: 0;
 }
 
-.beread-vault-mgr-actions,
 .beread-asset-item-actions,
 .beread-whats-new-actions,
 .beread-diag-row-actions {
@@ -820,7 +832,6 @@
 }
 
 /* Shared Small Icon Buttons */
-.beread-vault-mgr-icon-btn,
 .beread-asset-close-btn,
 .beread-asset-icon-btn,
 .beread-whats-new-close {
@@ -835,25 +846,15 @@
   cursor: pointer;
 }
 
-.beread-vault-mgr-icon-btn,
 .beread-asset-close-btn {
   width: 26px;
   height: 26px;
 }
 
-.beread-vault-mgr-icon-btn,
-.beread-asset-icon-btn {
-  transition: background-color 110ms ease, color 110ms ease;
-}
-
-.beread-vault-mgr-icon-btn {
-  border: 0.5px solid transparent;
-  color: var(--beread-text-tertiary);
-}
-
 .beread-asset-icon-btn {
   width: 28px;
   height: 28px;
+  transition: background-color 110ms ease, color 110ms ease;
 }
 
 .beread-whats-new-close {
@@ -861,7 +862,6 @@
   height: 24px;
 }
 
-.beread-vault-mgr-icon-btn:hover,
 .beread-asset-icon-btn:hover:not(:disabled) {
   background-color: var(--beread-bg-hover-strong);
   color: var(--beread-text-primary);
@@ -873,12 +873,6 @@
   color: var(--beread-text-primary);
 }
 
-.beread-vault-mgr-icon-btn.is-pinned {
-  color: var(--beread-accent-primary);
-  background-color: var(--beread-accent-soft);
-}
-
-.beread-vault-mgr-icon-btn.is-danger:hover,
 .beread-asset-icon-btn.is-danger:hover:not(:disabled) {
   background-color: var(--beread-status-danger-soft);
   color: var(--beread-status-danger);
@@ -897,8 +891,6 @@
   align-items: center;
 }
 
-.beread-vault-mgr-pill,
-.beread-sync-soon-badge,
 .beread-asset-kind-badge,
 .beread-asset-scattered-badge,
 .beread-version-channel-badge,
@@ -906,29 +898,22 @@
   border-radius: var(--beread-radius-pill);
 }
 
-.beread-sync-soon-badge,
 .beread-asset-kind-badge,
 .beread-asset-scattered-badge {
   height: 17px;
   padding: 0 6px;
   font-size: 10px;
   font-weight: 550;
-}
-
-.beread-asset-kind-badge,
-.beread-asset-scattered-badge {
   line-height: 1;
 }
 
-/* Shared 3-Column Interactive Card Grid (Sync Mode & Release Categories) */
-.beread-sync-mode-grid,
+/* Shared 3-Column Interactive Card Grid (Release Categories) */
 .beread-release-cards-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
-.beread-sync-mode-card,
 .beread-release-card {
   display: flex;
   border-radius: var(--beread-radius-md);
@@ -938,7 +923,6 @@
   cursor: pointer;
 }
 
-.beread-sync-mode-card:hover:not(:disabled),
 .beread-release-card:hover:not(:disabled) {
   background-color: var(--beread-bg-control-hover);
 }
@@ -961,6 +945,100 @@
 }
 
 /* --------------------------------------------------------------------------
+   AI Builtin & Custom ACP Flat Configuration
+   -------------------------------------------------------------------------- */
+
+.beread-ai-config-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.beread-ai-vendor-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.beread-ai-openrouter-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.beread-ai-oauth-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 12px;
+  border-radius: var(--beread-radius-md);
+  background-color: var(--beread-bg-control-fill);
+  border: 0.5px solid var(--beread-border-subtle);
+  box-shadow: none;
+}
+
+.beread-ai-oauth-status {
+  min-width: 0;
+  color: var(--beread-text-primary);
+  font-weight: 500;
+}
+
+.beread-ai-oauth-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.beread-ai-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.beread-ai-inline-link {
+  border: 0;
+  padding: 0 2px;
+  background: transparent;
+  color: var(--beread-accent-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.beread-ai-inline-link:hover {
+  text-decoration: underline;
+}
+
+.beread-ai-endpoint-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.beread-ai-endpoint-preview {
+  font-family: var(--beread-font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--beread-text-tertiary);
+  margin-left: 4px;
+}
+
+.beread-ai-config-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+/* --------------------------------------------------------------------------
    Vault & Sync Details
    -------------------------------------------------------------------------- */
 
@@ -978,982 +1056,277 @@
   -webkit-user-select: text;
 }
 
-.beread-git-branch-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background-color: var(--beread-bg-chip);
-  border: 0.5px solid var(--beread-border-subtle);
-  font-family: var(--beread-font-mono);
-  font-size: 12px;
-  color: var(--beread-text-primary);
-  flex-shrink: 0;
-}
-
 .beread-settings-section-head {
   gap: 12px;
 }
 
-.beread-vault-sync-scope-label {
-  font-size: 12px;
-  color: var(--beread-text-tertiary);
-  font-weight: 500;
-}
-
-.beread-vault-mgr-row {
-  cursor: pointer;
-  flex-wrap: nowrap;
-  gap: 12px;
-  transition: background-color 120ms ease;
-}
-
-.beread-vault-mgr-row:hover {
-  background-color: var(--beread-row-hover);
-}
-
-.beread-vault-mgr-row.is-selected {
-  background-color: var(--beread-accent-soft);
-  box-shadow: inset 2px 0 0 var(--beread-accent-primary);
-}
-
-.beread-vault-mgr-row:focus-visible {
-  outline: 1.5px solid var(--beread-accent-primary);
-  outline-offset: -1.5px;
-}
-
-.beread-vault-mgr-name {
-  font-size: 13.5px;
-  font-weight: 550;
-  color: var(--beread-text-primary);
-}
-
-.beread-vault-mgr-row.is-active .beread-vault-mgr-name {
-  font-weight: 600;
-}
-
-.beread-vault-mgr-path {
-  font-family: var(--beread-font-mono);
-  font-size: 11.5px;
-  color: var(--beread-text-tertiary);
-}
-
-.beread-vault-mgr-pill {
-  height: 18px;
-  padding: 0 7px;
-  font-size: 10.5px;
-  font-weight: 550;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.beread-vault-mgr-actions {
-  gap: 6px;
-}
-
-.beread-sync-mode-wrap {
-  padding: 14px 16px;
-}
-
-.beread-sync-mode-card {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 12px;
-  border: 0.5px solid var(--beread-border-subtle);
-  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
-}
-
-.beread-sync-mode-card.is-active {
-  background-color: var(--beread-accent-soft);
-  border-color: var(--beread-accent-soft-border);
-  box-shadow: inset 0 0 0 1px var(--beread-accent-primary);
-}
-
-.beread-sync-mode-card:focus-visible {
-  outline: 1.5px solid var(--beread-accent-primary);
-  outline-offset: 1px;
-}
-
-.beread-sync-mode-card:disabled {
-  opacity: 0.58;
-  cursor: default;
-}
-
-.beread-sync-mode-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  width: 100%;
-}
-
-.beread-sync-mode-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--beread-text-primary);
-  line-height: 1.3;
-}
-
-.beread-sync-mode-desc {
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--beread-text-secondary);
-}
-
-.beread-sync-soon-badge {
-  background-color: var(--beread-bg-chip);
-  border: 0.5px solid var(--beread-border-subtle);
-  color: var(--beread-text-tertiary);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-/* --------------------------------------------------------------------------
-   Scheme 2A: Single-Card Vault Management & Header-Right Popover Switcher
-   -------------------------------------------------------------------------- */
-
-.beread-v2a-panel {
-  gap: 14px;
-  --v2a-sheet: var(--beread-bg-elevated, #ffffff);
-  --v2a-sheet-tinted: #fbfaf7;
-  --v2a-ticket: #fcfbf9;
-  --v2a-hero-wash: linear-gradient(135deg, #ffffff 0%, #f8f9fc 100%);
-  --v2a-popover: rgba(255, 255, 255, 0.97);
-  --v2a-pill-idle: #ffffff;
-  --v2a-pill-hover: #f9fafb;
-  --v2a-hairline: rgba(31, 34, 37, 0.085);
-  --v2a-border-strong: rgba(31, 34, 37, 0.18);
-  --v2a-accent-soft-strong: rgba(58, 133, 247, 0.15);
-  --v2a-success-border: rgba(0, 134, 88, 0.24);
-  --v2a-amber: #b86200;
-  --v2a-amber-soft: rgba(217, 124, 0, 0.11);
-  --v2a-amber-border: rgba(217, 124, 0, 0.28);
-  --v2a-tile-cobalt-bg: rgba(58, 133, 247, 0.12);
-  --v2a-tile-cobalt-ink: #2768d8;
-  --v2a-tile-amber-bg: rgba(196, 128, 36, 0.13);
-  --v2a-tile-amber-ink: #9c6112;
-  --v2a-tile-iris-bg: rgba(115, 84, 245, 0.12);
-  --v2a-tile-iris-ink: #6242df;
-  --v2a-tile-sage-bg: rgba(0, 134, 88, 0.12);
-  --v2a-tile-sage-ink: #0a7852;
-  --v2a-shadow-stage:
-    0 8px 24px -10px rgba(15, 23, 42, 0.075),
-    0 1.5px 4px rgba(15, 23, 42, 0.035);
-  --v2a-shadow-pill:
-    0 1px 2.5px rgba(15, 23, 42, 0.055),
-    0 0.5px 1px rgba(15, 23, 42, 0.035);
-  --v2a-shadow-pill-hover:
-    0 3px 8px -2px rgba(15, 23, 42, 0.09),
-    0 1px 2px rgba(15, 23, 42, 0.04);
-  --v2a-shadow-popover:
-    0 0 0 0.5px rgba(31, 34, 37, 0.10),
-    0 18px 42px -10px rgba(15, 23, 42, 0.16),
-    0 4px 12px -2px rgba(15, 23, 42, 0.07);
-}
-
-[data-color-mode='dark'] .beread-v2a-panel {
-  --v2a-sheet: #22242b;
-  --v2a-sheet-tinted: #1e2027;
-  --v2a-ticket: #1a1c22;
-  --v2a-hero-wash: linear-gradient(135deg, #262932 0%, #21242c 100%);
-  --v2a-popover: rgba(36, 39, 48, 0.97);
-  --v2a-pill-idle: #292c35;
-  --v2a-pill-hover: #303440;
-  --v2a-hairline: rgba(255, 255, 255, 0.085);
-  --v2a-border-strong: rgba(255, 255, 255, 0.185);
-  --v2a-accent-soft-strong: rgba(82, 150, 255, 0.22);
-  --v2a-success-border: rgba(52, 211, 153, 0.28);
-  --v2a-amber: #f59e0b;
-  --v2a-amber-soft: rgba(245, 158, 11, 0.15);
-  --v2a-amber-border: rgba(245, 158, 11, 0.34);
-  --v2a-tile-cobalt-bg: rgba(82, 150, 255, 0.18);
-  --v2a-tile-cobalt-ink: #82b6ff;
-  --v2a-tile-amber-bg: rgba(245, 174, 72, 0.17);
-  --v2a-tile-amber-ink: #f4c271;
-  --v2a-tile-iris-bg: rgba(163, 139, 255, 0.18);
-  --v2a-tile-iris-ink: #c1b0ff;
-  --v2a-tile-sage-bg: rgba(52, 211, 153, 0.16);
-  --v2a-tile-sage-ink: #5ee4b3;
-  --v2a-shadow-stage:
-    0 12px 28px -8px rgba(0, 0, 0, 0.46),
-    0 1px 3px rgba(0, 0, 0, 0.30);
-  --v2a-shadow-pill: 0 1.5px 3px rgba(0, 0, 0, 0.30);
-  --v2a-shadow-pill-hover: 0 4px 10px -2px rgba(0, 0, 0, 0.44);
-  --v2a-shadow-popover:
-    0 0 0 0.5px rgba(255, 255, 255, 0.12),
-    0 22px 48px -8px rgba(0, 0, 0, 0.64),
-    0 6px 16px rgba(0, 0, 0, 0.40);
-}
-
-.beread-v2a-page-head {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-height: 28px;
-}
-
-.beread-v2a-page-head .beread-settings-page-title {
-  margin: 0;
-}
-
-.beread-v2a-page-sub {
-  font-size: 12px;
-  color: var(--beread-text-tertiary);
-}
-
-/* Single Elevated Main Stage Card (Overflow Visible for Floating Popover) */
-.beread-v2a-stage-card {
-  position: relative;
-  background-color: var(--v2a-sheet);
-  border: 0.5px solid var(--beread-border-default);
-  border-radius: 12px;
-  box-shadow: var(--v2a-shadow-stage);
-  overflow: visible;
-}
-
-.beread-v2a-empty-state {
-  padding: 28px 20px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 12px;
-}
-
-.beread-v2a-empty-icon {
-  width: 42px;
-  height: 42px;
-  border-radius: 11px;
-  background-color: var(--beread-bg-chip);
-  border: 0.5px solid var(--beread-border-subtle);
-  color: var(--beread-text-secondary);
+.beread-vault-title-line {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-}
-
-.beread-v2a-empty-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-width: 400px;
-}
-
-.beread-v2a-empty-title {
-  font-size: 14.5px;
-  font-weight: 600;
-  color: var(--beread-text-primary);
-}
-
-.beread-v2a-empty-desc {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--beread-text-secondary);
-}
-
-/* Stage Card Header */
-.beread-v2a-stage-head {
-  position: relative;
-  padding: 14px 16px;
-  background: var(--v2a-hero-wash);
-  border-bottom: 0.5px solid var(--v2a-hairline);
-  border-radius: 12px 12px 0 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
   flex-wrap: wrap;
-}
-
-.beread-v2a-stage-identity {
-  display: flex;
-  align-items: center;
-  gap: 12px;
+  gap: 8px;
   min-width: 0;
-  flex: 1 1 240px;
 }
 
-.beread-v2a-id-text {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  min-width: 0;
-  flex: 1;
+.beread-settings-overlay .beread-vault-name {
+  font-size: inherit;
+  font-weight: 550;
+  letter-spacing: normal;
+  color: inherit;
 }
 
-.beread-v2a-title-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
+.beread-vault-inline-meta {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--beread-text-secondary);
 }
 
-.beread-v2a-vault-name {
-  font-size: 16px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  color: var(--beread-text-primary);
-  line-height: 1.2;
-}
-
-.beread-v2a-path {
-  font-family: var(--beread-font-mono);
-  font-size: 11px;
-  color: var(--beread-text-tertiary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.beread-v2a-header-right {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-
-/* Vault Monogram Tiles (4-Tone Deterministic Palette) */
-.beread-v2a-tile {
-  position: relative;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+.beread-vault-state-tag {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  border: 0.5px solid rgba(128, 128, 128, 0.16);
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-.beread-v2a-tile.is-lg {
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  font-size: 13.5px;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
-}
-
-[data-color-mode='dark'] .beread-v2a-tile.is-lg {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-}
-
-.beread-v2a-tile.tone-cobalt,
-.beread-v2a-mini-dot.tone-cobalt {
-  background-color: var(--v2a-tile-cobalt-bg);
-  color: var(--v2a-tile-cobalt-ink);
-}
-
-.beread-v2a-tile.tone-amber,
-.beread-v2a-mini-dot.tone-amber {
-  background-color: var(--v2a-tile-amber-bg);
-  color: var(--v2a-tile-amber-ink);
-}
-
-.beread-v2a-tile.tone-iris,
-.beread-v2a-mini-dot.tone-iris {
-  background-color: var(--v2a-tile-iris-bg);
-  color: var(--v2a-tile-iris-ink);
-}
-
-.beread-v2a-tile.tone-sage,
-.beread-v2a-mini-dot.tone-sage {
-  background-color: var(--v2a-tile-sage-bg);
-  color: var(--v2a-tile-sage-ink);
-}
-
-.beread-v2a-tile-live-dot {
-  position: absolute;
-  top: -2.5px;
-  right: -2.5px;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background-color: var(--beread-status-success);
-  box-shadow: 0 0 0 1.8px var(--v2a-sheet);
-}
-
-.beread-v2a-tile.is-lg .beread-v2a-tile-live-dot {
-  width: 8px;
-  height: 8px;
-  top: -2px;
-  right: -2px;
-  box-shadow: 0 0 0 2px var(--v2a-sheet);
-}
-
-/* Status & Sync Pills */
-.beread-v2a-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
   height: 19px;
   padding: 0 7px;
+  border: 0;
+  box-shadow: none;
   border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 580;
-  line-height: 1;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.beread-v2a-pill.is-xs {
-  height: 17px;
-  padding: 0 6px;
-  font-size: 10px;
-}
-
-.beread-v2a-pill.is-current-green {
-  background-color: var(--beread-status-success-soft);
-  color: var(--beread-status-success);
-  border: 0.5px solid var(--v2a-success-border);
-}
-
-.beread-v2a-pill.is-preview-amber {
-  background-color: var(--v2a-amber-soft);
-  color: var(--v2a-amber);
-  border: 0.5px solid var(--v2a-amber-border);
-}
-
-.beread-v2a-pill.is-s3 {
-  background-color: var(--beread-accent-soft);
-  color: var(--beread-accent-primary);
-}
-
-.beread-v2a-pill.is-git {
-  background-color: var(--beread-status-purple-soft);
-  color: var(--beread-status-purple);
-}
-
-.beread-v2a-pill.is-icloud {
-  background-color: var(--beread-bg-chip);
-  color: var(--beread-text-secondary);
-}
-
-.beread-v2a-pill.is-local {
-  background-color: var(--beread-bg-chip);
-  color: var(--beread-text-tertiary);
-}
-
-.beread-v2a-pill.is-danger {
-  background-color: var(--beread-status-danger-soft);
-  color: var(--beread-status-danger);
-  border: 0.5px solid var(--beread-status-danger-border);
-}
-
-/* Elevated Compact Buttons (Scheme 2A Craft) */
-.beread-v2a-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  height: 27px;
-  padding: 0 11px;
-  border-radius: 8px;
-  border: 0.5px solid var(--beread-border-button);
-  background-color: var(--v2a-pill-idle);
-  color: var(--beread-text-primary);
-  font-size: 12px;
-  font-weight: 520;
-  box-shadow: var(--beread-shadow-button);
-  cursor: pointer;
-  flex-shrink: 0;
-  white-space: nowrap;
-  transition:
-    background-color 120ms ease,
-    border-color 120ms ease,
-    box-shadow 120ms ease,
-    transform 90ms ease,
-    color 120ms ease;
-}
-
-.beread-v2a-btn:hover:not(:disabled) {
-  background-color: var(--v2a-pill-hover);
-  border-color: var(--v2a-border-strong);
-  box-shadow: var(--v2a-shadow-pill-hover);
-}
-
-.beread-v2a-btn:active:not(:disabled) {
-  transform: scale(0.975);
-}
-
-.beread-v2a-btn:focus-visible {
-  outline: 1.5px solid var(--beread-accent-primary);
-  outline-offset: 1px;
-}
-
-.beread-v2a-btn.is-sm {
-  height: 25px;
-  padding: 0 9px;
   font-size: 11.5px;
-  border-radius: 7px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background-color: var(--beread-bg-chip);
+  color: var(--beread-text-secondary);
 }
 
-.beread-v2a-btn.is-xs {
-  height: 23px;
-  padding: 0 8px;
-  font-size: 11px;
-  border-radius: 6px;
+.beread-vault-state-tag.is-current {
+  background-color: var(--beread-bg-chip);
+  color: var(--beread-text-secondary);
 }
 
-.beread-v2a-btn.is-capsule {
-  border-radius: 999px;
-  padding: 0 10px;
-  height: 22px;
-  font-size: 11px;
-  font-weight: 580;
+.beread-vault-state-tag.is-preview {
+  background-color: var(--beread-status-modified-soft);
+  color: var(--beread-status-modified);
 }
 
-.beread-v2a-btn.is-primary {
-  background-color: var(--beread-action-bg);
-  border-color: transparent;
-  color: var(--beread-on-action);
-  box-shadow: 0 1.5px 4px rgba(47, 114, 220, 0.28);
-}
-
-.beread-v2a-btn.is-primary:hover:not(:disabled) {
-  background-color: var(--beread-action-hover);
-  border-color: transparent;
-  box-shadow: 0 2.5px 7px rgba(47, 114, 220, 0.34);
-}
-
-.beread-v2a-btn.is-danger {
-  background-color: var(--beread-danger-bg);
-  border-color: transparent;
-  color: var(--beread-on-danger);
-  box-shadow: none;
-}
-
-.beread-v2a-btn.is-danger:hover:not(:disabled) {
-  background-color: var(--beread-danger-hover);
-  border-color: transparent;
-}
-
-.beread-v2a-btn.is-accent-soft {
-  background-color: var(--beread-accent-soft);
-  border-color: var(--beread-accent-soft-border);
-  color: var(--beread-accent-primary);
-  box-shadow: none;
-}
-
-.beread-v2a-btn.is-accent-soft:hover:not(:disabled) {
-  background-color: var(--v2a-accent-soft-strong);
-  border-color: var(--beread-accent-soft-border);
-  box-shadow: none;
-}
-
-.beread-v2a-btn.is-ghost-danger {
-  background-color: transparent;
-  border-color: transparent;
-  box-shadow: none;
+.beread-vault-state-tag.is-danger {
+  background-color: var(--beread-status-danger-soft);
   color: var(--beread-status-danger);
 }
 
-.beread-v2a-btn.is-ghost-danger:hover:not(:disabled) {
-  background-color: var(--beread-status-danger-soft);
-  border-color: var(--beread-status-danger-border);
-  box-shadow: none;
-}
-
-.beread-v2a-btn:disabled {
-  opacity: 0.46;
-  cursor: default;
-}
-
-/* Header-Right Switcher Controls (Elevated, Never Sunken) */
-.beread-v2a-header-pin-btn {
-  height: 28px;
-  min-width: 28px;
-  padding: 0 8px;
-  border-radius: 8px;
-  border: 0.5px solid var(--beread-border-button);
-  background-color: var(--v2a-pill-idle);
-  color: var(--beread-text-secondary);
-  font-size: 11px;
-  font-weight: 560;
-  cursor: pointer;
-  display: inline-flex;
+.beread-vault-picker-anchor {
+  position: relative;
+  display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 5px;
-  box-shadow: var(--v2a-shadow-pill);
-  transition:
-    background-color 130ms var(--beread-ease),
-    border-color 130ms var(--beread-ease),
-    color 130ms var(--beread-ease),
-    box-shadow 130ms var(--beread-ease);
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
-.beread-v2a-header-pin-btn:hover {
-  background-color: var(--v2a-pill-hover);
-  border-color: var(--v2a-border-strong);
-  color: var(--beread-text-primary);
-  box-shadow: var(--v2a-shadow-pill-hover);
+.beread-vault-picker-btn {
+  min-width: 144px;
 }
 
-.beread-v2a-header-pin-btn.is-pinned {
-  background-color: var(--beread-accent-soft);
-  border-color: var(--beread-accent-soft-border);
-  color: var(--beread-accent-primary);
-  box-shadow: 0 1px 2px rgba(58, 133, 247, 0.10);
-}
-
-.beread-v2a-header-pin-btn:focus-visible,
-.beread-v2a-trigger:focus-visible,
-.beread-v2a-header-icon-btn:focus-visible,
-.beread-v2a-choice-pill:focus-visible {
-  outline: 1.5px solid var(--beread-accent-primary);
-  outline-offset: 1px;
-}
-
-.beread-v2a-pin-dot {
-  width: 5.5px;
-  height: 5.5px;
-  border-radius: 50%;
-  border: 1.25px solid var(--beread-pin-dot-idle);
-  background-color: transparent;
-  flex-shrink: 0;
-  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
-}
-
-.beread-v2a-header-pin-btn.is-pinned .beread-v2a-pin-dot,
-.beread-v2a-inline-pin-btn.is-pinned .beread-v2a-pin-dot {
-  background-color: var(--beread-accent-primary);
-  border-color: var(--beread-accent-primary);
-  box-shadow: 0 0 0 2px var(--beread-accent-soft);
-}
-
-.beread-v2a-kbd {
-  font-family: var(--beread-font-mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1;
-}
-
-.beread-v2a-trigger {
-  height: 28px;
-  padding: 0 9px 0 6px;
-  border-radius: 8px;
-  border: 0.5px solid var(--beread-border-button);
-  background-color: var(--v2a-pill-idle);
-  color: var(--beread-text-primary);
-  font-size: 12px;
-  font-weight: 560;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  box-shadow: var(--v2a-shadow-pill);
-  transition:
-    background-color 130ms var(--beread-ease),
-    border-color 130ms var(--beread-ease),
-    box-shadow 130ms var(--beread-ease),
-    transform 90ms ease;
-}
-
-.beread-v2a-trigger:hover {
-  background-color: var(--v2a-pill-hover);
-  border-color: var(--v2a-border-strong);
-  box-shadow: var(--v2a-shadow-pill-hover);
-}
-
-.beread-v2a-trigger.is-open {
-  border-color: var(--beread-accent-soft-border);
-  background-color: var(--v2a-sheet);
-  box-shadow: 0 0 0 2.5px var(--beread-accent-soft), var(--v2a-shadow-pill);
-}
-
-.beread-v2a-mini-stack {
-  display: inline-flex;
-  align-items: center;
-}
-
-.beread-v2a-mini-dot {
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
-  font-size: 8.5px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 1.5px solid var(--v2a-pill-idle);
-  margin-left: -4px;
-  letter-spacing: -0.03em;
-}
-
-.beread-v2a-mini-dot:first-child {
-  margin-left: 0;
-}
-
-.beread-v2a-trigger-chevron {
-  display: inline-flex;
-  color: var(--beread-text-tertiary);
-  transition: transform 170ms var(--beread-ease), color 140ms ease;
-}
-
-.beread-v2a-trigger.is-open .beread-v2a-trigger-chevron {
-  transform: rotate(180deg);
-  color: var(--beread-accent-primary);
-}
-
-.beread-v2a-header-icon-btn {
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border-radius: 8px;
-  border: 0.5px solid var(--beread-border-button);
-  background-color: var(--v2a-pill-idle);
-  color: var(--beread-text-secondary);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  box-shadow: var(--v2a-shadow-pill);
-  flex-shrink: 0;
-  transition:
-    background-color 130ms var(--beread-ease),
-    border-color 130ms var(--beread-ease),
-    color 130ms var(--beread-ease),
-    box-shadow 130ms var(--beread-ease);
-}
-
-.beread-v2a-header-icon-btn:hover {
-  background-color: var(--v2a-pill-hover);
-  border-color: var(--v2a-border-strong);
-  color: var(--beread-accent-primary);
-  box-shadow: var(--v2a-shadow-pill-hover);
-}
-
-/* Floating Top-Right macOS Popover */
-@keyframes beread-v2a-popover-reveal {
-  from {
-    opacity: 0;
-    transform: translateY(-5px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-.beread-v2a-popover {
+.beread-vault-popover {
   position: absolute;
-  top: calc(100% + 8px);
+  top: calc(100% + 6px);
   right: 0;
   z-index: 90;
-  width: 344px;
-  max-width: calc(100vw - 48px);
-  border-radius: 12px;
-  background-color: var(--v2a-popover);
-  backdrop-filter: blur(20px) saturate(1.3);
-  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  width: 340px;
+  max-width: min(360px, calc(100vw - 64px));
+  border-radius: var(--beread-radius-md);
+  background-color: var(--beread-bg-elevated);
   border: 0.5px solid var(--beread-border-default);
-  box-shadow: var(--v2a-shadow-popover);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
   overflow: hidden;
-  transform-origin: top right;
-  animation: beread-v2a-popover-reveal 165ms cubic-bezier(0.18, 0.9, 0.28, 1);
 }
 
-.beread-v2a-popover-head {
-  padding: 9px 12px 8px;
-  border-bottom: 0.5px solid var(--v2a-hairline);
+[data-color-mode='dark'] .beread-vault-popover {
+  box-shadow: var(--beread-shadow-popover);
+}
+
+.beread-vault-popover-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
-  font-weight: 590;
+  padding: 8px 12px 7px;
+  border-bottom: 0.5px solid var(--beread-border-subtle);
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--beread-text-tertiary);
 }
 
-.beread-v2a-popover-list {
-  padding: 5px;
-  max-height: 296px;
-  overflow-y: auto;
+.beread-vault-popover-list {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  padding: 5px;
+  max-height: 280px;
+  overflow-y: auto;
 }
 
-.beread-v2a-popover-row {
-  padding: 7px 8px;
-  border-radius: 8px;
+.beread-vault-popover-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--beread-radius-row);
   cursor: pointer;
   transition: background-color 110ms ease;
 }
 
-.beread-v2a-popover-row:hover {
+.beread-vault-popover-row:hover {
   background-color: var(--beread-row-hover);
 }
 
-.beread-v2a-popover-row.is-selected {
-  background-color: var(--beread-accent-soft);
+.beread-vault-popover-row.is-selected {
+  background-color: var(--beread-row-active);
 }
 
-.beread-v2a-popover-row:focus-visible {
+.beread-vault-popover-row:focus-visible {
   outline: 1.5px solid var(--beread-accent-primary);
   outline-offset: -1.5px;
 }
 
-.beread-v2a-popover-row-left {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-  flex: 1;
-}
-
-.beread-v2a-popover-row-meta {
+.beread-vault-popover-meta {
   display: flex;
   flex-direction: column;
-  gap: 1.5px;
+  gap: 2px;
   min-width: 0;
   flex: 1;
 }
 
-.beread-v2a-popover-row-name-line {
+.beread-vault-popover-name-line {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
 
-.beread-v2a-popover-row-name {
+.beread-vault-popover-name {
   font-size: 12.5px;
-  font-weight: 590;
+  font-weight: 550;
   color: var(--beread-text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.3;
 }
 
-.beread-v2a-popover-row-path {
+.beread-vault-popover-mode {
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--beread-text-tertiary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.beread-vault-popover-path {
   font-family: var(--beread-font-mono);
   font-size: 10.5px;
+  line-height: 1.3;
   color: var(--beread-text-tertiary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.beread-v2a-popover-row-right {
-  display: flex;
+.beread-vault-popover-actions {
+  display: inline-flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
 }
 
-.beread-v2a-popover-hover-act {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 110ms ease;
-}
-
-.beread-v2a-popover-row:hover .beread-v2a-popover-hover-act,
-.beread-v2a-popover-row.is-selected .beread-v2a-popover-hover-act,
-.beread-v2a-popover-row:focus-within .beread-v2a-popover-hover-act {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-.beread-v2a-popover-active-check {
+.beread-vault-popover-current {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--beread-status-success);
-  padding: 0 4px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--beread-text-secondary);
+  white-space: nowrap;
 }
 
-.beread-v2a-inline-pin-btn {
-  height: 22px;
-  min-width: 24px;
-  padding: 0 6px;
-  border-radius: 6px;
-  border: 0.5px solid transparent;
-  background: transparent;
-  color: var(--beread-text-tertiary);
-  font-size: 10.5px;
-  cursor: pointer;
+.beread-vault-popover-act {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  flex-shrink: 0;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--beread-radius-xs);
+  background: transparent;
+  color: var(--beread-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 110ms ease, color 110ms ease;
 }
 
-.beread-v2a-inline-pin-btn:hover {
-  background-color: var(--beread-row-hover);
-  border-color: var(--beread-border-subtle);
+.beread-vault-popover-act:hover:not(:disabled) {
+  background-color: var(--beread-bg-hover-strong);
   color: var(--beread-text-primary);
 }
 
-.beread-v2a-inline-pin-btn.is-pinned {
+.beread-vault-popover-act.is-active {
   background-color: var(--beread-accent-soft);
-  border-color: var(--beread-accent-soft-border);
   color: var(--beread-accent-primary);
 }
 
-.beread-v2a-micro-icon-btn {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: var(--beread-text-tertiary);
-  cursor: pointer;
+.beread-vault-popover-act:focus-visible {
+  outline: 1.5px solid var(--beread-accent-primary);
+  outline-offset: 1px;
+}
+
+.beread-vault-popover-act:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.beread-vault-popover-remove {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--beread-radius-xs);
+  background: transparent;
+  color: var(--beread-text-tertiary);
+  cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 120ms ease, color 120ms ease;
+  transition: background-color 110ms ease, color 110ms ease;
 }
 
-.beread-v2a-micro-icon-btn:hover {
-  background-color: var(--beread-row-hover);
-  color: var(--beread-text-primary);
-}
-
-.beread-v2a-micro-icon-btn.is-danger:hover {
+.beread-vault-popover-remove:hover:not(:disabled) {
   background-color: var(--beread-status-danger-soft);
   color: var(--beread-status-danger);
 }
 
-.beread-v2a-popover-foot {
-  padding: 6px;
-  border-top: 0.5px solid var(--v2a-hairline);
-  background-color: var(--v2a-sheet-tinted);
+.beread-vault-popover-remove:focus-visible {
+  outline: 1.5px solid var(--beread-accent-primary);
+  outline-offset: 1px;
 }
 
-.beread-v2a-popover-add-btn {
+.beread-vault-popover-remove:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.beread-vault-popover-foot {
+  padding: 5px;
+  border-top: 0.5px solid var(--beread-border-subtle);
+}
+
+.beread-vault-popover-add {
   width: 100%;
-  height: 29px;
+  height: 28px;
   padding: 0 10px;
-  border-radius: 7px;
   border: 0;
+  border-radius: var(--beread-radius-row);
   background: transparent;
   color: var(--beread-accent-primary);
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 500;
   cursor: pointer;
   display: flex;
   align-items: center;
@@ -1962,326 +1335,66 @@
   transition: background-color 110ms ease;
 }
 
-.beread-v2a-popover-add-btn:hover {
+.beread-vault-popover-add:hover:not(:disabled) {
   background-color: var(--beread-accent-soft);
 }
 
-/* Main Stage Card Body Sections */
-.beread-v2a-stage-section {
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  border-top: 0.5px solid var(--v2a-hairline);
+.beread-vault-popover-add:focus-visible {
+  outline: 1.5px solid var(--beread-accent-primary);
+  outline-offset: -1.5px;
 }
 
-.beread-v2a-stage-section.is-first {
-  border-top: 0;
-}
-
-.beread-v2a-stage-section.is-tinted {
-  background-color: var(--v2a-sheet-tinted);
-}
-
-.beread-v2a-stage-section.is-last {
-  border-radius: 0 0 12px 12px;
-}
-
-.beread-v2a-config-row-head {
-  display: flex;
+.beread-sync-status-inline {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 450;
+  color: var(--beread-text-secondary);
 }
 
-.beread-v2a-config-label-group {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1 1 200px;
-}
-
-.beread-v2a-config-label-line {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-}
-
-.beread-v2a-config-label {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--beread-text-primary);
-  line-height: 1.3;
-}
-
-.beread-v2a-config-label.is-sub {
-  font-size: 12.5px;
-}
-
-.beread-v2a-config-hint {
-  font-size: 11.5px;
-  color: var(--beread-text-tertiary);
-  line-height: 1.4;
-}
-
-.beread-v2a-config-hint.is-sub {
-  font-size: 11px;
-}
-
-.beread-v2a-config-hint.is-error {
+.beread-sync-status-inline.is-error {
   color: var(--beread-status-danger);
 }
 
-/* Elevated Tactile Sync Choice Pills (NO Sunken Track) */
-.beread-v2a-choice-pills {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
+.beread-sync-status-inline.is-locked {
+  color: var(--beread-status-dirty);
 }
 
-.beread-v2a-choice-pill {
-  height: 27px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 0.5px solid var(--beread-border-button);
-  background-color: var(--v2a-pill-idle);
-  color: var(--beread-text-secondary);
-  font-size: 11.5px;
-  font-weight: 520;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  box-shadow: var(--v2a-shadow-pill);
-  transition:
-    background-color 140ms var(--beread-ease),
-    border-color 140ms var(--beread-ease),
-    color 140ms var(--beread-ease),
-    box-shadow 140ms var(--beread-ease),
-    transform 90ms ease;
-}
-
-.beread-v2a-choice-pill:hover:not(.is-selected):not(:disabled) {
-  background-color: var(--v2a-pill-hover);
-  border-color: var(--v2a-border-strong);
-  color: var(--beread-text-primary);
-  box-shadow: var(--v2a-shadow-pill-hover);
-}
-
-.beread-v2a-choice-pill:active:not(:disabled) {
-  transform: scale(0.98);
-}
-
-.beread-v2a-choice-pill.is-selected {
-  background-color: var(--beread-accent-soft);
-  border-color: var(--beread-accent-soft-border);
-  color: var(--beread-accent-primary);
-  font-weight: 600;
-  box-shadow: 0 1px 3px rgba(58, 133, 247, 0.12);
-}
-
-.beread-v2a-choice-pill:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.beread-v2a-pill-ico {
-  display: inline-flex;
-  opacity: 0.78;
-}
-
-.beread-v2a-choice-pill.is-selected .beread-v2a-pill-ico {
-  opacity: 1;
-}
-
-/* Connection Ticket Sub-Panel (Hairline Card, Zero Recessed Groove) */
-.beread-v2a-conn-ticket {
-  background-color: var(--v2a-ticket);
-  border: 0.5px solid var(--beread-border-default);
-  border-radius: 10px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.beread-v2a-conn-ticket.is-setup-form {
-  padding: 13px 14px;
-}
-
-.beread-v2a-ticket-single-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.beread-v2a-ticket-single-left {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-  flex: 1 1 220px;
-}
-
-.beread-v2a-ticket-glyph {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  background-color: var(--beread-bg-chip);
-  border: 0.5px solid var(--beread-border-subtle);
-  color: var(--beread-text-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.beread-v2a-mono-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--beread-font-mono);
-  font-size: 11px;
-  color: var(--beread-text-secondary);
-  background-color: var(--beread-bg-chip);
-  border: 0.5px solid var(--beread-border-subtle);
-  padding: 2px 7px;
-  border-radius: 6px;
-}
-
-.beread-v2a-status-dot {
+.beread-sync-status-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background-color: var(--beread-status-success);
+  background-color: var(--beread-status-clean);
   flex-shrink: 0;
 }
 
-.beread-v2a-status-dot.is-dirty {
-  background-color: var(--v2a-amber);
+.beread-sync-status-inline.is-connected .beread-sync-status-dot,
+.beread-sync-status-dot.is-connected {
+  background-color: var(--beread-status-added);
 }
 
-.beread-v2a-status-dot.is-syncing {
+.beread-sync-status-inline.is-syncing .beread-sync-status-dot,
+.beread-sync-status-dot.is-syncing {
   background-color: var(--beread-accent-primary);
   animation: beread-s3-pulse 1.3s ease-in-out infinite;
 }
 
-.beread-v2a-status-dot.is-error {
+.beread-sync-status-inline.is-locked .beread-sync-status-dot,
+.beread-sync-status-dot.is-locked {
+  background-color: var(--beread-status-dirty);
+}
+
+.beread-sync-status-inline.is-error .beread-sync-status-dot,
+.beread-sync-status-dot.is-error {
   background-color: var(--beread-status-danger);
 }
 
-.beread-v2a-ticket-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.beread-v2a-ticket-meta-group {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.beread-v2a-ticket-provider {
-  font-size: 12.5px;
-  font-weight: 620;
-  color: var(--beread-text-primary);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.beread-v2a-ticket-sep {
-  color: var(--beread-text-tertiary);
-  font-weight: 400;
-}
-
-.beread-v2a-ticket-state {
+.beread-sync-row-ok {
+  margin-top: 4px;
   font-size: 11.5px;
-  font-weight: 600;
-}
-
-.beread-v2a-ticket-state.is-connected {
-  color: var(--beread-status-success);
-}
-
-.beread-v2a-ticket-state.is-syncing {
-  color: var(--beread-accent-primary);
-}
-
-.beread-v2a-ticket-state.is-error {
-  color: var(--beread-status-danger);
-}
-
-.beread-v2a-ticket-state.is-locked {
-  color: var(--v2a-amber, var(--beread-status-modified));
-}
-
-.beread-v2a-ticket-stat {
-  font-size: 11px;
-  color: var(--beread-text-tertiary);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.beread-v2a-ticket-autosync {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  flex-shrink: 0;
-  font-size: 11.5px;
-  color: var(--beread-text-secondary);
-  font-weight: 520;
-}
-
-.beread-v2a-ticket-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-  padding-top: 8px;
-  border-top: 0.5px dashed var(--beread-border-default);
-}
-
-.beread-v2a-ticket-actions-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-/* Section 2: Flush Assets Archive Footer Row */
-.beread-v2a-assets-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.beread-v2a-assets-left {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-  flex: 1 1 240px;
+  line-height: 1.4;
+  color: var(--beread-status-added);
 }
 
 /* S3 Object Storage Sync Panel (Connected Summary, QR Pairing & Zero-Friction Setup) */
@@ -2308,150 +1421,34 @@
   animation: beread-s3-spin 1.05s linear infinite;
 }
 
-.beread-s3-panel {
-  position: relative;
-  padding: 16px;
-}
-
-.beread-s3-panel::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 16px;
-  right: 0;
-  height: 0.5px;
-  background-color: var(--beread-border-subtle);
-  pointer-events: none;
-}
-
 .beread-s3-loading {
   padding: 10px 2px;
   font-size: 12.5px;
   color: var(--beread-text-secondary);
 }
 
-.beread-s3-connected-card,
 .beread-s3-setup-card {
   display: flex;
   flex-direction: column;
   gap: 14px;
-}
-
-.beread-s3-connected-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px 16px;
-}
-
-.beread-s3-connected-title-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.beread-s3-provider-name {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--beread-text-primary);
-}
-
-.beread-s3-status-pill {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: var(--beread-radius-pill);
-  font-size: 11px;
-  font-weight: 550;
-  line-height: 1;
-  white-space: nowrap;
-}
-
-.beread-s3-status-pill.is-connected {
-  background-color: var(--beread-status-success-soft);
-  color: var(--beread-status-success);
-}
-
-.beread-s3-status-pill.is-syncing {
-  background-color: var(--beread-accent-soft);
-  color: var(--beread-accent-primary);
-}
-
-.beread-s3-status-pill.is-error {
-  background-color: var(--beread-status-danger-soft);
-  color: var(--beread-status-danger);
-}
-
-.beread-s3-autosync-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.beread-s3-autosync-label {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--beread-text-secondary);
-}
-
-.beread-s3-connected-meta {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.beread-s3-bucket-chip {
-  font-size: 12px;
-}
-
-.beread-s3-meta-stats {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--beread-text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.beread-s3-connected-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 2px;
-}
-
-.beread-s3-connected-actions .beread-mac-btn.is-active {
-  background-color: var(--beread-accent-soft);
-  border-color: var(--beread-accent-soft-border);
-  color: var(--beread-accent-primary);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
 }
 
 .beread-s3-disconnect-wrap {
   margin-left: auto;
 }
 
-.beread-s3-disconnect-btn {
-  color: var(--beread-status-danger);
-}
-
-.beread-s3-disconnect-btn:hover:not(:disabled) {
-  background-color: var(--beread-status-danger-soft);
-  border-color: var(--beread-status-danger-border);
-}
-
 /* Expandable Cross-Device QR Pairing Drawer */
 .beread-s3-pairing-panel {
-  padding: 14px;
-  border-radius: var(--beread-radius-md);
-  background-color: var(--beread-bg-control-fill);
-  border: 0.5px solid var(--beread-border-subtle);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
 }
 
 .beread-s3-pairing-loading {
@@ -2537,8 +1534,9 @@
   gap: 10px 14px;
   padding: 11px 13px;
   border-radius: var(--beread-radius-md);
-  background-color: var(--beread-accent-soft);
-  border: 0.5px solid var(--beread-accent-soft-border);
+  background-color: var(--beread-bg-control-fill);
+  border: 0.5px solid var(--beread-border-subtle);
+  box-shadow: none;
 }
 
 .beread-s3-smart-bar-info {
@@ -2913,14 +1911,14 @@
 
 .beread-s3-enc-badge.is-e2ee {
   background-color: var(--beread-status-success-soft);
-  border-color: var(--v2a-success-border, rgba(0, 134, 88, 0.24));
+  border-color: color-mix(in srgb, var(--beread-status-success) 24%, transparent);
   color: var(--beread-status-success);
 }
 
 .beread-s3-enc-badge.is-e2ee.is-locked {
-  background-color: var(--v2a-amber-soft, var(--beread-status-modified-soft));
-  border-color: var(--v2a-amber-border, rgba(217, 124, 0, 0.28));
-  color: var(--v2a-amber, var(--beread-status-modified));
+  background-color: var(--beread-status-modified-soft);
+  border-color: color-mix(in srgb, var(--beread-status-dirty) 28%, transparent);
+  color: var(--beread-status-dirty);
 }
 
 .beread-s3-enc-badge.is-standard {
@@ -2956,6 +1954,7 @@
   border-radius: var(--beread-radius-md);
   background-color: var(--beread-bg-control-fill);
   border: 0.5px solid var(--beread-border-subtle);
+  box-shadow: none;
 }
 
 .beread-s3-e2ee-box-head {
@@ -3014,9 +2013,10 @@
   flex-direction: column;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 10px;
-  background-color: var(--v2a-ticket);
-  border: 0.5px solid var(--v2a-success-border, var(--beread-accent-soft-border));
+  border-radius: var(--beread-radius-md);
+  background-color: var(--beread-bg-control-fill);
+  border: 0.5px solid var(--beread-border-subtle);
+  box-shadow: none;
 }
 
 .beread-s3-recovery-head {
@@ -3083,14 +2083,15 @@
   display: flex;
   flex-direction: column;
   gap: 9px;
-  padding: 11px 12px;
-  border-radius: var(--beread-radius-md);
-  background-color: var(--beread-bg-control-fill);
-  border: 0.5px solid var(--beread-border-subtle);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
 }
 
-.beread-s3-inline-panel.is-unlock {
-  border-color: var(--v2a-amber-border, var(--beread-border-default));
+.beread-s3-inline-panel.is-unlock .beread-s3-inline-title {
+  color: var(--beread-status-dirty);
 }
 
 .beread-s3-inline-head {
@@ -4214,15 +3215,10 @@ html[data-color-mode='dark'] .beread-about-app-icon {
    Shared Semantic Status Tones (Badges, Pills & Notices)
    -------------------------------------------------------------------------- */
 
-.beread-vault-mgr-pill.is-current,
 .beread-version-channel-badge.is-preview,
 .beread-log-level.is-info {
   background-color: var(--beread-accent-soft);
   color: var(--beread-accent-primary);
-}
-
-.beread-vault-mgr-pill.is-current {
-  border: 0.5px solid var(--beread-accent-soft-border);
 }
 
 .beread-asset-scattered-badge,
@@ -4232,7 +3228,6 @@ html[data-color-mode='dark'] .beread-about-app-icon {
   color: var(--beread-status-modified);
 }
 
-.beread-vault-mgr-pill.is-warning,
 .beread-asset-feedback.is-error,
 .beread-blocker-notice.is-error,
 .beread-version-pill.is-status.is-error,
@@ -4245,7 +3240,6 @@ html[data-color-mode='dark'] .beread-about-app-icon {
   border-color: transparent;
 }
 
-.beread-vault-mgr-pill.is-git,
 .beread-asset-kind-badge,
 .beread-log-level.is-debug,
 .beread-log-level.is-trace {
@@ -4253,13 +3247,8 @@ html[data-color-mode='dark'] .beread-about-app-icon {
   color: var(--beread-text-secondary);
 }
 
-.beread-vault-mgr-pill.is-git,
 .beread-asset-kind-badge {
   border: 0.5px solid var(--beread-border-subtle);
-}
-
-.beread-vault-mgr-pill.is-git {
-  font-family: var(--beread-font-mono);
 }
 
 /* --------------------------------------------------------------------------
@@ -4267,11 +3256,7 @@ html[data-color-mode='dark'] .beread-about-app-icon {
    -------------------------------------------------------------------------- */
 
 @media (max-width: 640px) {
-  .beread-sync-mode-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .beread-v2a-popover {
+  .beread-vault-popover {
     width: min(320px, calc(100vw - 40px));
   }
 
@@ -4287,6 +3272,10 @@ html[data-color-mode='dark'] .beread-about-app-icon {
   .beread-s3-disconnect-wrap {
     margin-left: 0;
   }
+
+  .beread-ai-oauth-actions {
+    margin-left: 0;
+  }
 }
 
 @media (prefers-reduced-transparency: reduce) {
@@ -4297,12 +3286,6 @@ html[data-color-mode='dark'] .beread-about-app-icon {
 
   .beread-settings-card {
     box-shadow: inset 0 0 0 0.5px var(--beread-border-subtle);
-  }
-
-  .beread-v2a-popover {
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-    background-color: var(--v2a-sheet);
   }
 }
 
@@ -4322,17 +3305,11 @@ html[data-color-mode='dark'] .beread-about-app-icon {
   .beread-s3-advanced-chevron,
   .beread-s3-spin-icon,
   .beread-settings-footer-dot.is-syncing,
-  .beread-v2a-btn,
-  .beread-v2a-header-pin-btn,
-  .beread-v2a-pin-dot,
-  .beread-v2a-trigger,
-  .beread-v2a-trigger-chevron,
-  .beread-v2a-header-icon-btn,
-  .beread-v2a-popover,
-  .beread-v2a-popover-row,
-  .beread-v2a-popover-hover-act,
-  .beread-v2a-choice-pill,
-  .beread-v2a-status-dot.is-syncing,
+  .beread-sync-status-dot.is-syncing,
+  .beread-vault-popover-row,
+  .beread-vault-popover-act,
+  .beread-vault-popover-remove,
+  .beread-vault-popover-add,
   .beread-shortcut-row,
   .beread-shortcut-row-actions,
   .beread-shortcut-action-btn,

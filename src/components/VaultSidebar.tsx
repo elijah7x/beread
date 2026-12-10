@@ -34,6 +34,7 @@ import {
   DatabaseIcon,
   EditPenIcon,
   FileDocIcon,
+  LockClosedIcon,
   MoreHorizontalIcon,
   MoveToFolderIcon,
   NewFolderIcon,
@@ -76,7 +77,9 @@ const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity:
 
 interface VaultSidebarProps {
   open: boolean;
+  settingsOpen?: boolean;
   onResizingChange?: (resizing: boolean) => void;
+  onOpenVaultSettings?: () => void;
 }
 
 type ContextMenuState =
@@ -516,6 +519,7 @@ interface SidebarContextMenuContext {
   isSyncingGit: boolean;
   showS3Controls: boolean;
   isSyncingS3: boolean;
+  isS3LockedE2ee: boolean;
   onCreateInHeader: (mode: 'note' | 'folder') => void;
   onCreateInParent: (mode: 'note' | 'folder', parentDirPath: string) => void;
   onOpenExternal: () => void;
@@ -591,9 +595,13 @@ function buildSidebarContextMenu(
     if (ctx.showS3Controls) {
       items.push(div('header-div-s3'), {
         id: 'header-sync-s3',
-        label: ctx.isSyncingS3 ? 'S3 同步中…' : '立即同步 S3',
-        icon: <SyncIcon size={14} />,
-        disabled: ctx.isSyncingS3,
+        label: ctx.isS3LockedE2ee
+          ? '解锁 S3 端到端加密…'
+          : ctx.isSyncingS3
+            ? 'S3 同步中…'
+            : '立即同步 S3',
+        icon: ctx.isS3LockedE2ee ? <LockClosedIcon size={14} /> : <SyncIcon size={14} />,
+        disabled: !ctx.isS3LockedE2ee && ctx.isSyncingS3,
         onSelect: ctx.onSyncS3,
       });
     }
@@ -945,7 +953,12 @@ const TreeRow: React.FC<TreeRowProps> = React.memo(({
   );
 });
 
-export const VaultSidebar: React.FC<VaultSidebarProps> = ({ open, onResizingChange }) => {
+export const VaultSidebar: React.FC<VaultSidebarProps> = ({
+  open,
+  settingsOpen = false,
+  onResizingChange,
+  onOpenVaultSettings,
+}) => {
   const {
     vaultPath,
     storeVaultName,
@@ -1256,6 +1269,11 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({ open, onResizingChan
     }
     if (!open) clearTransientEditing();
   }, [open, clearTransientEditing]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    setContextMenu(null);
+  }, [settingsOpen]);
 
   useEffect(() => {
     if (!isScratchMode) return;
@@ -1962,6 +1980,10 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({ open, onResizingChan
 
   const handleSyncS3 = async () => {
     setContextMenu(null);
+    if (isS3LockedE2ee) {
+      onOpenVaultSettings?.();
+      return;
+    }
     if (isSyncingS3) return;
     setIsTriggeringS3(true);
     try {
@@ -2097,9 +2119,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({ open, onResizingChan
     if (!showS3Controls) return '';
     if (isSyncingS3) return 'S3 对象存储 · 正在同步…';
     if (isS3LockedE2ee) {
-      return activeS3Status?.lastError
-        ? `S3 对象存储 · ${activeS3Status.lastError}`
-        : 'S3 对象存储 · 端到端加密待解锁 · 请在设置中解锁';
+      return '端到端加密待解锁 · 点击输入密码继续同步';
     }
     if (isS3Error) {
       return activeS3Status?.lastError
@@ -2122,6 +2142,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({ open, onResizingChan
         isSyncingGit,
         showS3Controls,
         isSyncingS3,
+        isS3LockedE2ee,
         onCreateInHeader: handleHeaderCreateClick,
         onCreateInParent: (mode, parentDirPath) => openCreateInParent(mode, parentDirPath, false),
         onOpenExternal: () => { void openScratchFilesFromPicker?.(); },
@@ -2290,7 +2311,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({ open, onResizingChan
                 type="button"
                 className={`beread-s3-sync-btn${isSyncingS3 ? ' is-syncing' : ''}${isS3Error || isS3LockedE2ee ? ' is-error' : ''}${isS3LockedE2ee ? ' is-locked' : ''}`}
                 onClick={() => { void handleSyncS3(); }}
-                disabled={isSyncingS3}
+                disabled={isSyncingS3 && !isS3LockedE2ee}
                 aria-label={s3TooltipText}
                 tabIndex={open ? 0 : -1}
               >
@@ -2300,7 +2321,7 @@ export const VaultSidebar: React.FC<VaultSidebarProps> = ({ open, onResizingChan
                   />
                 </span>
                 <span className="beread-sync-b-layer beread-sync-b-glyph-layer" aria-hidden="true">
-                  <SyncIcon size={13} />
+                  {isS3LockedE2ee ? <LockClosedIcon size={13} /> : <SyncIcon size={13} />}
                 </span>
                 <span className="beread-git-tooltip beread-sync-tooltip" aria-hidden="true">
                   {s3TooltipText}

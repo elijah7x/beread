@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PinIcon } from './ChromeIcons';
+import { useAgentStore } from '../stores/agentStore';
 import { extractDocumentOutline, type OutlineHeadingItem } from '../utils/outlineParser';
 import { HIGHER_OVERLAY_SELECTORS, useOverlayDismiss } from '../utils/overlayUtils';
 import '../styles/outlineAndFind.css';
-import { useAgentStore } from '../stores/agentStore';
 
 export interface OutlineTocProps {
   content: string;
@@ -50,9 +50,9 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
   hidden = false,
 }) => {
   const headings = useMemo(() => extractDocumentOutline(content), [content]);
-  const assistantOpen = useAgentStore((s) => s.assistantOpen);
-  const assistantLayout = useAgentStore((s) => s.assistantLayout);
-  const suppressForFloatingAssistant = assistantOpen && assistantLayout === 'floating';
+  const isFloatingAssistantOpen = useAgentStore(
+    (s) => s.assistantOpen && s.assistantLayout !== 'sidebar'
+  );
 
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
@@ -81,6 +81,13 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
   };
 
   useEffect(() => () => clearCloseTimer(), []);
+
+  useEffect(() => {
+    if (isFloatingAssistantOpen) {
+      clearCloseTimer();
+      setHovered(false);
+    }
+  }, [isFloatingAssistantOpen]);
 
   const activeIdx = useMemo(() => {
     if (headings.length === 0) return -1;
@@ -161,7 +168,7 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
     dismissOnResize: false,
   });
 
-  if (hidden || headings.length < 2) {
+  if (hidden || isFloatingAssistantOpen || headings.length < 2) {
     return null;
   }
 
@@ -197,7 +204,6 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
       ref={railRef}
       className={`beread-outline-rail${isOpen ? ' is-open' : ''}${pinned ? ' is-pinned' : ''}`}
       aria-label="文档目录"
-      aria-hidden={suppressForFloatingAssistant && !isOpen ? true : undefined}
       onMouseEnter={() => setHoverOpen(true)}
       onMouseLeave={handleMouseLeave}
       onFocus={clearCloseTimer}
@@ -209,8 +215,8 @@ const OutlineTocInner: React.FC<OutlineTocProps> = ({
         className="beread-outline-ticks"
         aria-label="展开文档目录"
         aria-expanded={isOpen}
-        aria-hidden={isOpen || suppressForFloatingAssistant}
-        tabIndex={isOpen || suppressForFloatingAssistant ? -1 : 0}
+        aria-hidden={isOpen}
+        tabIndex={isOpen ? -1 : 0}
         onClick={() => setHoverOpen(true)}
       >
         {visibleTicks.map((tick, slot) => (

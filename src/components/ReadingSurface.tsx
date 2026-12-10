@@ -15,7 +15,6 @@ import {
   type DetectedDocumentSegment,
   type MarkdownDocumentSegment,
 } from '../html_blocks/detector';
-import { utf8ByteLength } from '../html_blocks/offsetMapper';
 import {
   collectMarkdownFootnoteRefs,
   createMarkdownProseChunkRenderer,
@@ -38,9 +37,21 @@ import {
   type LineByteIndex,
 } from '../editor/blockMap';
 import {
+  LruCache,
   hydrateRichMediaElement,
   hydrateRichMediaInContainer,
+  tryHydrateRichMediaElementSync,
 } from '../editor/richMedia';
+import {
+  buildHtmlBlockChip,
+  clearNoteEmbedContentCache,
+  decodeHashHeadingSlug,
+  getCachedNoteEmbedContent,
+  resolveVaultWikilinkAsset,
+  safeDecodeUriComponent,
+  setCachedNoteEmbedContent,
+} from '../editor/navigationAndAssets';
+import { stripLeadingFrontmatterBlock } from '../editor/syntaxSpecs';
 import {
   isTauriRuntime,
   readDocument,
@@ -149,12 +160,6 @@ interface TextSelPillState { text: string; startLine?: number; endLine?: number;
 interface SpotlightBox { left: number; top: number; width: number; height: number; }
 interface MarginDotHandle { update: (next: MarginDotState | null) => void; }
 
-const HTML_BLOCK_EXCERPT_LIMIT = 8000;
-const formatHtmlBlockExcerpt = (rawHtml: string): string =>
-  rawHtml.length <= HTML_BLOCK_EXCERPT_LIMIT
-    ? rawHtml
-    : `${rawHtml.slice(0, HTML_BLOCK_EXCERPT_LIMIT)}\n<!-- ... truncated ... -->`;
-
 const clearTimerRef = (ref: React.MutableRefObject<number | null>): void => {
   if (ref.current !== null) {
     window.clearTimeout(ref.current);
@@ -180,41 +185,8 @@ function deleteAllFromSet<T>(set: Set<T>, items: readonly T[]): void {
   for (let i = 0; i < items.length; i++) set.delete(items[i]);
 }
 
-function safeDecodeUriComponent(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
-
-function decodeHashHeadingSlug(rawHref: string): string {
-  const hashIdx = rawHref.indexOf('#');
-  const decodedHash = hashIdx !== -1 ? safeDecodeUriComponent(rawHref.slice(hashIdx + 1)) : '';
-  return decodedHash ? slugifyHeading(decodedHash) : '';
-}
-
 function formatLineLabel(fileName: string, startLine: number, endLine: number): string {
   return startLine === endLine ? `${fileName} L${startLine}` : `${fileName} L${startLine}-${endLine}`;
-}
-
-function buildHtmlBlockChip(
-  activeFilePath: string,
-  slice: HtmlBlockSlice,
-  focusedNodeText?: string | null
-): ContextChip {
-  const fileName = activeFilePath.split('/').pop() ?? activeFilePath;
-  return {
-    id: `html_block:${activeFilePath}:${slice.startLine}-${slice.endLine}:${slice.blockId}`,
-    kind: 'html_block',
-    label: `${fileName} L${slice.startLine}-${slice.endLine}`,
-    path: activeFilePath,
-    startLine: slice.startLine,
-    endLine: slice.endLine,
-    excerpt: formatHtmlBlockExcerpt(slice.rawHtml),
-    rawHtmlByteLen: utf8ByteLength(slice.rawHtml),
-    ...(focusedNodeText ? { focusedNodeText } : {}),
-  };
 }
 
 const isWikilinkAnchor = (el: Element): boolean =>
@@ -222,21 +194,6 @@ const isWikilinkAnchor = (el: Element): boolean =>
 
 const getEnclosingEmbedPath = (el: Element): string | undefined =>
   el.closest('.beread-embed-body')?.closest('.beread-embed-card')?.getAttribute('data-embed-resolved-path') || undefined;
-
-function resolveVaultWikilinkAsset(
-  rawTarget: string,
-  tree: TreeNode[],
-  baseFilePath: string,
-  vaultPath: string
-): string {
-  if (tree.length > 0) {
-    const resolved = resolveWikilinkTarget(rawTarget, '', tree, baseFilePath, vaultPath);
-    if (resolved.exists && resolved.path) {
-      return resolveLocalAssetUrl(resolved.path, baseFilePath, vaultPath);
-    }
-  }
-  return resolveLocalAssetUrl(rawTarget, baseFilePath, vaultPath);
-}
 
 function isVaultNoteResolved(
   rawTarget: string,
@@ -319,13 +276,81 @@ const SPOTLIGHT_ORBIT_RECTS = [
   { className: 'beread-spotlight-orbit-counter beread-spotlight-orbit-silver', strokeWidth: '1.25', strokeDasharray: '8 92' },
 ] as const;
 
-const S1_QUICK_PROMPTS = ['精简表达', '转成要点', '润色清晰'] as const;
+type SpotlightTargetKind = 'prose' | 'html_block' | 'mixed';
+
+interface SpotlightQuickAction {
+  readonly label: string;
+  readonly prompt: string;
+}
+
+const S1_PROSE_QUICK_ACTIONS: readonly SpotlightQuickAction[] = [
+  {
+    label: '精简润色',
+    prompt:
+      '请直接就地修改所选 Markdown 段落：精简并润色文字表达，删去冗余修饰，完整保留原意、链接、行内代码与既有 Markdown 排版标记，不要改动未选中的文档内容。',
+  },
+  {
+    label: '提炼要点',
+    prompt:
+      '请将所选内容提炼为层次清晰的结构化 Markdown 要点列表，直接就地替换原段落，完整保留核心信息与链接，不要改动文档其他部分。',
+  },
+  {
+    label: '转视觉卡',
+    prompt:
+      '请将所选内容转化为自包含的嵌入式 HTML 视觉卡片并直接就地替换写入文档：排版清晰克制，样式全部写在块内内联 <style> 中并使用 var(--beread-*) 语义颜色变量同时适配浅色与深色模式，禁止使用 <script>、内联事件或外链资源，不要改动未选中的文档内容。',
+  },
+  {
+    label: '核查一致性',
+    prompt:
+      '请结合当前文档上下文审阅所选内容，核查是否存在事实或数字前后矛盾、逻辑跳跃、术语不统一或表述歧义；请直接在回复中简明列出发现的问题与修订建议，不要直接改写文档文件。',
+  },
+] as const;
+
+const S1_HTML_QUICK_ACTIONS: readonly SpotlightQuickAction[] = [
+  {
+    label: '精简文案',
+    prompt:
+      '请直接就地修改当前选中的嵌入式 HTML 视觉块：在严格保持当前 HTML 结构、标签层级与样式类不变的前提下，精简并优化块内文字表达，不要改动未选中的文档内容。',
+  },
+  {
+    label: '优化层级',
+    prompt:
+      '请直接就地优化当前选中的嵌入式 HTML 视觉块的排版留白、字重对比与信息层级，保持核心内容不变；样式必须使用块内内联 <style> 与 var(--beread-*) 语义颜色变量兼容浅色与深色模式，禁止包含任何 <script>、内联事件或外链资源，不要改动未选中的文档内容。',
+  },
+  {
+    label: '改对比卡',
+    prompt:
+      '请将当前选中的嵌入式 HTML 视觉块直接就地重构为清晰易读的分栏或结构化对比卡片布局：完整保留全部核心事实与数据，使用内联 <style> 与 var(--beread-*) 语义颜色变量适配浅色与深色主题，禁止包含任何 <script> 或外链资源，不要改动未选中的文档内容。',
+  },
+  {
+    label: '转纯文本',
+    prompt:
+      '请将当前选中的嵌入式 HTML 视觉块无损还原为干净规范的原生 Markdown（按内容自然组织为段落、列表或表格）并直接就地替换，完整保留全部信息，不要改动文档其他部分。',
+  },
+] as const;
+
+const TEXT_SEL_TO_VISUAL_CARD_PROMPT =
+  '请将所选文本、列表或表格转化为自包含的嵌入式 HTML 视觉卡片并直接就地替换写入文档：排版清晰克制，样式写在块内内联 <style> 中并使用 var(--beread-*) 语义颜色变量同时适配浅色与深色主题，禁止使用 <script>、内联事件或外链资源，不要改动未选中的文档内容。';
+
+function resolveSpotlightTargetKind(targets: readonly SpotlightTarget[]): SpotlightTargetKind {
+  if (targets.length === 0) return 'prose';
+  let hasProse = false;
+  let hasHtml = false;
+  for (const target of targets) {
+    if (target.kind === 'html') hasHtml = true;
+    else hasProse = true;
+  }
+  if (hasHtml && !hasProse) return 'html_block';
+  if (hasHtml && hasProse) return 'mixed';
+  return 'prose';
+}
 
 interface SpotlightCapsuleProps {
   top: number;
   isHiddenForResize: boolean;
   headerTitle: string;
   attachedQuote: string;
+  targetKind?: SpotlightTargetKind;
   capsuleTurnId: string | null;
   isCapsuleTurnStreaming: boolean;
   focusSeq: number;
@@ -340,6 +365,7 @@ const SpotlightCapsule = React.memo(function SpotlightCapsule({
   isHiddenForResize,
   headerTitle,
   attachedQuote,
+  targetKind = 'prose',
   capsuleTurnId,
   isCapsuleTurnStreaming,
   focusSeq,
@@ -513,16 +539,16 @@ const SpotlightCapsule = React.memo(function SpotlightCapsule({
         </button>
       </div>
 
-      <div className="beread-s1-capsule-chips">
-        {S1_QUICK_PROMPTS.map((chipPrompt) => (
+      <div className="beread-s1-capsule-chips" data-target-kind={targetKind}>
+        {(targetKind === 'html_block' ? S1_HTML_QUICK_ACTIONS : S1_PROSE_QUICK_ACTIONS).map((action) => (
           <button
-            key={chipPrompt}
+            key={action.label}
             type="button"
             className="beread-s1-capsule-chip"
             disabled={isStreaming}
-            onClick={() => handleSubmit(chipPrompt)}
+            onClick={() => handleSubmit(action.prompt)}
           >
-            {chipPrompt}
+            {action.label}
           </button>
         ))}
       </div>
@@ -639,30 +665,6 @@ function shouldDeferFill(isSameFile: boolean, items: readonly RenderedItem[]): b
 
 const isPlanComplete = (plan: DocumentRenderPlan, fillQueue: ProseFillQueue): boolean =>
   plan.pendingTasks.length === 0 && !plan.deferFill && fillQueue.size === 0;
-
-class LruCache<K, V> {
-  private readonly maxSize: number;
-  private readonly map = new Map<K, V>();
-
-  constructor(maxSize: number) { this.maxSize = maxSize; }
-
-  get(key: K): V | undefined {
-    const value = this.map.get(key);
-    if (value === undefined) return undefined;
-    this.map.delete(key);
-    this.map.set(key, value);
-    return value;
-  }
-
-  set(key: K, value: V): void {
-    if (this.map.has(key)) this.map.delete(key);
-    else if (this.map.size >= this.maxSize) {
-      const oldestKey = this.map.keys().next().value;
-      if (oldestKey !== undefined) this.map.delete(oldestKey);
-    }
-    this.map.set(key, value);
-  }
-}
 
 function getCachedByContent<T>(
   cache: LruCache<string, { content: string; value: T }>,
@@ -786,7 +788,6 @@ function extractDocumentDefinitionsOnce(segments: readonly DetectedDocumentSegme
   return { references, refDefsHash, footnotes, footnoteRefs, footnoteOrder, footnoteDefsHash };
 }
 
-const EMBED_FRONTMATTER_RE = /^(?:\uFEFF)?---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?---[ \t]*(?:\r?\n|$)/;
 const MAX_EMBED_BLOCKS = 10;
 const MAX_EMBED_CHARS = 1600;
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
@@ -865,7 +866,7 @@ function extractEmbedMarkdownExcerpt(
   rawContent: string,
   embedHeading: string
 ): { markdown: string; fullMarkdown: string; truncated: boolean; missingHeading: boolean } {
-  const stripped = rawContent.replace(EMBED_FRONTMATTER_RE, '');
+  const stripped = stripLeadingFrontmatterBlock(rawContent);
   const trimmedHeading = embedHeading.trim();
   const source = trimmedHeading ? sliceEmbedHeadingSection(stripped, trimmedHeading) : stripped;
   if (source === null) return { markdown: '', fullMarkdown: '', truncated: false, missingHeading: true };
@@ -3143,15 +3144,30 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
   const observeProseRichMedia = useCallback(
     (proseEl: HTMLElement, mediaNodes: readonly HTMLElement[]) => {
       if (mediaNodes.length === 0) return;
+      const effectiveMode = getEffectiveRichMediaColorMode();
+      const observerNodes: HTMLElement[] = [];
+      let hasPendingNodes = false;
+      for (const el of mediaNodes) {
+        const hydratedSync = tryHydrateRichMediaElementSync(el, effectiveMode);
+        if (!hydratedSync) {
+          hasPendingNodes = true;
+          observerNodes.push(el);
+        } else if (el.hasAttribute('data-mermaid-src')) {
+          observerNodes.push(el);
+        }
+      }
+      if (observerNodes.length === 0) return;
       if (typeof IntersectionObserver === 'undefined') {
-        const expectedPath = activeFilePathRef.current;
-        void hydrateRichMediaInContainer(proseEl, getEffectiveRichMediaColorMode()).then(() =>
-          keepReadingPlaceIfLive(proseEl, expectedPath)
-        );
+        if (hasPendingNodes) {
+          const expectedPath = activeFilePathRef.current;
+          void hydrateRichMediaInContainer(proseEl, effectiveMode).then(() =>
+            keepReadingPlaceIfLive(proseEl, expectedPath)
+          );
+        }
         return;
       }
       const observer = richMediaObserverRef.current;
-      for (const el of mediaNodes) {
+      for (const el of observerNodes) {
         if (observer) observer.observe(el);
         else pendingObserveRichMediaElsRef.current.add(el);
       }
@@ -3200,6 +3216,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
   if (prevEmbedVaultPathRef.current !== vaultPath) {
     prevEmbedVaultPathRef.current = vaultPath;
     embedContentCacheRef.current = new Map();
+    clearNoteEmbedContentCache();
   }
 
   const hydrateEmbedCards = useCallback(
@@ -3344,11 +3361,22 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
           continue;
         }
 
+        const cachedContent = getCachedNoteEmbedContent(targetPath, targetRev);
+        if (cachedContent !== undefined) {
+          renderResolvedContent(cardEl, bodyEl, targetPath, target, heading, cachedContent);
+          continue;
+        }
+
         const cache = embedContentCacheRef.current;
         const cacheKey = `${targetPath}\0${targetRev}`;
         let loadPromise = cache.get(cacheKey);
         if (!loadPromise) {
-          loadPromise = readDocument(targetPath).then((doc) => doc.content).catch(() => null);
+          loadPromise = readDocument(targetPath)
+            .then((doc) => {
+              setCachedNoteEmbedContent(targetPath, doc.content, targetRev);
+              return doc.content;
+            })
+            .catch(() => null);
           cache.set(cacheKey, loadPromise);
         }
         void loadPromise.then((rawContent) => renderResolvedContent(cardEl, bodyEl, targetPath, target, heading, rawContent));
@@ -3403,6 +3431,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
 
       if (state.fileRevisionSeq === prevState.fileRevisionSeq) return;
       embedContentCacheRef.current = new Map();
+      clearNoteEmbedContentCache();
       const liveCards: HTMLElement[] = [];
       forEachLiveEl(mountedCards, (cardEl) => liveCards.push(cardEl));
       if (liveCards.length === 0) return;
@@ -3706,6 +3735,10 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
     let disposed = false;
     const isDisposed = () => disposed;
     const hydrateAndKeep = (el: HTMLElement, mode: 'light' | 'dark') => {
+      if (tryHydrateRichMediaElementSync(el, mode)) {
+        keepReadingPlaceIfLive(el, activeFilePath, isDisposed);
+        return;
+      }
       void hydrateRichMediaElement(el, mode).then(() => keepReadingPlaceIfLive(el, activeFilePath, isDisposed));
     };
 
@@ -3735,9 +3768,13 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
                 target.classList.contains('beread-mermaid-rendered') &&
                 target.getAttribute('data-mermaid-theme') !== effectiveMode;
               if (target.classList.contains('beread-mermaid-pending') || target.hasAttribute('data-mermaid-stale') || needsThemeUpdate) {
-                target.removeAttribute('data-mermaid-stale');
-                target.classList.add('beread-mermaid-pending');
-                hydrateAndKeep(target, effectiveMode);
+                if (tryHydrateRichMediaElementSync(target, effectiveMode)) {
+                  keepReadingPlaceIfLive(target, activeFilePath, isDisposed);
+                } else {
+                  target.removeAttribute('data-mermaid-stale');
+                  target.classList.add('beread-mermaid-pending');
+                  hydrateAndKeep(target, effectiveMode);
+                }
               }
             } else {
               visibleMermaidElsRef.current.delete(target);
@@ -3798,10 +3835,18 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
           el.getAttribute('data-mermaid-theme') === effectiveColorMode;
         if (upToDate) { el.removeAttribute('data-mermaid-stale'); continue; }
         if (!hasObserver) {
+          if (tryHydrateRichMediaElementSync(el, effectiveColorMode)) {
+            keepReadingPlaceIfLive(el, activeFilePath, isDisposed);
+            continue;
+          }
           el.removeAttribute('data-mermaid-stale');
           el.classList.add('beread-mermaid-pending');
           needsBatchHydrate = true;
         } else if (visibleMermaidElsRef.current.has(el)) {
+          if (tryHydrateRichMediaElementSync(el, effectiveColorMode)) {
+            keepReadingPlaceIfLive(el, activeFilePath, isDisposed);
+            continue;
+          }
           el.removeAttribute('data-mermaid-stale');
           el.classList.add('beread-mermaid-pending');
           void hydrateRichMediaElement(el, effectiveColorMode).then(() =>
@@ -5361,12 +5406,15 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
         const lineRange = resolveSelectionLineRange(range, useVaultStore.getState().content, getLiveLineByteIndex());
         const articleRect = articleEl.getBoundingClientRect();
         const relTop = rect.top - articleRect.top;
+        const pillHalfWidth = Math.min(126, Math.max(0, articleRect.width / 2));
         setTextSelPill({
           text: trimmed,
           startLine: lineRange?.startLine,
           endLine: lineRange?.endLine,
           top: Math.round(relTop >= 44 ? relTop - 38 : rect.bottom - articleRect.top + 8),
-          left: Math.round(Math.max(84, Math.min(articleRect.width - 84, rect.left + rect.width / 2 - articleRect.left))),
+          left: Math.round(
+            Math.max(pillHalfWidth, Math.min(articleRect.width - pillHalfWidth, rect.left + rect.width / 2 - articleRect.left))
+          ),
           anchorBottom: Math.round(rect.bottom - articleRect.top + 12),
         });
       });
@@ -6465,6 +6513,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
     spotlightTargets.length > 0
       ? `修改选中 ${spotlightTargets.length} 个块 · 参考当前文档`
       : '已划选文字 · 参考当前文档';
+  const capsuleTargetKind = resolveSpotlightTargetKind(spotlightTargets);
 
   const activeSpotlightBox =
     isEdgeResizing && liveEdgeBoxRef.current ? liveEdgeBoxRef.current : spotlightBox;
@@ -6646,6 +6695,14 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
               >
                 解释
               </button>
+              <span className="beread-text-sel-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="beread-text-sel-btn"
+                onClick={() => handleTextSelectionAction(TEXT_SEL_TO_VISUAL_CARD_PROMPT)}
+              >
+                转视觉卡
+              </button>
             </div>
           )}
 
@@ -6656,6 +6713,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
                 isHiddenForResize={isEdgeResizing || isLassoDragging}
                 headerTitle={capsuleHeaderTitle}
                 attachedQuote={attachedQuote}
+                targetKind={capsuleTargetKind}
                 capsuleTurnId={capsuleActiveTurnId}
                 isCapsuleTurnStreaming={isCapsuleTurnStreaming}
                 focusSeq={capsuleFocusSeq}

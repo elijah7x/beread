@@ -5,6 +5,7 @@ import typescript from 'highlight.js/lib/languages/typescript';
 import json from 'highlight.js/lib/languages/json';
 import bash from 'highlight.js/lib/languages/bash';
 import markdown from 'highlight.js/lib/languages/markdown';
+import { LruCache } from './richMedia';
 
 const EAGER_LANGUAGES: Record<string, LanguageFn> = {
   javascript,
@@ -126,6 +127,37 @@ export const SUPPORTED_HLJS_LANGUAGES: readonly string[] = [
 
 const SUPPORTED_HLJS_LANGUAGE_SET = new Set<string>(SUPPORTED_HLJS_LANGUAGES);
 const inFlightLoads = new Map<string, Promise<boolean>>();
+const MAX_CACHED_HLJS_CHARS = 50_000;
+const HLJS_HTML_CACHE_MAX = 256;
+const hljsHtmlCache = new LruCache<string, string>(HLJS_HTML_CACHE_MAX);
+
+export function highlightCodeHtmlCached(
+  code: string,
+  lang: string
+): string | null {
+  if (code.length > MAX_CACHED_HLJS_CHARS) {
+    return null;
+  }
+  const canonical = normalizeHljsLanguage(lang);
+  if (!canonical || !hljs.getLanguage(canonical)) {
+    return null;
+  }
+  const cacheKey = `${canonical}\0${code}`;
+  const cached = hljsHtmlCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  try {
+    const highlighted = hljs.highlight(code, {
+      language: canonical,
+      ignoreIllegals: true,
+    }).value;
+    hljsHtmlCache.set(cacheKey, highlighted);
+    return highlighted;
+  } catch {
+    return null;
+  }
+}
 
 export function normalizeHljsLanguage(lang: string): string | null {
   const trimmed = lang.trim().toLowerCase();

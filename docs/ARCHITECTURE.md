@@ -33,13 +33,14 @@ BeRead 的核心场景是：**本地 AI Agent 在磁盘上生成并修改包含�
 flowchart LR
     subgraph Disk["本地文件系统 (Plain .md Source of Truth)"]
         Vault["Vault 文件夹 (*.md, assets/)"]
-        SnapStore[".beread/snapshots/"]
+        SnapStore["AppSupport/turn-snapshots/ (增量内容寻址快照)"]
     end
 
     subgraph Rust["src-tauri (Rust Backend / tokio)"]
         FS["fs (原子读写 / 路径沙箱)"]
         Watcher["watcher (FSEvents + 去抖)"]
-        Bridge["agent_bridge (ACP / JSON-RPC)"]
+        Bridge["agent_bridge (三层 AI 路由 / CLI / ACP)"]
+        Builtin["builtin_agent (HTTPS 流式 + 4 手术刀工具)"]
         Sync["sync (iCloud / Git / R2 E2EE)"]
         Snaps["snapshots (Pre-AI-Turn 快照)"]
     end
@@ -52,17 +53,28 @@ flowchart LR
         Themes["themes (quiet-md 视觉与 Token 桥接)"]
     end
 
-    subgraph Agents["外部 AI Agent 进程"]
-        CC["Claude Code"]
-        Codex["Codex CLI"]
-        OC["OpenCode / ACP Agents"]
+    subgraph LLM["直连模型端点 (内置助手)"]
+        DirectLLM["OpenRouter (PKCE) / BYOK API / 本地 Ollama"]
+    end
+
+    subgraph Agents["外部 AI Agent 进程 (本地主力 CLI/App + 自定义 ACP)"]
+        CC["Claude Code (CLI)"]
+        Codex["Codex (CLI)"]
+        Agy["Agy (CLI)"]
+        Pi["pi (CLI)"]
+        DSH["DSH (CLI)"]
+        Tivano["Tivano"]
+        CustomACP["自定义 ACP 助手 (JSON-RPC stdio)"]
     end
 
     Vault <--> FS
     Vault --> Watcher
     SnapStore <--> Snaps
     FS <--> Sync
-    Bridge <-->|"stdio (ACP / NDJSON)"| Agents
+    Bridge <--> Builtin
+    Builtin <-->|"HTTPS 流式"| DirectLLM
+    Builtin -->|"受限 4 工具走 fs/surgical"| FS
+    Bridge <-->|"stdio (CLI Stream / ACP JSON-RPC)"| Agents
     Agents -->|"直接读写 Vault .md"| Vault
 
     Rust <-->|"Tauri IPC (Commands + Typed Channel)"| WebView
@@ -74,9 +86,9 @@ flowchart LR
 ```
 
 ### 分层职责边界
-- **磁盘层（Single Source of Truth）**：所有文档始终是纯文本 `.md`，无专有数据库锁定。外部 CLI Agent 与用户通过同一份磁盘文件协作。
-- **Rust 后端层**：负责所有高权限/高并发/IO 密集操作——原子文件读写、FSEvents 监听与自写抑制、外部 Agent 子进程托管与流式事件转发、AI 轮次前快照、以及渐进式同步引擎。
-- **WebView 前端层**：纯表现与交互协调层——Markdown 渲染与编辑、HTML 块 AST 解析与 Shadow DOM 隔离渲染、无标签文本节点编辑及精确字节增量计算、AI 侧边栏流式呈现与 Diff 审阅 UI。
+- **磁盘层（Single Source of Truth）**：所有文档始终是纯文本 `.md`，无专有数据库锁定。外部 CLI/ACP Agent、内置微内核与用户通过同一份磁盘文件协作。
+- **Rust 后端层**：负责所有高权限/高并发/IO 密集操作——原子文件读写、FSEvents 监听与自写抑制、三层无锁定 AI 接入路由（零门槛 `BeRead 内置助手` 微内核、本地主力 CLI/App 子进程托管与开放长尾 `自定义 ACP 助手` 桥接）、流式事件转发、AI 轮次前快照、以及渐进式同步引擎。
+- **WebView 前端层**：纯表现与交互协调层——Markdown 渲染与编辑、HTML 块 AST 解析与 Shadow DOM 隔离渲染、无标签文本节点编辑及精确字节增量计算、阅读画布聚光灯胶囊上下文快捷动作、AI 侧边栏流式呈现与 Diff 审阅 UI。
 
 ---
 
@@ -100,12 +112,8 @@ beread/
 │       │   ├── mod.rs
 │       │   ├── debouncer.rs            # 150-250ms FSEvents 事件合并与去抖
 │       │   └── suppression.rs          # 自写 SHA-256 摘要与租约窗口抑制表
-│       ├── agent_bridge/               # AI Agent 通信桥
-│       │   ├── mod.rs
-│       │   ├── adapter.rs              # Provider-Neutral AgentAdapter trait
-│       │   ├── process.rs              # tokio 子进程托管、PATH 探测、优雅退出
-│       │   ├── acp.rs                  # ACP / JSON-RPC 2.0 NDJSON 编解码
-│       │   └── direct_lane.rs          # 可选直连 LLM API 低延迟微编辑通道
+│       ├── agent_bridge.rs             # Provider-Neutral AI 通信桥：主力 CLI/App + 自定义 ACP (JSON-RPC stdio) + 统一事件流
+│       ├── builtin_agent.rs            # 零门槛内置微内核助手：Rust 流式 HTTPS (OpenRouter PKCE / BYOK / Ollama) + 4 个受限文档手术刀工具
 │       ├── snapshots/                  # 回滚与 Diff 快照层
 │       │   ├── mod.rs
 │       │   ├── store.rs                # Pre-AI-Turn 基准内容保存与 LRU 淘汰
@@ -246,4 +254,4 @@ stateDiagram-v2
 
 - **最小文件系统作用域**：Rust `fs::vault` 对所有来自前端的路径参数执行 `canonicalize()` 校验，强制要求目标路径位于当前已打开 Vault 根目录之内（`.beread/` 内部快照目录除外），阻断 `../` 与符号链接逃逸。
 - **CSP（Content Security Policy）**：`tauri.conf.json` 配置严格 CSP，禁止前端加载未授权远程脚本 (`script-src 'self'`)；AI 生成的 HTML 块默认处于静态沙箱化 Shadow DOM 中（详见 [HTML_BLOCK_EDITING.md](./design/HTML_BLOCK_EDITING.md)）。
-- **IPC 契约分离**：Agent 子进程管理、凭证读取（macOS Keychain）与加解密密钥全部留在 Rust 后端内存，前端 TypeScript 永不接触 API Key 明文或拥有任意 Shell 执行权限。
+- **IPC 契约与凭证隔离**：Agent 子进程管理、内置微内核 HTTPS 请求与加解密密钥全部留在 Rust 后端。`BeRead 内置助手` 的 OpenRouter OAuth PKCE 令牌与 BYOK API Key 仅存储在本地应用数据目录（`app_support_dir()`）下权限为 `0600` 的独立文件中，**永不写入 Vault 目录**；内置微内核仅开放 `read_doc`、`search_vault`、`surgical_edit`、`upsert_html_block` 4 个受 Vault 路径沙箱约束的文档手术刀工具，**绝不开放任意 Shell 执行**，前端 TypeScript 同样不拥有任意 Shell 执行权限。

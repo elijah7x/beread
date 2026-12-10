@@ -6,7 +6,9 @@ import { EditorSelection, EditorState, Text } from '@codemirror/state';
 import { EditorView, keymap, type WidgetType } from '@codemirror/view';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { useVaultStore } from '../../stores/vaultStore';
-import { classifyMediaKind, parseMediaEmbedMeta } from '../richMedia';
+import hljs, { highlightCodeHtmlCached } from '../hljs';
+import { setCachedNoteEmbedContent } from '../navigationAndAssets';
+import { classifyMediaKind, parseMediaEmbedMeta, renderKatexToHtml } from '../richMedia';
 import {
   blockWidgetsBlocksFacet,
   createBlockWidgetsExtension,
@@ -2390,5 +2392,130 @@ describe('incremental inline state, per-file embed revisions, media heights/wrap
     expect(cmLines[13]?.classList.contains('beread-lp-h1')).toBe(false);
     expect(cmLines[13]?.classList.contains('beread-lp-h2')).toBe(false);
     expect(cmLines[14]?.querySelector('.beread-lp-hr-widget')).not.toBeNull();
+  });
+
+  it('renders inline math synchronously from the shared richMedia KaTeX cache without pending state', async () => {
+    const tex = 'a^2 + b^2 = c^2';
+    const warmed = await renderKatexToHtml(tex, false);
+    expect(warmed.error).toBeUndefined();
+    expect(warmed.html).toContain('katex');
+
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: 'Intro\n\nFormula $$' + tex + '$$ and $' + tex + '$ end',
+        selection: EditorSelection.cursor(0),
+        extensions: [
+          markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
+          createInlineLivePreviewExtension({
+            resolveAssetUrl: (s) => s,
+            onLinkClick: vi.fn(),
+            getColorMode: () => 'light',
+          }),
+        ],
+      }),
+    });
+    mountedViews.push(view);
+
+    const mathNodes = Array.from(parent.querySelectorAll<HTMLElement>('.beread-lp-math-inline'));
+    expect(mathNodes.length).toBe(2);
+    for (const node of mathNodes) {
+      expect(node.classList.contains('beread-math-rendered')).toBe(true);
+      expect(node.classList.contains('beread-math-pending')).toBe(false);
+      expect(node.querySelector('.katex')).not.toBeNull();
+    }
+  });
+
+  it('reuses shared highlightCodeHtmlCached output without re-highlighting warm code blocks', () => {
+    const code = 'const warmSharedCacheToken = 123;';
+    const warmed = highlightCodeHtmlCached(code, 'typescript');
+    expect(warmed).not.toBeNull();
+    expect(warmed).toContain('hljs-keyword');
+
+    const hljsSpy = vi.spyOn(hljs, 'highlight');
+    onTestFinished(() => hljsSpy.mockRestore());
+
+    const docText = ['Intro', '', '```ts', code, '```', ''].join('\n');
+    const parent = document.createElement('div');
+    document.body.appendChild(parent);
+    const view = new EditorView({
+      parent,
+      state: EditorState.create({
+        doc: docText,
+        selection: EditorSelection.cursor(0),
+        extensions: [
+          markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
+          createInlineLivePreviewExtension({
+            resolveAssetUrl: (s) => s,
+            onLinkClick: vi.fn(),
+            getColorMode: () => 'light',
+          }),
+        ],
+      }),
+    });
+    mountedViews.push(view);
+
+    expect(parent.querySelector('.hljs-keyword')?.textContent).toBe('const');
+    expect(hljsSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders note embed previews synchronously from shared navigationAndAssets cache and strips frontmatter', () => {
+    const prev = useVaultStore.getState();
+    const targetPath = '/DemoVault/SharedCachedNote.md';
+    const currentPath = '/DemoVault/CurrentEditorNote.md';
+
+    try {
+      setCachedNoteEmbedContent(
+        targetPath,
+        '---\ntitle: Frontmatter Secret\n---\n\nShared cached embed excerpt',
+        4
+      );
+      useVaultStore.setState({
+        vaultPath: '/DemoVault',
+        activePath: currentPath,
+        tree: [
+          { name: 'CurrentEditorNote.md', path: currentPath, isDir: false },
+          { name: 'SharedCachedNote.md', path: targetPath, isDir: false },
+        ],
+        tabDocs: {},
+        fileRevisionByPath: { [targetPath]: 4 },
+      });
+
+      const docText = 'Intro\n\n![[SharedCachedNote]]\n\nTail';
+      const parent = document.createElement('div');
+      document.body.appendChild(parent);
+      const view = new EditorView({
+        parent,
+        state: EditorState.create({
+          doc: docText,
+          selection: EditorSelection.cursor(docText.length),
+          extensions: [
+            markdown({ base: markdownLanguage, extensions: [{ remove: ['SetextHeading'] }] }),
+            createInlineLivePreviewExtension({
+              resolveAssetUrl: (s) => s,
+              onLinkClick: vi.fn(),
+              getColorMode: () => 'light',
+            }),
+          ],
+        }),
+      });
+      mountedViews.push(view);
+
+      const card = parent.querySelector<HTMLElement>('.beread-lp-embed-card');
+      expect(card).not.toBeNull();
+      expect(card!.querySelector('.beread-embed-loading')).toBeNull();
+      expect(card!.textContent).toContain('Shared cached embed excerpt');
+      expect(card!.textContent).not.toContain('Frontmatter Secret');
+    } finally {
+      useVaultStore.setState({
+        vaultPath: prev.vaultPath,
+        activePath: prev.activePath,
+        tree: prev.tree,
+        tabDocs: prev.tabDocs,
+        fileRevisionByPath: prev.fileRevisionByPath,
+      });
+    }
   });
 });

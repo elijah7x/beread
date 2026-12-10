@@ -388,9 +388,16 @@ fn legacy_session_file_path(
 }
 
 fn remove_legacy_session_file_if_matching(sessions_dir: &Path, session_id: &str) {
-    let Ok(Some((_, legacy_path))) = legacy_session_file_path(sessions_dir, session_id) else {
+    let Ok((canonical_name, _)) = safe_session_file_path(sessions_dir, session_id) else {
         return;
     };
+    let Ok(Some((legacy_name, legacy_path))) = legacy_session_file_path(sessions_dir, session_id)
+    else {
+        return;
+    };
+    if legacy_name.eq_ignore_ascii_case(&canonical_name) {
+        return;
+    }
     let Ok(meta) = std_fs::symlink_metadata(&legacy_path) else { return };
     if !is_regular_non_symlink(&meta) {
         return;
@@ -463,6 +470,7 @@ fn write_session_file_if_changed(
         if meta.len() == payload.len() as u64
             && std_fs::read(&session_path).ok().as_deref() == Some(payload.as_slice())
         {
+            remove_legacy_session_file_if_matching(&sessions_dir, &session.id);
             return Ok(file_name);
         }
     }
@@ -512,21 +520,26 @@ fn build_index_from_store_data(data: &VaultChatStoreData) -> VaultChatIndex {
     }
 }
 
-fn quarantine_corrupt_session_file(sessions_dir: &Path, path: &Path, file_name: &str) -> Option<String> {
+fn quarantine_corrupt_file(
+    parent_dir: &Path,
+    path: &Path,
+    file_name: &str,
+    label: &str,
+) -> Option<String> {
     for attempt in 0..64u32 {
         let suffix = if attempt == 0 {
             ".corrupt".to_string()
         } else {
             format!(".corrupt-{attempt}")
         };
-        let candidate = sessions_dir.join(format!("{file_name}{suffix}"));
+        let candidate = parent_dir.join(format!("{file_name}{suffix}"));
         if std_fs::symlink_metadata(&candidate).is_ok() {
             continue;
         }
         return match std_fs::rename(path, &candidate) {
             Ok(()) => {
                 log::warn!(
-                    "chat_sessions: quarantined corrupt session file {} -> {}",
+                    "chat_sessions: quarantined corrupt {label} {} -> {}",
                     path.display(),
                     candidate.display()
                 );
@@ -534,7 +547,7 @@ fn quarantine_corrupt_session_file(sessions_dir: &Path, path: &Path, file_name: 
             }
             Err(err) => {
                 log::warn!(
-                    "chat_sessions: failed to quarantine corrupt session file {}, preserving in place: {err}",
+                    "chat_sessions: failed to quarantine corrupt {label} {}, preserving in place: {err}",
                     path.display()
                 );
                 Some(file_name.to_string())
@@ -542,6 +555,14 @@ fn quarantine_corrupt_session_file(sessions_dir: &Path, path: &Path, file_name: 
         };
     }
     Some(file_name.to_string())
+}
+
+fn quarantine_corrupt_session_file(
+    sessions_dir: &Path,
+    path: &Path,
+    file_name: &str,
+) -> Option<String> {
+    quarantine_corrupt_file(sessions_dir, path, file_name, "session file")
 }
 
 fn recover_sessions_from_dir(
@@ -652,7 +673,6 @@ fn write_full_vault_layout(
     let index = build_index_from_store_data(data);
     write_index_file(vault_dir, &index)?;
     remove_stale_session_files(&vault_dir.join(SESSIONS_SUBDIR), &expected_filenames);
-    remove_regular_file_if_exists(&vault_dir.join(LEGACY_STORE_FILENAME));
     Ok(index)
 }
 
@@ -713,13 +733,15 @@ fn read_session_file_outcome(
         return Ok(outcome);
     }
     if let Some((legacy_name, legacy_path)) = legacy_session_file_path(sessions_dir, session_id)? {
-        if let Some(outcome) = read_single_session_candidate(
-            sessions_dir,
-            &legacy_name,
-            &legacy_path,
-            Some(session_id),
-        )? {
-            return Ok(outcome);
+        if !legacy_name.eq_ignore_ascii_case(&file_name) {
+            if let Some(outcome) = read_single_session_candidate(
+                sessions_dir,
+                &legacy_name,
+                &legacy_path,
+                Some(session_id),
+            )? {
+                return Ok(outcome);
+            }
         }
     }
     Ok(ReadSessionOutcome::MissingOrQuarantined)
@@ -756,10 +778,11 @@ fn read_vault_index_file(index_path: &Path) -> Result<IndexReadResult, CommandEr
 }
 
 fn read_legacy_store_file(
-    legacy_path: &Path,
+    vault_dir: &Path,
 ) -> Result<Option<VaultChatStoreData>, CommandError> {
+    let legacy_path = vault_dir.join(LEGACY_STORE_FILENAME);
     if inspect_regular_file(
-        legacy_path,
+        &legacy_path,
         "Unsafe chat session store path",
         "Failed to inspect chat session store",
     )?
@@ -767,16 +790,51 @@ fn read_legacy_store_file(
     {
         return Ok(None);
     }
-    let raw = std_fs::read(legacy_path)
+    let raw = std_fs::read(&legacy_path)
         .map_err(|e| CommandError::io("Failed to read chat session store", e))?;
     match serde_json::from_slice::<VaultChatStoreData>(&raw) {
         Ok(data) => Ok(Some(data)),
         Err(err) => {
             log::warn!(
-                "chat_sessions: failed to parse {}, returning empty store: {err}",
+                "chat_sessions: failed to parse {}, quarantining legacy store: {err}",
                 legacy_path.display()
             );
+            let _ = quarantine_corrupt_file(
+                vault_dir,
+                &legacy_path,
+                LEGACY_STORE_FILENAME,
+                "legacy store file",
+            );
             Ok(None)
+        }
+    }
+}
+
+fn retire_legacy_store_file(vault_dir: &Path) {
+    let legacy_path = vault_dir.join(LEGACY_STORE_FILENAME);
+    let Ok(meta) = std_fs::symlink_metadata(&legacy_path) else {
+        return;
+    };
+    if !is_regular_non_symlink(&meta) {
+        return;
+    }
+    match std_fs::read(&legacy_path) {
+        Ok(raw) if serde_json::from_slice::<VaultChatStoreData>(&raw).is_ok() => {
+            let _ = std_fs::remove_file(&legacy_path);
+        }
+        Ok(_) => {
+            let _ = quarantine_corrupt_file(
+                vault_dir,
+                &legacy_path,
+                LEGACY_STORE_FILENAME,
+                "legacy store file",
+            );
+        }
+        Err(err) => {
+            log::warn!(
+                "chat_sessions: failed to read {} during cleanup, preserving in place: {err}",
+                legacy_path.display()
+            );
         }
     }
 }
@@ -785,11 +843,17 @@ fn persist_recovered_layout(
     vault_dir: &Path,
     data: &VaultChatStoreData,
     preserved: Option<&HashSet<String>>,
+    remove_legacy_store: bool,
     strict_write: bool,
     warn_ctx: &str,
 ) -> Result<(), CommandError> {
     match write_full_vault_layout(vault_dir, data, preserved) {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            if remove_legacy_store {
+                remove_regular_file_if_exists(&vault_dir.join(LEGACY_STORE_FILENAME));
+            }
+            Ok(())
+        }
         Err(err) if strict_write => Err(err),
         Err(err) => {
             log::warn!("chat_sessions: {warn_ctx}: {err}");
@@ -803,37 +867,26 @@ fn recover_or_migrate_vault_store(
     sessions_dir: &Path,
     normalized: String,
     now_ms: u64,
-    allow_legacy_store: bool,
+    reset_corrupt_index: bool,
     strict_write: bool,
 ) -> Result<VaultChatStoreData, CommandError> {
-    if allow_legacy_store {
-        if let Some(parsed) = read_legacy_store_file(&vault_dir.join(LEGACY_STORE_FILENAME))? {
-            let (pruned, _) = prune_chat_store(parsed, normalized, now_ms);
-            persist_recovered_layout(
-                vault_dir,
-                &pruned,
-                None,
-                strict_write,
-                "failed to migrate legacy store.json on load",
-            )?;
-            return Ok(pruned);
-        }
-    }
+    let (mut recovered, preserved) = recover_sessions_from_dir(sessions_dir)?;
+    let legacy_store = read_legacy_store_file(vault_dir)?;
 
-    let (recovered, preserved) = recover_sessions_from_dir(sessions_dir)?;
-    if recovered.is_empty() {
+    if recovered.is_empty() && legacy_store.is_none() {
         let empty = VaultChatStoreData {
             version: CHAT_STORE_VERSION,
             vault_path: normalized,
             active_session_id: None,
             sessions: Vec::new(),
         };
-        if !allow_legacy_store {
+        if reset_corrupt_index {
             // `index.json` was corrupt and no sessions survived; repair index deterministically.
             persist_recovered_layout(
                 vault_dir,
                 &empty,
                 Some(&preserved),
+                false,
                 strict_write,
                 "failed to reset corrupt index on load",
             )?;
@@ -841,10 +894,49 @@ fn recover_or_migrate_vault_store(
         return Ok(empty);
     }
 
+    let (version, active_session_id, remove_legacy_store, warn_ctx) =
+        if let Some(legacy) = legacy_store {
+            let active = legacy
+                .active_session_id
+                .or_else(|| recovered.first().map(|s| s.id.clone()));
+            let version = if legacy.version == 0 {
+                CHAT_STORE_VERSION
+            } else {
+                legacy.version
+            };
+            let mut merged_by_id: BTreeMap<String, PersistedChatSession> = BTreeMap::new();
+            for sess in recovered {
+                merged_by_id.insert(sess.id.clone(), sess);
+            }
+            for sess in legacy.sessions {
+                match merged_by_id.get(&sess.id) {
+                    Some(existing) if existing.updated_at >= sess.updated_at => {}
+                    _ => {
+                        merged_by_id.insert(sess.id.clone(), sess);
+                    }
+                }
+            }
+            recovered = merged_by_id.into_values().collect();
+            (
+                version,
+                active,
+                true,
+                "failed to migrate legacy store.json on load",
+            )
+        } else {
+            let active = recovered.first().map(|s| s.id.clone());
+            (
+                CHAT_STORE_VERSION,
+                active,
+                false,
+                "failed to persist recovered store on load",
+            )
+        };
+
     let assembled = VaultChatStoreData {
-        version: CHAT_STORE_VERSION,
+        version,
         vault_path: normalized.clone(),
-        active_session_id: recovered.first().map(|s| s.id.clone()),
+        active_session_id,
         sessions: recovered,
     };
     let (pruned, _) = prune_chat_store(assembled, normalized, now_ms);
@@ -852,8 +944,9 @@ fn recover_or_migrate_vault_store(
         vault_dir,
         &pruned,
         Some(&preserved),
+        remove_legacy_store,
         strict_write,
-        "failed to persist recovered store on load",
+        warn_ctx,
     )?;
     Ok(pruned)
 }
@@ -871,12 +964,12 @@ fn load_vault_chat_sessions_in_dir(
         IndexReadResult::Loaded(idx) => idx,
         IndexReadResult::Corrupt => {
             return recover_or_migrate_vault_store(
-                &vault_dir, &sessions_dir, normalized, now_ms, false, false,
+                &vault_dir, &sessions_dir, normalized, now_ms, true, false,
             );
         }
         IndexReadResult::NotFound => {
             return recover_or_migrate_vault_store(
-                &vault_dir, &sessions_dir, normalized, now_ms, true, false,
+                &vault_dir, &sessions_dir, normalized, now_ms, false, false,
             );
         }
     };
@@ -925,6 +1018,7 @@ fn save_vault_chat_sessions_in_dir(
     ensure_vault_session_dirs(sessions_root, &vault_dir)?;
     let (pruned, _) = prune_chat_store(data, normalized, now_ms);
     write_full_vault_layout(&vault_dir, &pruned, None)?;
+    retire_legacy_store_file(&vault_dir);
     Ok(pruned)
 }
 
@@ -950,7 +1044,7 @@ fn save_vault_chat_session_in_dir(
             &sessions_dir,
             normalized.clone(),
             now_ms,
-            matches!(read_res, IndexReadResult::NotFound),
+            matches!(read_res, IndexReadResult::Corrupt),
             true,
         )?),
     };
@@ -1071,10 +1165,44 @@ where
         })?
 }
 
+fn reconcile_session_revert_flags(
+    data: &mut VaultChatStoreData,
+    available_turn_ids: &HashSet<String>,
+) {
+    for session in &mut data.sessions {
+        for message in &mut session.messages {
+            let Some(obj) = message.as_object_mut() else {
+                continue;
+            };
+            if obj.get("canRevert").and_then(serde_json::Value::as_bool) != Some(true) {
+                continue;
+            }
+            let turn_available = obj
+                .get("turnId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|tid| available_turn_ids.contains(tid));
+            if !turn_available {
+                obj.insert("canRevert".to_string(), serde_json::Value::Bool(false));
+            }
+        }
+    }
+}
+
 #[tauri::command]
-pub async fn load_vault_chat_sessions(vault_path: String) -> Result<VaultChatStoreData, CommandError> {
+pub async fn load_vault_chat_sessions(
+    vault_path: String,
+    snapshots: tauri::State<'_, crate::snapshots::SnapshotStore>,
+) -> Result<VaultChatStoreData, CommandError> {
+    let store = snapshots.inner().clone();
     run_blocking(move || {
-        load_vault_chat_sessions_in_dir(&sessions_root_dir(), &vault_path, current_time_ms())
+        let mut loaded =
+            load_vault_chat_sessions_in_dir(&sessions_root_dir(), &vault_path, current_time_ms())?;
+        let available =
+            crate::snapshots::available_turn_ids_for_vault(&store, Path::new(&loaded.vault_path));
+        reconcile_session_revert_flags(&mut loaded, &available);
+        Ok(loaded)
     })
     .await
 }
@@ -1349,53 +1477,46 @@ mod tests {
     }
 
     #[test]
-    fn per_session_save_only_touches_target_and_migrates_legacy_store() {
+    fn per_session_save_only_touches_target_sanitizes_ids_and_enforces_cap() {
         let sessions_tmp = TempDir::new().unwrap();
         let vault_tmp = TempDir::new().unwrap();
         let vault_str = vault_tmp.path().to_string_lossy().into_owned();
         let now_ms = 2_100_000_000_000u64;
 
-        // 1. Seed a legacy monolithic store.json (2 live + 1 expired) without index.json.
+        // 1. Seed 2 live sessions + 1 expired session via canonical save.
         let (normalized, vault_dir) = vault_session_dir(sessions_tmp.path(), &vault_str).unwrap();
-        std_fs::create_dir_all(&vault_dir).unwrap();
-        let legacy_path = vault_dir.join(LEGACY_STORE_FILENAME);
-        let legacy_payload = VaultChatStoreData {
+        let initial_payload = VaultChatStoreData {
             version: CHAT_STORE_VERSION,
-            vault_path: normalized.clone(),
-            active_session_id: Some("legacy-1".to_string()),
+            vault_path: normalized,
+            active_session_id: Some("sess-1".to_string()),
             sessions: vec![
-                make_session("legacy-1", now_ms - 10_000),
-                make_session("legacy-2", now_ms - 5_000),
-                make_session("legacy-expired", now_ms - MAX_CHAT_SESSION_AGE_MS - 1_000),
+                make_session("sess-1", now_ms - 10_000),
+                make_session("sess-2", now_ms - 5_000),
+                make_session("sess-expired", now_ms - MAX_CHAT_SESSION_AGE_MS - 1_000),
             ],
         };
-        std_fs::write(&legacy_path, serde_json::to_vec(&legacy_payload).unwrap()).unwrap();
-        assert!(legacy_path.is_file());
-        assert!(!vault_dir.join(INDEX_FILENAME).exists());
-
-        // Transparently load & migrate legacy store.json -> index.json + sessions/<id>.json.
-        let migrated =
-            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &vault_str, now_ms).unwrap();
-        assert_eq!(migrated.sessions.len(), 2);
-        assert_eq!(migrated.sessions[0].id, "legacy-2");
-        assert_eq!(migrated.sessions[1].id, "legacy-1");
-        assert_eq!(migrated.active_session_id.as_deref(), Some("legacy-1"));
+        let saved =
+            save_vault_chat_sessions_in_dir(sessions_tmp.path(), &vault_str, initial_payload, now_ms)
+                .unwrap();
+        assert_eq!(saved.sessions.len(), 2);
+        assert_eq!(saved.sessions[0].id, "sess-2");
+        assert_eq!(saved.sessions[1].id, "sess-1");
+        assert_eq!(saved.active_session_id.as_deref(), Some("sess-1"));
         assert!(vault_dir.join(INDEX_FILENAME).is_file());
         let s1_path = vault_dir
             .join(SESSIONS_SUBDIR)
-            .join(sanitize_session_filename("legacy-1").unwrap());
+            .join(sanitize_session_filename("sess-1").unwrap());
         let s2_path = vault_dir
             .join(SESSIONS_SUBDIR)
-            .join(sanitize_session_filename("legacy-2").unwrap());
+            .join(sanitize_session_filename("sess-2").unwrap());
         let expired_path = vault_dir
             .join(SESSIONS_SUBDIR)
-            .join(sanitize_session_filename("legacy-expired").unwrap());
+            .join(sanitize_session_filename("sess-expired").unwrap());
         assert!(s1_path.is_file());
         assert!(s2_path.is_file());
         assert!(!expired_path.exists());
-        assert!(!legacy_path.exists());
 
-        // 2. Single-session save updates only legacy-2's file + index.json, never touching legacy-1's file.
+        // 2. Single-session save updates only sess-2's file + index.json, never touching sess-1's file.
         #[cfg(unix)]
         let (s1_ino_before, s2_ino_before) = {
             use std::os::unix::fs::MetadataExt;
@@ -1405,13 +1526,13 @@ mod tests {
             )
         };
 
-        let mut updated_s2 = make_session("legacy-2", now_ms);
+        let mut updated_s2 = make_session("sess-2", now_ms);
         updated_s2.title = "Updated Title".to_string();
         save_vault_chat_session_in_dir(
             sessions_tmp.path(),
             &vault_str,
             updated_s2.clone(),
-            Some("legacy-2".to_string()),
+            Some("sess-2".to_string()),
             now_ms,
         )
         .unwrap();
@@ -1487,7 +1608,7 @@ mod tests {
         s2.external_session_ids
             .insert("codex".to_string(), "thr-2".to_string());
         s2.external_session_ids
-            .insert("opencode".to_string(), "oc-2".to_string());
+            .insert("dsh".to_string(), "dsh-2".to_string());
 
         save_vault_chat_sessions_in_dir(
             sessions_tmp.path(),
@@ -1583,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn session_filenames_avoid_case_insensitive_collisions_and_preserve_legacy_reads() {
+    fn session_filenames_avoid_case_insensitive_collisions() {
         let sessions_tmp = TempDir::new().unwrap();
         let vault_tmp = TempDir::new().unwrap();
         let vault_str = vault_tmp.path().to_string_lossy().into_owned();
@@ -1614,7 +1735,7 @@ mod tests {
                 version: CHAT_STORE_VERSION,
                 vault_path: vault_str.clone(),
                 active_session_id: Some("sessiona".to_string()),
-                sessions: vec![s_upper.clone(), s_lower.clone()],
+                sessions: vec![s_upper, s_lower],
             },
             now_ms,
         )
@@ -1627,8 +1748,95 @@ mod tests {
         assert_eq!(reloaded.sessions[0].title, "Title sessiona");
         assert_eq!(reloaded.sessions[1].id, "SessionA");
         assert_eq!(reloaded.sessions[1].title, "Title SessionA");
+    }
 
-        // Pre-existing legacy unhashed files remain readable and do not collide with case variants.
+    #[test]
+    fn reconciles_can_revert_flags_against_available_turn_snapshots() {
+        let sessions_tmp = TempDir::new().unwrap();
+        let snap_tmp = TempDir::new().unwrap();
+        let vault_tmp = TempDir::new().unwrap();
+        let vault_str = vault_tmp.path().to_string_lossy().into_owned();
+        let now_ms = 2_400_000_000_000u64;
+
+        std_fs::write(vault_tmp.path().join("note.md"), "# Original\n").unwrap();
+        let snap_store =
+            crate::snapshots::SnapshotStore::with_storage_root(snap_tmp.path().to_path_buf());
+        crate::snapshots::capture_pre_turn_internal(&snap_store, vault_tmp.path(), "turn-live", None)
+            .unwrap();
+        std_fs::write(vault_tmp.path().join("note.md"), "# Edited\n").unwrap();
+        crate::snapshots::compute_turn_diffs_internal(&snap_store, "turn-live", Some(vault_tmp.path()))
+            .unwrap();
+
+        // Simulate app restart with a fresh empty-RAM SnapshotStore pointing to the same CAS root.
+        let restarted_snap_store =
+            crate::snapshots::SnapshotStore::with_storage_root(snap_tmp.path().to_path_buf());
+
+        let mut sess = make_session("s-reconcile", now_ms);
+        sess.messages = vec![
+            json!({
+                "id": "m-live",
+                "role": "assistant",
+                "displayContent": "Edited note",
+                "turnId": "turn-live",
+                "canRevert": true
+            }),
+            json!({
+                "id": "m-gone",
+                "role": "assistant",
+                "displayContent": "Old turn",
+                "turnId": "turn-pruned",
+                "canRevert": true
+            }),
+            json!({
+                "id": "m-missing-id",
+                "role": "assistant",
+                "displayContent": "No turn id",
+                "canRevert": true
+            }),
+            json!({
+                "id": "m-false",
+                "role": "assistant",
+                "displayContent": "Already false",
+                "turnId": "turn-live",
+                "canRevert": false
+            }),
+        ];
+
+        save_vault_chat_sessions_in_dir(
+            sessions_tmp.path(),
+            &vault_str,
+            VaultChatStoreData {
+                version: CHAT_STORE_VERSION,
+                vault_path: vault_str.clone(),
+                active_session_id: Some("s-reconcile".to_string()),
+                sessions: vec![sess],
+            },
+            now_ms,
+        )
+        .unwrap();
+
+        let mut loaded =
+            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &vault_str, now_ms).unwrap();
+        let available = crate::snapshots::available_turn_ids_for_vault(
+            &restarted_snap_store,
+            Path::new(&loaded.vault_path),
+        );
+        reconcile_session_revert_flags(&mut loaded, &available);
+
+        let msgs = &loaded.sessions[0].messages;
+        assert_eq!(msgs[0]["canRevert"], json!(true));
+        assert_eq!(msgs[1]["canRevert"], json!(false));
+        assert_eq!(msgs[2]["canRevert"], json!(false));
+        assert_eq!(msgs[3]["canRevert"], json!(false));
+    }
+
+    #[test]
+    fn reads_legacy_unhashed_session_files_migrates_and_quarantines_corrupt_legacy() {
+        let sessions_tmp = TempDir::new().unwrap();
+        let now_ms = 2_500_000_000_000u64;
+
+        // 1. Valid index.json + legacy unhashed session file loads intact, coexists with
+        //    case-variant sibling, and migrates + removes legacy file on single-session save.
         let legacy_vault_tmp = TempDir::new().unwrap();
         let legacy_vault_str = legacy_vault_tmp.path().to_string_lossy().into_owned();
         let (normalized, legacy_vault_dir) =
@@ -1638,18 +1846,20 @@ mod tests {
 
         let legacy_session = make_session("LegacyCase", now_ms - 5_000);
         let legacy_file = legacy_sessions_dir.join("LegacyCase.json");
-        std_fs::write(
-            &legacy_file,
-            serde_json::to_vec(&legacy_session).unwrap(),
-        )
-        .unwrap();
+        std_fs::write(&legacy_file, serde_json::to_vec(&legacy_session).unwrap()).unwrap();
         let legacy_index = VaultChatIndex {
             version: CHAT_STORE_VERSION,
             vault_path: normalized,
             active_session_id: Some("LegacyCase".to_string()),
             session_ids: vec!["LegacyCase".to_string()],
-            session_updated_at: BTreeMap::from([("LegacyCase".to_string(), legacy_session.updated_at)]),
-            session_created_at: BTreeMap::from([("LegacyCase".to_string(), legacy_session.created_at)]),
+            session_updated_at: BTreeMap::from([(
+                "LegacyCase".to_string(),
+                legacy_session.updated_at,
+            )]),
+            session_created_at: BTreeMap::from([(
+                "LegacyCase".to_string(),
+                legacy_session.created_at,
+            )]),
         };
         std_fs::write(
             legacy_vault_dir.join(INDEX_FILENAME),
@@ -1678,8 +1888,9 @@ mod tests {
             .join(sanitize_session_filename("legacycase").unwrap())
             .is_file());
 
-        let both = load_vault_chat_sessions_in_dir(sessions_tmp.path(), &legacy_vault_str, now_ms)
-            .unwrap();
+        let both =
+            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &legacy_vault_str, now_ms)
+                .unwrap();
         assert_eq!(both.sessions.len(), 2);
         assert_eq!(both.sessions[0].id, "legacycase");
         assert_eq!(both.sessions[1].id, "LegacyCase");
@@ -1690,7 +1901,7 @@ mod tests {
         save_vault_chat_session_in_dir(
             sessions_tmp.path(),
             &legacy_vault_str,
-            updated_legacy.clone(),
+            updated_legacy,
             Some("LegacyCase".to_string()),
             now_ms,
         )
@@ -1707,5 +1918,327 @@ mod tests {
         assert_eq!(after_migrate.sessions[0].id, "LegacyCase");
         assert_eq!(after_migrate.sessions[0].title, "Migrated Legacy");
         assert_eq!(after_migrate.sessions[1].id, "legacycase");
+
+        // 2. Full layout rewrite (write_full_vault_layout) migrates legacy unhashed file to
+        //    hashed filename and cleans up the old unhashed file.
+        let rewrite_vault_tmp = TempDir::new().unwrap();
+        let rewrite_vault_str = rewrite_vault_tmp.path().to_string_lossy().into_owned();
+        let (rewrite_norm, rewrite_vault_dir) =
+            vault_session_dir(sessions_tmp.path(), &rewrite_vault_str).unwrap();
+        let rewrite_sessions_dir = rewrite_vault_dir.join(SESSIONS_SUBDIR);
+        std_fs::create_dir_all(&rewrite_sessions_dir).unwrap();
+
+        let full_legacy = make_session("LegacyFull", now_ms - 4_000);
+        let full_legacy_file = rewrite_sessions_dir.join("LegacyFull.json");
+        std_fs::write(&full_legacy_file, serde_json::to_vec(&full_legacy).unwrap()).unwrap();
+        let rewrite_index = VaultChatIndex {
+            version: CHAT_STORE_VERSION,
+            vault_path: rewrite_norm,
+            active_session_id: Some("LegacyFull".to_string()),
+            session_ids: vec!["LegacyFull".to_string()],
+            session_updated_at: BTreeMap::from([(
+                "LegacyFull".to_string(),
+                full_legacy.updated_at,
+            )]),
+            session_created_at: BTreeMap::from([(
+                "LegacyFull".to_string(),
+                full_legacy.created_at,
+            )]),
+        };
+        std_fs::write(
+            rewrite_vault_dir.join(INDEX_FILENAME),
+            serde_json::to_vec(&rewrite_index).unwrap(),
+        )
+        .unwrap();
+
+        let loaded_full =
+            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &rewrite_vault_str, now_ms)
+                .unwrap();
+        assert_eq!(loaded_full.sessions, vec![full_legacy.clone()]);
+        save_vault_chat_sessions_in_dir(
+            sessions_tmp.path(),
+            &rewrite_vault_str,
+            loaded_full,
+            now_ms,
+        )
+        .unwrap();
+        assert!(!full_legacy_file.exists());
+        assert!(rewrite_sessions_dir
+            .join(sanitize_session_filename("LegacyFull").unwrap())
+            .is_file());
+
+        // 3. Corrupt legacy unhashed file is quarantined, traversal IDs never escape sessions/,
+        //    and surviving legacy siblings are migrated cleanly.
+        let corrupt_vault_tmp = TempDir::new().unwrap();
+        let corrupt_vault_str = corrupt_vault_tmp.path().to_string_lossy().into_owned();
+        let (corrupt_norm, corrupt_vault_dir) =
+            vault_session_dir(sessions_tmp.path(), &corrupt_vault_str).unwrap();
+        let corrupt_sessions_dir = corrupt_vault_dir.join(SESSIONS_SUBDIR);
+        std_fs::create_dir_all(&corrupt_sessions_dir).unwrap();
+
+        let good_legacy = make_session("GoodLegacy", now_ms - 3_000);
+        let good_legacy_file = corrupt_sessions_dir.join("GoodLegacy.json");
+        std_fs::write(&good_legacy_file, serde_json::to_vec(&good_legacy).unwrap()).unwrap();
+
+        let broken_legacy_file = corrupt_sessions_dir.join("BrokenLegacy.json");
+        let broken_bytes = b"{not valid session json";
+        std_fs::write(&broken_legacy_file, broken_bytes).unwrap();
+
+        // Bait file outside sessions/ that a traversal ID must never read.
+        let outside_bait = make_session("../escape", now_ms - 1_000);
+        std_fs::write(
+            corrupt_vault_dir.join("escape.json"),
+            serde_json::to_vec(&outside_bait).unwrap(),
+        )
+        .unwrap();
+
+        let corrupt_index = VaultChatIndex {
+            version: CHAT_STORE_VERSION,
+            vault_path: corrupt_norm,
+            active_session_id: Some("BrokenLegacy".to_string()),
+            session_ids: vec![
+                "GoodLegacy".to_string(),
+                "BrokenLegacy".to_string(),
+                "../escape".to_string(),
+            ],
+            session_updated_at: BTreeMap::new(),
+            session_created_at: BTreeMap::new(),
+        };
+        std_fs::write(
+            corrupt_vault_dir.join(INDEX_FILENAME),
+            serde_json::to_vec(&corrupt_index).unwrap(),
+        )
+        .unwrap();
+
+        let loaded_corrupt =
+            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &corrupt_vault_str, now_ms)
+                .unwrap();
+        assert_eq!(loaded_corrupt.sessions, vec![good_legacy]);
+        assert_eq!(
+            loaded_corrupt.active_session_id.as_deref(),
+            Some("GoodLegacy")
+        );
+        assert!(!broken_legacy_file.exists());
+        let quarantined_legacy = corrupt_sessions_dir.join("BrokenLegacy.json.corrupt");
+        assert!(quarantined_legacy.is_file());
+        assert_eq!(std_fs::read(&quarantined_legacy).unwrap(), broken_bytes);
+        assert!(!good_legacy_file.exists());
+        assert!(corrupt_sessions_dir
+            .join(sanitize_session_filename("GoodLegacy").unwrap())
+            .is_file());
+
+        // 4. Symlinked legacy session file is rejected with UNSAFE_PATH.
+        #[cfg(unix)]
+        {
+            let symlink_vault_tmp = TempDir::new().unwrap();
+            let symlink_vault_str = symlink_vault_tmp.path().to_string_lossy().into_owned();
+            let (sym_norm, sym_vault_dir) =
+                vault_session_dir(sessions_tmp.path(), &symlink_vault_str).unwrap();
+            let sym_sessions_dir = sym_vault_dir.join(SESSIONS_SUBDIR);
+            std_fs::create_dir_all(&sym_sessions_dir).unwrap();
+
+            let target_file = sym_vault_dir.join("target.json");
+            let sym_session = make_session("SymlinkLegacy", now_ms - 1_000);
+            std_fs::write(&target_file, serde_json::to_vec(&sym_session).unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target_file, sym_sessions_dir.join("SymlinkLegacy.json"))
+                .unwrap();
+
+            let sym_index = VaultChatIndex {
+                version: CHAT_STORE_VERSION,
+                vault_path: sym_norm,
+                active_session_id: Some("SymlinkLegacy".to_string()),
+                session_ids: vec!["SymlinkLegacy".to_string()],
+                session_updated_at: BTreeMap::new(),
+                session_created_at: BTreeMap::new(),
+            };
+            std_fs::write(
+                sym_vault_dir.join(INDEX_FILENAME),
+                serde_json::to_vec(&sym_index).unwrap(),
+            )
+            .unwrap();
+
+            let err =
+                load_vault_chat_sessions_in_dir(sessions_tmp.path(), &symlink_vault_str, now_ms)
+                    .unwrap_err();
+            assert_eq!(err.code, "UNSAFE_PATH");
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_monolithic_store_json_on_load_save_and_quarantines_corrupt() {
+        let sessions_tmp = TempDir::new().unwrap();
+        let now_ms = 2_600_000_000_000u64;
+
+        // 1. Vault with only legacy store.json (2 live + 1 expired, no index.json, no sessions/):
+        //    first load migrates all live sessions + active_session_id and removes store.json.
+        let load_vault_tmp = TempDir::new().unwrap();
+        let load_vault_str = load_vault_tmp.path().to_string_lossy().into_owned();
+        let (load_norm, load_vault_dir) =
+            vault_session_dir(sessions_tmp.path(), &load_vault_str).unwrap();
+        std_fs::create_dir_all(&load_vault_dir).unwrap();
+        let load_legacy_path = load_vault_dir.join(LEGACY_STORE_FILENAME);
+        let legacy_payload = VaultChatStoreData {
+            version: CHAT_STORE_VERSION,
+            vault_path: load_norm,
+            active_session_id: Some("legacy-1".to_string()),
+            sessions: vec![
+                make_session("legacy-1", now_ms - 10_000),
+                make_session("legacy-2", now_ms - 5_000),
+                make_session("legacy-expired", now_ms - MAX_CHAT_SESSION_AGE_MS - 1_000),
+            ],
+        };
+        std_fs::write(
+            &load_legacy_path,
+            serde_json::to_vec(&legacy_payload).unwrap(),
+        )
+        .unwrap();
+        assert!(load_legacy_path.is_file());
+        assert!(!load_vault_dir.join(INDEX_FILENAME).exists());
+
+        let migrated =
+            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &load_vault_str, now_ms).unwrap();
+        assert_eq!(migrated.sessions.len(), 2);
+        assert_eq!(migrated.sessions[0].id, "legacy-2");
+        assert_eq!(migrated.sessions[1].id, "legacy-1");
+        assert_eq!(migrated.active_session_id.as_deref(), Some("legacy-1"));
+        assert!(load_vault_dir.join(INDEX_FILENAME).is_file());
+        assert!(load_vault_dir
+            .join(SESSIONS_SUBDIR)
+            .join(sanitize_session_filename("legacy-1").unwrap())
+            .is_file());
+        assert!(load_vault_dir
+            .join(SESSIONS_SUBDIR)
+            .join(sanitize_session_filename("legacy-2").unwrap())
+            .is_file());
+        assert!(!load_vault_dir
+            .join(SESSIONS_SUBDIR)
+            .join(sanitize_session_filename("legacy-expired").unwrap())
+            .exists());
+        assert!(!load_legacy_path.exists());
+
+        // 2. Vault with only legacy store.json where a new session is saved directly (before any
+        //    load): preserves and migrates all existing history instead of shadowing it.
+        let save_vault_tmp = TempDir::new().unwrap();
+        let save_vault_str = save_vault_tmp.path().to_string_lossy().into_owned();
+        let (save_norm, save_vault_dir) =
+            vault_session_dir(sessions_tmp.path(), &save_vault_str).unwrap();
+        std_fs::create_dir_all(&save_vault_dir).unwrap();
+        let save_legacy_path = save_vault_dir.join(LEGACY_STORE_FILENAME);
+        let save_legacy_payload = VaultChatStoreData {
+            version: CHAT_STORE_VERSION,
+            vault_path: save_norm,
+            active_session_id: Some("hist-1".to_string()),
+            sessions: vec![
+                make_session("hist-1", now_ms - 20_000),
+                make_session("hist-2", now_ms - 10_000),
+            ],
+        };
+        std_fs::write(
+            &save_legacy_path,
+            serde_json::to_vec(&save_legacy_payload).unwrap(),
+        )
+        .unwrap();
+
+        let new_session = make_session("new-1", now_ms);
+        save_vault_chat_session_in_dir(
+            sessions_tmp.path(),
+            &save_vault_str,
+            new_session,
+            Some("new-1".to_string()),
+            now_ms,
+        )
+        .unwrap();
+        assert!(!save_legacy_path.exists());
+        assert!(save_vault_dir.join(INDEX_FILENAME).is_file());
+
+        let reloaded_after_save =
+            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &save_vault_str, now_ms).unwrap();
+        let ids: Vec<&str> = reloaded_after_save
+            .sessions
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["new-1", "hist-2", "hist-1"]);
+        assert_eq!(
+            reloaded_after_save.active_session_id.as_deref(),
+            Some("new-1")
+        );
+
+        // 3. Corrupt legacy store.json is quarantined (not deleted) so raw data is preserved.
+        let corrupt_vault_tmp = TempDir::new().unwrap();
+        let corrupt_vault_str = corrupt_vault_tmp.path().to_string_lossy().into_owned();
+        let (_, corrupt_vault_dir) =
+            vault_session_dir(sessions_tmp.path(), &corrupt_vault_str).unwrap();
+        std_fs::create_dir_all(&corrupt_vault_dir).unwrap();
+        let corrupt_store_path = corrupt_vault_dir.join(LEGACY_STORE_FILENAME);
+        let corrupt_bytes = b"{corrupt monolithic store";
+        std_fs::write(&corrupt_store_path, corrupt_bytes).unwrap();
+
+        let empty =
+            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &corrupt_vault_str, now_ms)
+                .unwrap();
+        assert!(empty.sessions.is_empty());
+        assert_eq!(empty.active_session_id, None);
+        assert!(!corrupt_store_path.exists());
+        let quarantined_store = corrupt_vault_dir.join("store.json.corrupt");
+        assert!(quarantined_store.is_file());
+        assert_eq!(std_fs::read(&quarantined_store).unwrap(), corrupt_bytes);
+
+        // Subsequent saves succeed and preserve store.json.corrupt untouched.
+        save_vault_chat_session_in_dir(
+            sessions_tmp.path(),
+            &corrupt_vault_str,
+            make_session("fresh-1", now_ms),
+            Some("fresh-1".to_string()),
+            now_ms,
+        )
+        .unwrap();
+        assert!(quarantined_store.is_file());
+        assert_eq!(std_fs::read(&quarantined_store).unwrap(), corrupt_bytes);
+
+        // 4. Corrupt index.json alongside valid legacy store.json (e.g. crash mid-migration)
+        //    must merge & preserve legacy store.json sessions instead of resetting to empty.
+        let mixed_vault_tmp = TempDir::new().unwrap();
+        let mixed_vault_str = mixed_vault_tmp.path().to_string_lossy().into_owned();
+        let (mixed_norm, mixed_vault_dir) =
+            vault_session_dir(sessions_tmp.path(), &mixed_vault_str).unwrap();
+        let mixed_sessions_dir = mixed_vault_dir.join(SESSIONS_SUBDIR);
+        std_fs::create_dir_all(&mixed_sessions_dir).unwrap();
+        std_fs::write(mixed_vault_dir.join(INDEX_FILENAME), b"{broken index").unwrap();
+        std_fs::write(
+            mixed_sessions_dir.join(sanitize_session_filename("shared-s").unwrap()),
+            serde_json::to_vec(&make_session("shared-s", now_ms - 1_000)).unwrap(),
+        )
+        .unwrap();
+        let mixed_legacy_payload = VaultChatStoreData {
+            version: CHAT_STORE_VERSION,
+            vault_path: mixed_norm,
+            active_session_id: Some("legacy-only".to_string()),
+            sessions: vec![
+                make_session("shared-s", now_ms - 9_000),
+                make_session("legacy-only", now_ms - 5_000),
+            ],
+        };
+        let mixed_legacy_path = mixed_vault_dir.join(LEGACY_STORE_FILENAME);
+        std_fs::write(
+            &mixed_legacy_path,
+            serde_json::to_vec(&mixed_legacy_payload).unwrap(),
+        )
+        .unwrap();
+
+        let recovered_mixed =
+            load_vault_chat_sessions_in_dir(sessions_tmp.path(), &mixed_vault_str, now_ms).unwrap();
+        let mixed_ids: Vec<&str> = recovered_mixed
+            .sessions
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(mixed_ids, vec!["shared-s", "legacy-only"]);
+        assert_eq!(recovered_mixed.sessions[0].updated_at, now_ms - 1_000);
+        assert_eq!(
+            recovered_mixed.active_session_id.as_deref(),
+            Some("legacy-only")
+        );
+        assert!(!mixed_legacy_path.exists());
     }
 }

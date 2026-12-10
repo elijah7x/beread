@@ -1690,6 +1690,8 @@ html[data-color-mode='dark'] .beread-ic-hier {
 
 .beread-main-plane {
   position: relative;
+  container-name: beread-main-plane;
+  container-type: inline-size;
   flex: 1;
   min-width: 0;
   height: 100%;
@@ -1709,6 +1711,7 @@ html[data-color-mode='dark'] .beread-ic-hier {
   height: 12px;
   z-index: 36;
   pointer-events: none;
+  transition: right 220ms var(--beread-ease);
 }
 
 .beread-topbar-hotzone.is-active {
@@ -1755,7 +1758,7 @@ html[data-color-mode='dark'] .beread-ic-hier {
   visibility: hidden;
   transform: translateY(-8px);
   pointer-events: none;
-  transition: opacity 0.2s ease, transform 0.2s ease, filter 220ms ease, visibility 0s linear 0.2s;
+  transition: opacity 0.2s ease, transform 0.2s ease, filter 220ms ease, right 220ms var(--beread-ease), visibility 0s linear 0.2s;
 }
 
 .beread-topbar-left {
@@ -1764,6 +1767,7 @@ html[data-color-mode='dark'] .beread-ic-hier {
   min-width: 0;
   flex: 1;
   height: 100%;
+  overflow: hidden;
 }
 
 /* Reserves 84px when sidebar is collapsed so traffic lights never collide */
@@ -2331,10 +2335,10 @@ html[data-color-mode='dark'] .beread-ic-hier {
   color: var(--beread-text-tertiary);
 }
 
-/* Dedicated Draggable Window Spacer (always >= 48px even with 15+ tabs) */
+/* Draggable Window Spacer (gracefully shrinks on narrow main panes so right controls stay visible) */
 .beread-topbar-drag-spacer {
-  flex: 1 0 48px;
-  min-width: 48px;
+  flex: 1 1 48px;
+  min-width: 12px;
   height: 100%;
   -webkit-app-region: drag;
 }
@@ -2582,6 +2586,105 @@ html[data-color-mode='dark'] .beread-ic-hier {
   .beread-mode-segmented:focus-within .beread-mode-seg-btn {
     padding: 0 6px;
     font-size: 11px;
+  }
+}
+
+@container beread-main-plane (max-width: 680px) {
+  .beread-topbar {
+    gap: 6px;
+    padding-right: 8px;
+  }
+
+  .beread-inline-tab {
+    min-width: 72px;
+    padding: 0 16px;
+  }
+
+  .beread-inline-tabs-list-btn {
+    height: 26px;
+    min-width: 26px;
+    padding: 0 5px;
+  }
+
+  .beread-topbar-right {
+    gap: 2px;
+  }
+
+  .beread-topbar-icon-btn {
+    width: 26px;
+    height: 26px;
+  }
+
+  .beread-mode-segmented {
+    margin: 0 1px;
+  }
+
+  .beread-mode-segmented:hover .beread-mode-seg-btn:not(.is-active),
+  .beread-mode-segmented:focus-within .beread-mode-seg-btn:not(.is-active),
+  .beread-mode-segmented:hover .beread-mode-seg-btn.is-active,
+  .beread-mode-segmented:focus-within .beread-mode-seg-btn.is-active {
+    max-width: 72px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .beread-mode-segmented:hover .beread-mode-seg-label,
+  .beread-mode-segmented:focus-within .beread-mode-seg-label {
+    max-width: 40px;
+    margin-left: 3px;
+  }
+}
+
+@container beread-main-plane (max-width: 480px) {
+  .beread-topbar {
+    gap: 4px;
+    padding-right: 6px;
+  }
+
+  .beread-inline-tab {
+    min-width: 56px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+
+  .beread-inline-tabs-list-btn {
+    height: 24px;
+    min-width: 24px;
+    padding: 0 4px;
+    gap: 2px;
+  }
+
+  .beread-topbar-right {
+    gap: 1px;
+  }
+
+  .beread-topbar-icon-btn {
+    width: 24px;
+    height: 24px;
+  }
+
+  .beread-mode-segmented {
+    height: 26px;
+    margin: 0;
+  }
+
+  .beread-mode-seg-btn {
+    height: 22px;
+  }
+
+  .beread-mode-segmented:hover .beread-mode-seg-btn:not(.is-active),
+  .beread-mode-segmented:focus-within .beread-mode-seg-btn:not(.is-active),
+  .beread-mode-segmented:hover .beread-mode-seg-btn.is-active,
+  .beread-mode-segmented:focus-within .beread-mode-seg-btn.is-active {
+    max-width: 30px;
+    padding: 0 5px;
+  }
+
+  .beread-mode-segmented:hover .beread-mode-seg-label,
+  .beread-mode-segmented:focus-within .beread-mode-seg-label {
+    max-width: 0;
+    opacity: 0;
+    margin-left: 0;
   }
 }
 
@@ -2972,9 +3075,20 @@ html[data-panel-opacity-preview='true'] .beread-sidebar-tray {
 
 .beread-shell.is-settings-open > .beread-workspace {
   visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
 }
 
-.beread-shell.is-settings-open .beread-assistant-layer {
+.beread-shell.is-settings-open > .beread-workspace *,
+.beread-shell.is-settings-open > .beread-workspace *::before,
+.beread-shell.is-settings-open > .beread-workspace *::after {
+  visibility: hidden !important;
+  pointer-events: none !important;
+  -webkit-app-region: no-drag !important;
+}
+
+.beread-shell.is-settings-open .beread-assistant-layer,
+.beread-shell.is-settings-open .beread-assistant-dock {
   display: none;
 }
 
@@ -3322,6 +3436,7 @@ html[data-spotlight-active='locked'] .beread-shell:not(.is-assistant-open) .bere
   .beread-split-pane > :not(.beread-reading-scroll):not(.beread-vbar),
   .beread-vbar-thumb,
   .beread-topbar,
+  .beread-topbar-hotzone,
   .beread-topbar-clearance,
   .beread-topbar-expand-btn,
   .beread-topbar-icon-btn,
@@ -3409,7 +3524,7 @@ html[data-spotlight-active='locked'] .beread-shell:not(.is-assistant-open) .bere
 }
 
 .beread-focus-exit-pill {
-  position: fixed;
+  position: absolute;
   top: 17px;
   right: 16px;
   z-index: 45;
@@ -3431,7 +3546,7 @@ html[data-spotlight-active='locked'] .beread-shell:not(.is-assistant-open) .bere
   opacity: 0.2;
   box-shadow: inset 0 0 0 1px var(--beread-rim-floating), var(--beread-shadow-popover);
   -webkit-app-region: no-drag;
-  transition: top 160ms var(--beread-ease), opacity 160ms var(--beread-ease), color 140ms ease, background-color 140ms ease;
+  transition: top 160ms var(--beread-ease), right 220ms var(--beread-ease), opacity 160ms var(--beread-ease), color 140ms ease, background-color 140ms ease;
 }
 
 .beread-focus-exit-pill::before {
@@ -3459,6 +3574,75 @@ html[data-spotlight-active='locked'] .beread-shell:not(.is-assistant-open) .bere
 ::highlight(beread-find-current) {
   background-color: var(--beread-selection);
   color: inherit;
+}
+
+/* Context-aware SpotlightCapsule chips & 4-action floating selection pill */
+.beread-s1-capsule .beread-s1-capsule-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 12px 10px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.beread-s1-capsule .beread-s1-capsule-chip {
+  flex: 0 0 auto;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 9px;
+  line-height: 1;
+  white-space: nowrap;
+  background-color: transparent;
+  border: 0.5px solid var(--beread-border-default);
+  color: var(--beread-text-secondary);
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease, opacity 110ms ease, transform 110ms ease;
+}
+
+.beread-s1-capsule .beread-s1-capsule-chip:hover:not(:disabled) {
+  background-color: var(--beread-bg-hover);
+  border-color: var(--beread-border-button, var(--beread-border-default));
+  color: var(--beread-text-primary);
+}
+
+.beread-s1-capsule .beread-s1-capsule-chip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--beread-accent-soft);
+  border-color: var(--beread-accent-soft-border, var(--beread-border-default));
+  color: var(--beread-text-primary);
+}
+
+.beread-reading-column .beread-text-sel-pill {
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  gap: 2px;
+  padding: 3px 4px;
+  max-width: calc(100% - 16px);
+  overflow-x: auto;
+  scrollbar-width: none;
+  box-sizing: border-box;
+}
+
+.beread-reading-column .beread-text-sel-pill::-webkit-scrollbar {
+  display: none;
+}
+
+.beread-text-sel-pill .beread-text-sel-btn {
+  flex: 0 0 auto;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.beread-text-sel-pill .beread-text-sel-btn:focus-visible {
+  outline: none;
+  background-color: var(--beread-row-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .beread-s1-capsule .beread-s1-capsule-chip {
+    transition: none;
+  }
 }
 
 @media print {

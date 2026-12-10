@@ -21,15 +21,8 @@
   transition: right 220ms var(--beread-ease);
 }
 
-.beread-shell.is-assistant-open:not(.is-assistant-sidebar) .beread-outline-rail:not(.is-open) {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-}
-
-.beread-shell.is-assistant-open:not(.is-assistant-sidebar) .beread-outline-rail.is-open {
-  right: clamp(14px, calc(var(--ai-sidebar-w) + 24px), max(14px, calc(100% - 196px)));
-  max-width: calc(100% - 32px);
+.beread-shell.is-assistant-open:not(.is-assistant-sidebar) .beread-outline-rail {
+  display: none;
 }
 
 .beread-outline-ticks {
@@ -84,10 +77,6 @@
   flex-direction: column;
   overflow: hidden;
   animation: bereadOutlinePopIn 140ms var(--beread-ease);
-}
-
-.beread-shell.is-assistant-open:not(.is-assistant-sidebar) .beread-outline-rail.is-open .beread-outline-popover {
-  width: min(248px, max(180px, calc(100cqi - var(--ai-sidebar-w) - 40px)), calc(100cqi - 32px));
 }
 
 @keyframes bereadOutlinePopIn {

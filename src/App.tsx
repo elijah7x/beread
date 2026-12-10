@@ -4,7 +4,7 @@ import { TopBar } from './components/TopBar';
 import { VaultSidebar } from './components/VaultSidebar';
 import { ReadingSurface } from './components/ReadingSurface';
 import { AiAssistant, preloadAiAssistantPanel } from './components/AiAssistant';
-import { WarningTriangleIcon } from './components/ChromeIcons';
+import { LockClosedIcon, WarningTriangleIcon } from './components/ChromeIcons';
 import type { SettingsTab } from './components/SettingsView';
 import {
   registerBeforeEntryRenameHook,
@@ -56,6 +56,21 @@ function isInsideEditableTarget(target: EventTarget | null): boolean {
   if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return true;
   const root = target.getRootNode();
   return root instanceof ShadowRoot && root.activeElement instanceof HTMLElement && root.activeElement.isContentEditable;
+}
+
+function blurWorkspaceActiveElement(): void {
+  if (typeof document === 'undefined') return;
+  const activeEl = document.activeElement;
+  if (activeEl instanceof HTMLElement && activeEl.closest('.beread-workspace')) {
+    activeEl.blur();
+  }
+}
+
+function isBlockingModalBackdrop(el: Element): boolean {
+  return (
+    el.classList.contains('beread-modal-backdrop') &&
+    !el.querySelector('.beread-quick-switcher, .beread-search-modal')
+  );
 }
 
 function isErrorStatusMessage(message: string): boolean {
@@ -261,27 +276,39 @@ export const App: React.FC = () => {
     colorMode,
     isVaultSwitcherOpen,
     focusMode,
+    showE2eeMigrationBanner,
   } = useVaultStore(
-    useShallow((s) => ({
-      vaultPath: s.vaultPath,
-      activePath: s.activePath,
-      openTabs: s.openTabs,
-      pinnedTabs: s.pinnedTabs,
-      hasAnyDirtyTab: s.hasAnyDirtyTab,
-      hasExternalConflict: Boolean(s.externalConflict),
-      leftSidebarOpen: s.leftSidebarOpen,
-      topBarAutoHide: s.topBarAutoHide,
-      viewMode: s.viewMode,
-      colorMode: s.colorMode,
-      isVaultSwitcherOpen: s.isVaultSwitcherOpen,
-      focusMode: s.focusMode,
-    }))
+    useShallow((s) => {
+      const trimmedVault = (s.vaultPath || '').trim();
+      const normVault = trimmedVault.replace(/\/+$/, '') || trimmedVault;
+      const activeS3Status = normVault
+        ? (s.s3Statuses?.[normVault] ?? s.s3Statuses?.[trimmedVault] ?? null)
+        : null;
+      return {
+        vaultPath: s.vaultPath,
+        activePath: s.activePath,
+        openTabs: s.openTabs,
+        pinnedTabs: s.pinnedTabs,
+        hasAnyDirtyTab: s.hasAnyDirtyTab,
+        hasExternalConflict: Boolean(s.externalConflict),
+        leftSidebarOpen: s.leftSidebarOpen,
+        topBarAutoHide: s.topBarAutoHide,
+        viewMode: s.viewMode,
+        colorMode: s.colorMode,
+        isVaultSwitcherOpen: s.isVaultSwitcherOpen,
+        focusMode: s.focusMode,
+        showE2eeMigrationBanner: Boolean(
+          activeS3Status?.migrationFollowedNotice && activeS3Status?.e2eeUnlocked === false
+        ),
+      };
+    })
   );
 
-  const { assistantOpen, assistantLayout, isAgentStreaming } = useAgentStore(
+  const { assistantOpen, assistantLayout, assistantSidebarWidth, isAgentStreaming } = useAgentStore(
     useShallow((s) => ({
       assistantOpen: s.assistantOpen,
       assistantLayout: s.assistantLayout,
+      assistantSidebarWidth: s.assistantSidebarWidth,
       isAgentStreaming: s.isStreaming,
     }))
   );
@@ -341,8 +368,7 @@ export const App: React.FC = () => {
   const prevFocusModeRef = useRef<boolean>(focusMode);
   const handledLaunchVersionPageRef = useRef(false);
   const sentInstallBlockerRef = useRef(false);
-  const windowReadyInvokedRef = useRef(false);
-  const moveModalOpenRef = useRef(false);
+  const blockingModalOpenRef = useRef(false);
   const bodyOverlayOpenRef = useRef(false);
 
   useEffect(() => {
@@ -472,7 +498,7 @@ export const App: React.FC = () => {
     let cancelled = false;
     const pause = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
     void (async () => {
-      await pause(1000);
+      await pause(3000);
       for (const preload of [
         LivePreviewEditor.preload,
         preloadAiAssistantPanel,
@@ -483,34 +509,11 @@ export const App: React.FC = () => {
       ]) {
         if (cancelled) return;
         await preload().catch(() => undefined);
-        await pause(100);
+        await pause(150);
       }
     })();
     return () => {
       cancelled = true;
-    };
-  }, []);
-
-  // Reveal the native window after first commit and two painted frames
-  useEffect(() => {
-    if (!isTauriRuntime() || windowReadyInvokedRef.current) return;
-    let cancelled = false;
-    let raf1: number | null = null;
-    let raf2: number | null = null;
-    raf1 = window.requestAnimationFrame(() => {
-      raf1 = null;
-      if (cancelled) return;
-      raf2 = window.requestAnimationFrame(() => {
-        raf2 = null;
-        if (cancelled || windowReadyInvokedRef.current) return;
-        windowReadyInvokedRef.current = true;
-        void invoke('app_window_ready').catch(() => undefined);
-      });
-    });
-    return () => {
-      cancelled = true;
-      if (raf1 !== null) window.cancelAnimationFrame(raf1);
-      if (raf2 !== null) window.cancelAnimationFrame(raf2);
     };
   }, []);
 
@@ -651,6 +654,8 @@ export const App: React.FC = () => {
       setQuickSwitcherOpen(false);
       setQuickSwitcherNewTab(false);
       setSearchOpen(false);
+      useVaultStore.getState().setVaultSwitcherOpen(false);
+      blurWorkspaceActiveElement();
       setSettingsInitialTab('version');
       setSettingsOpen(true);
     }
@@ -1111,15 +1116,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (typeof document === 'undefined' || !document.body) return;
     const syncBodyOverlays = () => {
-      let hasMoveModal = false;
+      let hasBlockingModal = false;
       let hasBodyOverlay = false;
       for (const child of Array.from(document.body.children)) {
         const isBackdrop = child.classList.contains('beread-modal-backdrop');
         if (
           child.classList.contains('beread-move-modal') ||
-          (isBackdrop && child.firstElementChild?.classList.contains('beread-move-modal'))
+          (isBackdrop && isBlockingModalBackdrop(child))
         ) {
-          hasMoveModal = true;
+          hasBlockingModal = true;
           hasBodyOverlay = true;
         } else if (
           isBackdrop ||
@@ -1129,7 +1134,7 @@ export const App: React.FC = () => {
           hasBodyOverlay = true;
         }
       }
-      moveModalOpenRef.current = hasMoveModal;
+      blockingModalOpenRef.current = hasBlockingModal;
       bodyOverlayOpenRef.current = hasBodyOverlay;
     };
     syncBodyOverlays();
@@ -1164,10 +1169,14 @@ export const App: React.FC = () => {
       ) {
         return;
       }
+      const targetBackdrop =
+        e.target instanceof Element ? e.target.closest('.beread-modal-backdrop') : null;
       if (
-        moveModalOpenRef.current ||
+        blockingModalOpenRef.current ||
         (e.target instanceof Element && e.target.closest('.beread-move-modal')) ||
-        document.querySelector('.beread-move-modal')
+        (targetBackdrop && isBlockingModalBackdrop(targetBackdrop)) ||
+        document.querySelector('.beread-move-modal') ||
+        Array.from(document.querySelectorAll('.beread-modal-backdrop')).some(isBlockingModalBackdrop)
       ) {
         return;
       }
@@ -1210,10 +1219,14 @@ export const App: React.FC = () => {
 
       if (matchesShortcut(e, resolveShortcut('toggleSettings', overrides))) {
         e.preventDefault();
+        const willOpen = !settingsOpenRef.current;
         setQuickSwitcherOpen(false);
         setQuickSwitcherNewTab(false);
         setSearchOpen(false);
         useVaultStore.getState().setVaultSwitcherOpen(false);
+        if (willOpen) {
+          blurWorkspaceActiveElement();
+        }
         setSettingsInitialTab(undefined);
         setSettingsOpen((prev) => !prev);
         return;
@@ -1481,7 +1494,27 @@ export const App: React.FC = () => {
     setQuickSwitcherOpen(false);
     setQuickSwitcherNewTab(false);
     setSearchOpen(false);
+    useVaultStore.getState().setVaultSwitcherOpen(false);
+    blurWorkspaceActiveElement();
     setSettingsInitialTab(undefined);
+    setSettingsOpen(true);
+  }, []);
+  const handleOpenVaultSettings = useCallback(() => {
+    setQuickSwitcherOpen(false);
+    setQuickSwitcherNewTab(false);
+    setSearchOpen(false);
+    useVaultStore.getState().setVaultSwitcherOpen(false);
+    blurWorkspaceActiveElement();
+    setSettingsInitialTab('vault');
+    setSettingsOpen(true);
+  }, []);
+  const handleOpenAiSettings = useCallback(() => {
+    setQuickSwitcherOpen(false);
+    setQuickSwitcherNewTab(false);
+    setSearchOpen(false);
+    useVaultStore.getState().setVaultSwitcherOpen(false);
+    blurWorkspaceActiveElement();
+    setSettingsInitialTab('ai');
     setSettingsOpen(true);
   }, []);
   const handleCloseSettings = useCallback(() => {
@@ -1515,10 +1548,23 @@ export const App: React.FC = () => {
     .filter(Boolean)
     .join(' ');
 
+  const shellStyle = {
+    '--ai-dock-w': `${assistantSidebarWidth}px`,
+  } as React.CSSProperties;
+
   return (
-    <div className={shellClassName}>
-      <div className="beread-workspace">
-        <MemoVaultSidebar open={leftSidebarOpen} onResizingChange={handleResizingSidebarChange} />
+    <div className={shellClassName} style={shellStyle}>
+      <div
+        className="beread-workspace"
+        aria-hidden={settingsOpen || undefined}
+        inert={settingsOpen || undefined}
+      >
+        <MemoVaultSidebar
+          open={leftSidebarOpen}
+          settingsOpen={settingsOpen}
+          onResizingChange={handleResizingSidebarChange}
+          onOpenVaultSettings={handleOpenVaultSettings}
+        />
 
         <main className="beread-main-plane">
           <div
@@ -1539,6 +1585,7 @@ export const App: React.FC = () => {
             hidden={effectiveTopBarHidden}
             scrolled={isScrolled}
             isVaultSwitcherOpen={isVaultSwitcherOpen}
+            settingsOpen={settingsOpen}
             onSelectTab={handleSelectTab}
             onCloseTab={handleCloseTab}
             onCopyPath={handleCopyPath}
@@ -1602,6 +1649,37 @@ export const App: React.FC = () => {
             </div>
           )}
 
+          {showE2eeMigrationBanner && !settingsOpen && (
+            <div
+              className={`beread-conflict-banner beread-e2ee-migration-banner${effectiveTopBarHidden || focusMode ? ' is-topbar-hidden' : ''}`}
+              style={hasExternalConflict ? { marginTop: 0 } : undefined}
+              role="status"
+            >
+              <div className="beread-conflict-message">
+                <LockClosedIcon size={15} className="beread-conflict-icon" />
+                <span>
+                  当前工作库已在其他设备升级为端到端加密，输入同步密码即可继续同步。
+                </span>
+              </div>
+              <div className="beread-conflict-actions">
+                <button
+                  type="button"
+                  className="beread-conflict-btn"
+                  onClick={() => { useVaultStore.getState().dismissS3MigrationNotice(); }}
+                >
+                  稍后
+                </button>
+                <button
+                  type="button"
+                  className="beread-conflict-btn is-primary"
+                  onClick={handleOpenVaultSettings}
+                >
+                  输入密码解锁
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="beread-editor-viewport" ref={viewportRef}>
             {viewMode === 'read' && (
               <ReadingSurface
@@ -1640,7 +1718,7 @@ export const App: React.FC = () => {
           </div>
         </main>
 
-        <MemoAiAssistant />
+        <MemoAiAssistant onOpenAiSettings={handleOpenAiSettings} />
       </div>
 
       {settingsMounted && (

@@ -57,6 +57,7 @@
   flex-shrink: 0;
   height: 100%;
   min-width: 0;
+  max-width: max(320px, calc(100vw - 360px));
   padding: 8px 8px 8px 0;
   display: flex;
   flex-direction: column;
@@ -64,6 +65,10 @@
   background-image: linear-gradient(var(--beread-window-tint), var(--beread-window-tint));
   z-index: 25;
   box-sizing: border-box;
+}
+
+.beread-shell:not(.is-sidebar-collapsed) .beread-assistant-dock {
+  max-width: max(320px, calc(100vw - var(--sidebar-w, 276px) - 360px));
 }
 
 .beread-assistant-dock.is-resizing {

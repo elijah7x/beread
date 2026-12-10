@@ -129,6 +129,7 @@ interface TopBarProps {
   hidden: boolean;
   scrolled: boolean;
   isVaultSwitcherOpen: boolean;
+  settingsOpen?: boolean;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onCopyPath?: (path: string, mode: CopyPathMode) => void;
@@ -162,6 +163,7 @@ const TopBarComponent: React.FC<TopBarProps> = ({
   hidden,
   scrolled,
   isVaultSwitcherOpen,
+  settingsOpen = false,
   onSelectTab,
   onCloseTab,
   onCopyPath,
@@ -234,6 +236,12 @@ const TopBarComponent: React.FC<TopBarProps> = ({
       setTabsPopoverOpen(false);
     }
   }, [showInlineTabs, tabsPopoverOpen]);
+
+  useEffect(() => {
+    if (!settingsOpen) return;
+    setTabsPopoverOpen(false);
+    setContextMenu(null);
+  }, [settingsOpen]);
 
   const onContextMenuOpenChangeRef = useRef(onContextMenuOpenChange);
   onContextMenuOpenChangeRef.current = onContextMenuOpenChange;

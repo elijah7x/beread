@@ -1521,6 +1521,31 @@
   color: var(--beread-text-primary);
 }
 
+.beread-ai-setup-link {
+  display: inline;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--beread-accent-primary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: inherit;
+  cursor: pointer;
+}
+
+.beread-ai-setup-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.beread-ai-setup-link:focus-visible {
+  outline: 1.5px solid var(--beread-accent-primary);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
 /* --------------------------------------------------------------------------
    AP1 Elevated Crisp Composer Card (Bottom Dock, 17px Radius, Focus Halo)
    -------------------------------------------------------------------------- */

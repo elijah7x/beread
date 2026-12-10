@@ -12,6 +12,7 @@ import '../styles/assistantPanel.css';
 import { preloadHighlightLanguages } from '../editor/hljs';
 import { renderMarkdownProse } from '../editor/markdownRenderer';
 import {
+  FALLBACK_PROVIDERS,
   formatAgentModelPillLabel,
   getModelsForProvider,
   matchesFilePath,
@@ -65,12 +66,13 @@ const DIFF_KIND_LABELS: Record<BlockDiffItem['kind'], string> = {
   removed: '删除',
 };
 
-const FALLBACK_PROVIDERS: { id: AgentProviderId; label: string; available: boolean }[] = [
-  { id: 'claude', label: 'Claude Code', available: false },
-  { id: 'codex', label: 'Codex CLI', available: false },
-  { id: 'opencode', label: 'OpenCode', available: false },
-  { id: 'tivano', label: 'Tivano', available: false },
-];
+const PROVIDER_CLI_COMMANDS: Partial<Record<AgentProviderId, string>> = {
+  claude: 'claude',
+  codex: 'codex',
+  agy: 'agy',
+  pi: 'pi',
+  dsh: 'dsh',
+};
 
 const PERMISSION_MODE_OPTIONS: ReadonlyArray<{ id: AgentPermissionMode; label: string; subtitle: string }> = [
   { id: 'full_access', label: '完全访问', subtitle: '允许外部目录与终端命令' },
@@ -84,7 +86,9 @@ const CHIP_KIND_CLASS: Partial<Record<ContextChip['kind'], string>> = {
   file: ' is-file',
 };
 
-function buildProviderList(providers: AgentProviderInfo[]): { id: AgentProviderId; label: string; available: boolean }[] {
+function buildProviderList(
+  providers: AgentProviderInfo[]
+): ReadonlyArray<{ id: AgentProviderId; label: string; available: boolean }> {
   if (providers.length === 0) return FALLBACK_PROVIDERS;
   return providers.map((p) => ({ id: p.id, label: p.label, available: p.available }));
 }
@@ -1271,6 +1275,7 @@ interface ComposerProps {
   layout: AssistantLayoutMode;
   onUserSend: () => void;
   onCloseHistory?: () => void;
+  onOpenAiSettings?: () => void;
   initialDraft?: string;
   onDraftChange?: (draft: string) => void;
 }
@@ -1285,7 +1290,6 @@ const Composer = React.memo(
         permissionMode,
         contextChips,
         isStreaming,
-        setActiveProvider,
         setActiveModel,
         setPermissionMode,
         addContextChip,
@@ -1300,7 +1304,6 @@ const Composer = React.memo(
           permissionMode: s.permissionMode,
           contextChips: s.contextChips,
           isStreaming: s.isStreaming,
-          setActiveProvider: s.setActiveProvider,
           setActiveModel: s.setActiveModel,
           setPermissionMode: s.setPermissionMode,
           addContextChip: s.addContextChip,
@@ -1763,7 +1766,11 @@ const Composer = React.memo(
                     aria-haspopup="menu"
                     aria-expanded={modelMenuOpen}
                     disabled={isStreaming}
-                    title={isStreaming ? '等待当前回复完成后切换助手或模型' : modelCapsuleFullLabel}
+                    title={
+                      isStreaming
+                        ? '等待当前回复完成后切换模型'
+                        : `${modelCapsuleFullLabel}（在设置 → AI 助手中切换助手）`
+                    }
                     onClick={() => {
                       if (isStreaming) return;
                       const willOpen = !modelMenuOpen;
@@ -1774,7 +1781,10 @@ const Composer = React.memo(
                       }
                       setModelMenuOpen(willOpen);
                       if (willOpen && (providers.length === 0 || providers.some((p) => !p.available))) {
-                        void useAgentStore.getState().refreshProviders({ persistPrefs: false }).catch(() => undefined);
+                        void useAgentStore
+                          .getState()
+                          .refreshProviders({ persistPrefs: false, preserveSelection: true })
+                          .catch(() => undefined);
                       }
                     }}
                   >
@@ -1783,39 +1793,7 @@ const Composer = React.memo(
                   </button>
 
                   {modelMenuOpen && !isStreaming && (
-                    <div className="beread-model-menu" role="menu" aria-label="选择助手与模型">
-                      <div className="beread-menu-section-title">助手</div>
-                      <div className="beread-menu-list">
-                        {providerList.map((p) => {
-                          const isSelected = p.id === activeProvider;
-                          return (
-                            <button
-                              key={p.id}
-                              type="button"
-                              role="menuitemradio"
-                              aria-checked={isSelected}
-                              className={`beread-menu-row${isSelected ? ' is-selected' : ''}`}
-                              disabled={!p.available || isStreaming}
-                              onClick={() => { if (p.available && !isStreaming) setActiveProvider(p.id); }}
-                            >
-                              <span className="beread-menu-row-left">
-                                <span className={`beread-provider-status-dot${p.available ? '' : ' is-off'}`} />
-                                <span className="beread-menu-row-label">{p.label}</span>
-                              </span>
-                              {!p.available ? (
-                                <span className="beread-menu-badge-uninstalled">
-                                  {p.id === 'tivano' ? '需要安装并更新 Tivano' : '未安装'}
-                                </span>
-                              ) : isSelected ? (
-                                <CheckmarkIcon size={12} className="beread-menu-check" />
-                              ) : null}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div className="beread-menu-divider" />
-                      <div className="beread-menu-section-title">模型</div>
+                    <div className="beread-model-menu" role="menu" aria-label="选择模型">
                       <div className="beread-menu-list is-scrollable">
                         {providerModels.map((m) => {
                           const isSelected = m.id === selectedModelOption.id;
@@ -1896,7 +1874,11 @@ const Composer = React.memo(
                               </span>
                               {opt.id === 'full_access' && !fullAccessSupported ? (
                                 <span className="beread-menu-badge-uninstalled">
-                                  {activeProvider === 'tivano' ? '需更新 Tivano' : `${selectedProvider.label} 暂不支持`}
+                                  {activeProvider === 'tivano'
+                                    ? '需更新 Tivano'
+                                    : activeProvider === 'builtin'
+                                      ? '内置助手仅限当前库'
+                                      : `${selectedProvider.label} 暂不支持`}
                                 </span>
                               ) : isSelected ? (
                                 <CheckmarkIcon size={12} className="beread-menu-check" />
@@ -1951,10 +1933,11 @@ export interface AiAssistantPanelProps {
   layout?: AssistantLayoutMode;
   initialDraft?: string;
   onDraftChange?: (draft: string) => void;
+  onOpenAiSettings?: () => void;
 }
 
 export const AiAssistantPanel = forwardRef<AiAssistantPanelHandle, AiAssistantPanelProps>(
-  ({ assistantOpen, layout, initialDraft, onDraftChange }, ref) => {
+  ({ assistantOpen, layout, initialDraft, onDraftChange, onOpenAiSettings }, ref) => {
     const {
       storeAssistantLayout,
       toggleAssistantLayout,
@@ -2273,13 +2256,37 @@ export const AiAssistantPanel = forwardRef<AiAssistantPanelHandle, AiAssistantPa
 
             {showSetupHint && selectedProvider && (
               <div className="beread-ai-setup-hint" role="note">
-                {selectedProvider.id === 'tivano' ? (
-                  <span>未检测到可用的 <strong>{selectedProvider.label}</strong>（需要安装并更新 Tivano）以发起实时对话。</span>
+                {selectedProvider.id === 'builtin' ? (
+                  <span>
+                    尚未配置内置助手模型服务（支持 OpenRouter 一键登录、本地 Ollama 或 API Key）。
+                  </span>
+                ) : selectedProvider.id === 'custom_acp' ? (
+                  <span>
+                    尚未配置自定义 ACP 助手的启动命令。
+                  </span>
+                ) : selectedProvider.id === 'tivano' ? (
+                  <span>
+                    未检测到可用的 <strong>{selectedProvider.label}</strong>（需要安装并更新 Tivano）以发起实时对话。
+                  </span>
                 ) : (
                   <span>
-                    未在 PATH 中找到 <code>{selectedProvider.id}</code> CLI。请先安装{' '}
-                    <strong>{selectedProvider.label}</strong>（<code>{selectedProvider.id}</code>）以发起实时对话。
+                    未在 PATH 中找到 <code>{PROVIDER_CLI_COMMANDS[selectedProvider.id] ?? selectedProvider.id}</code> CLI。请先安装{' '}
+                    <strong>{selectedProvider.label}</strong>（<code>{PROVIDER_CLI_COMMANDS[selectedProvider.id] ?? selectedProvider.id}</code>）以发起实时对话，或在设置中切换助手。
                   </span>
+                )}
+                {onOpenAiSettings && (
+                  <>
+                    {' '}
+                    <button
+                      type="button"
+                      className="beread-ai-setup-link"
+                      onClick={onOpenAiSettings}
+                    >
+                      {selectedProvider.id === 'builtin' || selectedProvider.id === 'custom_acp'
+                        ? '前往配置'
+                        : '前往设置'}
+                    </button>
+                  </>
                 )}
               </div>
             )}
@@ -2292,6 +2299,7 @@ export const AiAssistantPanel = forwardRef<AiAssistantPanelHandle, AiAssistantPa
           layout={effectiveLayout}
           onUserSend={handleUserSend}
           onCloseHistory={handleCloseHistory}
+          onOpenAiSettings={onOpenAiSettings}
           initialDraft={initialDraft}
           onDraftChange={onDraftChange}
         />

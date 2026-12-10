@@ -114,7 +114,7 @@ BeRead combines **Tauri 2 (Rust)** with macOS native **WKWebView** so local AI a
 
 - **Byte-Preserving Surgical Edits**: Inline edits map UTF-16 \`parse5\` offsets to UTF-8 file byte ranges and replace only the target span.
 - **Shadow DOM Isolation**: Every AI HTML block renders inside an open Shadow Root with sanitized nodes and \`--beread-*\` CSS tokens.
-- **Provider-Neutral Agent Sidebar**: Claude Code, Codex, and OpenCode run behind a single \`UnifiedAgentEvent\` stream contract.
+- **Provider-Neutral Agent Sidebar**: Claude Code (CLI), Codex (CLI), Agy (CLI), pi (CLI), DSH (CLI), and Tivano run behind a single \`UnifiedAgentEvent\` stream contract.
 - **Concurrent Write Safety**: Dirty-buffer guards prevent overwriting unsaved human edits when external CLIs touch the same \`.md\` file.
 
 \`\`\`ts
@@ -186,7 +186,7 @@ As AI agents increasingly draft research memos, RFCs, and weekly reviews, the hu
 
 - Validate zero-churn round-trip edits across 500-line documents with mixed CJK prose and SVG diagrams.
 - Tune \`quiet-md\` typography tokens across light/dark appearances and 0–100% window opacity levels.
-- Expand ACP / JSON-RPC adapter coverage for local \`claude\`, \`codex\`, and \`opencode\` binaries.
+- Expand ACP / JSON-RPC adapter coverage for local \`claude\`, \`codex\`, \`agy\`, \`pi\`, and \`dsh\` binaries.
 `;
 
 const PRODUCT_ROADBOOK_MD = `---

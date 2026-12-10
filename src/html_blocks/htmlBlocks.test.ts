@@ -3,12 +3,16 @@ import path from 'node:path';
 import React from 'react';
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import DOMPurify from 'dompurify';
 import {
   extractFrontmatterMeta,
   renderMarkdownProse,
 } from '../editor/markdownRenderer';
 import shadowBridgeCss from '../styles/shadowBridge.css?raw';
-import { parseHtmlBlockBindings } from './astParser';
+import {
+  parseHtmlBlockBindings,
+  sanitizeHtmlBlockForDisplay,
+} from './astParser';
 import {
   HtmlBlockElement,
   placeCaretAtPoint,
@@ -2125,5 +2129,114 @@ describe('writeback single-encode byte-exact invariant', () => {
       })
     ).toThrowError('STALE_OFFSET');
     expect(encodeSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('detector and astParser warm caches', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('returns fresh shallow-cloned segments from segmentMarkdownDocument cache so caller mutations never leak', () => {
+    const doc = '# Title\n\n<div class="cached-card"><p>Hello cache</p></div>\n\nTail';
+    const first = segmentMarkdownDocument(doc);
+    expect(first).toHaveLength(3);
+
+    // Mutate returned array, segment object, and nested HtmlBlockSlice
+    const firstHtml = first[1];
+    if (firstHtml.kind === 'html') {
+      firstHtml.id = 'mutated-id';
+      firstHtml.slice.blockId = 'mutated-blk';
+      firstHtml.slice.rawHtml = '<p>corrupted</p>';
+    }
+    first.pop();
+
+    const second = segmentMarkdownDocument(doc);
+    expect(second).toHaveLength(3);
+    expect(second[1].kind).toBe('html');
+    if (second[1].kind === 'html') {
+      expect(second[1].id).toBe('blk-0');
+      expect(second[1].slice.blockId).toBe('blk-0');
+      expect(second[1].slice.rawHtml).toBe(
+        '<div class="cached-card"><p>Hello cache</p></div>'
+      );
+    }
+  });
+
+  it('caches sanitizeHtmlBlockForDisplay when no <img> callback is needed while preserving custom resolveAssetUrl for <img>', () => {
+    const sanitizeSpy = vi.spyOn(DOMPurify, 'sanitize');
+    const cardHtml = '<div class="kpi-cache-test"><strong>99.9%</strong></div>';
+
+    const first = sanitizeHtmlBlockForDisplay(cardHtml);
+    const second = sanitizeHtmlBlockForDisplay(cardHtml, () => 'asset://unused');
+    expect(second).toBe(first);
+    expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+
+    const imgHtml = '<div class="img-cache-test"><img src="assets/chart.png" alt="c"></div>';
+    const resolverA = vi.fn((src: string) => `asset://vault-a/${src}`);
+    const resolverB = vi.fn((src: string) => `asset://vault-b/${src}`);
+
+    const outA = sanitizeHtmlBlockForDisplay(imgHtml, resolverA);
+    const outB = sanitizeHtmlBlockForDisplay(imgHtml, resolverB);
+    expect(resolverA).toHaveBeenCalledWith('assets/chart.png');
+    expect(resolverB).toHaveBeenCalledWith('assets/chart.png');
+    expect(outA).toContain('asset://vault-a/assets/chart.png');
+    expect(outB).toContain('asset://vault-b/assets/chart.png');
+  });
+
+  it('caches parseHtmlBlockBindings template and accurately rebases blockId, IDs, attributes, and UTF-8 byte offsets', () => {
+    const sanitizeSpy = vi.spyOn(DOMPurify, 'sanitize');
+    const rawHtml =
+      '<div class="rebased-card"><h3>标题 🚀</h3><label><input type="checkbox" checked> Done</label></div>';
+
+    const slice1: HtmlBlockSlice = {
+      blockId: 'blk-1',
+      fileStartByte: 100,
+      fileEndByte: 100 + utf8ByteLength(rawHtml),
+      startLine: 5,
+      endLine: 5,
+      rawHtml,
+    };
+    const slice2: HtmlBlockSlice = {
+      blockId: 'blk-9',
+      fileStartByte: 420,
+      fileEndByte: 420 + utf8ByteLength(rawHtml),
+      startLine: 18,
+      endLine: 18,
+      rawHtml,
+    };
+
+    const res1 = parseHtmlBlockBindings(slice1);
+    const res2 = parseHtmlBlockBindings(slice2);
+
+    // Second call hits the cached template without re-sanitizing
+    expect(sanitizeSpy).toHaveBeenCalledTimes(1);
+
+    expect(res1.bindings.length).toBeGreaterThanOrEqual(2);
+    expect(res2.bindings).toHaveLength(res1.bindings.length);
+    for (let i = 0; i < res1.bindings.length; i++) {
+      expect(res1.bindings[i].blockId).toBe('blk-1');
+      expect(res2.bindings[i].blockId).toBe('blk-9');
+      expect(res2.bindings[i].nodeId).toBe(
+        res1.bindings[i].nodeId.replace(/^blk-1:/, 'blk-9:')
+      );
+      expect(res2.bindings[i].fileStartByte - res1.bindings[i].fileStartByte).toBe(320);
+      expect(res2.bindings[i].fileEndByte - res1.bindings[i].fileEndByte).toBe(320);
+    }
+
+    expect(res1.checkboxBindings).toHaveLength(1);
+    expect(res2.checkboxBindings).toHaveLength(1);
+    expect(res1.checkboxBindings[0].checkboxId).toBe('blk-1:cb-0');
+    expect(res2.checkboxBindings[0].checkboxId).toBe('blk-9:cb-0');
+    expect(res2.checkboxBindings[0].blockId).toBe('blk-9');
+    expect(res2.checkboxBindings[0].tagStartByte - res1.checkboxBindings[0].tagStartByte).toBe(320);
+    expect(res2.checkboxBindings[0].tagEndByte - res1.checkboxBindings[0].tagEndByte).toBe(320);
+
+    expect(res1.annotatedHtml).toContain('data-beread-text-id="blk-1:t-0"');
+    expect(res1.annotatedHtml).toContain('data-beread-checkbox-id="blk-1:cb-0"');
+    expect(res2.annotatedHtml).toContain('data-beread-text-id="blk-9:t-0"');
+    expect(res2.annotatedHtml).toContain('data-beread-checkbox-id="blk-9:cb-0"');
+    expect(res2.annotatedHtml).not.toContain('blk-1:');
+    expect(res2.annotatedHtml).not.toContain('__beread_tpl_blk__');
   });
 });

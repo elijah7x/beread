@@ -55,7 +55,64 @@ const BLOCKING_OVERLAY_SELECTOR = [
   '[data-blocking-overlay="true"]',
 ].join(', ');
 
-export const AiAssistant: React.FC = () => {
+const MIN_MAIN_PLANE_WIDTH = 360;
+
+function readLeftSidebarOccupiedWidth(shellEl: HTMLElement | null): number {
+  if (!shellEl || shellEl.classList.contains('is-sidebar-collapsed')) {
+    return 0;
+  }
+  const slotEl = shellEl.querySelector<HTMLElement>('.beread-sidebar-slot');
+  if (!slotEl || slotEl.classList.contains('is-collapsed')) {
+    return 0;
+  }
+  const measuredWidth = slotEl.getBoundingClientRect().width;
+  if (Number.isFinite(measuredWidth) && measuredWidth > 0) {
+    return measuredWidth;
+  }
+  const inlineVar = slotEl.style.getPropertyValue('--sidebar-w').trim();
+  const computedVar =
+    inlineVar ||
+    (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle(slotEl).getPropertyValue('--sidebar-w').trim()
+      : '');
+  const parsedVar = Number.parseFloat(computedVar);
+  if (Number.isFinite(parsedVar) && parsedVar > 0) {
+    return parsedVar + 8;
+  }
+  const storeWidth = useVaultStore.getState().sidebarWidth;
+  if (Number.isFinite(storeWidth) && storeWidth > 0) {
+    return storeWidth + 8;
+  }
+  return 276;
+}
+
+function clampDockedWidthForViewport(
+  rawWidth: number,
+  leftOccupiedWidth: number
+): number {
+  const baseClamped = clampAssistantSidebarWidth(rawWidth);
+  if (
+    typeof window === 'undefined' ||
+    !Number.isFinite(window.innerWidth) ||
+    window.innerWidth <= 0
+  ) {
+    return baseClamped;
+  }
+  const maxAllowedByViewport = Math.max(
+    ASSISTANT_SIDEBAR_WIDTH_MIN,
+    Math.min(
+      ASSISTANT_SIDEBAR_WIDTH_MAX,
+      Math.floor(window.innerWidth - leftOccupiedWidth - MIN_MAIN_PLANE_WIDTH)
+    )
+  );
+  return Math.min(baseClamped, maxAllowedByViewport);
+}
+
+export interface AiAssistantProps {
+  onOpenAiSettings?: () => void;
+}
+
+export const AiAssistant: React.FC<AiAssistantProps> = ({ onOpenAiSettings }) => {
   const assistantOpen = useAgentStore((s) => s.assistantOpen);
   const assistantLayout = useAgentStore((s) => s.assistantLayout);
   const assistantSidebarWidth = useAgentStore((s) => s.assistantSidebarWidth);
@@ -368,7 +425,13 @@ export const AiAssistant: React.FC = () => {
         }
       }
 
-      lastResizeWidthRef.current = assistantSidebarWidth;
+      const shellEl = dockRef.current?.closest<HTMLElement>('.beread-shell') ?? null;
+      const leftOccupiedWidth = readLeftSidebarOccupiedWidth(shellEl);
+
+      lastResizeWidthRef.current = clampDockedWidthForViewport(
+        assistantSidebarWidth,
+        leftOccupiedWidth
+      );
       setIsResizing(true);
       document.body.classList.add('is-resizing-ai');
 
@@ -377,15 +440,18 @@ export const AiAssistant: React.FC = () => {
 
       const applyPendingWidth = () => {
         rafId = null;
+        const nextWidthPx = `${lastResizeWidthRef.current}px`;
         if (dockRef.current) {
-          dockRef.current.style.width = `${lastResizeWidthRef.current}px`;
+          dockRef.current.style.width = nextWidthPx;
         }
+        shellEl?.style.setProperty('--ai-dock-w', nextWidthPx);
       };
 
       const handlePointerMove = (moveEvent: PointerEvent) => {
         if (!Number.isFinite(moveEvent.clientX)) return;
-        lastResizeWidthRef.current = clampAssistantSidebarWidth(
-          window.innerWidth - moveEvent.clientX
+        lastResizeWidthRef.current = clampDockedWidthForViewport(
+          window.innerWidth - moveEvent.clientX,
+          leftOccupiedWidth
         );
         if (rafId === null) {
           rafId = window.requestAnimationFrame(applyPendingWidth);
@@ -417,10 +483,14 @@ export const AiAssistant: React.FC = () => {
         }
         if (commit) {
           const finalWidth = lastResizeWidthRef.current;
-          if (dockRef.current && dockRef.current.style.width !== `${finalWidth}px`) {
-            dockRef.current.style.width = `${finalWidth}px`;
+          const finalWidthPx = `${finalWidth}px`;
+          if (dockRef.current && dockRef.current.style.width !== finalWidthPx) {
+            dockRef.current.style.width = finalWidthPx;
           }
+          shellEl?.style.setProperty('--ai-dock-w', finalWidthPx);
           setAssistantSidebarWidth(finalWidth);
+        } else {
+          shellEl?.style.setProperty('--ai-dock-w', `${assistantSidebarWidth}px`);
         }
       };
 
@@ -441,10 +511,17 @@ export const AiAssistant: React.FC = () => {
   );
 
   const handleResizerDoubleClick = useCallback(() => {
+    const shellEl = dockRef.current?.closest<HTMLElement>('.beread-shell') ?? null;
+    const resetWidth = clampDockedWidthForViewport(
+      ASSISTANT_SIDEBAR_WIDTH_DEFAULT,
+      readLeftSidebarOccupiedWidth(shellEl)
+    );
+    const resetWidthPx = `${resetWidth}px`;
     if (dockRef.current) {
-      dockRef.current.style.width = `${ASSISTANT_SIDEBAR_WIDTH_DEFAULT}px`;
+      dockRef.current.style.width = resetWidthPx;
     }
-    setAssistantSidebarWidth(ASSISTANT_SIDEBAR_WIDTH_DEFAULT);
+    shellEl?.style.setProperty('--ai-dock-w', resetWidthPx);
+    setAssistantSidebarWidth(resetWidth);
   }, [setAssistantSidebarWidth]);
 
   const toastDiffCount = useMemo(() => {
@@ -572,6 +649,7 @@ export const AiAssistant: React.FC = () => {
           layout={assistantLayout}
           initialDraft={composerDraftRef.current}
           onDraftChange={handleDraftChange}
+          onOpenAiSettings={onOpenAiSettings}
         />
       )}
     </aside>

@@ -17,9 +17,9 @@ import {
   WidgetType,
 } from '@codemirror/view';
 import { syntaxTree } from '@codemirror/language';
-import DOMPurify from 'dompurify';
 import hljs, {
   ensureHljsLanguage,
+  highlightCodeHtmlCached,
   isSupportedHljsLanguage,
   normalizeHljsLanguage,
 } from '../hljs';
@@ -28,9 +28,32 @@ import {
   classifyMediaKind,
   createMediaCardDom,
   parseMediaEmbedMeta,
+  peekCachedKatex,
   renderKatexToHtml,
   stripMediaUrlHash,
 } from '../richMedia';
+import {
+  BRACKET_INLINE_FIELD_RE,
+  CALLOUT_ICON_SVGS,
+  CALLOUT_TYPE_KEYS,
+  CALLOUT_TYPES,
+  LINE_INLINE_FIELD_RE,
+  MATH_FENCE_LANGS,
+  PAREN_INLINE_FIELD_RE,
+  TAG_BODY_RE,
+  TAG_PRECEDING_RE,
+  TAG_PRIORITY_RE,
+  isValidInlineFieldKey,
+  stripLeadingFrontmatterBlock,
+  type CalloutIconId,
+  type CalloutTone,
+} from '../syntaxSpecs';
+import { sanitizeInlineMarkdownHtml } from '../sanitization';
+import {
+  getCachedNoteEmbedContent,
+  resolveVaultWikilinkAsset,
+  setCachedNoteEmbedContent,
+} from '../navigationAndAssets';
 import {
   findWikilinksInLine,
   resolveWikilinkTarget,
@@ -104,95 +127,6 @@ interface InlineLivePreviewConfig {
   getColorMode: () => 'light' | 'dark';
 }
 
-type CalloutTone =
-  | 'note'
-  | 'info'
-  | 'abstract'
-  | 'tip'
-  | 'success'
-  | 'question'
-  | 'warning'
-  | 'important'
-  | 'danger'
-  | 'example'
-  | 'quote';
-
-type CalloutIconId =
-  | 'note'
-  | 'info'
-  | 'todo'
-  | 'abstract'
-  | 'tip'
-  | 'success'
-  | 'question'
-  | 'warning'
-  | 'important'
-  | 'caution'
-  | 'failure'
-  | 'danger'
-  | 'bug'
-  | 'example'
-  | 'quote';
-
-interface CalloutMeta {
-  label: string;
-  tone: CalloutTone;
-  icon: CalloutIconId;
-}
-
-const svgIcon = (body: string, sw = '1.5'): string =>
-  `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
-
-const CALLOUT_ICON_SVGS: Record<CalloutIconId, string> = {
-  note: svgIcon('<path d="M11.5 2.5a1.5 1.5 0 0 1 2.1 2.1L5.8 12.4 2.5 13.5l1.1-3.3 7.9-7.7Z"/>'),
-  info: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M8 7.5v3.5"/><circle cx="8" cy="5.2" r="0.6" fill="currentColor" stroke="none"/>'),
-  todo: svgIcon('<rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2.5"/><path d="M5.2 8.2 7.1 10.1 11 6"/>'),
-  abstract: svgIcon('<rect x="2.5" y="2.25" width="11" height="11.5" rx="2"/><path d="M5.25 5.5h5.5M5.25 8h5.5M5.25 10.5h3.5"/>'),
-  tip: svgIcon('<path d="M8 2.25a4 4 0 0 0-2.25 7.3V11a1 1 0 0 0 1 1h2.5a1 1 0 0 0 1-1V9.55A4 4 0 0 0 8 2.25Z"/><path d="M6.25 13.75h3.5"/>'),
-  success: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M5.25 8.2 7.1 10.1 11 6"/>', '1.6'),
-  question: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M6.2 6.2a1.85 1.85 0 0 1 3.55.7c0 1.25-1.75 1.5-1.75 2.5"/><circle cx="8" cy="11.5" r="0.6" fill="currentColor" stroke="none"/>'),
-  warning: svgIcon('<path d="M7.15 2.75a1 1 0 0 1 1.7 0l5.15 9a1 1 0 0 1-.85 1.5H2.85a1 1 0 0 1-.85-1.5l5.15-9Z"/><path d="M8 6.25v3.25"/><circle cx="8" cy="11.25" r="0.6" fill="currentColor" stroke="none"/>'),
-  important: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M8 4.75v4"/><circle cx="8" cy="11.1" r="0.65" fill="currentColor" stroke="none"/>'),
-  caution: svgIcon('<path d="M5.6 2.25h4.8L13.75 5.6v4.8L10.4 13.75H5.6L2.25 10.4V5.6L5.6 2.25Z"/><path d="M8 5.25v3.5"/><circle cx="8" cy="11" r="0.6" fill="currentColor" stroke="none"/>'),
-  failure: svgIcon('<circle cx="8" cy="8" r="6.25"/><path d="M5.75 5.75l4.5 4.5M10.25 5.75l-4.5 4.5"/>', '1.6'),
-  danger: svgIcon('<path d="M9 1.75 3.75 9h4L7 14.25 12.25 7h-4L9 1.75Z"/>'),
-  bug: svgIcon('<rect x="5" y="5" width="6" height="7.5" rx="3"/><path d="M6.25 5V3.75a1.75 1.75 0 0 1 3.5 0V5M2.5 8h2.5M11 8h2.5M3.25 5.5 5 6.5M12.75 5.5 11 6.5M3.25 11.25 5 10.25M12.75 11.25 11 10.25"/>', '1.45'),
-  example: svgIcon('<path d="M3 4.5h10M3 8h10M3 11.5h6.5"/>'),
-  quote: svgIcon('<path d="M6.5 6.5H3.75a1 1 0 0 0-1 1v2.25a1 1 0 0 0 1 1h1.75a1 1 0 0 0 1-1V6.5Zm0 0c0-1.65-.9-2.75-2.5-3.25M13.25 6.5H10.5a1 1 0 0 0-1 1v2.25a1 1 0 0 0 1 1h1.75a1 1 0 0 0 1-1V6.5Zm0 0c0-1.65-.9-2.75-2.5-3.25"/>'),
-};
-
-const CALLOUT_TYPES: Record<string, CalloutMeta> = {
-  note: { label: 'Note', tone: 'note', icon: 'note' },
-  info: { label: 'Info', tone: 'info', icon: 'info' },
-  todo: { label: 'Todo', tone: 'info', icon: 'todo' },
-  abstract: { label: 'Abstract', tone: 'abstract', icon: 'abstract' },
-  summary: { label: 'Summary', tone: 'abstract', icon: 'abstract' },
-  tldr: { label: 'TL;DR', tone: 'abstract', icon: 'abstract' },
-  tip: { label: 'Tip', tone: 'tip', icon: 'tip' },
-  hint: { label: 'Hint', tone: 'tip', icon: 'tip' },
-  success: { label: 'Success', tone: 'success', icon: 'success' },
-  check: { label: 'Check', tone: 'success', icon: 'success' },
-  done: { label: 'Done', tone: 'success', icon: 'success' },
-  question: { label: 'Question', tone: 'question', icon: 'question' },
-  help: { label: 'Help', tone: 'question', icon: 'question' },
-  faq: { label: 'FAQ', tone: 'question', icon: 'question' },
-  warning: { label: 'Warning', tone: 'warning', icon: 'warning' },
-  attention: { label: 'Attention', tone: 'warning', icon: 'warning' },
-  important: { label: 'Important', tone: 'important', icon: 'important' },
-  caution: { label: 'Caution', tone: 'danger', icon: 'caution' },
-  fail: { label: 'Fail', tone: 'danger', icon: 'failure' },
-  failure: { label: 'Failure', tone: 'danger', icon: 'failure' },
-  missing: { label: 'Missing', tone: 'danger', icon: 'failure' },
-  danger: { label: 'Danger', tone: 'danger', icon: 'danger' },
-  error: { label: 'Error', tone: 'danger', icon: 'failure' },
-  bug: { label: 'Bug', tone: 'danger', icon: 'bug' },
-  example: { label: 'Example', tone: 'example', icon: 'example' },
-  quote: { label: 'Quote', tone: 'quote', icon: 'quote' },
-  cite: { label: 'Cite', tone: 'quote', icon: 'quote' },
-};
-
-const CALLOUT_TYPE_KEYS = Object.keys(CALLOUT_TYPES);
-
 const HEADING_LINE_CLASSES: Record<string, string> = {
   ATXHeading1: 'beread-lp-h1',
   ATXHeading2: 'beread-lp-h2',
@@ -202,7 +136,7 @@ const HEADING_LINE_CLASSES: Record<string, string> = {
   ATXHeading6: 'beread-lp-h6',
 };
 
-const BLOCK_WIDGET_FENCE_LANGS = new Set(['mermaid', 'math', 'latex', 'tex', 'katex']);
+const BLOCK_WIDGET_FENCE_LANGS = new Set(['mermaid', ...MATH_FENCE_LANGS]);
 const RICH_WIDGET_FENCE_LANGS = new Set(['diff', 'patch', 'dataview', 'dataviewjs']);
 
 const MAX_HLJS_CHARS = 50_000;
@@ -226,10 +160,8 @@ const HORIZONTAL_RULE_RE =
 const SAFE_INLINE_HTML_RE =
   /<(?:(kbd|mark|u|sup|sub|abbr)(?:\s+[^>]*)?>.*?<\/\1>|br\s*\/?>)/gi;
 const FOOTNOTE_REF_RE = /\[\^([^\]\s]+)\]/g;
-const TAG_PRECEDING_RE = /^[\s([{*_=~>（【「『《〈，。；：！？、“‘]$/;
-const TAG_BODY_RE = /([\p{L}\p{N}_-]+(?:\/[\p{L}\p{N}_-]+)*)/yu;
 const TAG_HAS_NON_DIGIT_RE = /[\p{L}_]/u;
-const TAG_PRIORITY_RE = /^p[0-3]$/i;
+const LP_TAG_RAW_DELIM_PRECEDING_RE = /^[*_=~>]$/;
 const BARE_URL_RE =
   /https?:\/\/[^\s<>[\]"`\u3000\u3001\uff08\uff09\u3010\u3011\u300a\u300b\u3002\uff0c\uff1b\uff1a\uff01\uff1f\u201c\u201d\u2018\u2019\u300c\u300d\u300e\u300f]+/gi;
 const LEADING_BARE_URL_RE =
@@ -239,12 +171,6 @@ const ANGLE_AUTOLINK_RE =
 const LINK_REF_DEF_LINE_RE =
   /^[ ]{0,3}\[([^\]\r\n]+)\]:[ \t]*(?:<([^<>\r\n]+)>|([^\s<>]+))?/;
 const LINK_REF_FENCE_RE = /^[ ]{0,3}(`{3,}|~{3,})/;
-const LINE_INLINE_FIELD_RE =
-  /^([ \t]*)([^:\s[\]()<>`,.;!?，。；！？、"'=/\\][^:\n[\]()<>`,.;!?，。；！？、"'=/\\]{0,63}?)::[ \t]+(.*)$/;
-const BRACKET_INLINE_FIELD_RE =
-  /\[([^[\]\n:][^[\]\n]{0,63}?)::[ \t]*([^[\]\n]+?)\]/y;
-const PAREN_INLINE_FIELD_RE =
-  /\(([^()\n:][^()\n]{0,63}?)::[ \t]*([^()\n]+?)\)/y;
 const FENCE_LINE_START_RE = /^ {0,3}(?:`{3,}|~{3,})/;
 const FRONTMATTER_DELIM_RE = /^(?:\uFEFF)?(?:---|\.\.\.)[ \t]*$/;
 const CALLOUT_HEADER_START_RE = /^[ \t]*>[ \t]*\[!/;
@@ -492,17 +418,9 @@ function selectionTouchesPrefix(state: EditorState, from: number, to: number): b
 }
 
 // ---------------------------------------------------------------------------
-// Inline caches (KaTeX, safe inline HTML, highlight.js spans, note embeds)
+// Inline caches (safe inline HTML, highlight.js spans, media natural sizes)
 // ---------------------------------------------------------------------------
 
-const SAFE_INLINE_HTML_PURIFY_CONFIG = {
-  ALLOWED_TAGS: [
-    'kbd', 'mark', 'u', 'sup', 'sub', 'abbr', 'br', 'b', 'i', 'em', 'strong', 'code', 'span',
-  ],
-  ALLOWED_ATTR: ['class', 'title', 'data-tooltip', 'aria-label', 'tabindex'],
-};
-
-const inlineKatexSyncCache = new LruCache<string, string>(400);
 const inlineHtmlSanitizeCache = new LruCache<string, string>(256);
 
 interface HljsTokenSpan {
@@ -539,55 +457,24 @@ function decodedEntityLength(str: string, start: number, end: number): number {
   return len;
 }
 
-function enhanceInlineAbbrHtml(rawHtml: string): string {
-  if (!/<abbr\b/i.test(rawHtml)) return rawHtml;
-  return rawHtml.replace(/<abbr\b([^>]*)>/gi, (full, attrsRaw: string) => {
-    const titleMatch = attrsRaw.match(/\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-    if (!titleMatch) return full;
-    const escapedTooltip = (titleMatch[1] ?? titleMatch[2] ?? '').replace(/"/g, '&quot;');
-    let attrs = attrsRaw;
-
-    const classMatch = attrs.match(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
-    if (classMatch) {
-      const existing = (classMatch[1] ?? classMatch[2] ?? '').trim();
-      const parts = existing ? existing.split(/\s+/) : [];
-      if (!parts.includes('beread-abbr')) {
-        parts.push('beread-abbr');
-        attrs = attrs.replace(
-          /\bclass\s*=\s*(?:"[^"]*"|'[^']*')/i,
-          `class="${parts.join(' ').replace(/"/g, '&quot;')}"`
-        );
-      }
-    } else {
-      attrs += ' class="beread-abbr"';
-    }
-
-    if (!/\bdata-tooltip\s*=/i.test(attrs)) attrs += ` data-tooltip="${escapedTooltip}"`;
-    if (!/\baria-label\s*=/i.test(attrs)) attrs += ` aria-label="${escapedTooltip}"`;
-    if (!/\btabindex\s*=/i.test(attrs)) attrs += ' tabindex="0"';
-    return `<abbr${attrs}>`;
-  });
-}
-
 function sanitizeSafeInlineHtml(rawHtml: string): string {
   const cached = inlineHtmlSanitizeCache.get(rawHtml);
   if (cached !== undefined) return cached;
-  const sanitized = DOMPurify.sanitize(
-    enhanceInlineAbbrHtml(rawHtml),
-    SAFE_INLINE_HTML_PURIFY_CONFIG
-  );
+  const sanitized = sanitizeInlineMarkdownHtml(rawHtml);
   inlineHtmlSanitizeCache.set(rawHtml, sanitized);
   return sanitized;
 }
 
 function getHljsTokenSpans(code: string, language: string): HljsTokenSpan[] {
-  const cacheKey = `${language}\0${code}`;
+  const canonical = normalizeHljsLanguage(language) ?? language;
+  const cacheKey = `${canonical}\0${code}`;
   const cached = hljsSpanCache.get(cacheKey);
   if (cached !== undefined) return cached;
 
   const spans: HljsTokenSpan[] = [];
   try {
-    const highlighted = hljs.highlight(code, { language, ignoreIllegals: true }).value;
+    const highlighted = highlightCodeHtmlCached(code, canonical);
+    if (highlighted === null) return spans;
     const classStack: string[] = [];
     let pos = 0;
     let relOffset = 0;
@@ -642,7 +529,8 @@ function collectHljsDecorations(
   onMissingLanguage?: (lang: string) => void
 ): void {
   if (!code || code.length > MAX_HLJS_CHARS) return;
-  const resolvedLang = hljs.getLanguage(language) ? language : normalizeHljsLanguage(language);
+  const resolvedLang =
+    normalizeHljsLanguage(language) ?? (hljs.getLanguage(language) ? language : null);
   if (!resolvedLang) return;
   if (!hljs.getLanguage(resolvedLang)) {
     if (isSupportedHljsLanguage(language)) onMissingLanguage?.(resolvedLang);
@@ -711,10 +599,10 @@ class MathInlineWidget extends WidgetType {
 
   toDOM(view: EditorView): HTMLElement {
     const span = document.createElement('span');
-    const cached = inlineKatexSyncCache.get(this.tex);
-    if (cached !== undefined) {
+    const cached = peekCachedKatex(this.tex, false);
+    if (cached && cached.html && !cached.error) {
       span.className = 'beread-lp-math-inline beread-math-rendered';
-      span.innerHTML = cached;
+      span.innerHTML = cached.html;
       return span;
     }
 
@@ -723,7 +611,6 @@ class MathInlineWidget extends WidgetType {
     const tex = this.tex;
 
     void renderKatexToHtml(tex, false).then((result) => {
-      if (result.html && !result.error) inlineKatexSyncCache.set(tex, result.html);
       if (!span.isConnected) return;
       span.classList.remove('beread-math-pending');
       if (result.error || !result.html) {
@@ -766,34 +653,12 @@ class InlineHtmlWidget extends WidgetType {
 
 const NOTE_EMBED_MAX_LINES = 8;
 const NOTE_EMBED_MAX_CHARS = 480;
-const NOTE_EMBED_CACHE_MAX = 64;
-
-const noteEmbedContentCache = new Map<string, { revision: number; content: string }>();
 
 function getFileRevisionForPath(
   vaultState: ReturnType<typeof useVaultStore.getState>,
   absolutePath: string | null
 ): number {
   return absolutePath ? (vaultState.fileRevisionByPath?.[absolutePath] ?? 0) : 0;
-}
-
-function getCachedNoteEmbedContent(path: string, revision: number): string | undefined {
-  const entry = noteEmbedContentCache.get(path);
-  if (!entry) return undefined;
-  if (entry.revision !== revision) {
-    noteEmbedContentCache.delete(path);
-    return undefined;
-  }
-  return entry.content;
-}
-
-function cacheNoteEmbedContent(path: string, revision: number, content: string): void {
-  noteEmbedContentCache.delete(path);
-  noteEmbedContentCache.set(path, { revision, content });
-  if (noteEmbedContentCache.size > NOTE_EMBED_CACHE_MAX) {
-    const oldest = noteEmbedContentCache.keys().next().value;
-    if (oldest !== undefined) noteEmbedContentCache.delete(oldest);
-  }
 }
 
 function extractNoteEmbedTitle(parsed: ParsedWikilink): string {
@@ -810,9 +675,7 @@ function extractNoteEmbedExcerptMarkdown(
   rawContent: string,
   heading: string
 ): { markdown: string; missingHeading: boolean } {
-  let body = rawContent
-    .replace(/^\uFEFF/, '')
-    .replace(/^---[ \t]*\r?\n(?:[\s\S]*?\r?\n)??(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/, '');
+  const body = stripLeadingFrontmatterBlock(rawContent.replace(/^\uFEFF/, ''));
 
   let sectionText = body.replace(/\r\n?/g, '\n');
   const trimmedHeading = heading.trim();
@@ -1137,15 +1000,8 @@ class NoteEmbedCardWidget extends WidgetType {
       body.innerHTML = renderMarkdownProse(excerpt.markdown, {
         stripFrontmatter: true,
         resolveAssetUrl: (rawSrc: string) => resolveLocalAssetUrl(rawSrc, targetPath, vPath),
-        resolveWikilinkAsset: (rawTarget: string) => {
-          if (vTree.length > 0) {
-            const resolvedAsset = resolveWikilinkTarget(rawTarget, '', vTree, targetPath, vPath);
-            if (resolvedAsset.exists && resolvedAsset.path) {
-              return resolveLocalAssetUrl(resolvedAsset.path, targetPath, vPath);
-            }
-          }
-          return resolveLocalAssetUrl(rawTarget, targetPath, vPath);
-        },
+        resolveWikilinkAsset: (rawTarget: string) =>
+          resolveVaultWikilinkAsset(rawTarget, vTree, targetPath, vPath),
         isNoteResolved: (rawTarget: string) => {
           const trimmedTarget = rawTarget.trim();
           return (
@@ -1167,7 +1023,7 @@ class NoteEmbedCardWidget extends WidgetType {
     } else {
       const vaultState = useVaultStore.getState();
       const targetPath = this.resolvedPath;
-      const targetRevision = this.fileRevision;
+      const targetRevision = vaultState.fileRevisionByPath?.[targetPath] ?? 0;
       const immediateContent =
         targetPath === vaultState.activePath
           ? vaultState.content
@@ -1181,7 +1037,7 @@ class NoteEmbedCardWidget extends WidgetType {
         body.appendChild(el('div', 'beread-embed-loading', '正在加载嵌入预览…'));
         void readDocument(targetPath)
           .then((result) => {
-            cacheNoteEmbedContent(targetPath, targetRevision, result.content);
+            setCachedNoteEmbedContent(targetPath, result.content, targetRevision);
             if (!card.isConnected) return;
             renderExcerptContent(result.content, targetPath);
             view.requestMeasure();
@@ -2319,9 +2175,14 @@ function scanSafeInlineHtmlOnLine(
   }
 }
 
-function isValidInlineFieldKey(rawKey: string): boolean {
-  const key = rawKey.trim();
-  return key.length > 0 && key.length <= 64 && !key.includes('://') && !key.includes('::');
+function execRegexAt(re: RegExp, text: string, index: number): RegExpExecArray | null {
+  if (re.sticky && !re.source.startsWith('^')) {
+    re.lastIndex = index;
+    return re.exec(text);
+  }
+  re.lastIndex = 0;
+  const match = re.exec(text.slice(index));
+  return match && match.index === 0 ? match : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -2682,8 +2543,7 @@ function scanInlineFieldsOnLine(
     if (colonIdx - i > 65) continue;
 
     const re = ch === '[' ? BRACKET_INLINE_FIELD_RE : PAREN_INLINE_FIELD_RE;
-    re.lastIndex = i;
-    const fieldMatch = re.exec(lineText);
+    const fieldMatch = execRegexAt(re, lineText, i);
     if (!fieldMatch || !isValidInlineFieldKey(fieldMatch[1])) continue;
     const value = fieldMatch[2].trim();
     if (value.length === 0) continue;
@@ -2728,10 +2588,15 @@ function scanTagsOnLine(
 
   for (let i = 0; i < lineText.length - 1; i++) {
     if (lineText.charCodeAt(i) !== 0x23 /* # */) continue;
-    if (i > 0 && !TAG_PRECEDING_RE.test(lineText[i - 1])) continue;
+    if (
+      i > 0 &&
+      !TAG_PRECEDING_RE.test(lineText[i - 1]) &&
+      !LP_TAG_RAW_DELIM_PRECEDING_RE.test(lineText[i - 1])
+    ) {
+      continue;
+    }
 
-    TAG_BODY_RE.lastIndex = i + 1;
-    const tagMatch = TAG_BODY_RE.exec(lineText);
+    const tagMatch = execRegexAt(TAG_BODY_RE, lineText, i + 1);
     if (!tagMatch) continue;
     const tagBody = tagMatch[1];
     const endIdx = i + 1 + tagBody.length;
@@ -4585,16 +4450,6 @@ export function createInlineLivePreviewExtension(
           lastObservedRevMap = nextRevMap;
           lastObservedTree = nextState.tree;
           lastObservedVaultPath = nextState.vaultPath;
-
-          if (vaultChanged) {
-            noteEmbedContentCache.clear();
-          } else if (revMapChanged && noteEmbedContentCache.size > 0) {
-            for (const [cachedPath, entry] of noteEmbedContentCache) {
-              if ((nextRevMap?.[cachedPath] ?? 0) !== entry.revision) {
-                noteEmbedContentCache.delete(cachedPath);
-              }
-            }
-          }
 
           const embedCardEls = this.view.dom.querySelectorAll<HTMLElement>('.beread-lp-embed-card');
           const hasViewportNoteEmbeds = embedCardEls.length > 0;

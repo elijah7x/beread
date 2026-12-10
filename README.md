@@ -21,8 +21,11 @@ BeRead is built for that second half of the loop: calm typography for reading, z
 
 1. **Beautiful Markdown + Tag-Free HTML Block Editing**
    Rich Markdown rendering paired with Shadow DOM–isolated embedded HTML blocks (comparison cards, callouts, structured briefs) where clicking text lets you edit wording in place—without collapsing the card into raw HTML tags.
-2. **Claudian-Inspired AI Agent Sidebar**
-   A persistent, context-aware sidecar sidebar bridging local CLI and ACP-compatible coding/writing agents (such as Claude Code, Codex, and OpenCode) directly into your workspace via a provider-neutral protocol.
+2. **Claudian-Inspired AI Agent Sidebar (Three-Tier Lock-In-Free Architecture)**
+   A persistent, context-aware sidecar sidebar—paired with an inline reading-canvas Spotlight Capsule—backed by a unified, provider-neutral protocol in Rust across three tiers:
+   - **Zero-setup built-in tier**: **BeRead Built-in Assistant** (Rust-native streaming HTTPS micro-kernel with 4 restricted document scalpel tools: `read_doc`, `search_vault`, `surgical_edit`, `upsert_html_block`; supports OpenRouter OAuth PKCE one-click sign-in, standard BYOK API keys, and local Ollama; credentials are stored only in a `0600` local app-data file, never inside your Vault, with no arbitrary shell execution).
+   - **Local primary CLI / App bridge tier**: `Claude Code (CLI)`, `Codex (CLI)`, `Agy (CLI)`, `pi (CLI)`, `DSH (CLI)`, and `Tivano`.
+   - **Open long-tail extension tier**: **Custom ACP Assistant** (any local agent command speaking Agent Client Protocol JSON-RPC over stdio).
 3. **Visual Restraint & Reading Ergonomics**
    Inspired by [quiet-md](https://github.com/s1dashu/quiet-md) (reading-first minimalism): generous whitespace, balanced line measure, crisp hierarchy, and an interface that recedes so the document stands forward.
 4. **Local-First Plain `.md` & Progressive User-Owned Sync**

@@ -1,4 +1,19 @@
 import type { DocumentSegment, HtmlBlockSlice } from '../types';
+import { LruCache } from '../editor/richMedia';
+
+const SEGMENT_CACHE_MAX = 16;
+const SEGMENT_CACHE_MAX_CHARS = 2_000_000;
+const segmentDocumentCache = new LruCache<string, readonly DetectedDocumentSegment[]>(
+  SEGMENT_CACHE_MAX
+);
+
+function cloneDetectedSegments(
+  segments: readonly DetectedDocumentSegment[]
+): DetectedDocumentSegment[] {
+  return segments.map((seg) =>
+    seg.kind === 'html' ? { ...seg, slice: { ...seg.slice } } : { ...seg }
+  );
+}
 
 export type MarkdownDocumentSegment = Extract<DocumentSegment, { kind: 'markdown' }> & {
   isFrontmatter?: boolean;
@@ -424,6 +439,14 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
     return [];
   }
 
+  const cacheable = source.length <= SEGMENT_CACHE_MAX_CHARS;
+  if (cacheable) {
+    const cached = segmentDocumentCache.get(source);
+    if (cached) {
+      return cloneDetectedSegments(cached);
+    }
+  }
+
   const lines = scanLines(source);
   // Zero-allocation monotonic UTF-16 -> UTF-8 byte cursor (avoids allocating
   // a full Uint32Array per call while producing byte-identical offsets).
@@ -740,5 +763,9 @@ export function segmentMarkdownDocument(source: string): DetectedDocumentSegment
   }
 
   flushMarkdown(lines.length - 1);
+  if (cacheable) {
+    segmentDocumentCache.set(source, segments);
+    return cloneDetectedSegments(segments);
+  }
   return segments;
 }

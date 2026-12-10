@@ -1397,6 +1397,67 @@ describe('VaultSidebar context menus', () => {
     expect(lockedBtn.getAttribute('aria-label')).toContain('待解锁');
   });
 
+  it('renders LockClosedIcon for locked S3 E2EE vaults and routes button and menu clicks to onOpenVaultSettings without syncing', () => {
+    const onOpenVaultSettings = vi.fn();
+    useVaultStore.setState({
+      vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+      s3Statuses: {
+        [VAULT_ROOT]: {
+          configured: true,
+          provider: 'cloudflare-r2',
+          bucket: 'notes-bucket',
+          prefix: 'beread/test-vault-e2ee/',
+          autoSyncEnabled: true,
+          encryptionMode: 'e2ee',
+          e2eeUnlocked: false,
+          phase: 'idle',
+          lastSyncedAtMs: null,
+          trackedFileCount: 14,
+          lastSummary: null,
+          lastError: null,
+          migrationFollowedNotice: true,
+        },
+      },
+    } as Partial<VaultState>);
+
+    const { container } = render(
+      <VaultSidebar open onOpenVaultSettings={onOpenVaultSettings} />
+    );
+
+    const lockedBtn = container.querySelector(
+      '.beread-tray-vault-actions .beread-s3-sync-btn'
+    ) as HTMLButtonElement;
+    expect(lockedBtn).toBeTruthy();
+    expect(lockedBtn.disabled).toBe(false);
+    expect(lockedBtn.getAttribute('aria-label')).toBe(
+      '端到端加密待解锁 · 点击输入密码继续同步'
+    );
+    expect(lockedBtn.querySelector('.beread-sync-tooltip')?.textContent).toBe(
+      '端到端加密待解锁 · 点击输入密码继续同步'
+    );
+    expect(
+      lockedBtn.querySelector('.beread-sync-b-glyph-layer svg[data-icon="lock-closed"]')
+    ).toBeTruthy();
+
+    // Clicking the sidebar lock button opens Vault settings directly instead of invoking syncVaultS3
+    fireEvent.click(lockedBtn);
+    expect(onOpenVaultSettings).toHaveBeenCalledTimes(1);
+    expect(syncVaultS3Mock).not.toHaveBeenCalled();
+
+    // Header '···' menu sync action also routes directly to Vault settings when locked
+    fireEvent.click(screen.getByRole('button', { name: '文档树操作' }));
+    const headerMenu = screen.getByRole('menu', { name: '文档树操作菜单' });
+    const unlockMenuItem = within(headerMenu).getByRole('menuitem', {
+      name: '解锁 S3 端到端加密…',
+    });
+    expect(
+      unlockMenuItem.querySelector('.beread-popover-icon > svg[data-icon="lock-closed"]')
+    ).toBeTruthy();
+    fireEvent.click(unlockMenuItem);
+    expect(onOpenVaultSettings).toHaveBeenCalledTimes(2);
+    expect(syncVaultS3Mock).not.toHaveBeenCalled();
+  });
+
   it('caches descendant file counts per tree identity across expand/collapse without re-walking subtrees', () => {
     let deepChildrenReads = 0;
     const deepChildren: TreeNode[] = [

@@ -26,14 +26,18 @@ import { SUPPORTED_HLJS_LANGUAGES } from '../hljs';
 import {
   formatDataviewCardHtml,
   formatDiffCodeBlockHtml,
-  isSafeMarkdownUrl,
   type DataviewBlockKind,
 } from '../markdownRenderer';
+import { isSafeMarkdownUrl } from '../sanitization';
+import { MATH_FENCE_LANGS } from '../syntaxSpecs';
+import { resolveVaultWikilinkAsset } from '../navigationAndAssets';
 import {
   LruCache,
   classifyMediaKind,
   createMediaCardDom,
   parseMediaEmbedMeta,
+  peekCachedKatex,
+  peekCachedMermaid,
   renderKatexToHtml,
   renderMermaidToSvg,
   stripMediaUrlHash,
@@ -1157,12 +1161,7 @@ function scanNonHtmlBlocks(doc: Text): {
           code: codeBody,
           rawLabel: 'Mermaid 源码',
         });
-      } else if (
-        langLower === 'math' ||
-        langLower === 'latex' ||
-        langLower === 'tex' ||
-        langLower === 'katex'
-      ) {
+      } else if (MATH_FENCE_LANGS.has(langLower)) {
         nonHtmlBlocks.push({
           kind: 'diagram',
           diagramKind: 'math',
@@ -3463,11 +3462,26 @@ class DiagramBlockWidget extends WidgetType {
     );
   }
 
-  private static renderContent(state: DiagramDomState): void {
+  private static peekCachedHtml(
+    diagramKind: 'mermaid' | 'math',
+    code: string,
+    colorMode: RichMediaColorMode
+  ): string | null {
+    if (code.trim().length === 0) return null;
+    if (diagramKind === 'mermaid') {
+      const cached = peekCachedMermaid(code, colorMode);
+      return cached && cached.svg && !cached.error ? cached.svg : null;
+    }
+    const cached = peekCachedKatex(code, true);
+    return cached && cached.html && !cached.error ? cached.html : null;
+  }
+
+  private static renderContent(state: DiagramDomState, isInitialMount = false): boolean {
     const seq = ++state.renderSeq;
     const { diagramKind, code, colorMode, bodyEl } = state;
 
     if (code.trim().length === 0) {
+      state.wrap.style.minHeight = '';
       bodyEl.classList.remove('is-error', 'is-loading');
       bodyEl.replaceChildren(
         el(
@@ -3476,9 +3490,26 @@ class DiagramBlockWidget extends WidgetType {
           diagramKind === 'mermaid' ? '空 Mermaid 图表' : '空数学公式'
         )
       );
-      return;
+      return true;
     }
 
+    const cachedHtml = DiagramBlockWidget.peekCachedHtml(diagramKind, code, colorMode);
+    if (cachedHtml !== null) {
+      state.wrap.style.minHeight = '';
+      bodyEl.classList.remove('is-loading', 'is-error');
+      bodyEl.innerHTML = cachedHtml;
+      return true;
+    }
+
+    if (isInitialMount) {
+      bodyEl.replaceChildren(
+        el(
+          'div',
+          'beread-lp-diagram-loading',
+          diagramKind === 'mermaid' ? '正在渲染图表…' : '正在渲染公式…'
+        )
+      );
+    }
     bodyEl.classList.add('is-loading');
     bodyEl.classList.remove('is-error');
 
@@ -3503,6 +3534,7 @@ class DiagramBlockWidget extends WidgetType {
     } else {
       void renderKatexToHtml(code, true).then((r) => show(r.html, r.error));
     }
+    return false;
   }
 
   toDOM(view: EditorView): HTMLElement {
@@ -3532,13 +3564,6 @@ class DiagramBlockWidget extends WidgetType {
 
     const bodyEl = el('div', 'beread-lp-diagram-body');
     bodyEl.style.cursor = 'pointer';
-    bodyEl.appendChild(
-      el(
-        'div',
-        'beread-lp-diagram-loading',
-        this.block.diagramKind === 'mermaid' ? '正在渲染图表…' : '正在渲染公式…'
-      )
-    );
 
     const state: DiagramDomState = {
       wrap,
@@ -3553,7 +3578,7 @@ class DiagramBlockWidget extends WidgetType {
       destroyed: false,
     };
     diagramDomStates.set(wrap, state);
-    DiagramBlockWidget.renderContent(state);
+    const renderedSync = DiagramBlockWidget.renderContent(state, true);
 
     bodyEl.addEventListener('click', (e) => {
       if (e.button !== 0 || e.metaKey || e.ctrlKey || e.altKey) return;
@@ -3571,7 +3596,7 @@ class DiagramBlockWidget extends WidgetType {
     const card = el('div', 'beread-lp-diagram-card');
     card.append(toolbar, bodyEl);
     wrap.appendChild(card);
-    observeWidgetResize(wrap, view, this.heightCacheKey, true);
+    observeWidgetResize(wrap, view, this.heightCacheKey, !renderedSync);
     return wrap;
   }
 
@@ -3734,7 +3759,7 @@ interface MediaDomState {
 const mediaDomStates = new WeakMap<HTMLElement, MediaDomState>();
 
 export interface MediaSourceResolverConfig {
-  resolveAssetUrl: (rawSrc: string) => string;
+  resolveAssetUrl?: (rawSrc: string) => string;
   resolveWikilinkAsset?: (target: string) => string;
   getFilePath?: () => string;
   getVaultPath?: () => string;
@@ -3777,12 +3802,20 @@ export function resolveLivePreviewMediaSource(
       };
     }
     const vaultState = useVaultStore.getState();
+    const filePath = config.getFilePath ? config.getFilePath() : (vaultState.activePath ?? '');
+    const vaultPath = config.getVaultPath ? config.getVaultPath() : vaultState.vaultPath;
+    if (!config.resolveAssetUrl) {
+      return {
+        resolvedUrl: resolveVaultWikilinkAsset(cleanTarget, vaultState.tree, filePath, vaultPath),
+        binaryTarget: cleanTarget,
+      };
+    }
     if (vaultState.tree.length > 0) {
       const resolvedPath = resolveWikilinkMediaPathMemoized(
         vaultState.tree,
         cleanTarget,
-        config.getFilePath ? config.getFilePath() : (vaultState.activePath ?? ''),
-        config.getVaultPath ? config.getVaultPath() : vaultState.vaultPath
+        filePath,
+        vaultPath
       );
       if (resolvedPath) {
         return {
@@ -3793,7 +3826,7 @@ export function resolveLivePreviewMediaSource(
     }
   }
   return {
-    resolvedUrl: config.resolveAssetUrl(cleanTarget),
+    resolvedUrl: config.resolveAssetUrl ? config.resolveAssetUrl(cleanTarget) : cleanTarget,
     binaryTarget: cleanTarget,
   };
 }

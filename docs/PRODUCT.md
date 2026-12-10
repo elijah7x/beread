@@ -56,8 +56,8 @@ BeRead 的日常使用围绕一条紧凑的五步闭环展开：
 ```text
   Read（沉浸阅读）
     ↓ 发现逻辑偏差、需补充材料或重排版
-  Direct via AI Sidebar（通过侧边栏向本地 CLI/ACP Agent 下达指令）
-    ↓ Agent 直接在工作区改写 .md 文件
+  Direct via AI Sidebar / Canvas Spotlight（通过侧边栏或画布聚光灯胶囊向三层 AI 助手下达指令）
+    ↓ 内置助手通过受限文档手术刀工具、外部 CLI/ACP Agent 在工作区改写 .md 文件
   Review Diff（审阅文件与视觉块的变更差异）
     ↓ 发现局部用词或数字仍需微调
   Quick In-place Text Tweak（点击页面文字，无标签就地微调并无损写回）
@@ -66,7 +66,11 @@ BeRead 的日常使用围绕一条紧凑的五步闭环展开：
 ```
 
 1. **Read**：以类似 `quiet-md` 的安静排版打开本地目录中的 `.md` 文档，平滑浏览 Markdown 正文与嵌入式 HTML 视觉块。
-2. **Direct via AI Sidebar**：在类 Claudian 的常驻侧边栏中唤醒本地 Agent（如 Claude Code、Codex、OpenCode），引用当前文档或选中段落直接下达修改指令。
+2. **Direct via AI Sidebar / Canvas Spotlight**：在类 Claudian 的常驻侧边栏或画布内聚光灯胶囊中唤醒当前默认助手。BeRead 提供完整的**三层无锁定 AI 接入体系**：
+   - **零门槛内置层**：`BeRead 内置助手`（Rust 原生流式 HTTPS + `read_doc`/`search_vault`/`surgical_edit`/`upsert_html_block` 4 个受限文档手术刀工具，支持 OpenRouter OAuth PKCE 一键授权、标准 BYOK API Key 与本地 Ollama，密钥仅存本地应用数据目录 `0600` 文件、永不进 Vault、绝不开放任意 Shell 执行）；
+   - **本地主力 CLI / App 桥接层**：`Claude Code (CLI)`、`Codex (CLI)`、`Agy (CLI)`、`pi (CLI)`、`DSH (CLI)`、`Tivano`；
+   - **开放长尾扩展层**：`自定义 ACP 助手`（任意兼容 Agent Client Protocol JSON-RPC over stdio 的本地 Agent 命令）。
+   默认助手统一在**设置 → AI 助手**中切换，对话输入栏仅保留当前助手的模型与访问权限选择以保持阅读界面极简；在阅读画布中可通过聚光灯胶囊针对 Markdown 段落与 HTML 视觉块一键触发上下文感知快捷动作，或引用当前文档与选区直接下达修改指令。
 3. **Review Diff**：当 Agent 或外部工具更新文件后，BeRead 安全捕获并发写入并保留撤销快照，帮助用户快速审阅改动内容（不覆盖未保存微调）。
 4. **Quick In-place Text Tweak**：遇到细微文字瑕疵，直接在渲染态点击编辑（包括 HTML 块内文本），完成后字节级精准写回 `.md` 原文件。
 5. **Sync**：纯文件变更自动触发用户选定的同步机制，在多设备间安全流转。
@@ -88,7 +92,7 @@ BeRead 的日常使用围绕一条紧凑的五步闭环展开：
 - **核心能力**：
   - 极简目录树与 `quiet-md` 风格的高水准阅读/轻量编辑排版系统。
   - HTML 视觉块完整渲染与无标签就地文本编辑。
-  - 类 Claudian 的 AI Agent 侧边栏（支持至少主流本地 CLI / ACP Agent 接入与当前文档上下文注入）。
+  - 类 Claudian 的 AI Agent 侧边栏与三层无锁定接入体系：零门槛 `BeRead 内置助手`（OpenRouter OAuth PKCE / BYOK / Ollama + 4 个受限文档手术刀工具）、本地主力 CLI / App 桥接（Claude Code (CLI)、Codex (CLI)、Agy (CLI)、pi (CLI)、DSH (CLI)、Tivano）及开放长尾 `自定义 ACP 助手`（JSON-RPC over stdio），配合画布聚光灯胶囊双模式语义快捷动作与当前文档上下文注入。
   - 并发外部写入安全保护（文件监听、哈希校验、冲突保护与撤销快照）。
   - **iCloud Drive 同步**：原生适配 iCloud 文件夹，配合文件协调与冲突检测实现零配置 macOS/跨设备同步。
 

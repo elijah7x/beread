@@ -62,12 +62,14 @@ export function getModelsForProvider(
   providers?: AgentProviderInfo[],
   selectedId?: string | null
 ): AgentModelOption[] {
-  if (providerId === 'claude') {
-    return CLAUDE_MODELS;
-  }
-  if (providerId === 'tivano') {
-    const probed = providers?.find((p) => p.id === 'tivano');
-    const rawModels = probed?.models ?? [];
+  const normalizedSelected =
+    typeof selectedId === 'string' && selectedId.trim().length > 0
+      ? selectedId.trim()
+      : null;
+  const probed = providers?.find((p) => p.id === providerId);
+  const rawModels = probed?.models ?? [];
+
+  if (rawModels.length > 0) {
     const ordered = [
       ...rawModels.filter((m) => m.isDefault),
       ...rawModels.filter((m) => !m.isDefault),
@@ -76,13 +78,28 @@ export function getModelsForProvider(
       { id: null, label: '默认' },
       ...ordered.map((m) => ({ id: m.id, label: m.label })),
     ];
-    // Keep a saved model that Tivano no longer lists visible, so what is shown is what is sent.
-    if (selectedId && !options.some((m) => m.id === selectedId)) {
-      options.push({ id: selectedId, label: `${selectedId}（不可用）` });
+    // Keep a saved model that the provider no longer lists visible, so what is shown is what is sent.
+    if (normalizedSelected && !options.some((m) => m.id === normalizedSelected)) {
+      options.push({
+        id: normalizedSelected,
+        label: `${normalizedSelected}（不可用）`,
+      });
     }
     return options;
   }
-  return DEFAULT_ONLY_MODELS;
+
+  const baseOptions =
+    providerId === 'claude' ? CLAUDE_MODELS : DEFAULT_ONLY_MODELS;
+  if (
+    normalizedSelected &&
+    !baseOptions.some((m) => m.id === normalizedSelected)
+  ) {
+    return [
+      ...baseOptions,
+      { id: normalizedSelected, label: normalizedSelected },
+    ];
+  }
+  return baseOptions;
 }
 
 export function formatAgentModelPillLabel(
@@ -126,10 +143,51 @@ interface PersistedAgentPrefs {
   assistantSidebarWidth?: number;
 }
 
-const ALL_PROVIDER_IDS = ['claude', 'codex', 'opencode', 'tivano'] as const;
+export const ALL_PROVIDER_IDS = [
+  'builtin',
+  'claude',
+  'codex',
+  'agy',
+  'pi',
+  'dsh',
+  'tivano',
+  'custom_acp',
+] as const;
 
-function isValidProviderId(val: unknown): val is AgentProviderId {
-  return typeof val === 'string' && (ALL_PROVIDER_IDS as readonly string[]).includes(val);
+export const DEFAULT_PROVIDER_LABELS: Record<AgentProviderId, string> = {
+  builtin: 'BeRead 内置助手',
+  claude: 'Claude Code (CLI)',
+  codex: 'Codex (CLI)',
+  agy: 'Agy (CLI)',
+  pi: 'pi (CLI)',
+  dsh: 'DSH (CLI)',
+  tivano: 'Tivano',
+  custom_acp: '自定义 ACP 助手',
+};
+
+export const FALLBACK_PROVIDERS: ReadonlyArray<AgentProviderInfo> = ALL_PROVIDER_IDS.map((id) => ({
+  id,
+  label: DEFAULT_PROVIDER_LABELS[id],
+  available: false,
+  ...(id === 'builtin' ? { capabilities: { supportsFullAccess: false } } : {}),
+}));
+
+function parseKnownProviderId(val: unknown): AgentProviderId | null {
+  if (typeof val !== 'string') return null;
+  const normalized = val.trim().toLowerCase();
+  if (normalized === 'builtin' || normalized === 'built-in') return 'builtin';
+  if (normalized === 'claude' || normalized === 'claude-code') return 'claude';
+  if (normalized === 'codex') return 'codex';
+  if (normalized === 'agy' || normalized === 'antigravity') return 'agy';
+  if (normalized === 'pi') return 'pi';
+  if (normalized === 'dsh' || normalized === 'deepseek-harness') return 'dsh';
+  if (normalized === 'tivano') return 'tivano';
+  if (normalized === 'custom_acp' || normalized === 'custom-acp') return 'custom_acp';
+  return null;
+}
+
+export function toCanonicalProviderId(id: string): AgentProviderId {
+  return parseKnownProviderId(id) ?? 'claude';
 }
 
 function isValidPermissionMode(val: unknown): val is AgentPermissionMode {
@@ -145,9 +203,43 @@ function sanitizeModelForProvider(
   rawModel: unknown,
   providers?: AgentProviderInfo[]
 ): string | null {
-  if (typeof rawModel !== 'string' || !rawModel.trim()) return null;
-  if (providerId === 'tivano') return rawModel;
-  return getModelsForProvider(providerId, providers).find((m) => m.id === rawModel)?.id ?? null;
+  if (typeof rawModel !== 'string') return null;
+  const trimmed = rawModel.trim();
+  if (!trimmed) return null;
+  if (!providers || providers.length === 0) return trimmed;
+  const probed = providers.find((p) => p.id === providerId);
+  const probedModels = probed?.models ?? [];
+  if (probedModels.length > 0) {
+    return probedModels.find((m) => m.id === trimmed)?.id ?? trimmed;
+  }
+  if (providerId === 'claude') {
+    return CLAUDE_MODELS.find((m) => m.id === trimmed)?.id ?? null;
+  }
+  return trimmed;
+}
+
+function hasPersistedExplicitProvider(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false;
+  try {
+    const raw = window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as PersistedAgentPrefs;
+    return parseKnownProviderId(parsed?.providerId) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function resolveEffectiveActiveProvider(
+  currentProvider: AgentProviderId,
+  providers: AgentProviderInfo[]
+): AgentProviderId {
+  if (providers.length === 0 || hasPersistedExplicitProvider()) return currentProvider;
+  const currentInfo = providers.find((p) => p.id === currentProvider);
+  if (currentInfo && !currentInfo.available) {
+    return providers.find((p) => p.available)?.id ?? currentProvider;
+  }
+  return currentProvider;
 }
 
 let persistedAssistantOpen: boolean | undefined;
@@ -178,9 +270,11 @@ function loadAgentPrefs(): {
     const parsed = JSON.parse(raw) as PersistedAgentPrefs;
     const modelByProvider: Partial<Record<AgentProviderId, string | null>> = {};
     if (parsed?.modelByProvider && typeof parsed.modelByProvider === 'object') {
-      for (const pid of ALL_PROVIDER_IDS) {
-        if (pid in parsed.modelByProvider) {
-          modelByProvider[pid] = sanitizeModelForProvider(pid, parsed.modelByProvider[pid]);
+      for (const [rawKey, rawModel] of Object.entries(parsed.modelByProvider)) {
+        const canonical = parseKnownProviderId(rawKey);
+        if (!canonical) continue;
+        if (canonical === rawKey || !(canonical in modelByProvider)) {
+          modelByProvider[canonical] = sanitizeModelForProvider(canonical, rawModel);
         }
       }
     }
@@ -190,7 +284,7 @@ function loadAgentPrefs(): {
     const assistantOpen = typeof parsed?.assistantOpen === 'boolean' ? parsed.assistantOpen : false;
     if (typeof parsed?.assistantOpen === 'boolean') persistedAssistantOpen = parsed.assistantOpen;
     return {
-      activeProvider: isValidProviderId(parsed?.providerId) ? parsed.providerId : 'claude',
+      activeProvider: parseKnownProviderId(parsed?.providerId) ?? 'claude',
       modelByProvider,
       permissionMode: isValidPermissionMode(parsed?.permissionMode) ? parsed.permissionMode : DEFAULT_AGENT_PERMISSION_MODE,
       defaultAssistantLayout,
@@ -335,13 +429,6 @@ function formatAgentError(err: unknown): string {
   return String(err);
 }
 
-const DEFAULT_PROVIDER_LABELS: Record<AgentProviderId, string> = {
-  claude: 'Claude Code',
-  codex: 'Codex CLI',
-  opencode: 'OpenCode',
-  tivano: 'Tivano',
-};
-
 function generateId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -366,13 +453,14 @@ function supportsInPlaceModelSwitch(
   if (info?.capabilities?.supportsModelSwitch !== undefined) {
     return info.capabilities.supportsModelSwitch !== false;
   }
-  return providerId !== 'opencode';
+  return true;
 }
 
 export function supportsProviderFullAccess(
   providerId: AgentProviderId,
   providers?: AgentProviderInfo[]
 ): boolean {
+  if (providerId === 'builtin') return false;
   const info = providers?.find((p) => p.id === providerId);
   return info?.capabilities?.supportsFullAccess !== false;
 }
@@ -527,15 +615,17 @@ function toChatConversation(
   raw: PersistedChatSession,
   providers?: AgentProviderInfo[]
 ): ChatConversation {
-  const providerId: AgentProviderId = isValidProviderId(raw.providerId)
-    ? raw.providerId
-    : 'claude';
-  const model = sanitizeModelForProvider(providerId, raw.model, providers);
+  const knownProvider = parseKnownProviderId(raw.providerId);
+  const providerId: AgentProviderId = knownProvider ?? 'claude';
+  const model = knownProvider
+    ? sanitizeModelForProvider(providerId, raw.model, providers)
+    : null;
   const externalSessionIds: Partial<Record<AgentProviderId, string>> = {};
   if (raw.externalSessionIds && typeof raw.externalSessionIds === 'object') {
     for (const [k, v] of Object.entries(raw.externalSessionIds)) {
-      if (isValidProviderId(k) && typeof v === 'string' && v.trim()) {
-        externalSessionIds[k] = v.trim();
+      const knownKey = parseKnownProviderId(k);
+      if (knownKey && typeof v === 'string' && v.trim()) {
+        externalSessionIds[knownKey] = v.trim();
       }
     }
   }
@@ -627,6 +717,25 @@ function isTerminalSessionError(err: unknown): boolean {
       ? (err as { code: string }).code.toUpperCase()
       : '';
   return code === 'SESSION_NOT_FOUND' || code === 'SESSION_CLOSED';
+}
+
+function isSnapshotNotFoundError(err: unknown): boolean {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    typeof (err as { code?: unknown }).code === 'string' &&
+    (err as { code: string }).code.trim().toUpperCase() === 'SNAPSHOT_NOT_FOUND'
+  ) {
+    return true;
+  }
+  if (err instanceof Error && err.message.includes('SNAPSHOT_NOT_FOUND')) {
+    return true;
+  }
+  if (typeof err === 'string' && err.includes('SNAPSHOT_NOT_FOUND')) {
+    return true;
+  }
+  return false;
 }
 
 function omitRecordKey<R extends object>(rec: R, key: keyof R): R {
@@ -969,13 +1078,6 @@ export function buildConversationHandoff(
 
   const combined = sections.join('\n\n');
   return truncateHandoffText(combined, 4500);
-}
-
-function toCanonicalProviderId(id: string): AgentProviderId {
-  if (id === 'codex') return 'codex';
-  if (id === 'opencode') return 'opencode';
-  if (id === 'tivano') return 'tivano';
-  return 'claude';
 }
 
 function isDemoVaultPath(vaultPath: string): boolean {
@@ -1382,10 +1484,14 @@ export interface AgentState {
   setAssistantSidebarWidth: (width: number) => void;
   setCapsuleOpen: (open: boolean) => void;
   promoteCapsuleTurnToSidebar: (turnId: string | null) => void;
-  refreshProviders: (options?: { persistPrefs?: boolean }) => Promise<void>;
+  refreshProviders: (options?: {
+    persistPrefs?: boolean;
+    preserveSelection?: boolean;
+  }) => Promise<void>;
   setActiveProvider: (id: AgentProviderId) => void;
   setActiveModel: (model: string | null) => void;
   setPermissionMode: (mode: AgentPermissionMode) => void;
+  invalidateProviderRuntimeSession: (providerId: AgentProviderId) => void;
   loadVaultConversations: (
     vaultPath: string,
     options?: { preserveLocalIfActive?: boolean }
@@ -1394,6 +1500,7 @@ export interface AgentState {
   switchConversation: (conversationId: string) => Promise<void>;
   deleteConversation: (conversationId: string) => Promise<void>;
   clearAllVaultConversations: (vaultPath?: string) => Promise<StorageUsageInfo>;
+  clearVaultSnapshotRevertState: (vaultPath?: string | null) => void;
   addContextChip: (chip: ContextChip) => void;
   removeContextChip: (id: string) => void;
   clearTransientChips: () => void;
@@ -1516,6 +1623,91 @@ export const useAgentStore = create<AgentState>((set, get) => {
     return undefined;
   };
 
+  const hydrateConversationTurnDiffs = (
+    vaultPath: string,
+    conv: ChatConversation | null
+  ): void => {
+    if (!vaultPath || !conv || typeof bridge.computeTurnDiffs !== 'function') return;
+    const normVaultKey = normalizePosixPath(vaultPath);
+    const existingDiffs = get().turnDiffsByTurnId;
+    const seenTurnIds = new Set<string>();
+    const candidates: Array<{ turnId: string; convId: string }> = [];
+    for (const msg of conv.messages) {
+      if (
+        msg.role === 'assistant' &&
+        msg.canRevert === true &&
+        !msg.reverted &&
+        msg.turnId &&
+        !(msg.turnId in existingDiffs) &&
+        !seenTurnIds.has(msg.turnId)
+      ) {
+        seenTurnIds.add(msg.turnId);
+        candidates.push({ turnId: msg.turnId, convId: conv.id });
+      }
+    }
+    if (candidates.length === 0) return;
+
+    const isSameLoadedVault = (state: Pick<AgentState, 'loadedVaultPath'>): boolean =>
+      Boolean(state.loadedVaultPath) && normalizePosixPath(state.loadedVaultPath!) === normVaultKey;
+
+    void (async () => {
+      for (const { turnId, convId } of candidates) {
+        const before = get();
+        if (!isSameLoadedVault(before)) return;
+        if (turnId in before.turnDiffsByTurnId) continue;
+        try {
+          const computed = await bridge.computeTurnDiffs(turnId);
+          const live = get();
+          if (!isSameLoadedVault(live)) return;
+          if (Array.isArray(computed)) {
+            const nonEmpty = computed.filter((fd) => fd.diffs.length > 0);
+            if (nonEmpty.length > 0) {
+              set((state) => {
+                if (!isSameLoadedVault(state) || state.activeConversationId !== convId) {
+                  return {};
+                }
+                return {
+                  turnDiffsByTurnId: setTurnDiffsWithCap(state.turnDiffsByTurnId, turnId, nonEmpty),
+                };
+              });
+            }
+          }
+        } catch (err) {
+          if (!isSnapshotNotFoundError(err)) continue;
+          set((state) => {
+            if (!isSameLoadedVault(state)) return {};
+            const flipMsg = (list: AgentMessage[]): AgentMessage[] => {
+              let changed = false;
+              const next = list.map((m) => {
+                if (m.role === 'assistant' && m.turnId === turnId && m.canRevert) {
+                  changed = true;
+                  return { ...m, canRevert: false };
+                }
+                return m;
+              });
+              return changed ? next : list;
+            };
+            const nextConversations = mapConversationById(state.conversations, convId, (c) => {
+              const updated = flipMsg(c.messages);
+              return updated === c.messages ? c : { ...c, messages: updated };
+            });
+            const nextMessages =
+              state.activeConversationId === convId ? flipMsg(state.messages) : state.messages;
+            if (nextConversations === state.conversations && nextMessages === state.messages) {
+              return {};
+            }
+            return {
+              ...(nextConversations !== state.conversations
+                ? { conversations: nextConversations }
+                : {}),
+              ...(nextMessages !== state.messages ? { messages: nextMessages } : {}),
+            };
+          });
+        }
+      }
+    })();
+  };
+
   return {
   ...IDLE_CONVERSATION_RESET,
   assistantOpen: initialPrefs.assistantOpen,
@@ -1580,7 +1772,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
     ensureVaultConversationsLoaded();
   },
 
-  refreshProviders: async (options?: { persistPrefs?: boolean }) => {
+  refreshProviders: async (options?: {
+    persistPrefs?: boolean;
+    preserveSelection?: boolean;
+  }) => {
     const seq = ++refreshProvidersSeq;
     let providers: AgentProviderInfo[];
     try {
@@ -1591,12 +1786,16 @@ export const useAgentStore = create<AgentState>((set, get) => {
     if (seq !== refreshProvidersSeq) return;
     set((state) => {
       let nextProvider = state.activeProvider;
+      const shouldPreserve = options?.preserveSelection ?? hasPersistedExplicitProvider();
       if (!state.isStreaming) {
-        const current = providers.find((p) => p.id === state.activeProvider);
-        if (!current || !current.available) {
-          const firstAvailable = providers.find((p) => p.available);
-          if (firstAvailable) nextProvider = firstAvailable.id;
-          else if (!current && providers[0]) nextProvider = providers[0].id;
+        const isKnownSelection = parseKnownProviderId(state.activeProvider) !== null;
+        if (!(shouldPreserve && isKnownSelection)) {
+          const current = providers.find((p) => p.id === state.activeProvider);
+          if (!current || !current.available) {
+            const firstAvailable = providers.find((p) => p.available);
+            if (firstAvailable) nextProvider = firstAvailable.id;
+            else if (!current && providers[0]) nextProvider = providers[0].id;
+          }
         }
       }
       if (options?.persistPrefs === true && nextProvider !== state.activeProvider) {
@@ -1705,34 +1904,33 @@ export const useAgentStore = create<AgentState>((set, get) => {
     const nextContextChips = syncActiveDocContextChips(contextChips, targetActivePath, dropTransient);
 
     if (activeConv) {
-      const isConvProviderAvailable =
-        providers.length === 0 || Boolean(providers.find((p) => p.id === activeConv.providerId)?.available);
-      const resolvedProvider: AgentProviderId = isConvProviderAvailable
-        ? activeConv.providerId
-        : (providers.find((p) => p.id === liveState.activeProvider)?.available
-            ? liveState.activeProvider
-            : (providers.find((p) => p.available)?.id ?? liveState.activeProvider));
+      const effectiveActiveProvider = resolveEffectiveActiveProvider(
+        liveState.activeProvider,
+        providers
+      );
       const nextModelByProvider: Partial<Record<AgentProviderId, string | null>> = {
         ...modelByProvider,
-        [activeConv.providerId]: activeConv.model,
+        [activeConv.providerId]: sanitizeModelForProvider(
+          activeConv.providerId,
+          activeConv.model,
+          providers
+        ),
       };
-      if (isConvProviderAvailable) {
-        savePrefsFromState(liveState, { providerId: resolvedProvider, modelByProvider: nextModelByProvider });
-      }
       set({
         ...IDLE_CONVERSATION_RESET,
         loadedVaultPath: vaultPath,
         conversations,
         activeConversationId: activeConv.id,
         messages: [...activeConv.messages],
-        activeProvider: resolvedProvider,
+        activeProvider: effectiveActiveProvider,
         modelByProvider: nextModelByProvider,
         pendingHandoffReason:
-          resolvedProvider !== activeConv.providerId && activeConv.messages.length > 0
+          activeConv.messages.length > 0 && activeConv.providerId !== effectiveActiveProvider
             ? 'provider_switch'
             : null,
         contextChips: nextContextChips,
       });
+      hydrateConversationTurnDiffs(vaultPath, activeConv);
     } else {
       set({
         ...IDLE_CONVERSATION_RESET,
@@ -1810,29 +2008,44 @@ export const useAgentStore = create<AgentState>((set, get) => {
     const target = live.conversations.find((c) => c.id === conversationId);
     if (!target) return;
 
-    const nextModelByProvider: Partial<Record<AgentProviderId, string | null>> = {
-      ...live.modelByProvider,
-      [target.providerId]: target.model ?? null,
-    };
-    savePrefsFromState(live, { providerId: target.providerId, modelByProvider: nextModelByProvider });
-
     const targetVaultPath = getTargetVaultPath(live);
     if (targetVaultPath) {
       persistConversationsToDisk(targetVaultPath, target.id, live.conversations, target.id);
     }
 
+    let activatedConv: ChatConversation | null = null;
     set((state) => {
       const liveTarget = state.conversations.find((c) => c.id === conversationId);
       if (!liveTarget) return {};
+      activatedConv = liveTarget;
+      const effectiveActiveProvider = resolveEffectiveActiveProvider(
+        state.activeProvider,
+        state.providers
+      );
+      const nextModelByProvider: Partial<Record<AgentProviderId, string | null>> = {
+        ...state.modelByProvider,
+        [liveTarget.providerId]: sanitizeModelForProvider(
+          liveTarget.providerId,
+          liveTarget.model,
+          state.providers
+        ),
+      };
       return {
         ...IDLE_CONVERSATION_RESET,
         activeConversationId: liveTarget.id,
         messages: [...liveTarget.messages],
-        activeProvider: liveTarget.providerId,
-        modelByProvider: { ...state.modelByProvider, [liveTarget.providerId]: liveTarget.model ?? null },
+        activeProvider: effectiveActiveProvider,
+        modelByProvider: nextModelByProvider,
+        pendingHandoffReason:
+          liveTarget.messages.length > 0 && liveTarget.providerId !== effectiveActiveProvider
+            ? 'provider_switch'
+            : null,
         contextChips: keepActiveDocChips(state.contextChips),
       };
     });
+    if (activatedConv && targetVaultPath) {
+      hydrateConversationTurnDiffs(targetVaultPath, activatedConv);
+    }
   },
 
   deleteConversation: async (conversationId: string) => {
@@ -1905,6 +2118,54 @@ export const useAgentStore = create<AgentState>((set, get) => {
       set({ ...IDLE_CONVERSATION_RESET, conversations: [] });
     }
     return usage;
+  },
+
+  clearVaultSnapshotRevertState: (vaultPath?: string | null) => {
+    const state = get();
+    const targetVaultPath = vaultPath ?? getTargetVaultPath(state);
+    const liveLoadedVault = state.loadedVaultPath;
+    const affectsLoadedVault =
+      !targetVaultPath ||
+      !liveLoadedVault ||
+      normalizePosixPath(targetVaultPath) === normalizePosixPath(liveLoadedVault);
+    if (!affectsLoadedVault) return;
+
+    const clearRevertFlag = (list: AgentMessage[]): AgentMessage[] => {
+      let changed = false;
+      const next = list.map((msg) => {
+        if (msg.role === 'assistant' && msg.canRevert) {
+          changed = true;
+          return { ...msg, canRevert: false };
+        }
+        return msg;
+      });
+      return changed ? next : list;
+    };
+
+    const nextMessages = clearRevertFlag(state.messages);
+    let convsChanged = false;
+    const nextConversations = state.conversations.map((conv) => {
+      const updatedMsgs = clearRevertFlag(conv.messages);
+      if (updatedMsgs === conv.messages) return conv;
+      convsChanged = true;
+      return { ...conv, messages: updatedMsgs };
+    });
+
+    const hasDiffs = Object.keys(state.turnDiffsByTurnId).length > 0;
+    if (!hasDiffs && nextMessages === state.messages && !convsChanged) {
+      return;
+    }
+
+    set({
+      turnDiffsByTurnId: {},
+      ...(nextMessages !== state.messages ? { messages: nextMessages } : {}),
+      ...(convsChanged ? { conversations: nextConversations } : {}),
+    });
+
+    const persistVaultPath = liveLoadedVault || targetVaultPath;
+    if (convsChanged && persistVaultPath) {
+      persistConversationsToDisk(persistVaultPath, state.activeConversationId, nextConversations);
+    }
   },
 
   setActiveProvider: (id: AgentProviderId) => {
@@ -2052,6 +2313,44 @@ export const useAgentStore = create<AgentState>((set, get) => {
       persistConversationsToDisk(
         targetVaultPath,
         activeConversationId,
+        nextConversations,
+        changedConvIds.length === 1 ? changedConvIds[0] : undefined
+      );
+    }
+  },
+
+  invalidateProviderRuntimeSession: (providerId: AgentProviderId) => {
+    const state = get();
+    const targetVaultPath = getTargetVaultPath(state);
+    const oldSessionId = state.sessionIdByProvider[providerId];
+    if (oldSessionId) {
+      void bridge.stopAgentSession(oldSessionId).catch(() => {});
+    }
+    bridge.invalidateCachedAgentSessions({ providerId });
+
+    const nextSessions = omitRecordKey(state.sessionIdByProvider, providerId);
+    const changedConvIds: string[] = [];
+    const nextConversations = state.conversations.map((conv) => {
+      if (!(providerId in conv.externalSessionIds)) return conv;
+      changedConvIds.push(conv.id);
+      return {
+        ...conv,
+        externalSessionIds: omitRecordKey(conv.externalSessionIds, providerId),
+        updatedAt: Date.now(),
+      };
+    });
+
+    const needsHandoff = state.activeProvider === providerId && state.messages.length > 0;
+    set({
+      sessionIdByProvider: nextSessions,
+      ...(changedConvIds.length > 0 ? { conversations: nextConversations } : {}),
+      ...(needsHandoff ? { pendingHandoffReason: 'provider_switch' as const } : {}),
+    });
+
+    if (changedConvIds.length > 0 && targetVaultPath) {
+      persistConversationsToDisk(
+        targetVaultPath,
+        state.activeConversationId,
         nextConversations,
         changedConvIds.length === 1 ? changedConvIds[0] : undefined
       );

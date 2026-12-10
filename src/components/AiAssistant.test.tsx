@@ -65,7 +65,7 @@ vi.mock('../editor/hljs', async (importOriginal) => {
 });
 
 import { AiAssistant } from './AiAssistant';
-import { splitStreamingMarkdownBlocks } from './AiAssistantPanel';
+import { AiAssistantPanel, splitStreamingMarkdownBlocks } from './AiAssistantPanel';
 import { ContextMenu } from './ContextMenu';
 import { OutlineToc } from './OutlineToc';
 import { VaultSwitcherPopover } from './VaultSwitcherPopover';
@@ -137,7 +137,7 @@ function setupBaseStores(options?: {
     providers: [
       {
         id: 'claude',
-        label: 'Claude Code',
+        label: 'Claude Code (CLI)',
         available: true,
       },
       {
@@ -1003,12 +1003,17 @@ describe('AiAssistant', () => {
     );
   });
 
-  it('displays only the model name on the composer model pill while keeping provider+model in title/aria-label and menu', async () => {
+  it('displays only the model name on the composer model pill, omits provider switcher from model menu, and shows settings guidance in tooltip', async () => {
     setupBaseStores();
     useAgentStore.setState({
       activeProvider: 'tivano',
       modelByProvider: { tivano: 'demo/gemini-4-hydrogen' },
       providers: [
+        {
+          id: 'claude',
+          label: 'Claude Code (CLI)',
+          available: true,
+        },
         {
           id: 'tivano',
           label: 'Tivano',
@@ -1030,15 +1035,154 @@ describe('AiAssistant', () => {
       name: 'Tivano · Gemini 4 Hydrogen',
     })) as HTMLButtonElement;
     expect(modelBtn.textContent?.trim()).toBe('Gemini 4 Hydrogen');
-    expect(modelBtn.getAttribute('title')).toBe('Tivano · Gemini 4 Hydrogen');
+    expect(modelBtn.getAttribute('title')).toBe(
+      'Tivano · Gemini 4 Hydrogen（在设置 → AI 助手中切换助手）'
+    );
 
     fireEvent.click(modelBtn);
-    const menu = screen.getByRole('menu', { name: '选择助手与模型' });
-    expect(menu.textContent).toContain('助手');
-    expect(menu.textContent).toContain('模型');
+    const menu = screen.getByRole('menu', { name: '选择模型' });
+    expect(screen.queryByRole('menu', { name: '选择助手与模型' })).toBeNull();
+    expect(menu.querySelector('.beread-menu-section-title')).toBeNull();
+    expect(menu.querySelector('.beread-menu-divider')).toBeNull();
+    expect(menu.textContent).not.toContain('助手');
+    expect(menu.textContent).not.toContain('Claude Code (CLI)');
+    expect(menu.textContent).toContain('默认');
+    expect(menu.textContent).toContain('Sonnet');
+    expect(menu.textContent).toContain('Gemini 4 Hydrogen');
     expect(container.querySelector('.beread-model-capsule-label')?.textContent).toBe(
       'Gemini 4 Hydrogen'
     );
+
+    act(() => {
+      useAgentStore.setState({ isStreaming: true, activeTurnId: 'turn-stream-title' });
+    });
+    expect(modelBtn.getAttribute('title')).toBe('等待当前回复完成后切换模型');
+  });
+
+  it('renders 8-provider unavailable setup hints, invokes onOpenAiSettings on click, and locks builtin permission capsule to 仅当前库', () => {
+    const onOpenAiSettings = vi.fn();
+    setupBaseStores({ assistantOpen: true });
+
+    const cases = [
+      {
+        id: 'builtin' as const,
+        label: 'BeRead 内置助手',
+        expectedText:
+          '尚未配置内置助手模型服务（支持 OpenRouter 一键登录、本地 Ollama 或 API Key）。',
+        expectedBtnLabel: '前往配置',
+        expectProviderLabel: false,
+      },
+      {
+        id: 'claude' as const,
+        label: 'Claude Code (CLI)',
+        expectedText: 'claude',
+        expectedBtnLabel: '前往设置',
+        expectProviderLabel: true,
+      },
+      {
+        id: 'codex' as const,
+        label: 'Codex (CLI)',
+        expectedText: 'codex',
+        expectedBtnLabel: '前往设置',
+        expectProviderLabel: true,
+      },
+      {
+        id: 'agy' as const,
+        label: 'Agy (CLI)',
+        expectedText: 'agy',
+        expectedBtnLabel: '前往设置',
+        expectProviderLabel: true,
+      },
+      {
+        id: 'pi' as const,
+        label: 'pi (CLI)',
+        expectedText: 'pi',
+        expectedBtnLabel: '前往设置',
+        expectProviderLabel: true,
+      },
+      {
+        id: 'dsh' as const,
+        label: 'DSH (CLI)',
+        expectedText: 'dsh',
+        expectedBtnLabel: '前往设置',
+        expectProviderLabel: true,
+      },
+      {
+        id: 'tivano' as const,
+        label: 'Tivano',
+        expectedText: '需要安装并更新 Tivano',
+        expectedBtnLabel: '前往设置',
+        expectProviderLabel: true,
+      },
+      {
+        id: 'custom_acp' as const,
+        label: '自定义 ACP 助手',
+        expectedText: '尚未配置自定义 ACP 助手的启动命令。',
+        expectedBtnLabel: '前往配置',
+        expectProviderLabel: false,
+      },
+    ];
+
+    for (const item of cases) {
+      cleanup();
+      onOpenAiSettings.mockClear();
+      useAgentStore.setState({
+        activeProvider: item.id,
+        providers: [{ id: item.id, label: item.label, available: false }],
+      });
+
+      const { container } = render(
+        <AiAssistantPanel assistantOpen onOpenAiSettings={onOpenAiSettings} />
+      );
+      const hint = container.querySelector('.beread-ai-setup-hint');
+      expect(hint).not.toBeNull();
+      if (item.expectProviderLabel) {
+        expect(hint!.textContent).toContain(item.label);
+      }
+      expect(hint!.textContent).toContain(item.expectedText);
+
+      const settingsLink = container.querySelector<HTMLButtonElement>(
+        '.beread-ai-setup-link'
+      );
+      expect(settingsLink).not.toBeNull();
+      expect(settingsLink!.textContent).toBe(item.expectedBtnLabel);
+      fireEvent.click(settingsLink!);
+      expect(onOpenAiSettings).toHaveBeenCalledTimes(1);
+    }
+
+    // Builtin locks permission capsule to 仅当前库 and disables 完全访问
+    cleanup();
+    useAgentStore.setState({
+      activeProvider: 'builtin',
+      permissionMode: 'full_access',
+      providers: [
+        {
+          id: 'builtin',
+          label: 'BeRead 内置助手',
+          available: true,
+          capabilities: { supportsFullAccess: false },
+        },
+      ],
+    });
+    render(<AiAssistantPanel assistantOpen />);
+    const permissionBtn = screen.getByRole('button', { name: '选择访问权限' });
+    expect(permissionBtn.textContent).toContain('仅当前库');
+    fireEvent.click(permissionBtn);
+    const fullAccessOption = screen.getByRole('menuitemradio', {
+      name: /完全访问/,
+    }) as HTMLButtonElement;
+    expect(fullAccessOption.disabled).toBe(true);
+    expect(fullAccessOption.textContent).toContain('内置助手仅限当前库');
+
+    // Without onOpenAiSettings callback, the inline button is omitted
+    cleanup();
+    useAgentStore.setState({
+      activeProvider: 'dsh',
+      providers: [{ id: 'dsh', label: 'DSH (CLI)', available: false }],
+    });
+    const { container } = render(<AiAssistantPanel assistantOpen />);
+    expect(container.querySelector('.beread-ai-setup-hint')).not.toBeNull();
+    expect(container.querySelector('.beread-ai-setup-link')).toBeNull();
   });
 
   it('supports spaces inside @ mention queries, provider-aware permission badges, matchesFilePath history filter, and avoids false toast after conversation switch', async () => {
@@ -1066,7 +1210,7 @@ describe('AiAssistant', () => {
       providers: [
         {
           id: 'claude',
-          label: 'Claude Code',
+          label: 'Claude Code (CLI)',
           available: true,
           capabilities: { supportsFullAccess: false },
         },
@@ -1104,7 +1248,7 @@ describe('AiAssistant', () => {
     const fullAccessOption = screen.getByRole('menuitemradio', {
       name: /完全访问/,
     });
-    expect(fullAccessOption.textContent).toContain('Claude Code 暂不支持');
+    expect(fullAccessOption.textContent).toContain('Claude Code (CLI) 暂不支持');
     expect(fullAccessOption.textContent).not.toContain('Tivano');
 
     // History "当前文档" filter matches vault-relative associatedDocs via matchesFilePath
@@ -1443,19 +1587,19 @@ describe('AiAssistant', () => {
       expect(useAgentStore.getState().assistantOpen).toBe(true);
 
       // Open model menu -> Escape closes only the menu, keeps docked sidebar open
-      const modelBtn = screen.getByRole('button', { name: 'Claude Code · 默认' });
+      const modelBtn = screen.getByRole('button', { name: 'Claude Code (CLI) · 默认' });
       fireEvent.click(modelBtn);
-      expect(screen.getByRole('menu', { name: '选择助手与模型' })).toBeTruthy();
+      expect(screen.getByRole('menu', { name: '选择模型' })).toBeTruthy();
 
       fireEvent.keyDown(window, { key: 'Escape' });
-      expect(screen.queryByRole('menu', { name: '选择助手与模型' })).toBeNull();
+      expect(screen.queryByRole('menu', { name: '选择模型' })).toBeNull();
       expect(useAgentStore.getState().assistantOpen).toBe(true);
 
       // Open model menu -> capture-phase outside pointerdown on stopPropagation target closes menu, keeps docked sidebar open
       fireEvent.click(modelBtn);
-      expect(screen.getByRole('menu', { name: '选择助手与模型' })).toBeTruthy();
+      expect(screen.getByRole('menu', { name: '选择模型' })).toBeTruthy();
       fireEvent.pointerDown(outsideBlocker);
-      expect(screen.queryByRole('menu', { name: '选择助手与模型' })).toBeNull();
+      expect(screen.queryByRole('menu', { name: '选择模型' })).toBeNull();
       expect(useAgentStore.getState().assistantOpen).toBe(true);
 
       // Opening permission menu closes open mention popover and history popover
@@ -2038,21 +2182,29 @@ describe('OutlineToc, ContextMenu & VaultSwitcherPopover capture outside-click &
     useVaultStore.setState(INITIAL_VAULT_STATE, true);
   });
 
-  it('suppresses OutlineToc only in floating assistant mode and fixes sticky hover after clicking a heading', () => {
+  it('hides OutlineToc rail when assistant is open in floating mode, keeps it visible in docked sidebar mode or when closed, and fixes sticky hover after clicking a heading', () => {
     vi.useFakeTimers();
     try {
       const onSelectHeading = vi.fn();
       const markdown = '# Heading One\n\nBody\n\n## Heading Two\n\nMore';
 
+      // Floating assistant open -> OutlineToc rail is hidden
       useAgentStore.setState({ assistantOpen: true, assistantLayout: 'floating' });
       const { container, rerender } = render(
         <OutlineToc content={markdown} onSelectHeading={onSelectHeading} />
       );
+      expect(container.querySelector('.beread-outline-rail')).toBeNull();
+
+      // Assistant closed in floating layout -> OutlineToc rail reappears
+      act(() => {
+        useAgentStore.setState({ assistantOpen: false, assistantLayout: 'floating' });
+      });
+      rerender(<OutlineToc content={markdown} onSelectHeading={onSelectHeading} />);
       expect(
         container.querySelector('.beread-outline-ticks')?.getAttribute('aria-hidden')
-      ).toBe('true');
+      ).toBe('false');
 
-      // Docked sidebar mode does NOT suppress OutlineToc
+      // Docked sidebar mode also keeps OutlineToc visible and accessible
       act(() => {
         useAgentStore.setState({ assistantOpen: true, assistantLayout: 'sidebar' });
       });

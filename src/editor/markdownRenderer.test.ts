@@ -27,11 +27,13 @@ import {
   renderMarkdownFootnoteSection,
   renderMarkdownProse,
   sanitizeMarkdownHtml,
+  stripLeadingFrontmatter,
   type RenderMarkdownProseChunksOptions,
   type RenderMarkdownProseOptions,
 } from './markdownRenderer';
 import hljs, {
   ensureHljsLanguage,
+  highlightCodeHtmlCached,
   normalizeHljsLanguage,
   preloadHighlightLanguages,
 } from './hljs';
@@ -3158,5 +3160,41 @@ describe('renderer security, replacement safety, and lazy highlight preloading',
       maxBlocksPerChunk: 1,
     });
     expect(normalizeHtml(chunks.join(''))).toBe(normalizeHtml(combinedHtml));
+  });
+
+  it('caches highlight.js output across language aliases and reuses it inside highlightCodeBlockElement', () => {
+    const highlightSpy = vi.spyOn(hljs, 'highlight');
+    const sampleCode = 'const cacheSentinel = 42;\nexport default cacheSentinel;';
+
+    const first = highlightCodeHtmlCached(sampleCode, 'ts');
+    const second = highlightCodeHtmlCached(sampleCode, 'typescript');
+    expect(first).not.toBeNull();
+    expect(second).toBe(first);
+    expect(highlightSpy).toHaveBeenCalledTimes(1);
+
+    // Unsupported language or oversized snippet returns null without caching
+    expect(highlightCodeHtmlCached('hello', 'unknown-lang-xyz')).toBeNull();
+    expect(highlightCodeHtmlCached('x'.repeat(50_001), 'ts')).toBeNull();
+
+    // Deferred DOM highlight hits the warm cache without re-running hljs.highlight
+    const pre = document.createElement('pre');
+    pre.setAttribute('data-hljs-lang', 'tsx');
+    const code = document.createElement('code');
+    code.textContent = sampleCode;
+    pre.appendChild(code);
+
+    expect(highlightCodeBlockElement(pre)).toBe(true);
+    expect(pre.hasAttribute('data-hljs-lang')).toBe(false);
+    expect(code.innerHTML).toBe(first);
+    expect(highlightSpy).toHaveBeenCalledTimes(1);
+    highlightSpy.mockRestore();
+  });
+
+  it('strips leading YAML frontmatter closed by ... as well as ---', () => {
+    const md = '---\ntitle: DotDelim\n...\n\n# Body Heading';
+    expect(stripLeadingFrontmatter(md)).toBe('\n# Body Heading');
+    const html = renderMarkdownProse(md);
+    expect(html).not.toContain('DotDelim');
+    expect(html).toContain('Body Heading');
   });
 });

@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HtmlBlockElementProps } from '../../html_blocks/HtmlBlockElement';
 import type { HtmlBlockSlice, SurgicalPatchRequest, TreeNode } from '../../types';
 import { useVaultStore } from '../../stores/vaultStore';
+import { resolveVaultWikilinkAsset } from '../navigationAndAssets';
+import type { KatexRenderResult, MermaidRenderResult, RichMediaColorMode } from '../richMedia';
 
 const {
   htmlBlockMountCount,
@@ -15,6 +17,9 @@ const {
   segmentSpy,
   attachSmartTableSpy,
   renderMermaidSpy,
+  renderKatexSpy,
+  peekCachedMermaidSpy,
+  peekCachedKatexSpy,
   copyClipboardSpy,
   resolveWikilinkSpy,
 } = vi.hoisted(() => ({
@@ -25,6 +30,9 @@ const {
   segmentSpy: vi.fn(),
   attachSmartTableSpy: vi.fn(),
   renderMermaidSpy: vi.fn(),
+  renderKatexSpy: vi.fn(),
+  peekCachedMermaidSpy: vi.fn<(code: string, colorMode: RichMediaColorMode) => MermaidRenderResult | undefined>(),
+  peekCachedKatexSpy: vi.fn<(latex: string, displayMode: boolean) => KatexRenderResult | undefined>(),
   copyClipboardSpy: vi.fn().mockResolvedValue(true),
   resolveWikilinkSpy: vi.fn(),
 }));
@@ -83,11 +91,21 @@ vi.mock('../richMedia', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../richMedia')>();
   return {
     ...actual,
+    peekCachedMermaid: (code: string, colorMode: RichMediaColorMode) =>
+      peekCachedMermaidSpy(code, colorMode),
+    peekCachedKatex: (latex: string, displayMode: boolean) =>
+      peekCachedKatexSpy(latex, displayMode),
     renderMermaidToSvg: (code: string, colorMode: 'light' | 'dark') => {
       renderMermaidSpy(code, colorMode);
       return Promise.resolve({
         svg: `<svg data-mermaid-theme="${colorMode}"></svg>`,
         error: null,
+      });
+    },
+    renderKatexToHtml: (latex: string, displayMode: boolean) => {
+      renderKatexSpy(latex, displayMode);
+      return Promise.resolve({
+        html: `<span class="katex" data-async-katex="${displayMode ? 'display' : 'inline'}">${latex}</span>`,
       });
     },
   };
@@ -124,6 +142,7 @@ vi.mock('../../utils/markdownLink', async (importOriginal) => {
 import {
   blockWidgetsBlocksFacet,
   createBlockWidgetsExtension,
+  resolveLivePreviewMediaSource,
   scanDocumentBlocks,
   toggleRawBlockEffect,
   type BlockWidgetsConfig,
@@ -172,6 +191,9 @@ beforeEach(() => {
   segmentSpy.mockClear();
   attachSmartTableSpy.mockClear();
   renderMermaidSpy.mockClear();
+  renderKatexSpy.mockClear();
+  peekCachedMermaidSpy.mockReset();
+  peekCachedKatexSpy.mockReset();
   copyClipboardSpy.mockClear();
   resolveWikilinkSpy.mockClear();
 });
@@ -861,5 +883,87 @@ describe('blockWidgets: frontmatter pill wrapper, mermaid theme switch, and shar
 
     expect(copyClipboardSpy).toHaveBeenCalledWith('const answer = 42;');
     expect(copyBtn.textContent).toBe('已复制');
+  });
+});
+
+describe('blockWidgets: shared sync rich-media cache hits and wikilink media resolution', () => {
+  it('renders Mermaid DiagramBlockWidget synchronously with zero loading placeholder when peekCachedMermaid hits', () => {
+    peekCachedMermaidSpy.mockImplementation((code, colorMode) =>
+      code === 'graph LR;\n  X-->Y;' && colorMode === 'light'
+        ? { svg: '<svg data-sync-mermaid="true"></svg>' }
+        : undefined
+    );
+
+    const doc = ['Intro', '', '```mermaid', 'graph LR;', '  X-->Y;', '```'].join('\n');
+    const { parent } = mountView(doc, createConfig(), 0);
+
+    const bodyEl = parent.querySelector<HTMLElement>('.beread-lp-diagram-body');
+    expect(bodyEl).not.toBeNull();
+    expect(bodyEl!.querySelector('.beread-lp-diagram-loading')).toBeNull();
+    expect(bodyEl!.classList.contains('is-loading')).toBe(false);
+    expect(bodyEl!.querySelector('svg[data-sync-mermaid="true"]')).not.toBeNull();
+    expect(renderMermaidSpy).not.toHaveBeenCalled();
+  });
+
+  it('renders display math DiagramBlockWidget synchronously with zero loading placeholder when peekCachedKatex hits, and shows placeholder on cache miss', async () => {
+    peekCachedKatexSpy.mockImplementation((latex, displayMode) =>
+      latex === 'E = mc^2' && displayMode
+        ? { html: '<span class="katex" data-sync-katex="true">E=mc^2</span>' }
+        : undefined
+    );
+
+    const hitDoc = ['Intro', '', '$$', 'E = mc^2', '$$'].join('\n');
+    const { parent: hitParent } = mountView(hitDoc, createConfig(), 0);
+
+    const hitBody = hitParent.querySelector<HTMLElement>('.beread-lp-diagram-body');
+    expect(hitBody).not.toBeNull();
+    expect(hitBody!.querySelector('.beread-lp-diagram-loading')).toBeNull();
+    expect(hitBody!.classList.contains('is-loading')).toBe(false);
+    expect(hitBody!.querySelector('[data-sync-katex="true"]')).not.toBeNull();
+    expect(renderKatexSpy).not.toHaveBeenCalled();
+
+    // Cache miss still appends the loading placeholder and resolves asynchronously
+    const missDoc = ['Intro', '', '$$', 'x + y', '$$'].join('\n');
+    const { parent: missParent } = mountView(missDoc, createConfig(), 0);
+
+    const missBody = missParent.querySelector<HTMLElement>('.beread-lp-diagram-body');
+    expect(missBody).not.toBeNull();
+    expect(missBody!.querySelector('.beread-lp-diagram-loading')?.textContent).toBe(
+      '正在渲染公式…'
+    );
+    expect(missBody!.classList.contains('is-loading')).toBe(true);
+    expect(renderKatexSpy).toHaveBeenCalledWith('x + y', true);
+
+    await Promise.resolve();
+    expect(missBody!.classList.contains('is-loading')).toBe(false);
+    expect(missBody!.querySelector('[data-async-katex="display"]')).not.toBeNull();
+  });
+
+  it('delegates wikilink media resolution to shared resolveVaultWikilinkAsset when custom resolvers are omitted', () => {
+    const tree: TreeNode[] = [
+      {
+        name: 'assets',
+        path: '/DemoVault/assets',
+        isDir: true,
+        children: [
+          {
+            name: 'demo.mp4',
+            path: '/DemoVault/assets/demo.mp4',
+            isDir: false,
+          },
+        ],
+      },
+    ];
+    useVaultStore.setState({ tree });
+
+    const result = resolveLivePreviewMediaSource('demo.mp4', true, {
+      getFilePath: () => '/DemoVault/doc.md',
+      getVaultPath: () => '/DemoVault',
+    });
+
+    expect(result.resolvedUrl).toBe(
+      resolveVaultWikilinkAsset('demo.mp4', tree, '/DemoVault/doc.md', '/DemoVault')
+    );
+    expect(result.binaryTarget).toBe('demo.mp4');
   });
 });

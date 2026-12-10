@@ -1,3 +1,5 @@
+import { CALLOUT_NAME_SET, MATH_FENCE_LANGS } from '../editor/syntaxSpecs';
+
 // Calibrated typography & layout constants (tokens.css, themes.css, app.css).
 const T = {
   colW: 692, minColW: 120, bodyFs: 15, bodyLh: 24.75, paraMb: 18, paraListGap: 8,
@@ -21,9 +23,6 @@ ASCII_W[9] = 1.12; ASCII_W[32] = 0.28;
 for (let c = 65; c <= 90; c++) ASCII_W[c] = 0.68;
 for (const ch of 'iljtfrI!|.,:;\'"()[]/\\`') ASCII_W[ch.charCodeAt(0)] = 0.3;
 for (const ch of 'mwMW@%&') ASCII_W[ch.charCodeAt(0)] = 0.8;
-
-const CALLOUTS = new Set('note info todo abstract summary tldr tip hint success check done question help faq warning attention important caution fail failure missing danger error bug example quote cite'.split(' '));
-const MATH_LANGS = new Set(['math', 'latex', 'tex', 'katex']);
 
 const RE = {
   inlineHint: /[\\`%<![*_~=$]/,
@@ -106,7 +105,7 @@ function headingMetrics(hm: RegExpExecArray, s: string, colW: number, acc: Acc):
 function consumeFence(lines: string[], start: number, opener: RegExpExecArray, maxCloseInd: number, inQuote: boolean): [number, number] {
   const ch = opener[1][0], fLen = opener[1].length;
   const lang = trimLine(opener[2]).split(/[ \t]/, 1)[0].toLowerCase();
-  const kind = lang === 'mermaid' ? 2 : MATH_LANGS.has(lang) ? 3 : lang === 'diff' || lang === 'patch' ? 1 : 0;
+  const kind = lang === 'mermaid' ? 2 : MATH_FENCE_LANGS.has(lang) ? 3 : lang === 'diff' || lang === 'patch' ? 1 : 0;
   let i = start, count = 0, diffHdr = false;
   while (i < lines.length) {
     let raw = lines[i], ind = leadingIndent(raw), body = ind === -1 ? '' : trimLine(raw);
@@ -163,7 +162,7 @@ function consumeQuote(lines: string[], start: number, firstTrim: string, colW: n
   const stripQ = (t: string) => t.slice(t[1] === ' ' ? 2 : 1);
   const parseCo = (raw: string) => {
     const m = RE.callout.exec(trimLine(raw));
-    return m && CALLOUTS.has(m[1].toLowerCase()) ? { kind: m[2] === '+' ? 2 : m[2] === '-' ? 3 : 1, title: trimLine(m[3] ?? '') } : null;
+    return m && CALLOUT_NAME_SET.has(m[1].toLowerCase()) ? { kind: m[2] === '+' ? 2 : m[2] === '-' ? 3 : 1, title: trimLine(m[3] ?? '') } : null;
   };
   let isCo = false, collapsed = false, innerW = Math.max(T.minColW, colW - T.bqPadX);
   let titleH = 0, bodyH = 0, bodyHas = false, bodyMb = 0, prevText = false;

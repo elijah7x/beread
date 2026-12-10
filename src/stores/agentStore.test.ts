@@ -86,14 +86,19 @@ vi.mock('../services/bridge', () => ({
 import * as bridge from '../services/bridge';
 import {
   AGENT_PREFS_STORAGE_KEY,
+  ALL_PROVIDER_IDS,
   ASSISTANT_SIDEBAR_WIDTH_DEFAULT,
   DEFAULT_AGENT_PERMISSION_MODE,
   DEFAULT_ASSISTANT_LAYOUT,
+  FALLBACK_PROVIDERS,
   buildConversationHandoff,
   clampAssistantSidebarWidth,
   formatAgentModelPillLabel,
+  getModelsForProvider,
   matchesFilePath,
   resetPendingVaultPersistsForTests,
+  supportsProviderFullAccess,
+  toCanonicalProviderId,
   useAgentStore,
   type AssistantLayoutMode,
 } from './agentStore';
@@ -106,15 +111,33 @@ const FILE_SUB = `${VAULT_ROOT}/sub/note.md`;
 const DEFAULT_PROVIDERS: AgentProviderInfo[] = [
   {
     id: 'claude',
-    label: 'Claude Code',
+    label: 'Claude Code (CLI)',
     available: true,
     capabilities: { supportsModelSwitch: true, supportsResume: true },
   },
   {
-    id: 'opencode',
-    label: 'OpenCode',
+    id: 'codex',
+    label: 'Codex (CLI)',
     available: true,
-    capabilities: { supportsModelSwitch: false, supportsResume: false },
+    capabilities: { supportsModelSwitch: true, supportsResume: true },
+  },
+  {
+    id: 'agy',
+    label: 'Agy (CLI)',
+    available: true,
+    capabilities: { supportsModelSwitch: true, supportsResume: true },
+  },
+  {
+    id: 'pi',
+    label: 'pi (CLI)',
+    available: true,
+    capabilities: { supportsModelSwitch: true, supportsResume: true },
+  },
+  {
+    id: 'dsh',
+    label: 'DSH (CLI)',
+    available: true,
+    capabilities: { supportsModelSwitch: true, supportsResume: true },
   },
   {
     id: 'tivano',
@@ -198,7 +221,7 @@ function resetStores(): void {
     capsuleActiveTurnId: null,
     providers: DEFAULT_PROVIDERS,
     activeProvider: 'claude',
-    modelByProvider: { claude: 'sonnet', opencode: null, tivano: 'claude/sonnet' },
+    modelByProvider: { claude: 'sonnet', dsh: null, tivano: 'claude/sonnet' },
     permissionMode: DEFAULT_AGENT_PERMISSION_MODE,
     sessionIdByProvider: {},
     activeConversationId: null,
@@ -628,7 +651,7 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
           updatedAt: 1,
           providerId: 'claude',
           model: 'sonnet',
-          externalSessionIds: { claude: 'ext-1', opencode: 'ext-oc' },
+          externalSessionIds: { claude: 'ext-1', dsh: 'ext-dsh' },
           associatedDocs: [FILE_A],
           messages: [
             { id: 'u1', role: 'user', displayContent: 'Edit note' },
@@ -654,7 +677,7 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
           title: 'Conv 2',
           createdAt: 2,
           updatedAt: 2,
-          providerId: 'opencode',
+          providerId: 'dsh',
           model: null,
           externalSessionIds: {},
           associatedDocs: [],
@@ -682,7 +705,7 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
     });
 
     // All blocked while streaming
-    useAgentStore.getState().setActiveProvider('opencode');
+    useAgentStore.getState().setActiveProvider('dsh');
     useAgentStore.getState().setActiveModel('opus');
     await useAgentStore.getState().startNewConversation();
     await useAgentStore.getState().switchConversation('conv-2');
@@ -1356,7 +1379,7 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
     );
     expect(savedAfterToggle).toEqual({
       providerId: 'claude',
-      modelByProvider: { claude: 'sonnet', opencode: null, tivano: 'claude/sonnet' },
+      modelByProvider: { claude: 'sonnet', dsh: null, tivano: 'claude/sonnet' },
       permissionMode: 'vault_only',
       defaultAssistantLayout: 'floating',
       assistantSidebarWidth: 388,
@@ -1370,18 +1393,18 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
     expect(savedAfterModel.permissionMode).toBe('vault_only');
     expect(savedAfterModel.modelByProvider.claude).toBe('opus');
 
-    useAgentStore.getState().setActiveProvider('opencode');
+    useAgentStore.getState().setActiveProvider('dsh');
     const savedAfterProvider = JSON.parse(
       window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}'
     );
     expect(savedAfterProvider.permissionMode).toBe('vault_only');
-    expect(savedAfterProvider.providerId).toBe('opencode');
+    expect(savedAfterProvider.providerId).toBe('dsh');
 
     await useAgentStore.getState().sendPrompt('Second prompt');
     expect(sentModes).toEqual(['full_access', 'vault_only']);
   });
 
-  it('setPermissionMode guards invalid/same/streaming calls, stops & invalidates sessions, clears codex/opencode externalSessionIds, and sets handoff when needed', async () => {
+  it('setPermissionMode guards invalid/same/streaming calls, stops & invalidates sessions, clears codex/agy/pi/dsh externalSessionIds, and sets handoff when needed', async () => {
     useAgentStore.setState({
       isStreaming: true,
       permissionMode: 'full_access',
@@ -1402,7 +1425,9 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
           externalSessionIds: {
             claude: 'ext-claude',
             codex: 'ext-codex',
-            opencode: 'ext-opencode',
+            agy: 'ext-agy',
+            pi: 'ext-pi',
+            dsh: 'ext-dsh',
             tivano: 'ext-tivano',
           },
           associatedDocs: [FILE_A],
@@ -1559,7 +1584,7 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
     expect(formatAgentModelPillLabel(tivanoProvider, null)).toBe('Sonnet');
     expect(formatAgentModelPillLabel(tivanoProvider, '')).toBe('Sonnet');
     expect(formatAgentModelPillLabel(claudeProvider, 'opus')).toBe('opus');
-    expect(formatAgentModelPillLabel(claudeProvider, null)).toBe('Claude Code');
+    expect(formatAgentModelPillLabel(claudeProvider, null)).toBe('Claude Code (CLI)');
     expect(formatAgentModelPillLabel(undefined, null)).toBe('默认');
   });
 
@@ -1847,8 +1872,8 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
     useAgentStore.setState({
       activeProvider: 'claude',
       providers: [
-        { id: 'claude', label: 'Claude Code', available: true },
-        { id: 'codex', label: 'Codex CLI', available: false },
+        { id: 'claude', label: 'Claude Code (CLI)', available: true },
+        { id: 'codex', label: 'Codex (CLI)', available: false },
       ],
     });
     vi.mocked(bridge.loadVaultChatSessions).mockResolvedValueOnce({
@@ -1873,7 +1898,8 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
     expect(useAgentStore.getState().activeProvider).toBe('claude');
     expect(useAgentStore.getState().pendingHandoffReason).toBe('provider_switch');
 
-    // 5. refreshProviders({ persistPrefs: false }) updates providers without clobbering localStorage
+    // 5. refreshProviders preserves an explicitly saved provider selection by default, and
+    //    preserveSelection: false allows non-persisted first-launch fallback without clobbering localStorage
     window.localStorage.setItem(
       AGENT_PREFS_STORAGE_KEY,
       JSON.stringify({
@@ -1884,10 +1910,17 @@ describe('agentStore dual-surface, lifecycle, handoff, and diff/revert safety', 
     );
     useAgentStore.setState({ activeProvider: 'tivano' });
     vi.mocked(bridge.detectAgents).mockResolvedValueOnce([
-      { id: 'claude', label: 'Claude Code', available: true },
+      { id: 'claude', label: 'Claude Code (CLI)', available: true },
       { id: 'tivano', label: 'Tivano', available: false },
     ]);
-    await useAgentStore.getState().refreshProviders({ persistPrefs: false });
+    await useAgentStore.getState().refreshProviders({ persistPrefs: false, preserveSelection: true });
+    expect(useAgentStore.getState().activeProvider).toBe('tivano');
+
+    vi.mocked(bridge.detectAgents).mockResolvedValueOnce([
+      { id: 'claude', label: 'Claude Code (CLI)', available: true },
+      { id: 'tivano', label: 'Tivano', available: false },
+    ]);
+    await useAgentStore.getState().refreshProviders({ persistPrefs: false, preserveSelection: false });
     expect(useAgentStore.getState().activeProvider).toBe('claude');
     expect(
       JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}')
@@ -2627,5 +2660,608 @@ describe('agentStore permissionMode localStorage hydration', () => {
     const modRestartedAgain = await import('./agentStore');
     expect(modRestartedAgain.useAgentStore.getState().defaultAssistantLayout).toBe('sidebar');
     expect(modRestartedAgain.useAgentStore.getState().assistantLayout).toBe('sidebar');
+  });
+
+  it('migrates legacy opencode prefs to claude and preserves saved non-static provider models before probe returns', async () => {
+    window.localStorage.setItem(
+      AGENT_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        providerId: 'opencode',
+        modelByProvider: {
+          opencode: 'old-oc-model',
+          codex: ' o4-mini ',
+          agy: 'gemini-3-pro',
+          pi: 'claude-sonnet-4',
+          'deepseek-harness': 'deepseek-reasoner',
+          tivano: 'claude/sonnet',
+        },
+      })
+    );
+    vi.resetModules();
+    const modMigrated = await import('./agentStore');
+    const coldState = modMigrated.useAgentStore.getState();
+    expect(coldState.activeProvider).toBe('claude');
+    expect(coldState.modelByProvider).toEqual({
+      codex: 'o4-mini',
+      agy: 'gemini-3-pro',
+      pi: 'claude-sonnet-4',
+      dsh: 'deepseek-reasoner',
+      tivano: 'claude/sonnet',
+    });
+  });
+});
+
+describe('agentStore turn snapshot diff hydration & revert state cleanup', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useVaultStore.setState({ vaultPath: VAULT_ROOT, activePath: FILE_A });
+    useAgentStore.setState({
+      loadedVaultPath: null,
+      activeConversationId: null,
+      conversations: [],
+      messages: [],
+      turnDiffsByTurnId: {},
+      isStreaming: false,
+      activeTurnId: null,
+      lastError: null,
+    });
+  });
+
+  it('hydrates turnDiffsByTurnId on loadVaultConversations and switchConversation, flips canRevert on SNAPSHOT_NOT_FOUND, and ignores stale vault results', async () => {
+    const turnADiffs: FileBlockDiffs[] = [
+      {
+        path: FILE_A,
+        relPath: 'note.md',
+        diffs: [
+          {
+            blockId: 'diff-1',
+            blockIndex: 0,
+            kind: 'modified',
+            blockType: 'markdown',
+            oldStartByte: 0,
+            oldEndByte: 11,
+            newStartByte: 0,
+            newEndByte: 15,
+            oldText: '# Root note',
+            newText: '# Hydrated note',
+          },
+        ],
+      },
+    ];
+    const turnBDiffs: FileBlockDiffs[] = [
+      {
+        path: FILE_SUB,
+        relPath: 'sub/note.md',
+        diffs: [
+          {
+            blockId: 'diff-2',
+            blockIndex: 0,
+            kind: 'added',
+            blockType: 'markdown',
+            oldStartByte: 0,
+            oldEndByte: 0,
+            newStartByte: 0,
+            newEndByte: 10,
+            oldText: '',
+            newText: 'Added line',
+          },
+        ],
+      },
+    ];
+
+    vi.mocked(bridge.loadVaultChatSessions).mockResolvedValueOnce({
+      version: 1,
+      vaultPath: VAULT_ROOT,
+      activeSessionId: 'conv-1',
+      sessions: [
+        {
+          id: 'conv-1',
+          title: 'Conv 1',
+          createdAt: 100,
+          updatedAt: 200,
+          providerId: 'claude',
+          model: 'sonnet',
+          externalSessionIds: {},
+          associatedDocs: [FILE_A],
+          messages: [
+            { id: 'u1', role: 'user', displayContent: 'Edit note' },
+            {
+              id: 'a1',
+              role: 'assistant',
+              displayContent: 'Done',
+              turnId: 'turn-live',
+              canRevert: true,
+              reverted: false,
+            },
+            {
+              id: 'a2',
+              role: 'assistant',
+              displayContent: 'Expired',
+              turnId: 'turn-missing',
+              canRevert: true,
+              reverted: false,
+            },
+            {
+              id: 'a3',
+              role: 'assistant',
+              displayContent: 'Already reverted',
+              turnId: 'turn-reverted',
+              canRevert: true,
+              reverted: true,
+            },
+          ],
+        },
+        {
+          id: 'conv-2',
+          title: 'Conv 2',
+          createdAt: 150,
+          updatedAt: 180,
+          providerId: 'claude',
+          model: 'sonnet',
+          externalSessionIds: {},
+          associatedDocs: [FILE_SUB],
+          messages: [
+            {
+              id: 'a4',
+              role: 'assistant',
+              displayContent: 'Edited sub',
+              turnId: 'turn-conv-2',
+              canRevert: true,
+              reverted: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    vi.mocked(bridge.computeTurnDiffs).mockImplementation(async (turnId: string) => {
+      if (turnId === 'turn-live') return turnADiffs;
+      if (turnId === 'turn-missing') {
+        throw { code: 'SNAPSHOT_NOT_FOUND', message: 'Unknown turn snapshot: turn-missing' };
+      }
+      if (turnId === 'turn-conv-2') return turnBDiffs;
+      return [];
+    });
+
+    await useAgentStore.getState().loadVaultConversations(VAULT_ROOT);
+    await vi.waitFor(() => {
+      expect(useAgentStore.getState().turnDiffsByTurnId['turn-live']).toEqual(turnADiffs);
+      const missingMsg = useAgentStore
+        .getState()
+        .messages.find((m) => m.id === 'a2');
+      expect(missingMsg?.canRevert).toBe(false);
+    });
+
+    // Reverted message was skipped; live message stayed canRevert: true; missing flipped in both messages and conversations.
+    expect(bridge.computeTurnDiffs).toHaveBeenCalledWith('turn-live');
+    expect(bridge.computeTurnDiffs).toHaveBeenCalledWith('turn-missing');
+    expect(bridge.computeTurnDiffs).not.toHaveBeenCalledWith('turn-reverted');
+    expect(
+      useAgentStore.getState().messages.find((m) => m.id === 'a1')?.canRevert
+    ).toBe(true);
+    expect(
+      useAgentStore
+        .getState()
+        .conversations.find((c) => c.id === 'conv-1')
+        ?.messages.find((m) => m.id === 'a2')?.canRevert
+    ).toBe(false);
+
+    // Switching to conv-2 hydrates conv-2's revertible turn diffs.
+    await useAgentStore.getState().switchConversation('conv-2');
+    await vi.waitFor(() => {
+      expect(useAgentStore.getState().turnDiffsByTurnId['turn-conv-2']).toEqual(
+        turnBDiffs
+      );
+    });
+
+    // Late hydration resolution after switching vaults must not pollute the new vault state.
+    let resolveStale!: (diffs: FileBlockDiffs[]) => void;
+    vi.mocked(bridge.computeTurnDiffs).mockImplementationOnce(
+      () =>
+        new Promise<FileBlockDiffs[]>((resolve) => {
+          resolveStale = resolve;
+        })
+    );
+    await useAgentStore.getState().switchConversation('conv-1');
+    useAgentStore.setState({ loadedVaultPath: '/other-vault', turnDiffsByTurnId: {} });
+    resolveStale(turnADiffs);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useAgentStore.getState().turnDiffsByTurnId['turn-live']).toBeUndefined();
+  });
+
+  it('clearVaultSnapshotRevertState clears turnDiffsByTurnId and canRevert only for matching vault', () => {
+    const sampleDiffs: FileBlockDiffs[] = [
+      {
+        path: FILE_A,
+        relPath: 'note.md',
+        diffs: [
+          {
+            blockId: 'diff-1',
+            blockIndex: 0,
+            kind: 'modified',
+            blockType: 'markdown',
+            oldStartByte: 0,
+            oldEndByte: 4,
+            newStartByte: 0,
+            newEndByte: 4,
+            oldText: 'old\n',
+            newText: 'new\n',
+          },
+        ],
+      },
+    ];
+
+    useAgentStore.setState({
+      loadedVaultPath: VAULT_ROOT,
+      activeConversationId: 'conv-1',
+      turnDiffsByTurnId: { 'turn-1': sampleDiffs },
+      conversations: [
+        {
+          id: 'conv-1',
+          title: 'Conv 1',
+          createdAt: 1,
+          updatedAt: 1,
+          providerId: 'claude',
+          model: 'sonnet',
+          externalSessionIds: {},
+          associatedDocs: [FILE_A],
+          messages: [
+            { id: 'u1', role: 'user', displayContent: 'Edit' },
+            {
+              id: 'a1',
+              role: 'assistant',
+              displayContent: 'Edited',
+              turnId: 'turn-1',
+              canRevert: true,
+            },
+          ],
+        },
+        {
+          id: 'conv-2',
+          title: 'Conv 2',
+          createdAt: 2,
+          updatedAt: 2,
+          providerId: 'claude',
+          model: 'sonnet',
+          externalSessionIds: {},
+          associatedDocs: [],
+          messages: [
+            {
+              id: 'a2',
+              role: 'assistant',
+              displayContent: 'Other edit',
+              turnId: 'turn-2',
+              canRevert: true,
+            },
+          ],
+        },
+      ],
+      messages: [
+        { id: 'u1', role: 'user', displayContent: 'Edit' },
+        {
+          id: 'a1',
+          role: 'assistant',
+          displayContent: 'Edited',
+          turnId: 'turn-1',
+          canRevert: true,
+        },
+      ],
+    });
+
+    // Different vault path is a no-op.
+    useAgentStore.getState().clearVaultSnapshotRevertState('/different-vault');
+    expect(useAgentStore.getState().turnDiffsByTurnId['turn-1']).toEqual(sampleDiffs);
+    expect(useAgentStore.getState().messages[1]?.canRevert).toBe(true);
+    expect(useAgentStore.getState().conversations[1]?.messages[0]?.canRevert).toBe(true);
+
+    // Matching vault path clears turnDiffsByTurnId and sets canRevert: false across active messages and all conversations.
+    useAgentStore.getState().clearVaultSnapshotRevertState(`${VAULT_ROOT}/`);
+    expect(useAgentStore.getState().turnDiffsByTurnId).toEqual({});
+    expect(useAgentStore.getState().messages[1]?.canRevert).toBe(false);
+    expect(useAgentStore.getState().conversations[0]?.messages[1]?.canRevert).toBe(false);
+    expect(useAgentStore.getState().conversations[1]?.messages[0]?.canRevert).toBe(false);
+  });
+
+  it('keeps settings global activeProvider & model on loadVaultConversations and switchConversation while marking provider_switch handoff', async () => {
+    window.localStorage.setItem(
+      AGENT_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        providerId: 'claude',
+        modelByProvider: { claude: 'opus' },
+        permissionMode: 'full_access',
+      })
+    );
+    useAgentStore.setState({
+      providers: DEFAULT_PROVIDERS,
+      activeProvider: 'claude',
+      modelByProvider: { claude: 'opus' },
+      pendingHandoffReason: null,
+    });
+
+    vi.mocked(bridge.loadVaultChatSessions).mockResolvedValueOnce({
+      version: 1,
+      vaultPath: VAULT_ROOT,
+      activeSessionId: 'conv-dsh',
+      sessions: [
+        {
+          id: 'conv-dsh',
+          title: 'DSH session',
+          createdAt: 100,
+          updatedAt: 200,
+          providerId: 'dsh',
+          model: 'deepseek-reasoner',
+          externalSessionIds: { dsh: 'ext-dsh-1' },
+          associatedDocs: [FILE_A],
+          messages: [{ id: 'u-dsh', role: 'user', displayContent: 'Review draft' }],
+        },
+        {
+          id: 'conv-claude-haiku',
+          title: 'Claude Haiku session',
+          createdAt: 90,
+          updatedAt: 150,
+          providerId: 'claude',
+          model: 'haiku',
+          externalSessionIds: { claude: 'ext-claude-1' },
+          associatedDocs: [FILE_A],
+          messages: [{ id: 'u-c', role: 'user', displayContent: 'Old Claude turn' }],
+        },
+        {
+          id: 'conv-codex-empty',
+          title: 'Empty Codex session',
+          createdAt: 80,
+          updatedAt: 100,
+          providerId: 'codex',
+          model: 'o4-mini',
+          externalSessionIds: {},
+          associatedDocs: [],
+          messages: [],
+        },
+      ],
+    });
+
+    // Loading a non-empty DSH conversation while global default is Claude keeps Claude + opus and flags provider_switch
+    await useAgentStore.getState().loadVaultConversations(VAULT_ROOT);
+    const afterLoad = useAgentStore.getState();
+    expect(afterLoad.activeProvider).toBe('claude');
+    expect(afterLoad.modelByProvider.claude).toBe('opus');
+    expect(afterLoad.modelByProvider.dsh).toBe('deepseek-reasoner');
+    expect(afterLoad.pendingHandoffReason).toBe('provider_switch');
+    expect(
+      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}').providerId
+    ).toBe('claude');
+
+    // Switching to another Claude conversation restores that conversation's saved model ('haiku')
+    // so its bound externalSessionId matches, and clears handoff
+    await useAgentStore.getState().switchConversation('conv-claude-haiku');
+    const afterSameProvider = useAgentStore.getState();
+    expect(afterSameProvider.activeProvider).toBe('claude');
+    expect(afterSameProvider.modelByProvider.claude).toBe('haiku');
+    expect(afterSameProvider.pendingHandoffReason).toBeNull();
+
+    // Switching to a non-empty DSH conversation keeps global Claude (and its current model 'haiku')
+    // and flags provider_switch without mutating localStorage
+    await useAgentStore.getState().switchConversation('conv-dsh');
+    const afterSwitchOther = useAgentStore.getState();
+    expect(afterSwitchOther.activeProvider).toBe('claude');
+    expect(afterSwitchOther.modelByProvider.claude).toBe('haiku');
+    expect(afterSwitchOther.modelByProvider.dsh).toBe('deepseek-reasoner');
+    expect(afterSwitchOther.pendingHandoffReason).toBe('provider_switch');
+    expect(
+      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}').providerId
+    ).toBe('claude');
+
+    // Switching to an empty conversation from another provider does NOT flag provider_switch
+    await useAgentStore.getState().switchConversation('conv-codex-empty');
+    expect(useAgentStore.getState().activeProvider).toBe('claude');
+    expect(useAgentStore.getState().modelByProvider.codex).toBe('o4-mini');
+    expect(useAgentStore.getState().pendingHandoffReason).toBeNull();
+
+    // Only when no explicit providerId was persisted in localStorage does an unavailable activeProvider fall back to first available
+    window.localStorage.removeItem(AGENT_PREFS_STORAGE_KEY);
+    useAgentStore.setState({
+      activeProvider: 'agy',
+      providers: [
+        { id: 'claude', label: 'Claude Code (CLI)', available: false },
+        { id: 'codex', label: 'Codex (CLI)', available: true },
+        { id: 'agy', label: 'Agy (CLI)', available: false },
+      ],
+    });
+    await useAgentStore.getState().switchConversation('conv-dsh');
+    expect(useAgentStore.getState().activeProvider).toBe('codex');
+    expect(useAgentStore.getState().pendingHandoffReason).toBe('provider_switch');
+  });
+
+  it('exposes the 8 providers, canonicalizes aliases/opencode, enforces builtin vault_only safety, preserves explicit builtin/custom_acp selection, and supports dynamic models across all providers', async () => {
+    expect(ALL_PROVIDER_IDS).toEqual([
+      'builtin',
+      'claude',
+      'codex',
+      'agy',
+      'pi',
+      'dsh',
+      'tivano',
+      'custom_acp',
+    ]);
+    expect(FALLBACK_PROVIDERS.map((p) => [p.id, p.label])).toEqual([
+      ['builtin', 'BeRead 内置助手'],
+      ['claude', 'Claude Code (CLI)'],
+      ['codex', 'Codex (CLI)'],
+      ['agy', 'Agy (CLI)'],
+      ['pi', 'pi (CLI)'],
+      ['dsh', 'DSH (CLI)'],
+      ['tivano', 'Tivano'],
+      ['custom_acp', '自定义 ACP 助手'],
+    ]);
+
+    expect(toCanonicalProviderId('builtin')).toBe('builtin');
+    expect(toCanonicalProviderId('built-in')).toBe('builtin');
+    expect(toCanonicalProviderId('claude')).toBe('claude');
+    expect(toCanonicalProviderId('claude-code')).toBe('claude');
+    expect(toCanonicalProviderId('codex')).toBe('codex');
+    expect(toCanonicalProviderId('agy')).toBe('agy');
+    expect(toCanonicalProviderId('antigravity')).toBe('agy');
+    expect(toCanonicalProviderId('pi')).toBe('pi');
+    expect(toCanonicalProviderId('dsh')).toBe('dsh');
+    expect(toCanonicalProviderId('deepseek-harness')).toBe('dsh');
+    expect(toCanonicalProviderId('tivano')).toBe('tivano');
+    expect(toCanonicalProviderId('custom_acp')).toBe('custom_acp');
+    expect(toCanonicalProviderId('custom-acp')).toBe('custom_acp');
+    expect(toCanonicalProviderId('opencode')).toBe('claude');
+    expect(toCanonicalProviderId('unknown-agent')).toBe('claude');
+
+    // Builtin microkernel never allows full_access (converges to vault_only)
+    expect(supportsProviderFullAccess('builtin')).toBe(false);
+    expect(
+      supportsProviderFullAccess('builtin', [
+        {
+          id: 'builtin',
+          label: 'BeRead 内置助手',
+          available: true,
+          capabilities: { supportsFullAccess: false },
+        },
+      ])
+    ).toBe(false);
+    expect(supportsProviderFullAccess('custom_acp')).toBe(true);
+
+    // Explicit switch to builtin / custom_acp persists in localStorage and is preserved across refreshProviders
+    useAgentStore.getState().setActiveProvider('builtin');
+    expect(useAgentStore.getState().activeProvider).toBe('builtin');
+    expect(
+      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}').providerId
+    ).toBe('builtin');
+    vi.mocked(bridge.detectAgents).mockResolvedValueOnce([
+      { id: 'builtin', label: 'BeRead 内置助手', available: false, capabilities: { supportsFullAccess: false } },
+      { id: 'claude', label: 'Claude Code (CLI)', available: true },
+    ]);
+    await useAgentStore.getState().refreshProviders({ persistPrefs: false });
+    expect(useAgentStore.getState().activeProvider).toBe('builtin');
+
+    // Builtin turn converges permissionMode to vault_only even when global permissionMode is full_access
+    vi.mocked(bridge.isTauriRuntime).mockReturnValue(true);
+    vi.mocked(bridge.saveVaultChatSession).mockResolvedValue(undefined);
+    vi.mocked(bridge.saveVaultChatSessions).mockResolvedValue(undefined);
+    useAgentStore.setState({
+      permissionMode: 'full_access',
+      providers: [
+        {
+          id: 'builtin',
+          label: 'BeRead 内置助手',
+          available: true,
+          capabilities: { supportsFullAccess: false, supportsModelSwitch: true },
+        },
+      ],
+    });
+    let capturedPermissionMode: AgentPermissionMode | undefined;
+    vi.mocked(bridge.sendAgentTurn).mockImplementationOnce(async (req, onEvent) => {
+      capturedPermissionMode = req.permissionMode;
+      onEvent({ type: 'text_delta', turnId: req.turnId, text: 'Builtin reply' });
+      onEvent({ type: 'turn_complete', turnId: req.turnId });
+      return 'sess-builtin';
+    });
+    await useAgentStore.getState().sendPrompt('Check builtin permission');
+    expect(capturedPermissionMode).toBe('vault_only');
+
+    useAgentStore.getState().setActiveProvider('custom_acp');
+    expect(useAgentStore.getState().activeProvider).toBe('custom_acp');
+    expect(
+      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}').providerId
+    ).toBe('custom_acp');
+
+    // Reset back to claude for subsequent assertions in this test
+    resetPendingVaultPersistsForTests();
+    useAgentStore.setState({
+      activeProvider: 'claude',
+      messages: [],
+      conversations: [],
+      activeConversationId: null,
+      sessionIdByProvider: {},
+    });
+    window.localStorage.removeItem(AGENT_PREFS_STORAGE_KEY);
+
+    // Dynamic models across any provider: isDefault first + unavailable selectedId preserved
+    const dynamicProviders: AgentProviderInfo[] = [
+      {
+        id: 'dsh',
+        label: 'DSH (CLI)',
+        available: true,
+        models: [
+          { id: 'deepseek-reasoner', label: 'DeepSeek R1', isDefault: false },
+          { id: 'deepseek-chat', label: 'DeepSeek V3', isDefault: true },
+        ],
+      },
+      {
+        id: 'codex',
+        label: 'Codex (CLI)',
+        available: true,
+        models: [],
+      },
+      {
+        id: 'claude',
+        label: 'Claude Code (CLI)',
+        available: true,
+        models: [],
+      },
+    ];
+
+    expect(getModelsForProvider('dsh', dynamicProviders, 'legacy-r0')).toEqual([
+      { id: null, label: '默认' },
+      { id: 'deepseek-chat', label: 'DeepSeek V3' },
+      { id: 'deepseek-reasoner', label: 'DeepSeek R1' },
+      { id: 'legacy-r0', label: 'legacy-r0（不可用）' },
+    ]);
+
+    // Empty models fallback: claude uses CLAUDE_MODELS + custom selectedId; non-claude uses DEFAULT_ONLY_MODELS + selectedId
+    expect(getModelsForProvider('claude', dynamicProviders, 'claude-custom')).toEqual([
+      { id: null, label: '默认' },
+      { id: 'opus', label: 'opus' },
+      { id: 'sonnet', label: 'sonnet' },
+      { id: 'haiku', label: 'haiku' },
+      { id: 'claude-custom', label: 'claude-custom' },
+    ]);
+    expect(getModelsForProvider('codex', dynamicProviders, 'o4-mini')).toEqual([
+      { id: null, label: '默认' },
+      { id: 'o4-mini', label: 'o4-mini' },
+    ]);
+    expect(getModelsForProvider('pi', [], 'anthropic/sonnet')).toEqual([
+      { id: null, label: '默认' },
+      { id: 'anthropic/sonnet', label: 'anthropic/sonnet' },
+    ]);
+
+    // Legacy persisted 'opencode' conversation migrates cleanly to 'claude' and drops opencode externalSessionId
+    useAgentStore.setState({
+      providers: DEFAULT_PROVIDERS,
+      activeProvider: 'claude',
+      modelByProvider: { claude: 'sonnet' },
+    });
+    vi.mocked(bridge.loadVaultChatSessions).mockResolvedValueOnce({
+      version: 1,
+      vaultPath: VAULT_ROOT,
+      activeSessionId: 'conv-legacy-oc',
+      sessions: [
+        {
+          id: 'conv-legacy-oc',
+          title: 'Legacy OpenCode',
+          createdAt: 10,
+          updatedAt: 20,
+          providerId: 'opencode' as unknown as 'claude',
+          model: 'opencode/some-model',
+          externalSessionIds: {
+            opencode: 'ext-oc-old',
+            claude: 'ext-claude-keep',
+          } as unknown as Record<string, string>,
+          associatedDocs: [FILE_A],
+          messages: [{ id: 'u-oc', role: 'user', displayContent: 'Legacy hello' }],
+        },
+      ],
+    });
+
+    await useAgentStore.getState().loadVaultConversations(VAULT_ROOT);
+    const migrated = useAgentStore
+      .getState()
+      .conversations.find((c) => c.id === 'conv-legacy-oc')!;
+    expect(migrated.providerId).toBe('claude');
+    expect(migrated.model).toBeNull();
+    expect(migrated.externalSessionIds).toEqual({ claude: 'ext-claude-keep' });
   });
 });

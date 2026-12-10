@@ -1,8 +1,14 @@
 import type {
   AgentProviderCapabilities,
-  AgentProviderId,
   AgentProviderInfo,
+  AgentProviderModel,
+  AiProvidersConfigView,
   AppUpdateSnapshot,
+  BuiltinAiConfigView,
+  BuiltinAuthMethod,
+  BuiltinVendor,
+  BuiltinVendorStatusView,
+  CustomAcpConfigView,
   DiskChangeEvent,
   ExternalFileEntry,
   FileBlockDiffs,
@@ -21,6 +27,7 @@ import type {
   S3VaultConfigInput,
   S3VaultConfigView,
   S3VaultStatusInfo,
+  SaveBuiltinAiConfigInput,
   SearchMatch,
   StorageUsageInfo,
   SurgicalPatchRequest,
@@ -717,19 +724,405 @@ const CLI_STREAM_CAPS: AgentProviderCapabilities = {
   supportsThinkingStream: true,
 };
 
-export function detectAgents(): AgentProviderInfo[] {
-  return [
-    { id: 'claude' as AgentProviderId, label: 'Claude Code', available: true, binaryPath: 'claude (Demo Simulator)', version: 'demo', capabilities: { ...CLI_STREAM_CAPS } },
-    { id: 'codex' as AgentProviderId, label: 'Codex CLI', available: true, binaryPath: 'codex (Demo Simulator)', version: 'demo', capabilities: { ...CLI_STREAM_CAPS } },
-    {
-      id: 'opencode' as AgentProviderId,
-      label: 'OpenCode',
-      available: true,
-      binaryPath: 'opencode (Demo Simulator)',
-      version: 'demo',
-      capabilities: { protocol: 'acp_stdio', supportsResume: false, supportsPermissionGate: true, supportsModelSwitch: false, supportsThinkingStream: true },
+const DEMO_BUILTIN_VENDOR_DEFAULTS: Record<
+  BuiltinVendor,
+  { baseUrl: string; defaultModel: string; models: AgentProviderModel[] }
+> = {
+  openrouter: {
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'anthropic/claude-sonnet-4',
+    models: [
+      { id: 'anthropic/claude-sonnet-4', label: 'Claude Sonnet 4', providerName: 'OpenRouter', isDefault: true },
+      { id: 'openai/gpt-4.1', label: 'GPT-4.1', providerName: 'OpenRouter', isDefault: false },
+      { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro', providerName: 'OpenRouter', isDefault: false },
+    ],
+  },
+  openai: {
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4.1',
+    models: [
+      { id: 'gpt-4.1', label: 'GPT-4.1', providerName: 'OpenAI', isDefault: true },
+      { id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini', providerName: 'OpenAI', isDefault: false },
+    ],
+  },
+  anthropic: {
+    baseUrl: 'https://api.anthropic.com',
+    defaultModel: 'claude-sonnet-4-20250514',
+    models: [
+      { id: 'claude-sonnet-4-20250514', label: 'Claude Sonnet 4', providerName: 'Anthropic', isDefault: true },
+      { id: 'claude-3-7-sonnet-latest', label: 'Claude 3.7 Sonnet', providerName: 'Anthropic', isDefault: false },
+    ],
+  },
+  gemini: {
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    defaultModel: 'gemini-2.5-pro',
+    models: [
+      { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', providerName: 'Gemini', isDefault: true },
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', providerName: 'Gemini', isDefault: false },
+    ],
+  },
+  deepseek: {
+    baseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+    models: [
+      { id: 'deepseek-chat', label: 'DeepSeek Chat', providerName: 'DeepSeek', isDefault: true },
+      { id: 'deepseek-reasoner', label: 'DeepSeek Reasoner', providerName: 'DeepSeek', isDefault: false },
+    ],
+  },
+  ollama: {
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModel: 'qwen2.5:14b',
+    models: [
+      { id: 'qwen2.5:14b', label: 'qwen2.5:14b', providerName: 'Ollama', isDefault: true },
+      { id: 'llama3.2:latest', label: 'llama3.2:latest', providerName: 'Ollama', isDefault: false },
+    ],
+  },
+  custom_openai: {
+    baseUrl: '',
+    defaultModel: '',
+    models: [
+      { id: 'custom-model', label: 'custom-model', providerName: 'Custom OpenAI', isDefault: true },
+    ],
+  },
+};
+
+function createInitialDemoVendors(): Record<BuiltinVendor, BuiltinVendorStatusView> {
+  return {
+    openrouter: {
+      baseUrl: DEMO_BUILTIN_VENDOR_DEFAULTS.openrouter.baseUrl,
+      defaultModel: DEMO_BUILTIN_VENDOR_DEFAULTS.openrouter.defaultModel,
+      hasApiKey: false,
+      maskedApiKey: null,
+      authMethod: 'none',
     },
-    { id: 'tivano' as AgentProviderId, label: 'Tivano', available: false, capabilities: { ...CLI_STREAM_CAPS }, models: [] },
+    openai: {
+      baseUrl: DEMO_BUILTIN_VENDOR_DEFAULTS.openai.baseUrl,
+      defaultModel: DEMO_BUILTIN_VENDOR_DEFAULTS.openai.defaultModel,
+      hasApiKey: false,
+      maskedApiKey: null,
+      authMethod: 'none',
+    },
+    anthropic: {
+      baseUrl: DEMO_BUILTIN_VENDOR_DEFAULTS.anthropic.baseUrl,
+      defaultModel: DEMO_BUILTIN_VENDOR_DEFAULTS.anthropic.defaultModel,
+      hasApiKey: false,
+      maskedApiKey: null,
+      authMethod: 'none',
+    },
+    gemini: {
+      baseUrl: DEMO_BUILTIN_VENDOR_DEFAULTS.gemini.baseUrl,
+      defaultModel: DEMO_BUILTIN_VENDOR_DEFAULTS.gemini.defaultModel,
+      hasApiKey: false,
+      maskedApiKey: null,
+      authMethod: 'none',
+    },
+    deepseek: {
+      baseUrl: DEMO_BUILTIN_VENDOR_DEFAULTS.deepseek.baseUrl,
+      defaultModel: DEMO_BUILTIN_VENDOR_DEFAULTS.deepseek.defaultModel,
+      hasApiKey: false,
+      maskedApiKey: null,
+      authMethod: 'none',
+    },
+    ollama: {
+      baseUrl: DEMO_BUILTIN_VENDOR_DEFAULTS.ollama.baseUrl,
+      defaultModel: DEMO_BUILTIN_VENDOR_DEFAULTS.ollama.defaultModel,
+      hasApiKey: false,
+      maskedApiKey: null,
+      authMethod: 'none',
+    },
+    custom_openai: {
+      baseUrl: DEMO_BUILTIN_VENDOR_DEFAULTS.custom_openai.baseUrl,
+      defaultModel: DEMO_BUILTIN_VENDOR_DEFAULTS.custom_openai.defaultModel,
+      hasApiKey: false,
+      maskedApiKey: null,
+      authMethod: 'none',
+    },
+  };
+}
+
+let demoActiveBuiltinVendor: BuiltinVendor = 'openrouter';
+let demoBuiltinVendors: Record<BuiltinVendor, BuiltinVendorStatusView> = createInitialDemoVendors();
+let demoBuiltinModelsByVendor: Partial<Record<BuiltinVendor, AgentProviderModel[]>> = {};
+let demoCustomAcpConfig: CustomAcpConfigView = {
+  command: '',
+  args: [],
+  displayLabel: '',
+};
+let pendingDemoPkce: {
+  timer: ReturnType<typeof setTimeout>;
+  cancel: () => void;
+} | null = null;
+
+function maskDemoApiKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 8) return `${trimmed.slice(0, 2)}••••`;
+  const prefix = trimmed.startsWith('sk-or-') ? 'sk-or-' : trimmed.slice(0, 6);
+  const suffix = trimmed.slice(-4);
+  return `${prefix}••••${suffix}`;
+}
+
+function buildDemoBuiltinConfigView(): BuiltinAiConfigView {
+  const active = demoBuiltinVendors[demoActiveBuiltinVendor];
+  const clonedVendors = {} as Record<BuiltinVendor, BuiltinVendorStatusView>;
+  (Object.keys(demoBuiltinVendors) as BuiltinVendor[]).forEach((vendor) => {
+    clonedVendors[vendor] = { ...demoBuiltinVendors[vendor] };
+  });
+  return {
+    vendor: demoActiveBuiltinVendor,
+    baseUrl: active.baseUrl,
+    defaultModel: active.defaultModel,
+    hasApiKey: active.hasApiKey,
+    maskedApiKey: active.maskedApiKey,
+    authMethod: active.authMethod,
+    vendors: clonedVendors,
+  };
+}
+
+function buildDemoAiProvidersConfigView(): AiProvidersConfigView {
+  return {
+    builtin: buildDemoBuiltinConfigView(),
+    customAcp: {
+      command: demoCustomAcpConfig.command,
+      args: [...demoCustomAcpConfig.args],
+      displayLabel: demoCustomAcpConfig.displayLabel,
+    },
+  };
+}
+
+function isDemoBuiltinConfigured(): boolean {
+  const status = demoBuiltinVendors[demoActiveBuiltinVendor];
+  if (demoActiveBuiltinVendor === 'ollama') {
+    return Boolean(status.baseUrl.trim());
+  }
+  if (demoActiveBuiltinVendor === 'custom_openai') {
+    return Boolean(status.baseUrl.trim() && status.hasApiKey);
+  }
+  return status.hasApiKey;
+}
+
+function resolveDemoBuiltinModels(): AgentProviderModel[] {
+  const cached = demoBuiltinModelsByVendor[demoActiveBuiltinVendor];
+  const base = cached ?? DEMO_BUILTIN_VENDOR_DEFAULTS[demoActiveBuiltinVendor].models;
+  const preferred = demoBuiltinVendors[demoActiveBuiltinVendor].defaultModel.trim();
+  if (!preferred) {
+    return base.map((m) => ({ ...m }));
+  }
+  const hasPreferred = base.some((m) => m.id === preferred);
+  const list = hasPreferred
+    ? base.map((m) => ({ ...m, isDefault: m.id === preferred }))
+    : [
+        { id: preferred, label: preferred, providerName: demoActiveBuiltinVendor, isDefault: true },
+        ...base.map((m) => ({ ...m, isDefault: false })),
+      ];
+  return list;
+}
+
+export function getAiProvidersConfig(): AiProvidersConfigView {
+  return buildDemoAiProvidersConfigView();
+}
+
+export function saveBuiltinAiConfig(input: SaveBuiltinAiConfigInput): AiProvidersConfigView {
+  const vendor = input.vendor;
+  const defaults = DEMO_BUILTIN_VENDOR_DEFAULTS[vendor];
+  const prev = demoBuiltinVendors[vendor];
+
+  let nextBaseUrl = prev.baseUrl;
+  if (input.baseUrl !== undefined) {
+    const trimmed = (input.baseUrl ?? '').trim();
+    nextBaseUrl = trimmed || defaults.baseUrl;
+  }
+
+  let nextDefaultModel = prev.defaultModel;
+  if (input.defaultModel !== undefined) {
+    nextDefaultModel = (input.defaultModel ?? '').trim();
+  }
+
+  let nextHasApiKey = prev.hasApiKey;
+  let nextMaskedApiKey = prev.maskedApiKey;
+  let nextAuthMethod: BuiltinAuthMethod = prev.authMethod;
+
+  if (vendor === 'ollama') {
+    nextHasApiKey = false;
+    nextMaskedApiKey = null;
+    nextAuthMethod = 'none';
+  } else if (input.apiKey !== undefined && input.apiKey !== null) {
+    const trimmedKey = input.apiKey.trim();
+    if (!trimmedKey) {
+      nextHasApiKey = false;
+      nextMaskedApiKey = null;
+      nextAuthMethod = 'none';
+    } else {
+      nextHasApiKey = true;
+      nextMaskedApiKey = maskDemoApiKey(trimmedKey);
+      nextAuthMethod = 'api_key';
+    }
+  }
+
+  demoActiveBuiltinVendor = vendor;
+  demoBuiltinVendors[vendor] = {
+    baseUrl: nextBaseUrl,
+    defaultModel: nextDefaultModel,
+    hasApiKey: nextHasApiKey,
+    maskedApiKey: nextMaskedApiKey,
+    authMethod: nextAuthMethod,
+  };
+  return buildDemoAiProvidersConfigView();
+}
+
+export function testBuiltinAiConnection(): AgentProviderModel[] {
+  const status = demoBuiltinVendors[demoActiveBuiltinVendor];
+  if (demoActiveBuiltinVendor === 'custom_openai' && !status.baseUrl.trim()) {
+    throw new Error('请先填写自定义 OpenAI 兼容接口地址');
+  }
+  if (demoActiveBuiltinVendor !== 'ollama' && !status.hasApiKey) {
+    throw new Error('请先配置 API Key 或完成 OpenRouter 授权');
+  }
+  const models = resolveDemoBuiltinModels();
+  demoBuiltinModelsByVendor[demoActiveBuiltinVendor] = models;
+  return models.map((m) => ({ ...m }));
+}
+
+export function startOpenRouterPkceLogin(): Promise<AiProvidersConfigView> {
+  if (pendingDemoPkce) {
+    pendingDemoPkce.cancel();
+    pendingDemoPkce = null;
+  }
+  return new Promise<AiProvidersConfigView>((resolve, reject) => {
+    let settled = false;
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (pendingDemoPkce?.cancel === cancel) pendingDemoPkce = null;
+      reject(new Error('CANCELLED: 已取消 OpenRouter 授权'));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (pendingDemoPkce?.cancel === cancel) pendingDemoPkce = null;
+      demoActiveBuiltinVendor = 'openrouter';
+      demoBuiltinVendors.openrouter = {
+        ...demoBuiltinVendors.openrouter,
+        baseUrl: demoBuiltinVendors.openrouter.baseUrl || DEMO_BUILTIN_VENDOR_DEFAULTS.openrouter.baseUrl,
+        hasApiKey: true,
+        maskedApiKey: 'sk-or-••••demo',
+        authMethod: 'openrouter_pkce',
+      };
+      demoBuiltinModelsByVendor.openrouter = resolveDemoBuiltinModels();
+      resolve(buildDemoAiProvidersConfigView());
+    }, 200);
+    pendingDemoPkce = { timer, cancel };
+  });
+}
+
+export function cancelOpenRouterPkceLogin(): void {
+  if (pendingDemoPkce) {
+    pendingDemoPkce.cancel();
+    pendingDemoPkce = null;
+  }
+}
+
+export function saveCustomAcpConfig(input: CustomAcpConfigView): AiProvidersConfigView {
+  demoCustomAcpConfig = {
+    command: (input.command ?? '').trim(),
+    args: Array.isArray(input.args)
+      ? input.args.map((a) => String(a).trim()).filter(Boolean)
+      : [],
+    displayLabel: (input.displayLabel ?? '').trim(),
+  };
+  return buildDemoAiProvidersConfigView();
+}
+
+export function detectAgents(): AgentProviderInfo[] {
+  const builtinReady = isDemoBuiltinConfigured();
+  const customAcpCommand = demoCustomAcpConfig.command.trim();
+  return [
+    {
+      id: 'builtin',
+      label: 'BeRead 内置助手',
+      available: builtinReady,
+      version: demoActiveBuiltinVendor,
+      capabilities: {
+        protocol: 'builtin_http',
+        supportsResume: true,
+        supportsPermissionGate: false,
+        supportsModelSwitch: true,
+        supportsThinkingStream: true,
+        supportsFullAccess: false,
+        supportsSystemPrompt: true,
+      },
+      models: builtinReady ? resolveDemoBuiltinModels() : [],
+    },
+    {
+      id: 'claude',
+      label: 'Claude Code (CLI)',
+      available: true,
+      binaryPath: 'claude (Demo Simulator)',
+      version: 'demo',
+      capabilities: { ...CLI_STREAM_CAPS },
+    },
+    {
+      id: 'codex',
+      label: 'Codex (CLI)',
+      available: true,
+      binaryPath: 'codex (Demo Simulator)',
+      version: 'demo',
+      capabilities: { ...CLI_STREAM_CAPS },
+    },
+    {
+      id: 'agy',
+      label: 'Agy (CLI)',
+      available: true,
+      binaryPath: 'agy (Demo Simulator)',
+      version: 'demo',
+      capabilities: { ...CLI_STREAM_CAPS },
+    },
+    {
+      id: 'pi',
+      label: 'pi (CLI)',
+      available: true,
+      binaryPath: 'pi (Demo Simulator)',
+      version: 'demo',
+      capabilities: { ...CLI_STREAM_CAPS },
+    },
+    {
+      id: 'dsh',
+      label: 'DSH (CLI)',
+      available: true,
+      binaryPath: 'dsh (Demo Simulator)',
+      version: 'demo',
+      capabilities: {
+        protocol: 'acp_stdio',
+        supportsResume: true,
+        supportsPermissionGate: true,
+        supportsModelSwitch: true,
+        supportsThinkingStream: true,
+      },
+    },
+    {
+      id: 'tivano',
+      label: 'Tivano',
+      available: false,
+      capabilities: { ...CLI_STREAM_CAPS },
+      models: [],
+    },
+    {
+      id: 'custom_acp',
+      label: demoCustomAcpConfig.displayLabel.trim() || '自定义 ACP 助手',
+      available: Boolean(customAcpCommand),
+      binaryPath: customAcpCommand || undefined,
+      version: customAcpCommand ? 'demo-acp' : undefined,
+      capabilities: {
+        protocol: 'acp_stdio',
+        supportsResume: true,
+        supportsPermissionGate: true,
+        supportsModelSwitch: true,
+        supportsThinkingStream: true,
+        supportsFullAccess: true,
+      },
+      models: [],
+    },
   ];
 }
 
@@ -946,18 +1339,24 @@ export async function sendDemoAgentTurn(
   };
 
   try {
+    const builtinModel =
+      normalizedModel ??
+      (demoBuiltinVendors[demoActiveBuiltinVendor].defaultModel ||
+        DEMO_BUILTIN_VENDOR_DEFAULTS[demoActiveBuiltinVendor].defaultModel ||
+        'builtin-preview');
     onEvent({
       type: 'session_ready',
       sessionId,
       providerId: request.providerId,
-      model: normalizedModel ?? `${request.providerId}-preview`,
+      model: request.providerId === 'builtin' ? builtinModel : (normalizedModel ?? `${request.providerId}-preview`),
     });
     if (await emitStep(140, { type: 'thinking_delta', turnId: request.turnId, text: `Inspecting ${fileName} in ${vaultRoot} (${currentContent.length} chars)...\n` })) {
       return sessionId;
     }
 
     const readCallId = `call-read-${request.turnId}`;
-    if (await emitStep(160, { type: 'tool_call_start', turnId: request.turnId, callId: readCallId, toolName: 'Read', inputPreview: targetPath })) {
+    const readToolName = request.providerId === 'builtin' ? 'read_document' : 'Read';
+    if (await emitStep(160, { type: 'tool_call_start', turnId: request.turnId, callId: readCallId, toolName: readToolName, inputPreview: targetPath })) {
       return sessionId;
     }
     if (await emitStep(180, { type: 'tool_call_end', turnId: request.turnId, callId: readCallId, ok: true, summary: `Read ${currentContent.split('\n').length} lines` })) {
@@ -968,7 +1367,8 @@ export async function sendDemoAgentTurn(
     let replyChunks: string[];
     if (plannedEdit) {
       const editCallId = `call-edit-${request.turnId}`;
-      if (await emitStep(160, { type: 'tool_call_start', turnId: request.turnId, callId: editCallId, toolName: 'Edit', inputPreview: `${targetPath} — ${plannedEdit.summary}` })) {
+      const editToolName = request.providerId === 'builtin' ? 'surgical_patch' : 'Edit';
+      if (await emitStep(160, { type: 'tool_call_start', turnId: request.turnId, callId: editCallId, toolName: editToolName, inputPreview: `${targetPath} — ${plannedEdit.summary}` })) {
         return sessionId;
       }
       await scheduleStep(240, () => {
@@ -992,10 +1392,14 @@ export async function sendDemoAgentTurn(
         .filter((line) => /^#{1,3}\s+/.test(line))
         .slice(0, 4)
         .map((line) => line.replace(/^#+\s+/, '').trim());
+      const adapterSummary =
+        request.providerId === 'builtin'
+          ? `BeRead 内置助手 · ${demoActiveBuiltinVendor} Demo 模拟`
+          : `${request.providerId} Demo 适配器`;
       replyChunks = [
         `我已读取 **${fileName}**（共 ${currentContent.split('\n').length} 行）。`,
         headings.length > 0 ? `\n\n文档主要结构包括：${headings.map((h) => `「${h}」`).join('、')}。` : '',
-        `\n\n当前为浏览器预览模式（${request.providerId} Demo 适配器）。如果你希望我直接改写文档中的卡片或段落，可以输入例如：「*更新 KPI 卡片延迟指标*」或「*在文末加一段 AI 总结卡片*」。`,
+        `\n\n当前为浏览器预览模式（${adapterSummary}）。如果你希望我直接改写文档中的卡片或段落，可以输入例如：「*更新 KPI 卡片延迟指标*」或「*在文末加一段 AI 总结卡片*」。`,
       ];
     }
 
@@ -1370,6 +1774,7 @@ function makeEmptyDemoS3ConfigView(): S3VaultConfigView {
     rememberDeviceKey: false,
     vaultId: '',
     generatedRecoveryKey: null,
+    legacyPlaintextPrefix: null,
   };
 }
 
@@ -1460,6 +1865,8 @@ export function s3SaveVaultConfig(vaultPath: string, input: S3VaultConfigInput):
     rememberDeviceKey,
     vaultId: prev?.vaultId || 'demo-vault',
     generatedRecoveryKey: null,
+    legacyPlaintextPrefix:
+      encryptionMode === 'e2ee' ? (prev?.legacyPlaintextPrefix ?? null) : null,
   };
   demoS3Configs.set(key, stored);
   return { ...stored, generatedRecoveryKey };
@@ -1677,6 +2084,7 @@ export function s3MigrateVaultToE2ee(
     vaultId: existing.vaultId || 'demo-vault-e2ee',
     lastSyncedAtMs: now,
     generatedRecoveryKey: null,
+    legacyPlaintextPrefix: previousPrefix || null,
   };
   demoS3Configs.set(key, stored);
   return {
@@ -1697,4 +2105,16 @@ export function s3MigrateVaultToE2ee(
       summary: 'DemoVault migrated to E2EE (browser preview)',
     },
   };
+}
+
+export function s3CleanupLegacyPlaintext(vaultPath: string): S3VaultConfigView {
+  const key = normalizeDemoS3VaultKey(vaultPath);
+  const existing = requireConfiguredDemoS3(key);
+  const next: S3VaultConfigView = {
+    ...existing,
+    legacyPlaintextPrefix: null,
+    generatedRecoveryKey: null,
+  };
+  demoS3Configs.set(key, next);
+  return { ...next };
 }

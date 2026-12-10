@@ -614,3 +614,25 @@ export const SwapArrowsIcon = makeIcon(
   <path d="M4.2 8.8H19.6L15.6 4.8" />,
   <path d="M19.8 15.2H4.4L8.4 19.2" />
 );
+
+export const LockClosedIcon: React.FC<ChromeIconProps> = ({ size = 15, className, style }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={1.5}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={className}
+    style={style}
+    aria-hidden="true"
+    data-icon="lock-closed"
+  >
+    <rect {...TONE_SUBTLE_PROPS} x="5" y="11" width="14" height="10" rx="2.5" />
+    <rect x="5" y="11" width="14" height="10" rx="2.5" />
+    <path d="M8.5 11V7.5A3.5 3.5 0 0 1 15.5 7.5V11" />
+    <circle cx="12" cy="16" r="1" fill="currentColor" stroke="none" />
+  </svg>
+);

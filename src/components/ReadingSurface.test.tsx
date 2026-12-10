@@ -12,6 +12,12 @@ import {
   useVaultStore,
 } from '../stores/vaultStore';
 import { resolveBlockByteRange } from '../editor/blockMap';
+import {
+  clearNoteEmbedContentCache,
+  getCachedNoteEmbedContent,
+  setCachedNoteEmbedContent,
+} from '../editor/navigationAndAssets';
+import { renderKatexToHtml } from '../editor/richMedia';
 import * as bridge from '../services/bridge';
 import * as smartTableLayout from '../utils/smartTableLayout';
 import type { FileBlockDiffs, TreeNode } from '../types';
@@ -136,6 +142,7 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
 
   afterEach(() => {
     cleanup();
+    clearNoteEmbedContentCache();
     useAgentStore.setState(INITIAL_AGENT_STATE, true);
     useVaultStore.setState(INITIAL_VAULT_STATE, true);
   });
@@ -1538,6 +1545,390 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
     }
   });
 
+  it('renders 4 prose quick actions in SpotlightCapsule for a Markdown paragraph and sends structured instructions', () => {
+    setupReadingStores({
+      content: 'First paragraph text here.\n\nSecond paragraph.\n',
+      capsuleOpen: false,
+      isStreaming: false,
+    });
+    const sendPrompt = vi.fn().mockResolvedValue(null);
+    useAgentStore.setState({ sendPrompt });
+
+    const pendingRafs = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        pendingRafs.set(id, cb);
+        return id;
+      });
+    const cancelRafSpy = vi
+      .spyOn(window, 'cancelAnimationFrame')
+      .mockImplementation((id: number) => {
+        pendingRafs.delete(id);
+      });
+    const flushRaf = () => {
+      const callbacks = Array.from(pendingRafs.values());
+      pendingRafs.clear();
+      act(() => {
+        for (const cb of callbacks) {
+          cb(0);
+        }
+      });
+    };
+
+    const makeRect = (
+      left: number,
+      top: number,
+      right: number,
+      bottom: number
+    ): DOMRect =>
+      ({
+        left,
+        top,
+        right,
+        bottom,
+        width: right - left,
+        height: bottom - top,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    try {
+      const { container } = render(
+        <ReadingSurface onOpenAiSidebar={vi.fn()} />
+      );
+
+      const articleEl = container.querySelector<HTMLElement>(
+        '.beread-reading-column'
+      )!;
+      const p1El = container.querySelector<HTMLElement>('.beread-prose > p')!;
+      vi.spyOn(articleEl, 'getBoundingClientRect').mockReturnValue(
+        makeRect(100, 0, 920, 800)
+      );
+      vi.spyOn(p1El, 'getBoundingClientRect').mockReturnValue(
+        makeRect(164, 40, 856, 72)
+      );
+
+      fireEvent.mouseMove(p1El, { clientX: 200, clientY: 56 });
+      flushRaf();
+
+      const marginDotBtn = container.querySelector<HTMLButtonElement>(
+        '.beread-s1-margin-dot'
+      )!;
+      expect(marginDotBtn).not.toBeNull();
+      fireEvent.click(marginDotBtn);
+
+      const chipsWrap = container.querySelector<HTMLElement>(
+        '.beread-s1-capsule-chips'
+      );
+      expect(chipsWrap?.getAttribute('data-target-kind')).toBe('prose');
+
+      const chips = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('.beread-s1-capsule-chip')
+      );
+      expect(chips.map((el) => el.textContent)).toEqual([
+        '精简润色',
+        '提炼要点',
+        '转视觉卡',
+        '核查一致性',
+      ]);
+
+      fireEvent.click(chips[0]);
+      expect(sendPrompt).toHaveBeenCalledTimes(1);
+      const [polishPrompt, polishOptions] = sendPrompt.mock.calls[0];
+      expect(polishPrompt).not.toBe('精简润色');
+      expect(polishPrompt).toContain('就地');
+      expect(polishPrompt).toContain('Markdown');
+      expect(polishOptions).toEqual(
+        expect.objectContaining({
+          surface: 'capsule',
+          overrideChips: [
+            expect.objectContaining({
+              kind: 'selection',
+              path: '/DemoVault/note.md',
+              excerpt: expect.stringContaining('First paragraph text here.'),
+            }),
+          ],
+        })
+      );
+
+      sendPrompt.mockClear();
+      fireEvent.click(chips[3]);
+      expect(sendPrompt).toHaveBeenCalledTimes(1);
+      expect(sendPrompt.mock.calls[0][0]).toContain('不要直接改写文档文件');
+    } finally {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    }
+  });
+
+  it('renders 4 HTML-block quick actions in SpotlightCapsule for an embedded HTML block and sends Shadow DOM instructions', async () => {
+    const htmlBlock = '<div class="card"><p>Revenue grew 24% YoY</p></div>';
+    setupReadingStores({
+      content: `# Report\n\nIntro paragraph.\n\n${htmlBlock}\n`,
+      capsuleOpen: false,
+      isStreaming: false,
+    });
+    const sendPrompt = vi.fn().mockResolvedValue(null);
+    useAgentStore.setState({ sendPrompt });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    await waitFor(() => {
+      expect(
+        container.querySelector(
+          '.beread-html-block[data-start-line][data-end-line]'
+        )
+      ).not.toBeNull();
+    });
+    const htmlBlockEl = container.querySelector<HTMLElement>(
+      '.beread-html-block[data-start-line][data-end-line]'
+    )!;
+
+    const pendingRafs = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        pendingRafs.set(id, cb);
+        return id;
+      });
+    const cancelRafSpy = vi
+      .spyOn(window, 'cancelAnimationFrame')
+      .mockImplementation((id: number) => {
+        pendingRafs.delete(id);
+      });
+    const flushRaf = () => {
+      const callbacks = Array.from(pendingRafs.values());
+      pendingRafs.clear();
+      act(() => {
+        for (const cb of callbacks) {
+          cb(0);
+        }
+      });
+    };
+
+    const makeRect = (
+      left: number,
+      top: number,
+      right: number,
+      bottom: number
+    ): DOMRect =>
+      ({
+        left,
+        top,
+        right,
+        bottom,
+        width: right - left,
+        height: bottom - top,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    try {
+      const articleEl = container.querySelector<HTMLElement>(
+        '.beread-reading-column'
+      )!;
+      vi.spyOn(articleEl, 'getBoundingClientRect').mockReturnValue(
+        makeRect(100, 0, 920, 800)
+      );
+      vi.spyOn(htmlBlockEl, 'getBoundingClientRect').mockReturnValue(
+        makeRect(164, 140, 856, 220)
+      );
+
+      fireEvent.mouseMove(htmlBlockEl, { clientX: 220, clientY: 160 });
+      flushRaf();
+
+      const marginDotBtn = container.querySelector<HTMLButtonElement>(
+        '.beread-s1-margin-dot'
+      )!;
+      expect(marginDotBtn).not.toBeNull();
+      fireEvent.click(marginDotBtn);
+
+      const chipsWrap = container.querySelector<HTMLElement>(
+        '.beread-s1-capsule-chips'
+      );
+      expect(chipsWrap?.getAttribute('data-target-kind')).toBe('html_block');
+
+      const chips = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('.beread-s1-capsule-chip')
+      );
+      expect(chips.map((el) => el.textContent)).toEqual([
+        '精简文案',
+        '优化层级',
+        '改对比卡',
+        '转纯文本',
+      ]);
+
+      fireEvent.click(chips[1]);
+      expect(sendPrompt).toHaveBeenCalledTimes(1);
+      const [hierarchyPrompt, hierarchyOptions] = sendPrompt.mock.calls[0];
+      expect(hierarchyPrompt).not.toBe('优化层级');
+      expect(hierarchyPrompt).toContain('<style>');
+      expect(hierarchyPrompt).toContain('var(--beread-*)');
+      expect(hierarchyPrompt).toContain('<script>');
+      expect(hierarchyOptions).toEqual(
+        expect.objectContaining({
+          surface: 'capsule',
+          overrideChips: [
+            expect.objectContaining({
+              kind: 'html_block',
+              path: '/DemoVault/note.md',
+              excerpt: htmlBlock,
+            }),
+          ],
+        })
+      );
+
+      sendPrompt.mockClear();
+      fireEvent.click(chips[3]);
+      expect(sendPrompt).toHaveBeenCalledTimes(1);
+      expect(sendPrompt.mock.calls[0][0]).toContain('Markdown');
+    } finally {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    }
+  });
+
+  it('triggers a visual-card AI request with selection context when clicking 转视觉卡 in the floating text-selection pill', () => {
+    setupReadingStores({
+      content: 'Key metrics: Q1 +18%, Q2 +24%.\n\nFollow-up paragraph.\n',
+      capsuleOpen: false,
+      isStreaming: false,
+    });
+    const sendPrompt = vi.fn().mockResolvedValue(null);
+    useAgentStore.setState({ sendPrompt });
+
+    const pendingRafs = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const rafSpy = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((cb: FrameRequestCallback) => {
+        const id = nextRafId++;
+        pendingRafs.set(id, cb);
+        return id;
+      });
+    const cancelRafSpy = vi
+      .spyOn(window, 'cancelAnimationFrame')
+      .mockImplementation((id: number) => {
+        pendingRafs.delete(id);
+      });
+    const flushRaf = () => {
+      const callbacks = Array.from(pendingRafs.values());
+      pendingRafs.clear();
+      act(() => {
+        for (const cb of callbacks) {
+          cb(0);
+        }
+      });
+    };
+
+    const makeRect = (
+      left: number,
+      top: number,
+      right: number,
+      bottom: number
+    ): DOMRect =>
+      ({
+        left,
+        top,
+        right,
+        bottom,
+        width: right - left,
+        height: bottom - top,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const getSelectionSpy = vi.spyOn(window, 'getSelection');
+
+    try {
+      const { container } = render(
+        <ReadingSurface onOpenAiSidebar={vi.fn()} />
+      );
+
+      const articleEl = container.querySelector<HTMLElement>(
+        '.beread-reading-column'
+      )!;
+      const p1El = container.querySelector<HTMLElement>('.beread-prose > p')!;
+      const textNode = p1El.firstChild as Text;
+      expect(textNode.nodeType).toBe(Node.TEXT_NODE);
+
+      vi.spyOn(articleEl, 'getBoundingClientRect').mockReturnValue(
+        makeRect(100, 0, 920, 800)
+      );
+
+      const selectedText = 'Key metrics: Q1 +18%, Q2 +24%.';
+      const range = document.createRange();
+      range.setStart(textNode, 0);
+      range.setEnd(textNode, selectedText.length);
+      range.getBoundingClientRect = () => makeRect(164, 96, 420, 120);
+
+      getSelectionSpy.mockReturnValue({
+        toString: () => selectedText,
+        isCollapsed: false,
+        rangeCount: 1,
+        anchorNode: textNode,
+        focusNode: textNode,
+        getRangeAt: () => range,
+      } as unknown as Selection);
+
+      fireEvent.mouseUp(p1El);
+      flushRaf();
+
+      const pillEl = container.querySelector<HTMLElement>(
+        '.beread-text-sel-pill'
+      );
+      expect(pillEl).not.toBeNull();
+
+      const pillButtons = Array.from(
+        pillEl!.querySelectorAll<HTMLButtonElement>('.beread-text-sel-btn')
+      );
+      expect(pillButtons.map((el) => el.textContent?.trim())).toEqual([
+        '问 AI',
+        '改写',
+        '解释',
+        '转视觉卡',
+      ]);
+
+      fireEvent.click(pillButtons[3]);
+
+      expect(sendPrompt).toHaveBeenCalledTimes(1);
+      const [promptText, options] = sendPrompt.mock.calls[0];
+      expect(promptText).toContain('HTML 视觉卡片');
+      expect(promptText).toContain('<style>');
+      expect(promptText).toContain('var(--beread-*)');
+      expect(options).toEqual(
+        expect.objectContaining({
+          surface: 'capsule',
+          overrideChips: [
+            expect.objectContaining({
+              kind: 'selection',
+              path: '/DemoVault/note.md',
+              startLine: 1,
+              endLine: 1,
+              excerpt: selectedText,
+            }),
+          ],
+        })
+      );
+      expect(container.querySelector('.beread-text-sel-pill')).toBeNull();
+      expect(useAgentStore.getState().capsuleOpen).toBe(true);
+    } finally {
+      getSelectionSpy.mockRestore();
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    }
+  });
+
   it('restores ReadingSurface to the anchored block scroll offset on mode switch while starting a new file without an anchor at 0', () => {
     const fileA = '/DemoVault/mode-switch-anchor-a.md';
     const fileB = '/DemoVault/mode-switch-anchor-b.md';
@@ -2350,6 +2741,7 @@ describe('ReadingSurface deferred prose fill & precise jumps', () => {
 
   afterEach(() => {
     cleanup();
+    clearNoteEmbedContentCache();
     useAgentStore.setState(INITIAL_AGENT_STATE, true);
     useVaultStore.setState(INITIAL_VAULT_STATE, true);
   });
@@ -2760,5 +3152,68 @@ describe('ReadingSurface deferred prose fill & precise jumps', () => {
     expect(listAfterHtmlChunk!.classList.contains('follows-paragraph')).toBe(
       false
     );
+  });
+
+  it('reuses shared warm note embed cache across remounts and strips ... YAML frontmatter', async () => {
+    const tree: TreeNode[] = [
+      { name: 'host.md', path: '/DemoVault/host-warm.md', isDir: false, children: [] },
+      { name: 'WarmNote.md', path: '/DemoVault/WarmNote.md', isDir: false, children: [] },
+    ];
+
+    const readDocMock = vi.mocked(bridge.readDocument);
+    readDocMock.mockClear();
+
+    setCachedNoteEmbedContent(
+      '/DemoVault/WarmNote.md',
+      '---\ntitle: Warm Secret\n...\n\nWarm cached body text.',
+      0
+    );
+
+    setupReadingStores({
+      activePath: '/DemoVault/host-warm.md',
+      content: '![[WarmNote]]',
+      tree,
+    });
+    useVaultStore.setState({
+      fileRevisionByPath: {},
+    } as Record<string, unknown>);
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const card = container.querySelector<HTMLElement>('.beread-embed-card')!;
+    expect(card.querySelector('.beread-embed-body')?.textContent).toContain(
+      'Warm cached body text.'
+    );
+    expect(card.querySelector('.beread-embed-body')?.textContent).not.toContain(
+      'Warm Secret'
+    );
+    // Warm shared cache hit must render synchronously without invoking readDocument
+    expect(readDocMock).not.toHaveBeenCalled();
+    expect(getCachedNoteEmbedContent('/DemoVault/WarmNote.md', 0)).toContain(
+      'Warm cached body text.'
+    );
+  });
+
+  it('hydrates warm cached KaTeX math synchronously on mount with zero pending flash', async () => {
+    const formula = 'a^2 + b^2 = c^2';
+    const warm = await renderKatexToHtml(formula, false);
+    expect(warm.error).toBeUndefined();
+
+    setupReadingStores({
+      activePath: '/DemoVault/warm-math.md',
+      content: `Pythagoras: $${formula}$`,
+    });
+
+    const { container } = render(
+      <ReadingSurface onOpenAiSidebar={vi.fn()} />
+    );
+
+    const mathEl = container.querySelector<HTMLElement>('.beread-math-inline');
+    expect(mathEl).not.toBeNull();
+    expect(mathEl!.classList.contains('beread-math-pending')).toBe(false);
+    expect(mathEl!.classList.contains('beread-math-rendered')).toBe(true);
+    expect(mathEl!.innerHTML).toContain('katex');
   });
 });

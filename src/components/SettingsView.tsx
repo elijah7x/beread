@@ -8,6 +8,7 @@ import {
   useVaultStore,
 } from '../stores/vaultStore';
 import {
+  FALLBACK_PROVIDERS,
   supportsProviderFullAccess,
   useAgentStore,
   type AssistantLayoutMode,
@@ -17,7 +18,10 @@ import * as bridge from '../services/bridge';
 import type {
   AgentPermissionMode,
   AgentProviderId,
+  AiProvidersConfigView,
+  BuiltinVendor,
   ColorMode,
+  CustomAcpConfigView,
   CustomizableShortcutId,
   GitStatusInfo,
   PageWidth,
@@ -30,6 +34,7 @@ import type {
   S3VaultConfigInput,
   S3VaultConfigView,
   S3VaultRuntimeState,
+  SaveBuiltinAiConfigInput,
   ShortcutOverrides,
   StorageUsageInfo,
   VaultSyncMode,
@@ -59,17 +64,9 @@ import {
   ChevronDownIcon,
   ChevronRightSmallIcon,
   CloseIcon,
-  CloudBadgeIcon,
   CopyIcon,
-  FolderIcon,
-  GitBranchIcon,
-  PaperclipIcon,
-  PlusSmallIcon,
-  QrCodeIcon,
   ResetCounterClockwiseIcon,
   SettingsBackMark,
-  SwapArrowsIcon,
-  SyncIcon,
 } from './ChromeIcons';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 import { OverlayScrollbar } from './OverlayScrollbar';
@@ -141,48 +138,9 @@ function condenseVaultPath(path: string): string {
   return path.replace(/^\/Users\/[^/]+(?=\/|$)/, '~');
 }
 
-type VaultTileTone = 'cobalt' | 'amber' | 'iris' | 'sage';
-
-const VAULT_TILE_TONES: readonly VaultTileTone[] = [
-  'cobalt',
-  'amber',
-  'iris',
-  'sage',
-];
-
 function getVaultDisplayName(path: string, fallback = path): string {
   const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || fallback;
-}
-
-function getVaultMonogram(name: string): string {
-  const trimmed = name.trim();
-  if (!trimmed) return 'VA';
-  const segments = trimmed.split(/[\s_\-./]+/).filter(Boolean);
-  if (segments.length >= 2) {
-    const first = Array.from(segments[0])[0] ?? '';
-    const second = Array.from(segments[1])[0] ?? '';
-    return `${first}${second}`.toUpperCase();
-  }
-  if (/[\u4e00-\u9fff]/.test(trimmed)) {
-    return Array.from(trimmed).slice(0, 2).join('');
-  }
-  const camelMatch = /^([A-Za-z])[a-z]+([A-Z])/.exec(trimmed);
-  if (camelMatch) {
-    return `${camelMatch[1]}${camelMatch[2]}`.toUpperCase();
-  }
-  const chars = Array.from(trimmed);
-  if (chars.length === 1) return chars[0].toUpperCase();
-  return `${chars[0].toUpperCase()}${chars[1]}`;
-}
-
-function getVaultTileTone(seed: string): VaultTileTone {
-  let hash = 2166136261;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return VAULT_TILE_TONES[(hash >>> 0) % VAULT_TILE_TONES.length];
 }
 
 function detectExternalCloudDriveLabel(
@@ -219,34 +177,30 @@ function detectExternalCloudDriveLabel(
   return null;
 }
 
-function getVaultSyncPillMeta(item: {
+function getVaultSyncModeLabel(item: {
   path?: string;
   syncMode: VaultSyncMode;
   isIcloud: boolean;
   gitStatus: GitStatusInfo | null;
-}): { label: string; toneClass: string; extraClass?: string } {
+}): string {
   if (item.syncMode === 's3') {
-    return {
-      label: 'S3',
-      toneClass: 'is-s3',
-      extraClass: 'beread-settings-vault-badge',
-    };
+    return 'S3';
   }
   if (item.syncMode === 'git') {
     const branch =
       item.gitStatus?.isRepo && item.gitStatus.branch
         ? ` · ${item.gitStatus.branch}`
         : '';
-    return { label: `Git${branch}`, toneClass: 'is-git' };
+    return `Git${branch}`;
   }
   if (item.isIcloud) {
-    return { label: 'iCloud', toneClass: 'is-icloud' };
+    return 'iCloud';
   }
   const cloudLabel = detectExternalCloudDriveLabel(item.path, false);
   if (cloudLabel) {
-    return { label: cloudLabel, toneClass: 'is-icloud' };
+    return cloudLabel;
   }
-  return { label: '直读写', toneClass: 'is-local' };
+  return '直读写';
 }
 
 function isGitStatusClean(status: GitStatusInfo | null): boolean {
@@ -279,28 +233,10 @@ function formatStorageStat(
   return `共 ${formatBytes(usage.totalBytes ?? 0)}（${usage.fileCount ?? 0} 个${unit}）`;
 }
 
-const SYNC_MODE_OPTIONS: Array<{
-  id: VaultSyncMode;
-  title: string;
-  desc: string;
-  disabled?: boolean;
-  badge?: string;
-}> = [
-  {
-    id: 'local',
-    title: '本地 / 云盘',
-    desc: '纯本地 Markdown 文件，兼容 iCloud Drive / Dropbox 等系统盘自动同步',
-  },
-  {
-    id: 'git',
-    title: 'Git 仓库',
-    desc: '通过 Git 分支提交、拉取与推送改动，并在侧栏显示分支同步状态',
-  },
-  {
-    id: 's3',
-    title: 'S3 存储',
-    desc: 'R2 / OSS / COS / S3 直连同步（HTTPS 传输，存储桶内明文存储），支持扫码配对',
-  },
+const SYNC_MODE_OPTIONS: Array<{ id: VaultSyncMode; label: string }> = [
+  { id: 'local', label: '本地 / 云盘' },
+  { id: 'git', label: 'Git 仓库' },
+  { id: 's3', label: 'S3 存储' },
 ];
 
 interface S3ProviderPresetMeta {
@@ -468,20 +404,6 @@ function getS3StatusForPath(
   const trimmed = path.trim();
   const norm = normalizeS3LookupPath(trimmed);
   return s3Statuses[norm] ?? s3Statuses[trimmed] ?? null;
-}
-
-function formatRelativeSyncTime(timestampMs: number | null | undefined): string {
-  if (!timestampMs || !Number.isFinite(timestampMs) || timestampMs <= 0) {
-    return '尚未同步';
-  }
-  const diffMs = Math.max(0, Date.now() - timestampMs);
-  if (diffMs < 60_000) return '刚刚';
-  const minutes = Math.floor(diffMs / 60_000);
-  if (minutes < 60) return `${minutes} 分钟前`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} 小时前`;
-  const days = Math.floor(hours / 24);
-  return `${days} 天前`;
 }
 
 function normalizeS3ConfigView(raw: unknown): S3VaultConfigView | null {
@@ -798,12 +720,154 @@ const PAGE_WIDTH_OPTIONS: Array<{ id: PageWidth; label: string }> = [
   { id: 'full', label: '全宽' },
 ];
 
-const FALLBACK_PROVIDERS: Array<{ id: AgentProviderId; label: string }> = [
-  { id: 'claude', label: 'Claude Code' },
-  { id: 'codex', label: 'Codex CLI' },
-  { id: 'opencode', label: 'OpenCode' },
-  { id: 'tivano', label: 'Tivano' },
+interface BuiltinVendorMeta {
+  id: BuiltinVendor;
+  label: string;
+  defaultBaseUrl: string;
+  defaultModelPlaceholder: string;
+  apiKeyPlaceholder: string;
+  requiresApiKey: boolean;
+}
+
+const BUILTIN_VENDORS: ReadonlyArray<BuiltinVendorMeta> = [
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    defaultModelPlaceholder: '如 anthropic/claude-sonnet-4（可选）',
+    apiKeyPlaceholder: 'sk-or-v1-...',
+    requiresApiKey: true,
+  },
+  {
+    id: 'ollama',
+    label: '本地 Ollama',
+    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
+    defaultModelPlaceholder: '如 qwen2.5:14b（留空自动选用首个本地模型）',
+    apiKeyPlaceholder: '',
+    requiresApiKey: false,
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic',
+    defaultBaseUrl: 'https://api.anthropic.com',
+    defaultModelPlaceholder: '如 claude-sonnet-4-20250514（可选）',
+    apiKeyPlaceholder: 'sk-ant-...',
+    requiresApiKey: true,
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultModelPlaceholder: '如 gpt-4.1（可选）',
+    apiKeyPlaceholder: 'sk-...',
+    requiresApiKey: true,
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    defaultModelPlaceholder: '如 gemini-2.5-pro（可选）',
+    apiKeyPlaceholder: 'AIza...',
+    requiresApiKey: true,
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+    defaultModelPlaceholder: '如 deepseek-chat（可选）',
+    apiKeyPlaceholder: 'sk-...',
+    requiresApiKey: true,
+  },
+  {
+    id: 'custom_openai',
+    label: '自定义 OpenAI 兼容接口',
+    defaultBaseUrl: '',
+    defaultModelPlaceholder: '如 deepseek-chat 或模型 ID（可选）',
+    apiKeyPlaceholder: 'sk-...',
+    requiresApiKey: true,
+  },
 ];
+
+function getBuiltinVendorMeta(vendor: BuiltinVendor): BuiltinVendorMeta {
+  return (
+    BUILTIN_VENDORS.find((item) => item.id === vendor) ?? BUILTIN_VENDORS[0]
+  );
+}
+
+function parseAcpArgsInput(raw: string): string[] {
+  const args: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let hasToken = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '\\' && !inSingle && i + 1 < raw.length) {
+      const next = raw[i + 1];
+      if (next === '"' || next === "'" || next === '\\' || /\s/.test(next)) {
+        current += next;
+        hasToken = true;
+        i += 1;
+        continue;
+      }
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      hasToken = true;
+      continue;
+    }
+    if (!inSingle && !inDouble && /\s/.test(ch)) {
+      if (hasToken) {
+        args.push(current);
+        current = '';
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+  }
+  if (hasToken) {
+    args.push(current);
+  }
+  return args;
+}
+
+function formatAcpArgsForInput(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (!arg) return '""';
+      if (/[\s"']/.test(arg)) {
+        return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      }
+      return arg;
+    })
+    .join(' ');
+}
+
+function isCancelledPkceError(err: unknown): boolean {
+  const msg = formatErrorMessage(err);
+  return /CANCELLED|取消/i.test(msg);
+}
+
+function formatProviderUnavailableHint(providerId: AgentProviderId): string {
+  if (providerId === 'builtin') {
+    return '尚未配置内置助手模型服务（支持 OpenRouter 一键登录、本地 Ollama 或 API Key）';
+  }
+  if (providerId === 'custom_acp') {
+    return '尚未配置自定义 ACP 助手的启动命令，或可执行文件不可用';
+  }
+  if (providerId === 'tivano') {
+    return '未检测到可用的 Tivano（需要安装并更新 Tivano）';
+  }
+  return `未检测到 ${providerId} CLI，请确认已安装并加入 PATH`;
+}
 
 const PERMISSION_MODE_OPTIONS: Array<{
   id: AgentPermissionMode;
@@ -979,6 +1043,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     x: number;
     y: number;
   } | null>(null);
+  const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
+  const [aiProvidersConfig, setAiProvidersConfig] =
+    useState<AiProvidersConfigView | null>(null);
+  const [builtinVendor, setBuiltinVendor] = useState<BuiltinVendor>('openrouter');
+  const [builtinBaseUrl, setBuiltinBaseUrl] = useState<string>(
+    getBuiltinVendorMeta('openrouter').defaultBaseUrl
+  );
+  const [builtinDefaultModel, setBuiltinDefaultModel] = useState<string>('');
+  const [builtinApiKeyDraft, setBuiltinApiKeyDraft] = useState<string>('');
+  const [builtinClearApiKey, setBuiltinClearApiKey] = useState(false);
+  const [showBuiltinApiKey, setShowBuiltinApiKey] = useState(false);
+  const [showBuiltinBaseUrl, setShowBuiltinBaseUrl] = useState(false);
+  const [showOpenRouterManualKey, setShowOpenRouterManualKey] = useState(false);
+  const [isSavingBuiltin, setIsSavingBuiltin] = useState(false);
+  const [isTestingBuiltin, setIsTestingBuiltin] = useState(false);
+  const [isOpenRouterAuthorizing, setIsOpenRouterAuthorizing] = useState(false);
+  const isOpenRouterAuthorizingRef = useRef(false);
+  isOpenRouterAuthorizingRef.current = isOpenRouterAuthorizing;
+  const [builtinFeedback, setBuiltinFeedback] = useState<{
+    tone: 'ok' | 'info' | 'error';
+    message: string;
+  } | null>(null);
+  const pkceAttemptSeqRef = useRef(0);
+  const [customAcpCommand, setCustomAcpCommand] = useState<string>('');
+  const [customAcpArgs, setCustomAcpArgs] = useState<string>('');
+  const [customAcpDisplayLabel, setCustomAcpDisplayLabel] = useState<string>('');
+  const [isSavingCustomAcp, setIsSavingCustomAcp] = useState(false);
+  const [customAcpFeedback, setCustomAcpFeedback] = useState<{
+    tone: 'ok' | 'info' | 'error';
+    message: string;
+  } | null>(null);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const providerBtnRef = useRef<HTMLButtonElement>(null);
   const permissionBtnRef = useRef<HTMLButtonElement>(null);
@@ -1193,6 +1296,77 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const defaultAssistantLayout = useAgentStore((s) => s.defaultAssistantLayout);
   const isAgentStreaming = useAgentStore((s) => s.isStreaming);
 
+  const applyAiProvidersConfig = useCallback(
+    (
+      cfg: AiProvidersConfigView,
+      opts?: { preserveOpenRouterManual?: boolean }
+    ) => {
+      setAiProvidersConfig(cfg);
+      const nextVendor = cfg.builtin.vendor;
+      const meta = getBuiltinVendorMeta(nextVendor);
+      const vendorStatus = cfg.builtin.vendors?.[nextVendor] ?? cfg.builtin;
+      const nextBaseUrl = vendorStatus.baseUrl || meta.defaultBaseUrl;
+      setBuiltinVendor(nextVendor);
+      setBuiltinBaseUrl(nextBaseUrl);
+      setBuiltinDefaultModel(vendorStatus.defaultModel || '');
+      setBuiltinApiKeyDraft('');
+      setBuiltinClearApiKey(false);
+      setShowBuiltinApiKey(false);
+      setShowBuiltinBaseUrl(
+        nextVendor === 'custom_openai' ||
+          nextVendor === 'ollama' ||
+          Boolean(
+            vendorStatus.baseUrl &&
+              meta.defaultBaseUrl &&
+              vendorStatus.baseUrl !== meta.defaultBaseUrl
+          )
+      );
+      if (!opts?.preserveOpenRouterManual) {
+        setShowOpenRouterManualKey(
+          nextVendor === 'openrouter' && vendorStatus.authMethod === 'api_key'
+        );
+      }
+      setCustomAcpCommand(cfg.customAcp.command ?? '');
+      setCustomAcpArgs(formatAcpArgsForInput(cfg.customAcp.args ?? []));
+      setCustomAcpDisplayLabel(cfg.customAcp.displayLabel ?? '');
+    },
+    []
+  );
+
+  const handleRefreshProviders = useCallback(async () => {
+    setIsRefreshingProviders(true);
+    try {
+      await useAgentStore
+        .getState()
+        .refreshProviders({ persistPrefs: false, preserveSelection: true });
+    } catch {
+      // Non-fatal; preserve existing provider list on probe failure.
+    } finally {
+      if (isMountedRef.current) {
+        setIsRefreshingProviders(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'ai') return;
+    let cancelled = false;
+    void handleRefreshProviders();
+    if (typeof bridge.getAiProvidersConfig === 'function') {
+      void Promise.resolve(bridge.getAiProvidersConfig())
+        .then((cfg) => {
+          if (cancelled || !isMountedRef.current || !cfg) return;
+          applyAiProvidersConfig(cfg);
+        })
+        .catch(() => {
+          // Non-fatal; keep existing form state if config read fails.
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [open, activeTab, handleRefreshProviders, applyAiProvidersConfig]);
+
   useEffect(() => {
     if (!open || activeTab !== 'ai' || isAgentStreaming) {
       setOpenAiMenu(null);
@@ -1265,8 +1439,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       return {
         path,
         name,
-        monogram: getVaultMonogram(name),
-        tone: getVaultTileTone(path || name),
         condensedPath: condenseVaultPath(path),
         isActive,
         isCurrent: isActive,
@@ -1369,6 +1541,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [isTriggeringS3Sync, setIsTriggeringS3Sync] = useState(false);
   const [confirmDisconnectS3, setConfirmDisconnectS3] = useState(false);
   const [isDisconnectingS3, setIsDisconnectingS3] = useState(false);
+  const [confirmCleanupLegacyPlaintext, setConfirmCleanupLegacyPlaintext] =
+    useState(false);
+  const [isCleaningLegacyPlaintext, setIsCleaningLegacyPlaintext] =
+    useState(false);
   const [showPairingPanel, setShowPairingPanel] = useState(false);
   const [isLoadingPairingKey, setIsLoadingPairingKey] = useState(false);
   const [pairingPayload, setPairingPayload] = useState<{
@@ -1388,6 +1564,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const copiedRecoveryTimerRef = useRef<number | null>(null);
 
   // Connected E2EE inline unlock bar state
+  const unlockPassphraseInputRef = useRef<HTMLInputElement>(null);
   const [unlockKind, setUnlockKind] = useState<S3E2eeCredentialKind>('passphrase');
   const [unlockPassphrase, setUnlockPassphrase] = useState('');
   const [unlockRecoveryKey, setUnlockRecoveryKey] = useState('');
@@ -1559,6 +1736,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setS3ActionError(null);
     setS3ActionSuccess(null);
     setConfirmDisconnectS3(false);
+    setConfirmCleanupLegacyPlaintext(false);
     setShowPairingPanel(false);
     setPairingPayload(null);
     setPairingError(null);
@@ -1588,6 +1766,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const latestSelectedVaultPathRef = useRef(effectiveSelectedVaultPath);
   latestSelectedVaultPathRef.current = effectiveSelectedVaultPath;
+  const s3ConfigRef = useRef<S3VaultConfigView | null>(s3Config);
+  s3ConfigRef.current = s3Config;
 
   // Scrub typed passphrase inputs when settings sheet closes (keep unacknowledged recovery keys)
   useEffect(() => {
@@ -1597,6 +1777,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setShowUnlockSecret(false);
     setShowChangeSecret(false);
     setShowMigrateSecret(false);
+    setShowBuiltinApiKey(false);
+    setBuiltinApiKeyDraft('');
+    setBuiltinClearApiKey(false);
+    setBuiltinFeedback(null);
+    setCustomAcpFeedback(null);
+    if (isOpenRouterAuthorizingRef.current) {
+      pkceAttemptSeqRef.current += 1;
+      setIsOpenRouterAuthorizing(false);
+      if (typeof bridge.cancelOpenRouterPkceLogin === 'function') {
+        void Promise.resolve(bridge.cancelOpenRouterPkceLogin()).catch(() => undefined);
+      }
+    }
     setUnlockPassphrase('');
     setUnlockRecoveryKey('');
     setChangeCurrentPassphrase('');
@@ -1656,6 +1848,114 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     effectiveSelectedVaultPath,
     selectedS3Status?.encryptionMode,
     selectedS3Status?.e2eeUnlocked,
+  ]);
+
+  // Reload saved S3 config when store encryptionMode or prefix changes in the background (e.g. migration auto-follow)
+  const prevS3StatusMetaRef = useRef<{
+    path: string;
+    configured: boolean;
+    encryptionMode: S3EncryptionMode | undefined;
+    prefix: string | undefined;
+  }>({
+    path: '',
+    configured: false,
+    encryptionMode: undefined,
+    prefix: undefined,
+  });
+
+  useEffect(() => {
+    const nextConfigured = Boolean(selectedS3Status?.configured);
+    const nextMode = selectedS3Status?.encryptionMode;
+    const nextPrefix = selectedS3Status?.prefix;
+    const prev = prevS3StatusMetaRef.current;
+    prevS3StatusMetaRef.current = {
+      path: effectiveSelectedVaultPath,
+      configured: nextConfigured,
+      encryptionMode: nextMode,
+      prefix: nextPrefix,
+    };
+
+    if (
+      !open ||
+      activeTab !== 'vault' ||
+      !effectiveSelectedVaultPath ||
+      selectedSyncMode !== 's3' ||
+      isEditingS3 ||
+      !nextConfigured
+    ) {
+      return;
+    }
+
+    const sameVault = prev.path === effectiveSelectedVaultPath;
+    const metaChanged =
+      sameVault &&
+      (prev.encryptionMode !== nextMode || prev.prefix !== nextPrefix);
+    if (!metaChanged) return;
+
+    const currentCfg = s3ConfigRef.current;
+    if (!currentCfg && !prev.configured) return;
+    if (currentCfg) {
+      const cfgMode: S3EncryptionMode =
+        currentCfg.encryptionMode === 'e2ee' ? 'e2ee' : 'standard';
+      const cfgPrefix = (currentCfg.prefix ?? '').trim();
+      const targetMode: S3EncryptionMode =
+        nextMode === 'e2ee' ? 'e2ee' : 'standard';
+      const targetPrefix = (nextPrefix ?? '').trim();
+      if (cfgMode === targetMode && cfgPrefix === targetPrefix) {
+        return;
+      }
+    }
+
+    let cancelled = false;
+    const targetPath = effectiveSelectedVaultPath;
+    void Promise.resolve(bridge.s3GetVaultConfig?.(targetPath))
+      .then((rawCfg) => {
+        if (cancelled || latestSelectedVaultPathRef.current !== targetPath) return;
+        const normalized = normalizeS3ConfigView(rawCfg);
+        if (!normalized) return;
+        setS3Config(normalized);
+        const mode: S3EncryptionMode =
+          normalized.encryptionMode === 'e2ee' ? 'e2ee' : 'standard';
+        setS3Form({
+          provider: isS3ProviderPreset(normalized.provider)
+            ? normalized.provider
+            : 'custom',
+          endpoint: normalized.endpoint ?? '',
+          region: normalized.region ?? '',
+          bucket: normalized.bucket ?? '',
+          prefix: normalized.prefix ?? '',
+          accessKeyId: normalized.accessKeyId ?? '',
+          secretAccessKey: '',
+          addressingStyle: isS3AddressingStyle(normalized.addressingStyle)
+            ? normalized.addressingStyle
+            : 'auto',
+          autoSyncEnabled: normalized.autoSyncEnabled ?? true,
+          encryptionMode: mode,
+          e2eeSetupIntent: mode === 'e2ee' ? 'existing' : 'create',
+          e2eeUnlockKind: 'passphrase',
+          e2eePassphrase: '',
+          e2eePassphraseConfirm: '',
+          e2eeRecoveryKey: '',
+          rememberDeviceKey: normalized.rememberDeviceKey ?? true,
+        });
+        setUnlockRememberDevice(normalized.rememberDeviceKey ?? true);
+      })
+      .catch(() => {
+        // Keep current s3Config if background refresh fails
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    activeTab,
+    effectiveSelectedVaultPath,
+    selectedSyncMode,
+    isEditingS3,
+    selectedS3Status?.configured,
+    selectedS3Status?.encryptionMode,
+    selectedS3Status?.prefix,
   ]);
 
   // Load saved S3 config & live status whenever S3 mode is active for the selected vault
@@ -1918,8 +2218,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     [activeTab, visibleNavTabs]
   );
 
-  const isSelectedGitClean = isGitStatusClean(selectedGitStatus);
-
   const gitStatusDesc = (() => {
     if (!effectiveSelectedVaultPath) return '请先选择或添加一个 Vault';
     if (isLoadingSelectedGit) return '正在检测 Git 仓库状态…';
@@ -1940,18 +2238,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const isGitSyncError = Boolean(syncFeedback && syncFeedback.startsWith('同步失败'));
 
-  const activeSyncModeOption =
-    SYNC_MODE_OPTIONS.find((opt) => opt.id === selectedSyncMode) ??
-    SYNC_MODE_OPTIONS[0];
-
-  const selectedSyncPill = selectedVaultItem
-    ? getVaultSyncPillMeta({
-        path: selectedVaultItem.path,
-        syncMode: selectedSyncMode,
-        isIcloud: selectedVaultItem.isIcloud,
-        gitStatus: selectedGitStatus ?? selectedVaultItem.gitStatus,
-      })
-    : null;
   const selectedExternalCloudLabel = selectedVaultItem
     ? detectExternalCloudDriveLabel(
         selectedVaultItem.path,
@@ -2024,13 +2310,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       (s3Config?.e2eeUnlocked === undefined &&
         selectedS3Status?.e2eeUnlocked === false));
 
+  useEffect(() => {
+    if (
+      !open ||
+      activeTab !== 'vault' ||
+      selectedSyncMode !== 's3' ||
+      isLoadingS3Config ||
+      isEditingS3 ||
+      s3Config?.encryptionMode !== 'e2ee' ||
+      !isConnectedE2eeLocked ||
+      unlockKind !== 'passphrase'
+    ) {
+      return;
+    }
+    unlockPassphraseInputRef.current?.focus();
+  }, [
+    open,
+    activeTab,
+    selectedSyncMode,
+    effectiveSelectedVaultPath,
+    isLoadingS3Config,
+    isEditingS3,
+    s3Config?.encryptionMode,
+    isConnectedE2eeLocked,
+    unlockKind,
+  ]);
+
   const effectiveS3ModeForEngineDesc: S3EncryptionMode =
     s3Config && !isEditingS3 ? connectedEncryptionMode : s3Form.encryptionMode;
 
-  const activeSyncModeDesc =
-    selectedSyncMode === 's3' && effectiveS3ModeForEngineDesc === 'e2ee'
-      ? 'R2 / OSS / COS / S3 直连同步（本机零知识端到端加密，存储桶仅存密文），支持扫码配对'
-      : activeSyncModeOption.desc;
+  const syncModeRowDesc =
+    selectedSyncMode === 'local'
+      ? selectedExternalCloudLabel
+        ? `位于 ${selectedExternalCloudLabel} 云盘目录，由系统云盘自动同步`
+        : '直接读写本地 Markdown 文件，未启用内置同步'
+      : selectedSyncMode === 'git'
+        ? '通过 Git 分支提交、拉取与推送笔记变更'
+        : effectiveS3ModeForEngineDesc === 'e2ee'
+          ? '直连对象存储（零知识端到端加密）'
+          : '直连对象存储（HTTPS 传输，存储桶内明文存储）';
 
   const normalizedSelectedVaultKey = effectiveSelectedVaultPath
     ? normalizeS3LookupPath(effectiveSelectedVaultPath)
@@ -2061,7 +2379,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           Boolean(patch.clearLockError) &&
           typeof existing.lastError === 'string' &&
           (existing.lastError.includes('已锁定') ||
-            existing.lastError.includes('E2EE_KEY_LOCKED'));
+            existing.lastError.includes('E2EE_KEY_LOCKED') ||
+            existing.lastError.includes('E2EE_MIGRATION_FOLLOWED_LOCKED'));
         return {
           s3Statuses: {
             ...statuses,
@@ -2073,6 +2392,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 ? { prefix: patch.prefix }
                 : {}),
               ...(shouldClearError ? { lastError: null } : {}),
+              ...(patch.e2eeUnlocked || patch.encryptionMode !== 'e2ee'
+                ? { migrationFollowedNotice: false }
+                : {}),
             },
           },
         };
@@ -2527,6 +2849,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setBucketDiscoveryFeedback(null);
     setDiscoveredBuckets([]);
     setConfirmDisconnectS3(false);
+    setConfirmCleanupLegacyPlaintext(false);
     setShowPairingPanel(false);
     setShowChangePassphrasePanel(false);
     setShowMigrateE2eePanel(false);
@@ -2863,6 +3186,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 encryptionMode: 'e2ee',
                 e2eeUnlocked: true,
                 rememberDeviceKey: migrateRememberDevice,
+                legacyPlaintextPrefix: result.previousPrefix || null,
               } as S3VaultConfigView)
             : null);
         if (nextView) {
@@ -2872,11 +3196,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         setShowMigrateE2eePanel(false);
         setShowPairingPanel(false);
         setPairingPayload(null);
-        setS3ActionSuccess(
-          result?.newPrefix
-            ? `已升级并迁移至加密前缀 ${result.newPrefix}，旧明文前缀 ${result.previousPrefix || '原路径'} 已安全保留。`
-            : '已升级为端到端加密同步，旧明文前缀已安全保留。'
-        );
+        const summary = result?.syncResult?.summary ?? '';
+        if (summary.includes('迁移信标暂未写入成功')) {
+          setS3ActionSuccess('已将当前设备升级为端到端加密。');
+          setS3ActionError(
+            '旧目录迁移信标暂未写入成功，下次同步将自动重试；在此之前其他设备暂未收到自动切换通知。'
+          );
+        } else {
+          setS3ActionSuccess(
+            '已升级为端到端加密；其他已连接设备下次同步时将自动切换，仅需输入一次加密密码即可继续同步。'
+          );
+        }
       }
       void refreshS3VaultStatus?.(targetVaultPath);
     } catch (err) {
@@ -3035,6 +3365,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setS3Config(null);
       setIsEditingS3(false);
       setConfirmDisconnectS3(false);
+      setConfirmCleanupLegacyPlaintext(false);
       setShowPairingPanel(false);
       setShowChangePassphrasePanel(false);
       setShowMigrateE2eePanel(false);
@@ -3044,6 +3375,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setS3ActionError(`断开 S3 连接失败：${formatErrorMessage(err)}`);
     } finally {
       setIsDisconnectingS3(false);
+    }
+  };
+
+  const handleConfirmCleanupLegacyPlaintext = async () => {
+    if (!effectiveSelectedVaultPath || isCleaningLegacyPlaintext) return;
+    const targetVaultPath = effectiveSelectedVaultPath;
+    setIsCleaningLegacyPlaintext(true);
+    setS3ActionError(null);
+    setS3ActionSuccess(null);
+    try {
+      const updated = await bridge.s3CleanupLegacyPlaintext(targetVaultPath);
+      if (latestSelectedVaultPathRef.current === targetVaultPath) {
+        const nextView =
+          normalizeS3ConfigView(updated) ??
+          (s3Config
+            ? ({
+                ...s3Config,
+                legacyPlaintextPrefix: null,
+              } as S3VaultConfigView)
+            : null);
+        if (nextView) {
+          setS3Config(nextView);
+        }
+        setConfirmCleanupLegacyPlaintext(false);
+        setS3ActionSuccess(
+          '已清理云端旧明文副本（保留升级信标供其他设备自动接入）'
+        );
+      }
+    } catch (err) {
+      if (latestSelectedVaultPathRef.current !== targetVaultPath) return;
+      const { message } = extractS3ErrorInfo(err);
+      setS3ActionError(`清理旧明文失败：${message}`);
+    } finally {
+      setIsCleaningLegacyPlaintext(false);
     }
   };
 
@@ -3071,21 +3436,326 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   };
 
-  const providerOptions =
-    providers.length > 0
-      ? providers.map((p) => ({
-          id: p.id,
-          label: p.available
-            ? p.label
-            : p.id === 'tivano'
-              ? `${p.label}（需要安装并更新 Tivano）`
-              : `${p.label}（未检测到）`,
-        }))
-      : FALLBACK_PROVIDERS;
+  const effectiveProviders = providers.length > 0 ? providers : FALLBACK_PROVIDERS;
+  const providerOptions = effectiveProviders.map((p) => {
+    const uninstalledLabel =
+      p.id === 'builtin' || p.id === 'custom_acp'
+        ? `${p.label}（未配置）`
+        : p.id === 'tivano'
+          ? `${p.label}（需要安装并更新 Tivano）`
+          : `${p.label}（未安装）`;
+    return {
+      id: p.id,
+      baseLabel: p.label,
+      menuLabel: p.available ? p.label : uninstalledLabel,
+      available: p.available,
+      binaryPath: p.binaryPath,
+      version: p.version,
+    };
+  });
 
-  const activeProviderLabel =
-    providerOptions.find((opt) => opt.id === activeProvider)?.label ??
-    activeProvider;
+  const selectedProviderOption =
+    providerOptions.find((opt) => opt.id === activeProvider) ?? providerOptions[0];
+  const activeProviderLabel = selectedProviderOption?.baseLabel ?? activeProvider;
+
+  const activeBuiltinVendorMeta = getBuiltinVendorMeta(builtinVendor);
+  const selectedBuiltinVendorStatus =
+    aiProvidersConfig?.builtin.vendors?.[builtinVendor] ??
+    (aiProvidersConfig?.builtin.vendor === builtinVendor
+      ? aiProvidersConfig.builtin
+      : undefined);
+
+  const handleSelectBuiltinVendor = (nextVendor: BuiltinVendor) => {
+    if (
+      nextVendor === builtinVendor ||
+      isOpenRouterAuthorizing ||
+      isSavingBuiltin ||
+      isTestingBuiltin ||
+      isAgentStreaming
+    ) {
+      return;
+    }
+    const meta = getBuiltinVendorMeta(nextVendor);
+    const saved = aiProvidersConfig?.builtin.vendors?.[nextVendor];
+    setBuiltinVendor(nextVendor);
+    setBuiltinBaseUrl(saved?.baseUrl || meta.defaultBaseUrl);
+    setBuiltinDefaultModel(saved?.defaultModel || '');
+    setBuiltinApiKeyDraft('');
+    setBuiltinClearApiKey(false);
+    setShowBuiltinApiKey(false);
+    setShowBuiltinBaseUrl(
+      nextVendor === 'custom_openai' ||
+        nextVendor === 'ollama' ||
+        Boolean(
+          saved?.baseUrl &&
+            meta.defaultBaseUrl &&
+            saved.baseUrl !== meta.defaultBaseUrl
+        )
+    );
+    setShowOpenRouterManualKey(
+      nextVendor === 'openrouter' && saved?.authMethod === 'api_key'
+    );
+    setBuiltinFeedback(null);
+  };
+
+  const buildBuiltinSaveInput = (
+    override?: Partial<SaveBuiltinAiConfigInput>
+  ): SaveBuiltinAiConfigInput => {
+    const trimmedBaseUrl = builtinBaseUrl.trim();
+    const trimmedModel = builtinDefaultModel.trim();
+    const trimmedKey = builtinApiKeyDraft.trim();
+    const base: SaveBuiltinAiConfigInput = {
+      vendor: builtinVendor,
+      baseUrl: trimmedBaseUrl || null,
+      defaultModel: trimmedModel || null,
+      ...(builtinVendor === 'ollama'
+        ? {}
+        : builtinClearApiKey
+          ? { apiKey: '' }
+          : trimmedKey
+            ? { apiKey: trimmedKey }
+            : {}),
+    };
+    return override ? { ...base, ...override } : base;
+  };
+
+  const hasUnsavedBuiltinChanges = (() => {
+    if (!aiProvidersConfig) return true;
+    const savedVendor = aiProvidersConfig.builtin.vendor;
+    const savedStatus = aiProvidersConfig.builtin.vendors?.[builtinVendor];
+    const savedBaseUrl = (
+      savedStatus?.baseUrl ?? activeBuiltinVendorMeta.defaultBaseUrl
+    ).trim();
+    const savedModel = (savedStatus?.defaultModel ?? '').trim();
+    return (
+      savedVendor !== builtinVendor ||
+      builtinBaseUrl.trim() !== savedBaseUrl ||
+      builtinDefaultModel.trim() !== savedModel ||
+      builtinApiKeyDraft.trim().length > 0 ||
+      builtinClearApiKey
+    );
+  })();
+
+  const refreshBuiltinRuntimeState = async () => {
+    useAgentStore.getState().invalidateProviderRuntimeSession('builtin');
+    await useAgentStore
+      .getState()
+      .refreshProviders({ persistPrefs: false, preserveSelection: true });
+  };
+
+  const handleSaveBuiltinConfig = async () => {
+    if (
+      isSavingBuiltin ||
+      isTestingBuiltin ||
+      isOpenRouterAuthorizing ||
+      isAgentStreaming
+    ) {
+      return;
+    }
+    if (builtinVendor === 'custom_openai' && !builtinBaseUrl.trim()) {
+      setBuiltinFeedback({
+        tone: 'error',
+        message: '请填写自定义 OpenAI 兼容接口地址',
+      });
+      return;
+    }
+    setIsSavingBuiltin(true);
+    setBuiltinFeedback(null);
+    try {
+      const updated = await bridge.saveBuiltinAiConfig(buildBuiltinSaveInput());
+      if (!isMountedRef.current) return;
+      applyAiProvidersConfig(updated, {
+        preserveOpenRouterManual: builtinVendor === 'openrouter' && showOpenRouterManualKey,
+      });
+      await refreshBuiltinRuntimeState();
+      if (!isMountedRef.current) return;
+      setBuiltinFeedback({ tone: 'ok', message: '内置助手配置已保存' });
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setBuiltinFeedback({
+        tone: 'error',
+        message: `保存配置失败：${formatErrorMessage(err)}`,
+      });
+    } finally {
+      if (isMountedRef.current) setIsSavingBuiltin(false);
+    }
+  };
+
+  const handleTestBuiltinConnection = async () => {
+    if (
+      isTestingBuiltin ||
+      isSavingBuiltin ||
+      isOpenRouterAuthorizing ||
+      isAgentStreaming
+    ) {
+      return;
+    }
+    if (builtinVendor === 'custom_openai' && !builtinBaseUrl.trim()) {
+      setBuiltinFeedback({
+        tone: 'error',
+        message: '请先填写自定义 OpenAI 兼容接口地址',
+      });
+      return;
+    }
+    setIsTestingBuiltin(true);
+    setBuiltinFeedback(null);
+    try {
+      if (hasUnsavedBuiltinChanges) {
+        const updated = await bridge.saveBuiltinAiConfig(buildBuiltinSaveInput());
+        if (!isMountedRef.current) return;
+        applyAiProvidersConfig(updated, {
+          preserveOpenRouterManual:
+            builtinVendor === 'openrouter' && showOpenRouterManualKey,
+        });
+      }
+      const models = await bridge.testBuiltinAiConnection();
+      if (!isMountedRef.current) return;
+      await refreshBuiltinRuntimeState();
+      if (!isMountedRef.current) return;
+      setBuiltinFeedback({
+        tone: 'ok',
+        message: `连接成功，已加载 ${models.length} 个可用模型`,
+      });
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setBuiltinFeedback({
+        tone: 'error',
+        message: `连接测试失败：${formatErrorMessage(err)}`,
+      });
+    } finally {
+      if (isMountedRef.current) setIsTestingBuiltin(false);
+    }
+  };
+
+  const handleStartOpenRouterPkceLogin = async () => {
+    if (
+      isOpenRouterAuthorizing ||
+      isSavingBuiltin ||
+      isTestingBuiltin ||
+      isAgentStreaming
+    ) {
+      return;
+    }
+    const seq = ++pkceAttemptSeqRef.current;
+    setIsOpenRouterAuthorizing(true);
+    setBuiltinFeedback(null);
+    try {
+      const updated = await bridge.startOpenRouterPkceLogin();
+      if (!isMountedRef.current || pkceAttemptSeqRef.current !== seq) return;
+      applyAiProvidersConfig(updated);
+      await refreshBuiltinRuntimeState();
+      if (!isMountedRef.current || pkceAttemptSeqRef.current !== seq) return;
+      setBuiltinFeedback({
+        tone: 'ok',
+        message: '已完成 OpenRouter 授权，可直接开始对话',
+      });
+    } catch (err) {
+      if (!isMountedRef.current || pkceAttemptSeqRef.current !== seq) return;
+      if (isCancelledPkceError(err)) {
+        setBuiltinFeedback({ tone: 'info', message: '已取消 OpenRouter 授权' });
+      } else {
+        setBuiltinFeedback({
+          tone: 'error',
+          message: `OpenRouter 授权失败：${formatErrorMessage(err)}`,
+        });
+      }
+    } finally {
+      if (isMountedRef.current && pkceAttemptSeqRef.current === seq) {
+        setIsOpenRouterAuthorizing(false);
+      }
+    }
+  };
+
+  const handleCancelOpenRouterPkceLogin = async () => {
+    if (!isOpenRouterAuthorizing) return;
+    pkceAttemptSeqRef.current += 1;
+    setIsOpenRouterAuthorizing(false);
+    setBuiltinFeedback({ tone: 'info', message: '已取消 OpenRouter 授权' });
+    try {
+      await bridge.cancelOpenRouterPkceLogin();
+    } catch {
+      // Ignore cancellation errors if backend already finished.
+    }
+  };
+
+  const handleDisconnectOpenRouter = async () => {
+    if (
+      isSavingBuiltin ||
+      isTestingBuiltin ||
+      isOpenRouterAuthorizing ||
+      isAgentStreaming
+    ) {
+      return;
+    }
+    setIsSavingBuiltin(true);
+    setBuiltinFeedback(null);
+    try {
+      const updated = await bridge.saveBuiltinAiConfig({
+        vendor: 'openrouter',
+        baseUrl: builtinBaseUrl.trim() || null,
+        defaultModel: builtinDefaultModel.trim() || null,
+        apiKey: '',
+      });
+      if (!isMountedRef.current) return;
+      applyAiProvidersConfig(updated);
+      await refreshBuiltinRuntimeState();
+      if (!isMountedRef.current) return;
+      setBuiltinFeedback({ tone: 'info', message: '已断开 OpenRouter 授权' });
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setBuiltinFeedback({
+        tone: 'error',
+        message: `断开授权失败：${formatErrorMessage(err)}`,
+      });
+    } finally {
+      if (isMountedRef.current) setIsSavingBuiltin(false);
+    }
+  };
+
+  const handleSaveCustomAcp = async () => {
+    if (isSavingCustomAcp || isAgentStreaming) return;
+    setIsSavingCustomAcp(true);
+    setCustomAcpFeedback(null);
+    const payload: CustomAcpConfigView = {
+      command: customAcpCommand.trim(),
+      args: parseAcpArgsInput(customAcpArgs),
+      displayLabel: customAcpDisplayLabel.trim(),
+    };
+    try {
+      const updated = await bridge.saveCustomAcpConfig(payload);
+      if (!isMountedRef.current) return;
+      applyAiProvidersConfig(updated);
+      useAgentStore.getState().invalidateProviderRuntimeSession('custom_acp');
+      await useAgentStore
+        .getState()
+        .refreshProviders({ persistPrefs: false, preserveSelection: true });
+      if (!isMountedRef.current) return;
+      const probed = useAgentStore
+        .getState()
+        .providers.find((p) => p.id === 'custom_acp');
+      if (!updated.customAcp.command.trim()) {
+        setCustomAcpFeedback({ tone: 'info', message: '已清除自定义 ACP 配置' });
+      } else if (probed?.available) {
+        setCustomAcpFeedback({
+          tone: 'ok',
+          message: `已保存并检测到可执行文件：${probed.binaryPath || updated.customAcp.command}`,
+        });
+      } else {
+        setCustomAcpFeedback({
+          tone: 'error',
+          message: `配置已保存，但未检测到可执行命令「${updated.customAcp.command}」，请检查路径或 PATH`,
+        });
+      }
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      setCustomAcpFeedback({
+        tone: 'error',
+        message: `保存自定义 ACP 配置失败：${formatErrorMessage(err)}`,
+      });
+    } finally {
+      if (isMountedRef.current) setIsSavingCustomAcp(false);
+    }
+  };
 
   const fullAccessSupported = supportsProviderFullAccess(
     activeProvider,
@@ -3106,7 +3776,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           items: providerOptions.map(
             (opt): ContextMenuItem => ({
               id: opt.id,
-              label: opt.label,
+              label: opt.menuLabel,
+              icon: (
+                <span
+                  className={`beread-provider-status-dot${opt.available ? '' : ' is-off'}`}
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    display: 'inline-block',
+                    backgroundColor: opt.available
+                      ? 'var(--beread-status-added)'
+                      : 'var(--beread-text-tertiary)',
+                    opacity: opt.available ? 1 : 0.45,
+                  }}
+                />
+              ),
               checked: opt.id === activeProvider,
               onSelect: () => useAgentStore.getState().setActiveProvider(opt.id),
             })
@@ -3121,7 +3806,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               return {
                 id: opt.id,
                 label: disabled
-                  ? `${opt.menuLabel} · 需更新 Tivano`
+                  ? activeProvider === 'tivano'
+                    ? `${opt.menuLabel} · 需更新 Tivano`
+                    : activeProvider === 'builtin'
+                      ? `${opt.menuLabel} · 内置助手仅限当前库`
+                      : `${opt.menuLabel} · ${activeProviderLabel} 暂不支持`
                   : opt.menuLabel,
                 checked: opt.id === effectivePermissionMode,
                 disabled,
@@ -3307,27 +3996,658 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <SettingsPanel title="AI 助手">
               <SettingsSection title="默认后端">
                 <SettingsRow
-                  label="默认助手"
-                  description="选择执行文档问答与编辑的本地 CLI 后端"
+                  alignTop
+                  label={
+                    <span className="beread-vault-title-line">
+                      <span>默认助手</span>
+                      {providers.length > 0 && selectedProviderOption && (
+                        <span
+                          className={`beread-sync-status-inline${selectedProviderOption.available ? ' is-connected' : ''}`}
+                        >
+                          <span
+                            className={`beread-sync-status-dot${selectedProviderOption.available ? ' is-connected' : ''}`}
+                            style={
+                              selectedProviderOption.available
+                                ? undefined
+                                : {
+                                    backgroundColor: 'var(--beread-text-tertiary)',
+                                    opacity: 0.45,
+                                  }
+                            }
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {selectedProviderOption.available
+                              ? '已就绪'
+                              : selectedProviderOption.id === 'builtin' ||
+                                  (selectedProviderOption.id === 'custom_acp' &&
+                                    !customAcpCommand.trim())
+                                ? '未配置'
+                                : '未检测到'}
+                          </span>
+                        </span>
+                      )}
+                    </span>
+                  }
+                  description="选择执行文档问答与编辑的内置或本地助手后端"
+                  extraInfo={
+                    isRefreshingProviders && providers.length === 0 ? (
+                      <div className="beread-settings-row-desc">
+                        正在检测本机可用助手…
+                      </div>
+                    ) : providers.length > 0 && selectedProviderOption ? (
+                      selectedProviderOption.available ? (
+                        <div
+                          className="beread-settings-row-desc"
+                          title={selectedProviderOption.binaryPath}
+                        >
+                          {selectedProviderOption.binaryPath ? (
+                            <>
+                              路径：<code>{selectedProviderOption.binaryPath}</code>
+                              {selectedProviderOption.version
+                                ? ` · ${selectedProviderOption.version}`
+                                : ''}
+                            </>
+                          ) : selectedProviderOption.id === 'builtin' &&
+                            aiProvidersConfig?.builtin ? (
+                            `当前提供方：${getBuiltinVendorMeta(aiProvidersConfig.builtin.vendor).label}${
+                              aiProvidersConfig.builtin.defaultModel
+                                ? ` · ${aiProvidersConfig.builtin.defaultModel}`
+                                : ''
+                            }`
+                          ) : (
+                            '已就绪，可用于当前工作区对话'
+                          )}
+                        </div>
+                      ) : (
+                        <div className="beread-settings-row-desc">
+                          {formatProviderUnavailableHint(selectedProviderOption.id)}
+                        </div>
+                      )
+                    ) : undefined
+                  }
                 >
-                  <SettingsSelectButton
-                    buttonRef={providerBtnRef}
-                    label={activeProviderLabel}
-                    ariaLabel="默认助手"
-                    open={openAiMenu?.kind === 'provider'}
-                    disabled={isAgentStreaming}
-                    title={
-                      isAgentStreaming
-                        ? 'AI 正在回复，完成后可切换默认助手'
-                        : undefined
-                    }
-                    onClick={(e) => toggleAiMenu('provider', e)}
-                  />
+                  <div className="beread-diag-row-actions">
+                    <SettingsSelectButton
+                      buttonRef={providerBtnRef}
+                      label={activeProviderLabel}
+                      ariaLabel="默认助手"
+                      open={openAiMenu?.kind === 'provider'}
+                      disabled={isAgentStreaming}
+                      title={
+                        isAgentStreaming
+                          ? 'AI 正在回复，完成后可切换默认助手'
+                          : undefined
+                      }
+                      onClick={(e) => toggleAiMenu('provider', e)}
+                    />
+                    <SettingsButton
+                      disabled={isRefreshingProviders || isAgentStreaming}
+                      onClick={() => {
+                        void handleRefreshProviders();
+                      }}
+                    >
+                      {isRefreshingProviders ? '检测中…' : '重新检测'}
+                    </SettingsButton>
+                  </div>
                 </SettingsRow>
+
+                {activeProvider === 'builtin' && (
+                  <div
+                    className="beread-s3-flat-block beread-ai-config-block"
+                    aria-label="内置助手模型服务配置"
+                  >
+                    <div className="beread-ai-vendor-group">
+                      <span className="beread-s3-field-label">服务提供方</span>
+                      <div
+                        className="beread-s3-preset-pills"
+                        role="radiogroup"
+                        aria-label="服务提供方"
+                      >
+                        {BUILTIN_VENDORS.map((vendorMeta) => {
+                          const isSelected = builtinVendor === vendorMeta.id;
+                          return (
+                            <button
+                              key={vendorMeta.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={isSelected}
+                              className={`beread-s3-preset-pill${isSelected ? ' is-active' : ''}`}
+                              disabled={
+                                isOpenRouterAuthorizing ||
+                                isSavingBuiltin ||
+                                isTestingBuiltin ||
+                                isAgentStreaming
+                              }
+                              onClick={() => handleSelectBuiltinVendor(vendorMeta.id)}
+                            >
+                              {vendorMeta.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {builtinVendor === 'openrouter' && (
+                      <div className="beread-ai-openrouter-section">
+                        <div className="beread-ai-oauth-bar">
+                          {isOpenRouterAuthorizing ? (
+                            <>
+                              <span className="beread-sync-status-inline is-syncing">
+                                <span
+                                  className="beread-sync-status-dot is-syncing"
+                                  aria-hidden="true"
+                                />
+                                <span>正在等待浏览器完成授权…</span>
+                              </span>
+                              <div className="beread-ai-oauth-actions">
+                                <SettingsButton
+                                  onClick={() => {
+                                    void handleCancelOpenRouterPkceLogin();
+                                  }}
+                                >
+                                  取消
+                                </SettingsButton>
+                              </div>
+                            </>
+                          ) : selectedBuiltinVendorStatus?.authMethod ===
+                              'openrouter_pkce' &&
+                            selectedBuiltinVendorStatus.hasApiKey ? (
+                            <>
+                              <span className="beread-sync-status-inline is-connected beread-ai-oauth-status">
+                                <span
+                                  className="beread-sync-status-dot is-connected"
+                                  aria-hidden="true"
+                                />
+                                <span>
+                                  {selectedBuiltinVendorStatus.maskedApiKey
+                                    ? `已通过 OpenRouter 授权 · ${selectedBuiltinVendorStatus.maskedApiKey}`
+                                    : '已通过 OpenRouter 授权'}
+                                </span>
+                              </span>
+                              <div className="beread-ai-oauth-actions">
+                                <SettingsButton
+                                  disabled={
+                                    isTestingBuiltin ||
+                                    isSavingBuiltin ||
+                                    isAgentStreaming
+                                  }
+                                  onClick={() => {
+                                    void handleTestBuiltinConnection();
+                                  }}
+                                >
+                                  {isTestingBuiltin ? '测试中…' : '测试连接'}
+                                </SettingsButton>
+                                <SettingsButton
+                                  disabled={
+                                    isSavingBuiltin ||
+                                    isTestingBuiltin ||
+                                    isAgentStreaming
+                                  }
+                                  onClick={() => {
+                                    void handleStartOpenRouterPkceLogin();
+                                  }}
+                                >
+                                  重新授权
+                                </SettingsButton>
+                                <SettingsButton
+                                  disabled={
+                                    isSavingBuiltin ||
+                                    isTestingBuiltin ||
+                                    isAgentStreaming
+                                  }
+                                  onClick={() => {
+                                    void handleDisconnectOpenRouter();
+                                  }}
+                                >
+                                  断开
+                                </SettingsButton>
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="beread-s3-smart-bar-info">
+                                <div className="beread-s3-smart-bar-title">
+                                  OpenRouter 一键授权
+                                </div>
+                                <div className="beread-s3-smart-bar-desc">
+                                  在浏览器中登录 OpenRouter 即可自动获取安全密钥，无需手动复制
+                                </div>
+                              </div>
+                              <div className="beread-ai-oauth-actions">
+                                <SettingsButton
+                                  variant="primary"
+                                  disabled={
+                                    isSavingBuiltin ||
+                                    isTestingBuiltin ||
+                                    isAgentStreaming
+                                  }
+                                  onClick={() => {
+                                    void handleStartOpenRouterPkceLogin();
+                                  }}
+                                >
+                                  通过 OpenRouter 一键登录
+                                </SettingsButton>
+                              </div>
+                            </>
+                          )}
+                        </div>
+
+                        <button
+                          type="button"
+                          className="beread-s3-advanced-toggle"
+                          aria-expanded={showOpenRouterManualKey}
+                          onClick={() =>
+                            setShowOpenRouterManualKey((prev) => !prev)
+                          }
+                        >
+                          <ChevronRightSmallIcon
+                            size={11}
+                            className={`beread-s3-advanced-chevron${showOpenRouterManualKey ? ' is-open' : ''}`}
+                          />
+                          <span>手动填写 API Key</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {builtinVendor === 'ollama' ? (
+                      <div className="beread-s3-form-grid">
+                        <div className="beread-s3-field-row-2col">
+                          <div className="beread-s3-field">
+                            <label
+                              htmlFor="beread-builtin-base-url"
+                              className="beread-s3-field-label"
+                            >
+                              服务地址
+                            </label>
+                            <input
+                              id="beread-builtin-base-url"
+                              type="text"
+                              className="beread-s3-input is-mono"
+                              value={builtinBaseUrl}
+                              placeholder="http://127.0.0.1:11434/v1"
+                              autoComplete="off"
+                              spellCheck={false}
+                              onChange={(e) => {
+                                setBuiltinBaseUrl(e.target.value);
+                                setBuiltinFeedback(null);
+                              }}
+                            />
+                          </div>
+                          <div className="beread-s3-field">
+                            <label
+                              htmlFor="beread-builtin-default-model"
+                              className="beread-s3-field-label"
+                            >
+                              默认模型（可选）
+                            </label>
+                            <input
+                              id="beread-builtin-default-model"
+                              type="text"
+                              className="beread-s3-input is-mono"
+                              value={builtinDefaultModel}
+                              placeholder={
+                                activeBuiltinVendorMeta.defaultModelPlaceholder
+                              }
+                              autoComplete="off"
+                              spellCheck={false}
+                              onChange={(e) => {
+                                setBuiltinDefaultModel(e.target.value);
+                                setBuiltinFeedback(null);
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="beread-ai-config-actions">
+                          <SettingsButton
+                            disabled={
+                              isSavingBuiltin ||
+                              isTestingBuiltin ||
+                              isAgentStreaming
+                            }
+                            onClick={() => {
+                              void handleSaveBuiltinConfig();
+                            }}
+                          >
+                            {isSavingBuiltin ? '保存中…' : '保存'}
+                          </SettingsButton>
+                          <SettingsButton
+                            variant="primary"
+                            disabled={
+                              isTestingBuiltin ||
+                              isSavingBuiltin ||
+                              isAgentStreaming
+                            }
+                            onClick={() => {
+                              void handleTestBuiltinConnection();
+                            }}
+                          >
+                            {isTestingBuiltin ? '连接检测中…' : '测试连接并刷新模型'}
+                          </SettingsButton>
+                        </div>
+                      </div>
+                    ) : builtinVendor !== 'openrouter' ||
+                      showOpenRouterManualKey ? (
+                      <div className="beread-s3-form-grid">
+                        <div className="beread-s3-field">
+                          <div className="beread-ai-field-head">
+                            <label
+                              htmlFor="beread-builtin-api-key"
+                              className="beread-s3-field-label"
+                            >
+                              API Key
+                            </label>
+                            {selectedBuiltinVendorStatus?.hasApiKey &&
+                              (builtinClearApiKey ? (
+                                <button
+                                  type="button"
+                                  className="beread-ai-inline-link"
+                                  onClick={() => {
+                                    setBuiltinClearApiKey(false);
+                                    setBuiltinFeedback(null);
+                                  }}
+                                >
+                                  撤销清空
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="beread-ai-inline-link"
+                                  onClick={() => {
+                                    setBuiltinClearApiKey(true);
+                                    setBuiltinApiKeyDraft('');
+                                    setBuiltinFeedback(null);
+                                  }}
+                                >
+                                  清空密钥
+                                </button>
+                              ))}
+                          </div>
+                          <div className="beread-s3-secret-wrap">
+                            <input
+                              id="beread-builtin-api-key"
+                              type={showBuiltinApiKey ? 'text' : 'password'}
+                              className="beread-s3-input is-mono"
+                              value={builtinApiKeyDraft}
+                              placeholder={
+                                selectedBuiltinVendorStatus?.hasApiKey &&
+                                !builtinClearApiKey
+                                  ? selectedBuiltinVendorStatus.maskedApiKey
+                                    ? `已保存：${selectedBuiltinVendorStatus.maskedApiKey}（留空保持不变）`
+                                    : '已保存 API Key（留空保持不变）'
+                                  : activeBuiltinVendorMeta.apiKeyPlaceholder ||
+                                    '请输入 API Key'
+                              }
+                              autoComplete="off"
+                              spellCheck={false}
+                              onChange={(e) => {
+                                setBuiltinApiKeyDraft(e.target.value);
+                                if (e.target.value.trim()) {
+                                  setBuiltinClearApiKey(false);
+                                }
+                                setBuiltinFeedback(null);
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="beread-s3-secret-toggle"
+                              onClick={() =>
+                                setShowBuiltinApiKey((prev) => !prev)
+                              }
+                            >
+                              {showBuiltinApiKey ? '隐藏' : '显示'}
+                            </button>
+                          </div>
+                          {builtinClearApiKey && (
+                            <div className="beread-s3-field-hint is-warn">
+                              点击「保存」后将清除已保存的 API Key
+                            </div>
+                          )}
+                        </div>
+
+                        {builtinVendor === 'custom_openai' ? (
+                          <div className="beread-s3-field">
+                            <label
+                              htmlFor="beread-builtin-base-url"
+                              className="beread-s3-field-label"
+                            >
+                              接口地址
+                            </label>
+                            <input
+                              id="beread-builtin-base-url"
+                              type="text"
+                              className="beread-s3-input is-mono"
+                              value={builtinBaseUrl}
+                              placeholder="https://api.example.com/v1"
+                              autoComplete="off"
+                              spellCheck={false}
+                              onChange={(e) => {
+                                setBuiltinBaseUrl(e.target.value);
+                                setBuiltinFeedback(null);
+                              }}
+                            />
+                          </div>
+                        ) : (
+                          <div className="beread-ai-endpoint-row">
+                            <button
+                              type="button"
+                              className="beread-s3-advanced-toggle"
+                              aria-expanded={showBuiltinBaseUrl}
+                              onClick={() =>
+                                setShowBuiltinBaseUrl((prev) => !prev)
+                              }
+                            >
+                              <ChevronRightSmallIcon
+                                size={11}
+                                className={`beread-s3-advanced-chevron${showBuiltinBaseUrl ? ' is-open' : ''}`}
+                              />
+                              <span>接口地址</span>
+                              {!showBuiltinBaseUrl && (
+                                <span className="beread-ai-endpoint-preview">
+                                  {builtinBaseUrl ||
+                                    activeBuiltinVendorMeta.defaultBaseUrl}
+                                </span>
+                              )}
+                            </button>
+                            {showBuiltinBaseUrl && (
+                              <div className="beread-s3-field">
+                                <label
+                                  htmlFor="beread-builtin-base-url"
+                                  className="beread-s3-field-label"
+                                >
+                                  接口地址
+                                </label>
+                                <input
+                                  id="beread-builtin-base-url"
+                                  type="text"
+                                  className="beread-s3-input is-mono"
+                                  value={builtinBaseUrl}
+                                  placeholder={
+                                    activeBuiltinVendorMeta.defaultBaseUrl
+                                  }
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  onChange={(e) => {
+                                    setBuiltinBaseUrl(e.target.value);
+                                    setBuiltinFeedback(null);
+                                  }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="beread-s3-field">
+                          <label
+                            htmlFor="beread-builtin-default-model"
+                            className="beread-s3-field-label"
+                          >
+                            默认模型（可选）
+                          </label>
+                          <input
+                            id="beread-builtin-default-model"
+                            type="text"
+                            className="beread-s3-input is-mono"
+                            value={builtinDefaultModel}
+                            placeholder={
+                              activeBuiltinVendorMeta.defaultModelPlaceholder
+                            }
+                            autoComplete="off"
+                            spellCheck={false}
+                            onChange={(e) => {
+                              setBuiltinDefaultModel(e.target.value);
+                              setBuiltinFeedback(null);
+                            }}
+                          />
+                        </div>
+
+                        <div className="beread-ai-config-actions">
+                          <SettingsButton
+                            disabled={
+                              isTestingBuiltin ||
+                              isSavingBuiltin ||
+                              isOpenRouterAuthorizing ||
+                              isAgentStreaming
+                            }
+                            onClick={() => {
+                              void handleTestBuiltinConnection();
+                            }}
+                          >
+                            {isTestingBuiltin ? '测试中…' : '测试连接'}
+                          </SettingsButton>
+                          <SettingsButton
+                            variant="primary"
+                            disabled={
+                              isSavingBuiltin ||
+                              isTestingBuiltin ||
+                              isOpenRouterAuthorizing ||
+                              isAgentStreaming
+                            }
+                            onClick={() => {
+                              void handleSaveBuiltinConfig();
+                            }}
+                          >
+                            {isSavingBuiltin ? '保存中…' : '保存'}
+                          </SettingsButton>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {builtinFeedback && (
+                      <div
+                        className={`beread-s3-notice is-${builtinFeedback.tone}`}
+                        role={builtinFeedback.tone === 'error' ? 'alert' : 'status'}
+                      >
+                        {builtinFeedback.message}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {activeProvider === 'custom_acp' && (
+                  <div
+                    className="beread-s3-flat-block beread-ai-config-block"
+                    aria-label="自定义 ACP 助手配置"
+                  >
+                    <div className="beread-s3-form-grid">
+                      <div className="beread-s3-field-row-2col">
+                        <div className="beread-s3-field">
+                          <label
+                            htmlFor="beread-custom-acp-cmd"
+                            className="beread-s3-field-label"
+                          >
+                            可执行文件 / 命令
+                          </label>
+                          <input
+                            id="beread-custom-acp-cmd"
+                            type="text"
+                            className="beread-s3-input is-mono"
+                            value={customAcpCommand}
+                            placeholder="如 goose 或 /opt/homebrew/bin/kiro-cli"
+                            autoComplete="off"
+                            spellCheck={false}
+                            onChange={(e) => {
+                              setCustomAcpCommand(e.target.value);
+                              setCustomAcpFeedback(null);
+                            }}
+                          />
+                        </div>
+                        <div className="beread-s3-field">
+                          <label
+                            htmlFor="beread-custom-acp-args"
+                            className="beread-s3-field-label"
+                          >
+                            启动参数
+                          </label>
+                          <input
+                            id="beread-custom-acp-args"
+                            type="text"
+                            className="beread-s3-input is-mono"
+                            value={customAcpArgs}
+                            placeholder="空格分隔，如 acp 或 --acp --stdio"
+                            autoComplete="off"
+                            spellCheck={false}
+                            onChange={(e) => {
+                              setCustomAcpArgs(e.target.value);
+                              setCustomAcpFeedback(null);
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="beread-s3-field">
+                        <label
+                          htmlFor="beread-custom-acp-label"
+                          className="beread-s3-field-label"
+                        >
+                          显示名称（可选）
+                        </label>
+                        <input
+                          id="beread-custom-acp-label"
+                          type="text"
+                          className="beread-s3-input"
+                          value={customAcpDisplayLabel}
+                          placeholder="留空默认显示“自定义 ACP 助手”"
+                          autoComplete="off"
+                          onChange={(e) => {
+                            setCustomAcpDisplayLabel(e.target.value);
+                            setCustomAcpFeedback(null);
+                          }}
+                        />
+                      </div>
+
+                      <div className="beread-ai-config-actions">
+                        <SettingsButton
+                          variant="primary"
+                          disabled={isSavingCustomAcp || isAgentStreaming}
+                          onClick={() => {
+                            void handleSaveCustomAcp();
+                          }}
+                        >
+                          {isSavingCustomAcp ? '保存并检测中…' : '保存并检测'}
+                        </SettingsButton>
+                      </div>
+                    </div>
+
+                    {customAcpFeedback && (
+                      <div
+                        className={`beread-s3-notice is-${customAcpFeedback.tone}`}
+                        role={customAcpFeedback.tone === 'error' ? 'alert' : 'status'}
+                      >
+                        {customAcpFeedback.message}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <SettingsRow
                   label="访问权限"
-                  description="控制 AI 助手是否可访问当前库以外的外部目录及执行本地命令"
+                  description={
+                    activeProvider === 'builtin'
+                      ? '内置微内核助手仅读写当前库文档，不执行本地终端命令'
+                      : '控制 AI 助手是否可访问当前库以外的外部目录及执行本地命令'
+                  }
                 >
                   <SettingsSelectButton
                     buttonRef={permissionBtnRef}
@@ -3397,7 +4717,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   alignTop
                   label="AI 撤销快照"
                   stat={formatStorageStat(vaultPath, snapshotUsage, '文件')}
-                  note="保存在 .beread/snapshots/ 目录，自动按最近 20 轮、7 天或 100 MB 上限清理"
+                  note="保存在本地应用目录，不写入 Vault；仅记录被修改文件的增量快照，自动按最近 20 轮、7 天或 100 MB 上限清理"
                 >
                   <SettingsInlineConfirmAction
                     confirming={confirmClearSnapshots}
@@ -3424,7 +4744,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         setSnapshotUsage,
                         setConfirmClearSnapshots,
                         '清理 AI 撤销快照失败',
-                        () => bridge.clearSnapshotStorage(vaultPath)
+                        async () => {
+                          const usage = await bridge.clearSnapshotStorage(vaultPath);
+                          useAgentStore.getState().clearVaultSnapshotRevertState(vaultPath);
+                          return usage;
+                        }
                       );
                     }}
                     onCancel={() => setConfirmClearSnapshots(false)}
@@ -3437,532 +4761,344 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
 
           {activeTab === 'vault' && (
-            <SettingsPanel
-              title="Vault 管理"
-              className="beread-v2a-panel"
-              customHeader={
-                <div className="beread-v2a-page-head">
-                  <h2 className="beread-settings-page-title">Vault 管理</h2>
-                  {knownVaultItems.length > 0 && (
-                    <span className="beread-v2a-page-sub">
-                      {`共 ${knownVaultItems.length} 个工作库 · 单卡专注配置，抬头右侧随时切换`}
-                    </span>
-                  )}
-                </div>
-              }
-            >
+            <SettingsPanel title="Vault 管理">
               {!selectedVaultItem ? (
-                <section
-                  className="beread-v2a-stage-card"
-                  aria-label="Vault 空状态"
-                >
-                  <div className="beread-v2a-empty-state">
-                    <div className="beread-v2a-empty-icon" aria-hidden="true">
-                      <FolderIcon size={20} />
-                    </div>
-                    <div className="beread-v2a-empty-copy">
-                      <div className="beread-v2a-empty-title">尚未添加工作库</div>
-                      <div className="beread-v2a-empty-desc">
-                        选择一个本地 Markdown 目录作为 Vault；外观、AI 与快捷键为全局共享配置。
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="beread-v2a-btn is-primary"
+                <SettingsSection title="工作库">
+                  <SettingsRow
+                    label="尚未添加工作库"
+                    description="选择一个本地 Markdown 目录作为工作库"
+                  >
+                    <SettingsButton
+                      variant="primary"
                       onClick={() => {
                         void handleAddVault();
                       }}
                     >
-                      <PlusSmallIcon size={13} />
-                      <span>添加 Vault…</span>
-                    </button>
-                  </div>
-                </section>
+                      添加 Vault…
+                    </SettingsButton>
+                  </SettingsRow>
+                </SettingsSection>
               ) : (
-                <section
-                  className="beread-v2a-stage-card"
-                  aria-label="工作库配置"
-                >
-                  <header className="beread-v2a-stage-head">
-                    <div className="beread-v2a-stage-identity">
-                      <span
-                        className={`beread-v2a-tile is-lg tone-${selectedVaultItem.tone}`}
-                        aria-hidden="true"
-                      >
-                        {selectedVaultItem.monogram}
-                        {selectedVaultItem.isCurrent && (
-                          <span
-                            className="beread-v2a-tile-live-dot"
-                            title="当前工作库"
-                          />
-                        )}
-                      </span>
-
-                      <div className="beread-v2a-id-text">
-                        <div className="beread-v2a-title-row">
-                          <span className="beread-v2a-vault-name">
+                <>
+                  <SettingsSection title="工作库">
+                    <SettingsRow
+                      label={
+                        <span className="beread-vault-title-line">
+                          <span className="beread-vault-name">
                             {selectedVaultItem.name}
                           </span>
-                          {selectedVaultItem.isCurrent ? (
-                            <span className="beread-v2a-pill is-current-green">
-                              当前工作库
-                            </span>
-                          ) : (
-                            <span className="beread-v2a-pill is-preview-amber">
-                              正在配置
-                            </span>
-                          )}
-                          {selectedSyncPill && (
-                            <span
-                              className={`beread-v2a-pill ${selectedSyncPill.toneClass}${selectedSyncPill.extraClass ? ` ${selectedSyncPill.extraClass}` : ''}`}
-                            >
-                              {selectedSyncPill.label}
-                            </span>
-                          )}
+                          <span
+                            className={`beread-vault-state-tag${selectedVaultItem.isCurrent ? ' is-current' : ' is-preview'}`}
+                          >
+                            {selectedVaultItem.isCurrent
+                              ? '当前工作库'
+                              : '正在配置'}
+                          </span>
                           {!selectedVaultItem.exists && (
-                            <span className="beread-v2a-pill is-danger">
+                            <span className="beread-vault-state-tag is-danger">
                               目录不存在
                             </span>
                           )}
-                          {!selectedVaultItem.isCurrent && (
-                            <button
-                              type="button"
-                              className="beread-v2a-btn is-capsule is-primary"
-                              disabled={isSwitchingVault}
-                              onClick={() => {
-                                void switchVault(selectedVaultItem.path);
-                              }}
-                            >
-                              <SwapArrowsIcon size={11} />
-                              <span>切换至此库</span>
-                            </button>
-                          )}
-                        </div>
-                        <div
-                          className="beread-v2a-path"
-                          title={selectedVaultItem.path}
-                        >
+                        </span>
+                      }
+                      description={
+                        <span title={selectedVaultItem.path}>
                           {selectedVaultItem.condensedPath}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div
-                      className="beread-v2a-header-right"
-                      ref={vaultPopoverContainerRef}
+                        </span>
+                      }
                     >
-                      <button
-                        type="button"
-                        className={`beread-v2a-header-pin-btn${selectedVaultItem.isPinned ? ' is-pinned' : ''}`}
-                        aria-label={
-                          selectedVaultItem.isPinned
-                            ? `取消固定 ${selectedVaultItem.name}`
-                            : `固定 ${selectedVaultItem.name}`
-                        }
-                        aria-pressed={selectedVaultItem.isPinned}
-                        title={
-                          selectedVaultItem.isPinned
-                            ? selectedVaultItem.pinShortcut
-                              ? `已固定「${selectedVaultItem.name}」（${selectedVaultItem.pinShortcut} 快捷键直达）· 点击取消`
-                              : `已固定「${selectedVaultItem.name}」· 点击取消`
-                            : pinnedVaultJumpDisplay
-                              ? `固定「${selectedVaultItem.name}」（分配 ${pinnedVaultJumpDisplay} 快捷键）`
-                              : `固定「${selectedVaultItem.name}」`
-                        }
-                        onClick={() => togglePinVault(selectedVaultItem.path)}
+                      <div
+                        className="beread-vault-picker-anchor"
+                        ref={vaultPopoverContainerRef}
                       >
-                        <span
-                          className="beread-v2a-pin-dot"
-                          aria-hidden="true"
-                        />
-                        {selectedVaultItem.isPinned && (
-                          <span className="beread-v2a-kbd">
-                            {selectedVaultItem.pinShortcut ?? '已固定'}
-                          </span>
-                        )}
-                      </button>
-
-                      <button
-                        ref={vaultPopoverTriggerRef}
-                        type="button"
-                        className={`beread-v2a-trigger${vaultPopoverOpen ? ' is-open' : ''}`}
-                        aria-haspopup="dialog"
-                        aria-expanded={vaultPopoverOpen}
-                        onClick={() => setVaultPopoverOpen((prev) => !prev)}
-                      >
-                        <span
-                          className="beread-v2a-mini-stack"
-                          aria-hidden="true"
-                        >
-                          {knownVaultItems.slice(0, 3).map((item) => (
-                            <span
-                              key={item.path}
-                              className={`beread-v2a-mini-dot tone-${item.tone}`}
-                            >
-                              {item.monogram}
-                            </span>
-                          ))}
-                        </span>
-                        <span>{`切换工作库 (${knownVaultItems.length})`}</span>
-                        <span
-                          className="beread-v2a-trigger-chevron"
-                          aria-hidden="true"
-                        >
-                          <ChevronDownIcon size={11} />
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="beread-v2a-header-icon-btn"
-                        aria-label="添加 Vault"
-                        title="添加 Vault…"
-                        onClick={() => {
-                          void handleAddVault();
-                        }}
-                      >
-                        <PlusSmallIcon size={13} />
-                      </button>
-
-                      {vaultPopoverOpen && (
-                        <div
-                          className="beread-v2a-popover"
-                          role="dialog"
-                          aria-label="全部工作库"
-                        >
-                          <div className="beread-v2a-popover-head">
-                            <span>{`全部工作库 · ${knownVaultItems.length}`}</span>
-                            <span>
-                              {pinnedVaultJumpDisplay
-                                ? `点击配置 · ${pinnedVaultJumpDisplay} 快捷切换`
-                                : '点击配置工作库'}
-                            </span>
-                          </div>
-
-                          <div
-                            className="beread-v2a-popover-list"
-                            role="listbox"
-                            aria-label="已添加的 Vault"
+                        {!selectedVaultItem.isCurrent && (
+                          <SettingsButton
+                            variant="primary"
+                            disabled={isSwitchingVault}
+                            onClick={() => {
+                              void switchVault(selectedVaultItem.path);
+                            }}
                           >
-                            {knownVaultItems.map((item) => {
-                              const isSelected =
-                                item.path === effectiveSelectedVaultPath;
-                              const rowSyncPill = getVaultSyncPillMeta(item);
-                              return (
-                                <div
-                                  key={item.path}
-                                  role="option"
-                                  aria-selected={isSelected}
-                                  tabIndex={0}
-                                  className={`beread-v2a-popover-row${isSelected ? ' is-selected' : ''}`}
-                                  onClick={() => {
-                                    setSelectedVaultPath(item.path);
-                                    setVaultPopoverOpen(false);
-                                  }}
-                                  onKeyDown={(e) => {
-                                    if (
-                                      e.target === e.currentTarget &&
-                                      (e.key === 'Enter' || e.key === ' ')
-                                    ) {
-                                      e.preventDefault();
+                            切换至此库
+                          </SettingsButton>
+                        )}
+
+                        <SettingsButton
+                          aria-label={
+                            selectedVaultItem.isPinned
+                              ? `取消固定 ${selectedVaultItem.name}`
+                              : `固定 ${selectedVaultItem.name}`
+                          }
+                          aria-pressed={selectedVaultItem.isPinned}
+                          title={
+                            selectedVaultItem.isPinned
+                              ? selectedVaultItem.pinShortcut
+                                ? `已固定「${selectedVaultItem.name}」（${selectedVaultItem.pinShortcut} 快捷键直达）· 点击取消`
+                                : `已固定「${selectedVaultItem.name}」· 点击取消`
+                              : pinnedVaultJumpDisplay
+                                ? `固定「${selectedVaultItem.name}」（分配 ${pinnedVaultJumpDisplay} 快捷键）`
+                                : `固定「${selectedVaultItem.name}」`
+                          }
+                          onClick={() => togglePinVault(selectedVaultItem.path)}
+                        >
+                          {selectedVaultItem.isPinned
+                            ? selectedVaultItem.pinShortcut
+                              ? `已固定 · ${selectedVaultItem.pinShortcut}`
+                              : '已固定'
+                            : '固定'}
+                        </SettingsButton>
+
+                        <button
+                          ref={vaultPopoverTriggerRef}
+                          type="button"
+                          className={`beread-provider-picker-btn beread-vault-picker-btn${vaultPopoverOpen ? ' is-open' : ''}`}
+                          aria-haspopup="dialog"
+                          aria-expanded={vaultPopoverOpen}
+                          onClick={() => setVaultPopoverOpen((prev) => !prev)}
+                        >
+                          <span>{`切换工作库 (${knownVaultItems.length})`}</span>
+                          <ChevronDownIcon size={12} />
+                        </button>
+
+                        <SettingsButton
+                          aria-label="添加 Vault"
+                          title="添加 Vault…"
+                          onClick={() => {
+                            void handleAddVault();
+                          }}
+                        >
+                          添加…
+                        </SettingsButton>
+
+                        {vaultPopoverOpen && (
+                          <div
+                            className="beread-vault-popover"
+                            role="dialog"
+                            aria-label="全部工作库"
+                          >
+                            <div className="beread-vault-popover-head">
+                              <span>{`全部工作库 · ${knownVaultItems.length}`}</span>
+                              <span>
+                                {pinnedVaultJumpDisplay
+                                  ? `点击配置 · ${pinnedVaultJumpDisplay} 快捷切换`
+                                  : '点击配置工作库'}
+                              </span>
+                            </div>
+
+                            <div
+                              className="beread-vault-popover-list"
+                              role="listbox"
+                              aria-label="已添加的 Vault"
+                            >
+                              {knownVaultItems.map((item) => {
+                                const isSelected =
+                                  item.path === effectiveSelectedVaultPath;
+                                const rowSyncModeLabel =
+                                  getVaultSyncModeLabel(item);
+                                return (
+                                  <div
+                                    key={item.path}
+                                    role="option"
+                                    aria-selected={isSelected}
+                                    tabIndex={0}
+                                    className={`beread-vault-popover-row${isSelected ? ' is-selected' : ''}`}
+                                    onClick={() => {
                                       setSelectedVaultPath(item.path);
                                       setVaultPopoverOpen(false);
-                                    }
-                                  }}
-                                >
-                                  <div className="beread-v2a-popover-row-left">
-                                    <span
-                                      className={`beread-v2a-tile tone-${item.tone}`}
-                                      aria-hidden="true"
-                                    >
-                                      {item.monogram}
-                                      {item.isCurrent && (
-                                        <span className="beread-v2a-tile-live-dot" />
-                                      )}
-                                    </span>
-
-                                    <div className="beread-v2a-popover-row-meta">
-                                      <div className="beread-v2a-popover-row-name-line">
-                                        <span className="beread-v2a-popover-row-name">
+                                    }}
+                                    onKeyDown={(e) => {
+                                      if (
+                                        e.target === e.currentTarget &&
+                                        (e.key === 'Enter' || e.key === ' ')
+                                      ) {
+                                        e.preventDefault();
+                                        setSelectedVaultPath(item.path);
+                                        setVaultPopoverOpen(false);
+                                      }
+                                    }}
+                                  >
+                                    <div className="beread-vault-popover-meta">
+                                      <div className="beread-vault-popover-name-line">
+                                        <span className="beread-vault-popover-name">
                                           {item.name}
                                         </span>
-                                        <span
-                                          className={`beread-v2a-pill is-xs ${rowSyncPill.toneClass}`}
-                                        >
-                                          {rowSyncPill.label}
+                                        <span className="beread-vault-popover-mode">
+                                          {rowSyncModeLabel}
                                         </span>
                                         {!item.exists && (
-                                          <span className="beread-v2a-pill is-xs is-danger">
+                                          <span className="beread-vault-state-tag is-danger">
                                             目录不存在
                                           </span>
                                         )}
                                       </div>
                                       <span
-                                        className="beread-v2a-popover-row-path"
+                                        className="beread-vault-popover-path"
                                         title={item.path}
                                       >
                                         {item.condensedPath}
                                       </span>
                                     </div>
-                                  </div>
 
-                                  <div
-                                    className="beread-v2a-popover-row-right"
-                                    onClick={(e) => e.stopPropagation()}
-                                  >
-                                    {item.isCurrent ? (
-                                      <span
-                                        className="beread-v2a-popover-active-check"
-                                        title="当前工作库"
-                                      >
-                                        <CheckmarkIcon size={11} />
-                                        <span>当前</span>
-                                      </span>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        className="beread-v2a-btn is-xs is-accent-soft beread-v2a-popover-hover-act"
-                                        disabled={isSwitchingVault}
-                                        title={`切换至此库：${item.name}`}
-                                        onClick={() => {
-                                          setVaultPopoverOpen(false);
-                                          void switchVault(item.path);
-                                        }}
-                                      >
-                                        使用
-                                      </button>
-                                    )}
-
-                                    <button
-                                      type="button"
-                                      className={`beread-v2a-inline-pin-btn${item.isPinned ? ' is-pinned' : ''}`}
-                                      title={
-                                        item.isPinned
-                                          ? item.pinShortcut
-                                            ? `已固定「${item.name}」（${item.pinShortcut}）· 点击取消`
-                                            : `已固定「${item.name}」· 点击取消`
-                                          : pinnedVaultJumpDisplay
-                                            ? `固定「${item.name}」（分配 ${pinnedVaultJumpDisplay}）`
-                                            : `固定「${item.name}」`
-                                      }
-                                      aria-label={
-                                        item.isPinned
-                                          ? `取消固定 ${item.name}`
-                                          : `固定 ${item.name}`
-                                      }
-                                      aria-pressed={item.isPinned}
-                                      onClick={() => togglePinVault(item.path)}
+                                    <div
+                                      className="beread-vault-popover-actions"
+                                      onClick={(e) => e.stopPropagation()}
                                     >
-                                      <span
-                                        className="beread-v2a-pin-dot"
-                                        aria-hidden="true"
-                                      />
-                                      {item.isPinned && (
-                                        <span className="beread-v2a-kbd">
-                                          {item.pinShortcut ?? '已固定'}
+                                      {item.isCurrent ? (
+                                        <span
+                                          className="beread-vault-popover-current"
+                                          title="当前工作库"
+                                        >
+                                          当前
                                         </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          className="beread-vault-popover-act"
+                                          disabled={isSwitchingVault}
+                                          title={`切换至此库：${item.name}`}
+                                          onClick={() => {
+                                            setVaultPopoverOpen(false);
+                                            void switchVault(item.path);
+                                          }}
+                                        >
+                                          使用
+                                        </button>
                                       )}
-                                    </button>
 
-                                    {!item.isCurrent && (
                                       <button
                                         type="button"
-                                        className="beread-v2a-micro-icon-btn is-danger beread-v2a-popover-hover-act"
-                                        title={`从列表移除「${item.name}」（不删本地文件）`}
-                                        aria-label={`移除 ${item.name}`}
+                                        className={`beread-vault-popover-act${item.isPinned ? ' is-active' : ''}`}
+                                        title={
+                                          item.isPinned
+                                            ? item.pinShortcut
+                                              ? `已固定「${item.name}」（${item.pinShortcut}）· 点击取消`
+                                              : `已固定「${item.name}」· 点击取消`
+                                            : pinnedVaultJumpDisplay
+                                              ? `固定「${item.name}」（分配 ${pinnedVaultJumpDisplay}）`
+                                              : `固定「${item.name}」`
+                                        }
+                                        aria-label={
+                                          item.isPinned
+                                            ? `取消固定 ${item.name}`
+                                            : `固定 ${item.name}`
+                                        }
+                                        aria-pressed={item.isPinned}
                                         onClick={() =>
-                                          removeRecentVault(item.path)
+                                          togglePinVault(item.path)
                                         }
                                       >
-                                        <CloseIcon size={11} />
+                                        {item.isPinned
+                                          ? (item.pinShortcut ?? '已固定')
+                                          : '固定'}
                                       </button>
-                                    )}
+
+                                      {!item.isCurrent && (
+                                        <button
+                                          type="button"
+                                          className="beread-vault-popover-remove"
+                                          title={`从列表移除「${item.name}」（不删本地文件）`}
+                                          aria-label={`移除 ${item.name}`}
+                                          onClick={() =>
+                                            removeRecentVault(item.path)
+                                          }
+                                        >
+                                          <CloseIcon size={11} />
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
-                                </div>
-                              );
-                            })}
-                          </div>
+                                );
+                              })}
+                            </div>
 
-                          <div className="beread-v2a-popover-foot">
-                            <button
-                              type="button"
-                              className="beread-v2a-popover-add-btn"
-                              onClick={() => {
-                                void handleAddVault();
-                              }}
-                            >
-                              <PlusSmallIcon size={12} />
-                              <span>添加本地 Vault…</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </header>
-
-                  {/* Section 1: 同步引擎 */}
-                  <div className="beread-v2a-stage-section is-first">
-                    <div className="beread-v2a-config-row-head">
-                      <div className="beread-v2a-config-label-group">
-                        <span className="beread-v2a-config-label">同步引擎</span>
-                        <span className="beread-v2a-config-hint">
-                          {activeSyncModeDesc}
-                        </span>
-                      </div>
-
-                      <div
-                        className="beread-v2a-choice-pills"
-                        role="radiogroup"
-                        aria-label="同步引擎"
-                      >
-                        {SYNC_MODE_OPTIONS.map((opt) => {
-                          const checked = selectedSyncMode === opt.id;
-                          const disabled =
-                            Boolean(opt.disabled) || !effectiveSelectedVaultPath;
-                          return (
-                            <button
-                              key={opt.id}
-                              type="button"
-                              role="radio"
-                              aria-checked={checked}
-                              aria-disabled={disabled}
-                              disabled={disabled}
-                              className={`beread-v2a-choice-pill${checked ? ' is-selected' : ''}`}
-                              onClick={() => {
-                                if (!disabled && effectiveSelectedVaultPath) {
-                                  setVaultSyncMode?.(
-                                    effectiveSelectedVaultPath,
-                                    opt.id
-                                  );
-                                }
-                              }}
-                            >
-                              <span
-                                className="beread-v2a-pill-ico"
-                                aria-hidden="true"
+                            <div className="beread-vault-popover-foot">
+                              <button
+                                type="button"
+                                className="beread-vault-popover-add"
+                                onClick={() => {
+                                  void handleAddVault();
+                                }}
                               >
-                                {opt.id === 'local' ? (
-                                  <FolderIcon size={13} />
-                                ) : opt.id === 'git' ? (
-                                  <GitBranchIcon size={13} />
-                                ) : (
-                                  <CloudBadgeIcon size={13} />
-                                )}
-                              </span>
-                              <span>{opt.title}</span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {selectedSyncMode === 'local' && (
-                      <div className="beread-v2a-conn-ticket">
-                        <div className="beread-v2a-ticket-single-row">
-                          <div className="beread-v2a-ticket-single-left">
-                            <span
-                              className="beread-v2a-ticket-glyph"
-                              aria-hidden="true"
-                            >
-                              {selectedExternalCloudLabel ? (
-                                <CloudBadgeIcon size={13} />
-                              ) : (
-                                <FolderIcon size={13} />
-                              )}
-                            </span>
-                            <div className="beread-v2a-config-label-group">
-                              <span className="beread-v2a-config-label is-sub">
-                                {selectedExternalCloudLabel
-                                  ? `${selectedExternalCloudLabel} 云盘目录`
-                                  : '文件系统直读写'}
-                              </span>
-                              <span className="beread-v2a-config-hint is-sub">
-                                {selectedExternalCloudLabel
-                                  ? `位于 ${selectedExternalCloudLabel} 目录内，由系统云盘客户端自动完成跨设备同步`
-                                  : '直接读写目录内 Markdown 原文件，兼容系统云盘或外部同步工具；未启用内置同步'}
-                              </span>
+                                添加本地 Vault…
+                              </button>
                             </div>
                           </div>
-                          <span
-                            className={`beread-v2a-pill ${selectedExternalCloudLabel ? 'is-current-green' : 'is-local'}`}
-                          >
-                            {selectedExternalCloudLabel ? '系统同步中' : '直读写'}
-                          </span>
-                        </div>
+                        )}
                       </div>
-                    )}
+                    </SettingsRow>
+                  </SettingsSection>
+
+                  <SettingsSection title="数据同步">
+                    <SettingsRow label="同步方式" description={syncModeRowDesc}>
+                      <SettingsSegmentedSelect
+                        ariaLabel="同步引擎"
+                        value={selectedSyncMode}
+                        disabled={!effectiveSelectedVaultPath}
+                        options={SYNC_MODE_OPTIONS}
+                        onChange={(mode) => {
+                          if (effectiveSelectedVaultPath) {
+                            setVaultSyncMode?.(
+                              effectiveSelectedVaultPath,
+                              mode
+                            );
+                          }
+                        }}
+                      />
+                    </SettingsRow>
 
                     {selectedSyncMode === 'git' && (
-                      <div className="beread-v2a-conn-ticket">
-                        <div className="beread-v2a-ticket-single-row">
-                          <div className="beread-v2a-ticket-single-left">
-                            <span
-                              className="beread-v2a-ticket-glyph"
-                              aria-hidden="true"
-                            >
-                              <GitBranchIcon size={13} />
-                            </span>
-                            <div className="beread-v2a-config-label-group">
-                              <div className="beread-v2a-config-label-line">
-                                <span className="beread-v2a-config-label is-sub">
-                                  Git 仓库状态
-                                </span>
-                                {selectedGitStatus?.isRepo ? (
-                                  <span className="beread-v2a-mono-chip">
-                                    <span
-                                      className={`beread-v2a-status-dot${isSelectedGitClean ? '' : ' is-dirty'}`}
-                                    />
-                                    <span>
-                                      {selectedGitStatus.branch || 'HEAD'}
-                                    </span>
-                                  </span>
-                                ) : !isLoadingSelectedGit ? (
-                                  <span className="beread-v2a-pill is-preview-amber">
-                                    未初始化
-                                  </span>
-                                ) : null}
-                              </div>
-                              <span
-                                className={`beread-v2a-config-hint is-sub${isGitSyncError ? ' is-error' : ''}`}
-                                role={isGitSyncError ? 'alert' : undefined}
-                              >
-                                {gitStatusDesc}
+                      <SettingsRow
+                        label={
+                          <span className="beread-vault-title-line">
+                            <span>Git 状态</span>
+                            {selectedGitStatus?.isRepo ? (
+                              <span className="beread-vault-inline-meta">
+                                {selectedGitStatus.branch || 'HEAD'}
                               </span>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            className="beread-v2a-btn is-sm is-primary"
-                            disabled={
-                              !selectedGitStatus?.isRepo ||
-                              isSyncing ||
-                              isLoadingSelectedGit
+                            ) : !isLoadingSelectedGit ? (
+                              <span className="beread-vault-state-tag is-preview">
+                                未初始化
+                              </span>
+                            ) : null}
+                          </span>
+                        }
+                        description={
+                          <span
+                            className={
+                              isGitSyncError
+                                ? 'beread-settings-row-error'
+                                : undefined
                             }
-                            onClick={() => {
-                              void handleSyncNow();
-                            }}
+                            role={isGitSyncError ? 'alert' : undefined}
                           >
-                            <SyncIcon
-                              size={12}
-                              className={
-                                isSyncing ? 'beread-s3-spin-icon' : undefined
-                              }
-                            />
-                            <span>{isSyncing ? '同步中…' : '立即同步'}</span>
-                          </button>
-                        </div>
-                      </div>
+                            {gitStatusDesc}
+                          </span>
+                        }
+                      >
+                        <SettingsButton
+                          disabled={
+                            !selectedGitStatus?.isRepo ||
+                            isSyncing ||
+                            isLoadingSelectedGit
+                          }
+                          onClick={() => {
+                            void handleSyncNow();
+                          }}
+                        >
+                          {isSyncing ? '同步中…' : '立即同步'}
+                        </SettingsButton>
+                      </SettingsRow>
                     )}
 
                     {selectedSyncMode === 's3' && effectiveSelectedVaultPath && (
                       <>
                         {activeRecoveryKey && s3Config && !isEditingS3 && (
-                          <div
-                            className="beread-s3-recovery-card"
-                            role="region"
-                            aria-label="恢复密钥备份"
-                          >
+                          <div className="beread-s3-flat-block">
+                            <div
+                              className="beread-s3-recovery-card"
+                              role="region"
+                              aria-label="恢复密钥备份"
+                            >
                             <div className="beread-s3-recovery-head">
                               <div className="beread-s3-recovery-title-row">
                                 <span className="beread-s3-recovery-title">
@@ -4016,55 +5152,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               </SettingsButton>
                             </div>
                           </div>
+                        </div>
                         )}
 
-                        <div
-                          className={`beread-v2a-conn-ticket${!s3Config || isEditingS3 ? ' is-setup-form' : ''}`}
-                        >
-                          {isLoadingS3Config ? (
-                            <div className="beread-s3-loading">
-                              正在读取 S3 同步配置…
-                            </div>
-                          ) : s3Config && !isEditingS3 ? (
-                            <>
-                              <div className="beread-v2a-ticket-top">
-                                <div className="beread-v2a-ticket-meta-group">
-                                  <span className="beread-v2a-ticket-provider">
-                                    <span>
-                                      {
-                                        getS3ProviderMeta(s3Config.provider)
-                                          .displayName
-                                      }
-                                    </span>
+                        {isLoadingS3Config ? (
+                          <SettingsRow
+                            label="连接状态"
+                            description="正在读取 S3 同步配置…"
+                          />
+                        ) : s3Config && !isEditingS3 ? (
+                          <>
+                            <SettingsRow
+                              label={
+                                <span className="beread-vault-title-line">
+                                  <span>
+                                    {
+                                      getS3ProviderMeta(s3Config.provider)
+                                        .displayName
+                                    }
+                                  </span>
+                                  <span
+                                    className={`beread-sync-status-inline ${
+                                      selectedS3Status?.phase === 'error'
+                                        ? 'is-error'
+                                        : isSelectedS3Syncing
+                                          ? 'is-syncing'
+                                          : isConnectedE2eeLocked
+                                            ? 'is-locked'
+                                            : 'is-connected'
+                                    }`}
+                                  >
                                     <span
-                                      className="beread-v2a-ticket-sep"
-                                      aria-hidden="true"
-                                    >
-                                      ·
-                                    </span>
-                                    <span
-                                      className={`beread-v2a-status-dot${
-                                        selectedS3Status?.phase === 'error'
-                                          ? ' is-error'
-                                          : isSelectedS3Syncing
-                                            ? ' is-syncing'
-                                            : isConnectedE2eeLocked
-                                              ? ' is-dirty'
-                                              : ''
-                                      }`}
+                                      className="beread-sync-status-dot"
                                       aria-hidden="true"
                                     />
-                                    <span
-                                      className={`beread-v2a-ticket-state${
-                                        selectedS3Status?.phase === 'error'
-                                          ? ' is-error'
-                                          : isSelectedS3Syncing
-                                            ? ' is-syncing'
-                                            : isConnectedE2eeLocked
-                                              ? ' is-locked'
-                                              : ' is-connected'
-                                      }`}
-                                    >
+                                    <span>
                                       {selectedS3Status?.phase === 'error'
                                         ? '同步异常'
                                         : isSelectedS3Syncing
@@ -4074,82 +5196,97 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                             : '已连接'}
                                     </span>
                                   </span>
-
-                                  <span
-                                    className={`beread-s3-enc-badge ${
-                                      connectedEncryptionMode === 'e2ee'
-                                        ? isConnectedE2eeLocked
-                                          ? 'is-e2ee is-locked'
-                                          : 'is-e2ee'
-                                        : 'is-standard'
-                                    }`}
-                                  >
-                                    {connectedEncryptionMode === 'e2ee'
-                                      ? '端到端加密'
-                                      : '标准同步'}
-                                  </span>
-
-                                  <span
-                                    className="beread-v2a-mono-chip"
-                                    title={`${s3Config.bucket}${s3Config.prefix ? ` / ${s3Config.prefix}` : ''}`}
-                                  >
-                                    {s3Config.bucket}
-                                    {s3Config.prefix
-                                      ? ` / ${s3Config.prefix.replace(/^\/+|\/+$/g, '')}`
-                                      : ''}
-                                  </span>
-
-                                  <span className="beread-v2a-ticket-stat">
-                                    {`已追踪 ${selectedS3Status?.trackedFileCount ?? 0} 个文件 · ${formatRelativeSyncTime(selectedS3Status?.lastSyncedAtMs)}`}
-                                  </span>
-                                </div>
-
-                                <div className="beread-v2a-ticket-autosync">
-                                  <span>自动同步</span>
-                                  <SettingsToggle
-                                    compact
-                                    checked={Boolean(
-                                      s3Config.autoSyncEnabled ?? true
+                                  {connectedEncryptionMode === 'e2ee' && (
+                                    <span className="beread-vault-inline-meta">
+                                      端到端加密
+                                    </span>
+                                  )}
+                                </span>
+                              }
+                              description={`${s3Config.bucket}${
+                                s3Config.prefix
+                                  ? ` / ${s3Config.prefix.replace(/^\/+|\/+$/g, '')}`
+                                  : ''
+                              }`}
+                              extraInfo={
+                                (selectedS3Status?.phase === 'error' &&
+                                  selectedS3Status.lastError) ||
+                                s3ActionError ||
+                                s3ActionSuccess ? (
+                                  <>
+                                    {selectedS3Status?.phase === 'error' &&
+                                      selectedS3Status.lastError && (
+                                        <div
+                                          className="beread-settings-row-error"
+                                          role="alert"
+                                        >
+                                          {selectedS3Status.lastError}
+                                        </div>
+                                      )}
+                                    {s3ActionError && (
+                                      <div
+                                        className="beread-settings-row-error"
+                                        role="alert"
+                                      >
+                                        {s3ActionError}
+                                      </div>
                                     )}
-                                    ariaLabel="自动同步"
-                                    disabled={isUpdatingS3AutoSync}
-                                    onChange={() => {
-                                      void handleToggleS3AutoSync();
-                                    }}
-                                  />
-                                </div>
+                                    {s3ActionSuccess && (
+                                      <div
+                                        className="beread-sync-row-ok"
+                                        role="status"
+                                      >
+                                        {s3ActionSuccess}
+                                      </div>
+                                    )}
+                                  </>
+                                ) : undefined
+                              }
+                            >
+                              <div className="beread-diag-row-actions">
+                                <SettingsButton
+                                  disabled={
+                                    isSelectedS3Syncing ||
+                                    isConnectedE2eeLocked
+                                  }
+                                  title={
+                                    isConnectedE2eeLocked
+                                      ? '请先在下方解锁端到端加密密钥'
+                                      : undefined
+                                  }
+                                  onClick={() => {
+                                    void handleSyncS3Now();
+                                  }}
+                                >
+                                  {isSelectedS3Syncing
+                                    ? '同步中…'
+                                    : '立即同步'}
+                                </SettingsButton>
+
+                                <SettingsButton onClick={handleEnterEditS3}>
+                                  编辑
+                                </SettingsButton>
+
+                                <SettingsInlineConfirmAction
+                                  confirming={confirmDisconnectS3}
+                                  busy={isDisconnectingS3}
+                                  triggerLabel="断开"
+                                  confirmLabel="确认断开"
+                                  busyLabel="断开中…"
+                                  onRequestConfirm={() =>
+                                    setConfirmDisconnectS3(true)
+                                  }
+                                  onConfirm={() => {
+                                    void handleConfirmDisconnectS3();
+                                  }}
+                                  onCancel={() => setConfirmDisconnectS3(false)}
+                                />
                               </div>
+                            </SettingsRow>
 
-                              {selectedS3Status?.phase === 'error' &&
-                                selectedS3Status.lastError && (
-                                  <div
-                                    className="beread-s3-notice is-error"
-                                    role="alert"
-                                  >
-                                    {selectedS3Status.lastError}
-                                  </div>
-                                )}
-
-                              {s3ActionError && (
-                                <div
-                                  className="beread-s3-notice is-error"
-                                  role="alert"
-                                >
-                                  {s3ActionError}
-                                </div>
-                              )}
-
-                              {s3ActionSuccess && (
-                                <div
-                                  className="beread-s3-notice is-ok"
-                                  role="status"
-                                >
-                                  {s3ActionSuccess}
-                                </div>
-                              )}
-
-                              {connectedEncryptionMode === 'e2ee' &&
-                                isConnectedE2eeLocked && (
+                            {connectedEncryptionMode === 'e2ee' &&
+                              isConnectedE2eeLocked && (
+                                <div className="beread-s3-flat-block">
                                   <div
                                     className="beread-s3-inline-panel is-unlock"
                                     role="region"
@@ -4221,6 +5358,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                       ) : (
                                         <div className="beread-s3-secret-wrap beread-s3-unlock-input-wrap">
                                           <input
+                                            ref={unlockPassphraseInputRef}
                                             type={
                                               showUnlockSecret
                                                 ? 'text'
@@ -4301,147 +5439,85 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                       </div>
                                     )}
                                   </div>
-                                )}
-
-                              <div className="beread-v2a-ticket-actions">
-                                <div className="beread-v2a-ticket-actions-left">
-                                  <button
-                                    type="button"
-                                    className="beread-v2a-btn is-xs is-primary"
-                                    disabled={
-                                      isSelectedS3Syncing ||
-                                      isConnectedE2eeLocked
-                                    }
-                                    title={
-                                      isConnectedE2eeLocked
-                                        ? '请先在上方解锁端到端加密密钥'
-                                        : undefined
-                                    }
-                                    onClick={() => {
-                                      void handleSyncS3Now();
-                                    }}
-                                  >
-                                    <SyncIcon
-                                      size={12}
-                                      className={
-                                        isSelectedS3Syncing
-                                          ? 'beread-s3-spin-icon'
-                                          : undefined
-                                      }
-                                    />
-                                    <span>
-                                      {isSelectedS3Syncing
-                                        ? '同步中…'
-                                        : '立即同步'}
-                                    </span>
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    className={`beread-v2a-btn is-xs${showPairingPanel ? ' is-accent-soft' : ''}`}
-                                    aria-expanded={showPairingPanel}
-                                    onClick={() => {
-                                      void handleTogglePairingPanel();
-                                    }}
-                                  >
-                                    <QrCodeIcon size={12} />
-                                    <span>跨端配对</span>
-                                  </button>
-
-                                  {connectedEncryptionMode === 'e2ee' &&
-                                    !isConnectedE2eeLocked && (
-                                      <>
-                                        <button
-                                          type="button"
-                                          className={`beread-v2a-btn is-xs${showChangePassphrasePanel ? ' is-accent-soft' : ''}`}
-                                          aria-expanded={
-                                            showChangePassphrasePanel
-                                          }
-                                          onClick={
-                                            handleToggleChangePassphrasePanel
-                                          }
-                                        >
-                                          修改加密密码
-                                        </button>
-
-                                        <button
-                                          type="button"
-                                          className="beread-v2a-btn is-xs"
-                                          disabled={isLockingE2ee}
-                                          onClick={() => {
-                                            void handleLockE2ee();
-                                          }}
-                                        >
-                                          {isLockingE2ee
-                                            ? '锁定中…'
-                                            : '锁定密钥'}
-                                        </button>
-                                      </>
-                                    )}
-
-                                  {connectedEncryptionMode === 'standard' && (
-                                    <button
-                                      type="button"
-                                      className={`beread-v2a-btn is-xs${showMigrateE2eePanel ? ' is-accent-soft' : ''}`}
-                                      aria-expanded={showMigrateE2eePanel}
-                                      onClick={handleToggleMigrateE2eePanel}
-                                    >
-                                      升级为端到端加密
-                                    </button>
-                                  )}
-
-                                  <button
-                                    type="button"
-                                    className="beread-v2a-btn is-xs"
-                                    onClick={handleEnterEditS3}
-                                  >
-                                    编辑
-                                  </button>
                                 </div>
+                              )}
 
-                                <div className="beread-s3-disconnect-wrap">
-                                  {confirmDisconnectS3 ? (
-                                    <div className="beread-inline-confirm">
-                                      <button
-                                        type="button"
-                                        className="beread-v2a-btn is-xs is-danger"
-                                        disabled={isDisconnectingS3}
-                                        onClick={() => {
-                                          void handleConfirmDisconnectS3();
-                                        }}
-                                      >
-                                        {isDisconnectingS3
-                                          ? '断开中…'
-                                          : '确认断开'}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="beread-v2a-btn is-xs"
-                                        disabled={isDisconnectingS3}
-                                        onClick={() =>
-                                          setConfirmDisconnectS3(false)
+                            <SettingsRow
+                              label="自动同步"
+                              description="文档保存或外部变更后自动在后台同步"
+                            >
+                              <SettingsToggle
+                                checked={Boolean(
+                                  s3Config.autoSyncEnabled ?? true
+                                )}
+                                ariaLabel="自动同步"
+                                disabled={isUpdatingS3AutoSync}
+                                onChange={() => {
+                                  void handleToggleS3AutoSync();
+                                }}
+                              />
+                            </SettingsRow>
+
+                            <SettingsRow
+                              label="跨端与安全"
+                              description={
+                                connectedEncryptionMode === 'e2ee'
+                                  ? '生成配对码接入其他设备，或管理端到端加密密钥'
+                                  : '生成配对二维码接入其他设备，或升级为端到端加密'
+                              }
+                            >
+                              <div className="beread-diag-row-actions">
+                                <SettingsButton
+                                  aria-expanded={showPairingPanel}
+                                  onClick={() => {
+                                    void handleTogglePairingPanel();
+                                  }}
+                                >
+                                  跨端配对
+                                </SettingsButton>
+
+                                {connectedEncryptionMode === 'e2ee' &&
+                                  !isConnectedE2eeLocked && (
+                                    <>
+                                      <SettingsButton
+                                        aria-expanded={
+                                          showChangePassphrasePanel
+                                        }
+                                        onClick={
+                                          handleToggleChangePassphrasePanel
                                         }
                                       >
-                                        取消
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      className="beread-v2a-btn is-xs is-ghost-danger"
-                                      onClick={() =>
-                                        setConfirmDisconnectS3(true)
-                                      }
-                                    >
-                                      断开
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
+                                        修改加密密码
+                                      </SettingsButton>
 
-                              {showChangePassphrasePanel &&
-                                connectedEncryptionMode === 'e2ee' &&
-                                !isConnectedE2eeLocked && (
+                                      <SettingsButton
+                                        disabled={isLockingE2ee}
+                                        onClick={() => {
+                                          void handleLockE2ee();
+                                        }}
+                                      >
+                                        {isLockingE2ee
+                                          ? '锁定中…'
+                                          : '锁定密钥'}
+                                      </SettingsButton>
+                                    </>
+                                  )}
+
+                                {connectedEncryptionMode === 'standard' && (
+                                  <SettingsButton
+                                    aria-expanded={showMigrateE2eePanel}
+                                    onClick={handleToggleMigrateE2eePanel}
+                                  >
+                                    升级为端到端加密
+                                  </SettingsButton>
+                                )}
+                              </div>
+                            </SettingsRow>
+
+                            {showChangePassphrasePanel &&
+                              connectedEncryptionMode === 'e2ee' &&
+                              !isConnectedE2eeLocked && (
+                                <div className="beread-s3-flat-block">
                                   <div
                                     className="beread-s3-inline-panel"
                                     role="region"
@@ -4642,10 +5718,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                       </SettingsButton>
                                     </div>
                                   </div>
-                                )}
+                                </div>
+                              )}
 
-                              {showMigrateE2eePanel &&
-                                connectedEncryptionMode === 'standard' && (
+                            {showMigrateE2eePanel &&
+                              connectedEncryptionMode === 'standard' && (
+                                <div className="beread-s3-flat-block">
                                   <div
                                     className="beread-s3-inline-panel"
                                     role="region"
@@ -4781,9 +5859,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                       </SettingsButton>
                                     </div>
                                   </div>
-                                )}
+                                </div>
+                              )}
 
-                              {showPairingPanel && (
+                            {showPairingPanel && (
+                              <div className="beread-s3-flat-block">
                                 <div
                                   className="beread-s3-pairing-panel"
                                   role="region"
@@ -4859,9 +5939,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                     </div>
                                   ) : null}
                                 </div>
+                              </div>
+                            )}
+
+                            {connectedEncryptionMode === 'e2ee' &&
+                              !isConnectedE2eeLocked &&
+                              Boolean(s3Config.legacyPlaintextPrefix) && (
+                                <SettingsRow
+                                  label="旧明文云端副本"
+                                  description={`旧路径 ${s3Config.legacyPlaintextPrefix} 下仍保留迁移前的明文备份`}
+                                >
+                                  <SettingsInlineConfirmAction
+                                    confirming={confirmCleanupLegacyPlaintext}
+                                    busy={isCleaningLegacyPlaintext}
+                                    triggerLabel="清理旧明文"
+                                    confirmLabel="确认清理"
+                                    busyLabel="清理中…"
+                                    onRequestConfirm={() =>
+                                      setConfirmCleanupLegacyPlaintext(true)
+                                    }
+                                    onConfirm={() => {
+                                      void handleConfirmCleanupLegacyPlaintext();
+                                    }}
+                                    onCancel={() =>
+                                      setConfirmCleanupLegacyPlaintext(false)
+                                    }
+                                  />
+                                </SettingsRow>
                               )}
-                            </>
-                          ) : (
+                          </>
+                        ) : (
+                          <div className="beread-s3-flat-block">
                             <div className="beread-s3-setup-card">
                               <div className="beread-s3-smart-bar">
                                 <div className="beread-s3-smart-bar-info">
@@ -5667,37 +6775,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                 </div>
                               </div>
                             </div>
-                          )}
-                        </div>
+                          </div>
+                        )}
                       </>
                     )}
-                  </div>
+                  </SettingsSection>
 
-                  {/* Section 2: 附件归档 */}
-                  <div className="beread-v2a-stage-section is-tinted is-last">
-                    <div className="beread-v2a-assets-row">
-                      <div className="beread-v2a-assets-left">
-                        <span
-                          className="beread-v2a-ticket-glyph"
-                          aria-hidden="true"
-                        >
-                          <PaperclipIcon size={13} />
-                        </span>
-                        <div className="beread-v2a-config-label-group">
-                          <div className="beread-v2a-config-label-line">
-                            <span className="beread-v2a-config-label is-sub">
-                              附件归档
-                            </span>
-                            <span className="beread-v2a-mono-chip">assets/</span>
-                          </div>
-                          <span className="beread-v2a-config-hint is-sub">
-                            粘贴或插入的图片、视频与 PDF 统一归集至根目录 assets/，保持笔记目录整洁
-                          </span>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="beread-v2a-btn is-sm"
+                  <SettingsSection title="附件管理">
+                    <SettingsRow
+                      label="附件归档"
+                      description="粘贴或插入的图片、视频与 PDF 统一归集至根目录 assets/"
+                    >
+                      <SettingsButton
                         disabled={!selectedVaultItem.isCurrent}
                         title={
                           !selectedVaultItem.isCurrent
@@ -5711,10 +6800,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         }}
                       >
                         管理附件…
-                      </button>
-                    </div>
-                  </div>
-                </section>
+                      </SettingsButton>
+                    </SettingsRow>
+                  </SettingsSection>
+                </>
               )}
             </SettingsPanel>
           )}

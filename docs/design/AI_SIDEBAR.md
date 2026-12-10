@@ -7,10 +7,17 @@
 
 ## 1. 设计目标与工作心智模型
 
-传统 AI 笔记软件把 AI 做成「聊天复制粘贴框」或「绑定单一 API 的黑盒改写按钮」。BeRead 的 AI 侧边栏直接接入用户本地已经安装、配置好模型与工具链的编码/写作 Agent（**Claude Code、Codex、OpenCode** 等）：
+传统 AI 笔记软件把 AI 做成「聊天复制粘贴框」或「绑定单一 API 的黑盒改写按钮」。BeRead 采用**三层无锁定 AI 接入体系**，既让非终端用户开箱即用，又完整承接重度用户的本地 Agent 工作流与长尾协议生态：
 
-1. **Vault 即 Workspace（`cwd`）**：用户打开 Vault 文件夹 `/Users/.../Notes`，Agent 子进程即以该目录作为 `cwd` 启动。Agent 可以原生检索跨文件上下文、读取附件、直接以专业工具编辑磁盘 `.md` 文件。
-2. **侧边栏负责指令、上下文与审阅，主画布负责阅读与结果验收**：用户在主画布看到 AI 修改实时落盘后的最终排版（含嵌入式 HTML 卡片），并按块决定 Accept 或 Reject。
+- **零门槛内置层（`BeRead 内置助手`）**：基于 Rust 原生流式 HTTPS 与 4 个受限文档手术刀工具（`read_doc`、`search_vault`、`surgical_edit`、`upsert_html_block`）的内嵌微内核（`src-tauri/src/builtin_agent.rs`），支持 **OpenRouter OAuth PKCE 一键授权**、**标准 BYOK API Key** 与**本地 Ollama**；密钥仅存本地应用数据目录 `0600` 文件、永不进入 Vault，且绝不开放任意 Shell 执行。
+- **本地主力 CLI / App 桥接层**：直接接入用户本地已经安装、配置好模型与工具链的主力 Agent——**Claude Code (CLI)、Codex (CLI)、Agy (CLI)、pi (CLI)、DSH (CLI) 与 Tivano**。
+- **开放长尾扩展层（`自定义 ACP 助手`）**：支持配置任意兼容 **Agent Client Protocol（ACP，JSON-RPC 2.0 over stdio）** 的本地 Agent 命令，无须改动 BeRead 即可接入自定义或新兴本地 Agent。
+
+三层后端共享同一套工作心智模型与安全网：
+
+1. **Vault 即 Workspace（`cwd`）**：用户打开 Vault 文件夹 `/Users/.../Notes`，外部 CLI/ACP 子进程即以该目录作为 `cwd` 启动，内置助手的 4 个文档工具亦严格限定于该 Vault 路径沙箱之内，均围绕磁盘纯 `.md` 文件直接协作。
+2. **侧边栏与聚光灯胶囊负责指令、上下文与审阅，主画布负责阅读与结果验收**：用户既可在侧边栏多轮对话，也可在主画布呼出聚光灯胶囊针对当前 Markdown 段落或 HTML 视觉块一键发起语义快捷动作，在主画布实时看到落盘后的最终排版并按块决定 Accept 或 Reject。
+3. **默认 Agent 入口收口至设置页**：默认助手统一在**设置 → AI 助手**中切换（含内置助手配置、主力 CLI/App 探测与自定义 ACP 命令配置），对话输入栏仅保留当前助手的模型与访问权限选择以保持阅读界面极简。
 
 ---
 
@@ -24,7 +31,7 @@
 #[async_trait]
 pub trait AgentAdapter: Send + Sync {
     /// 适配器唯一标识与能力声明
-    fn id(&self) -> &'static str; // e.g. "claude-code", "codex", "opencode", "acp-custom"
+    fn id(&self) -> &'static str; // e.g. "builtin", "claude", "codex", "agy", "pi", "dsh", "tivano", "custom_acp"
     fn capabilities(&self) -> AdapterCapabilities;
 
     /// 在指定 Vault cwd 下启动或恢复会话进程
@@ -36,7 +43,7 @@ pub trait AgentAdapter: Send + Sync {
 }
 
 pub struct AdapterCapabilities {
-    pub protocol: TransportProtocol,     // AcpStdio | JsonRpcStdio | CliStreamJson
+    pub protocol: TransportProtocol,     // BuiltinHttp | AcpStdio | JsonRpcStdio | CliStreamJson
     pub supports_resume: bool,
     pub supports_permission_gate: bool,
     pub supports_model_switch: bool,
@@ -46,7 +53,7 @@ pub struct AdapterCapabilities {
 
 ### 2.2 前端规范化流式事件协议（`UnifiedAgentEvent`）
 
-无论底层是 Claude Code 的 `stream-json`、Codex 的 JSONL 事件流还是 OpenCode 的 ACP 事件，Rust `agent_bridge` 统一翻译为以下强类型事件，通过 Tauri 2 `ipc::Channel<UnifiedAgentEvent>` 低延迟推送到前端：
+无论底层是 `builtin_agent.rs` 的原生 HTTPS 流式与文档手术刀工具事件、本地主力后端（Claude Code (CLI)、Codex (CLI)、Agy (CLI)、pi (CLI)、DSH (CLI)、Tivano）的结构化事件流，还是 `自定义 ACP 助手` 的标准 ACP JSON-RPC 事件流，Rust `agent_bridge` 均统一翻译为以下强类型事件，通过 Tauri 2 `ipc::Channel<UnifiedAgentEvent>` 低延迟推送到前端：
 
 ```ts
 export type UnifiedAgentEvent =
@@ -70,14 +77,14 @@ sequenceDiagram
     participant UI as "Sidebar UI (TypeScript)"
     participant Bridge as "Rust agent_bridge (tokio)"
     participant Snaps as "Rust snapshots"
-    participant Agent as "Agent Subprocess (Claude/Codex/OpenCode)"
+    participant Agent as "Agent Backend (CLI / App / Custom ACP / Builtin)"
     participant Disk as "Vault .md"
 
     UI->>Bridge: sendTurn(prompt, contextItems)
     Bridge->>Snaps: capturePreTurnBaseline(openFiles & vaultHead)
-    Bridge->>Agent: stdin: ACP/JSON-RPC turn_request (含 cwd 与上下文)
+    Bridge->>Agent: stdin / HTTPS: turn_request (含 cwd 与上下文)
     loop 流式执行
-        Agent-->>Bridge: stdout NDJSON (thinking / text / tool_call)
+        Agent-->>Bridge: stdout NDJSON / HTTPS 流 (thinking / text / tool_call)
         Bridge-->>UI: Tauri Channel: UnifiedAgentEvent
         opt 工具写盘或请求权限
             Agent->>Disk: 修改目标 .md (或请求 permission_request)
@@ -89,13 +96,13 @@ sequenceDiagram
 ```
 
 ### 3.1 关键系统工程细节
-1. **macOS GUI 应用 `$PATH` 继承问题**：从 Finder / Launchpad 启动的 `.app` 进程默认 `PATH` 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，找不到 Homebrew (`/opt/homebrew/bin`)、nvm、cargo 或 `~/.local/bin` 下的 `claude` / `codex` / `opencode`。
+1. **macOS GUI 应用 `$PATH` 继承问题**：从 Finder / Launchpad 启动的 `.app` 进程默认 `PATH` 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，找不到 Homebrew (`/opt/homebrew/bin`)、nvm、cargo 或 `~/.local/bin` 下的 `claude` / `codex` / `agy` / `pi` / `dsh` / `tivano`。
    - **解法**：应用启动或首次探测适配器时，通过用户默认登录 Shell（`zsh -ilc 'echo $PATH'` 缓存一次，并补充常见标准路径 + 用户可覆盖的绝对可执行文件路径设置）解析 CLI 位置。
 2. **生命周期与孤儿进程清理**：
    - 使用 `tokio::process::Command` 设置 `kill_on_drop(true)`，并在 macOS 上将子进程纳入独立进程组（`setsid`/`setpgid`）；用户取消 Turn 或关闭 Vault 窗口时先发 `SIGINT`/`SIGTERM` 并在 1.5s 超时后 `SIGKILL` 整组清理，防止僵尸 Node/Python Agent 进程残留占内存。
-3. **ACP（Agent Client Protocol）优先策略**：
-   - 对原生支持或通过轻量 shim 支持 ACP（JSON-RPC 2.0 over stdio）的 Agent（如 OpenCode、Claude Code ACP、Codex ACP），优先走标准 ACP `session/new`、`session/prompt`、`session/update` 与 `fs/*` / `permission` 回调，减少脆弱的 CLI 终端输出正则解析。
-   - 降级适配层：对仅输出 NDJSON 流（如 `claude -p --output-format stream-json`）的模式，提供独立 parser 模块映射到同一套 `UnifiedAgentEvent`。
+3. **结构化 CLI 流与开放长尾 ACP 统一适配**：
+   - 针对本地主力桥接层的 6 个后端（Claude Code (CLI)、Codex (CLI)、Agy (CLI)、pi (CLI)、DSH (CLI) 与 Tivano），优先消费各 CLI 提供的结构化 NDJSON / JSONL / JSON-RPC 事件流，并通过独立 parser 映射到同一套 `UnifiedAgentEvent`，避免脆弱的终端文本正则解析。
+   - **自定义 ACP 助手（开放长尾扩展层）**：通过标准 ACP（Agent Client Protocol，JSON-RPC 2.0 over stdio）协议适配器，用户可在**设置 → AI 助手**中直接配置任意兼容 ACP 的本地 Agent 命令、参数与工作目录环境；该进程复用与内置 CLI 适配器完全相同的登录 `$PATH` 解析、进程组清理、Pre-Turn 快照与块级 Diff 审阅链路。
 
 ---
 
@@ -113,10 +120,22 @@ sequenceDiagram
 ### 4.1 透明上下文体验（Transparent Context UX）
 
 1. **动态锚点与显式引用的视觉区分**：动态 `active_doc` 锚点代表当前焦点文档（AI 按需读取全文），随标签页切换自动更新；显式注入的 `selection`、`html_block` 与 `@` 文件引用为固定上下文，在界面上与动态锚点明确区分，并始终展示来源文件名与行号范围（`path:startLine-endLine`）。
-2. **阅读面聚光灯胶囊（Spotlight Capsule）**：主画布内联呼出的提问胶囊明确标示正在引用当前活动文档，提交时直接延续当前 Vault 会话并更新 `active_doc` 锚点，不重置对话。
+2. **阅读面聚光灯胶囊（Spotlight Capsule）**：主画布内联呼出的提问胶囊明确标示正在引用当前活动文档与锁定目标块，提交时直接延续当前 Vault 会话并更新 `active_doc` 锚点，不重置对话。
 3. **已发送消息上下文标签**：用户消息发出后，气泡内保留紧凑的上下文标签（Context Tags），清晰记录该轮实际携带的文档、选区或 HTML 块来源，确保每轮交互可追溯。
 
-> **工程细节**：注入 `startLine..endLine` 与 `path` 后，Agent 无需盲目全文检索即可用文件工具直达对应行号，显著降低 Token 消耗与误改概率。
+### 4.2 聚光灯胶囊与划词工具条的双模式语义快捷动作
+
+为降低阅读审阅过程中的指令输入摩擦，主画布在**聚光灯胶囊（Spotlight Capsule）**与**划词浮动工具条**中提供上下文感知的**双模式语义快捷动作**，根据当前聚焦目标类型自动切换高相关预设，同时保留自由输入框承接自定义要求：
+
+| 目标模式 | 锁定上下文 | 典型语义快捷动作 | 底层落盘与验收契约 |
+| :--- | :--- | :--- | :--- |
+| **Markdown 段落模式（`prose`）** | 当前段落 / 划词选区的 `path:startLine-endLine` 与原文摘录 | 聚焦文字与信息表达优化：如**润色改写、精简提炼、翻译/解释**，以及将高密度说明、对比或流程**一键转为嵌入式 HTML 视觉块** | 延续当前 Vault 会话发送上下文指令；修改走字节保真局部写回（内置助手可调用 `surgical_edit` 或 `upsert_html_block`），未改动行零污染 |
+| **HTML 视觉块模式（`html`）** | 目标 HTML 块的 `path:startLine-endLine`、块边界标识与结构上下文 | 聚焦视觉卡片的语义迭代：如**优化视觉层级/重排版、微调数据或信息结构、适配阅读主题配色、转为纯 Markdown** | 仅定位并更新目标 HTML 块区间（内置助手走 `upsert_html_block` / `surgical_edit`），产出经 Shadow DOM 沙箱隔离渲染并进入块级 **Accept / Reject** 审阅 |
+
+- **划词直达与无重置续接**：在正文选中文本后，划词工具条既支持一键触发高频语义快捷动作，也可带入精确选区打开聚光灯胶囊补充说明；无论由划词工具条还是块级聚光灯触发，均直接续接当前 Vault 活跃会话并触发 Pre-AI-Turn 快照。
+- **遵循克制的产品边界**：HTML 视觉块的复杂版式迭代通过自然语言与语义快捷动作交由 AI 完成，页面本身仅保留无标签就地文本微调，不引入重型可视化拖拽或 CSS 属性面板。
+
+> **工程细节**：注入 `startLine..endLine` 与 `path` 后，无论外部 CLI/ACP Agent 还是内置助手均可直达目标行号或 HTML 块边界，显著降低 Token 消耗与误改概率。
 
 ---
 
@@ -138,16 +157,29 @@ Turn 结束后（或单个文件变更落盘后），Rust `snapshots::diff` 将 
 
 ---
 
-## 6. 可选低延迟直连 API 微编辑通道（Direct-API Micro-Edit Lane）
+## 6. BeRead 内置微内核助手契约（`builtin_agent.rs`）
 
-完整 Agent CLI（启动子进程 + 加载系统提示词 + 多轮工具调用）通常有 2–8 秒首字/改写延迟，适合「调研 Vault 并生成一篇图文并茂报告」的重任务；但对于轻量级动作（如选中一段话「润色语气」、或点击 HTML 卡片「把这 4 条指标翻成英文」），CLI 链路过重。
+对于尚未安装本地编码 CLI、或希望以最低配置门槛完成文档审阅与改稿的用户，BeRead 在 Rust 后端内置了轻量级文档微内核助手（`src-tauri/src/builtin_agent.rs`）。它通过 `agent_bridge` 与外部 CLI / 自定义 ACP 共享完全一致的 `UnifiedAgentEvent` 流式协议、Pre-AI-Turn 快照与块级 Diff 审阅工作流，无需启动任何外部子进程即可开箱工作。
 
-因此 BeRead 设计一条**可选、显式区分的辅助快速通道（Direct-API Micro-Edit Lane）**：
-- **触发入口**：局部快捷动作（Inline Quick Edit `Cmd+K` / 右键「快速微调」）或侧边栏切换为 `Fast Lane`。
-- **实现机制**：由 Rust `agent_bridge::direct_lane` 直接使用 `reqwest` 发起流式 HTTPS 请求至用户配置的 BYOK Endpoint（Anthropic Messages / OpenAI Responses / 本地 Ollama）。密钥存于 macOS Keychain，前端不可见。
-- **严格隔离约束**：
-  1. Direct Lane **无任何文件系统/Shell 工具权限**，只能接收当前选区或单个 HTML 块源码，流式返回替换后的新片段。
-  2. 产出结果同样经过 **Block Diff Accept / Reject** 预览确认后才走 `fs::surgical` 写盘，不与 Agent CLI 混用权限边界。
+### 6.1 三种无锁定模型接入方式
+1. **OpenRouter OAuth PKCE 一键授权**：在**设置 → AI 助手**中通过标准 OAuth 2.0 PKCE 流程完成浏览器授权并自动换取密钥，零手工粘贴即可按需切换多家模型。
+2. **标准 BYOK API Key**：支持用户自备 API Key、Base URL 与模型标识（兼容主流 OpenAI / Anthropic 协议端点），直接走 Rust 原生流式 HTTPS 请求。
+3. **本地 Ollama**：直连本地 Ollama 服务端点，无须云端密钥即可运行本地开源模型，保障完全离线与隐私可控。
+
+### 6.2 4 个受限文档手术刀工具（Restricted Document Scalpel Tools）
+`builtin_agent.rs` 采用最小权限微内核设计，仅向模型暴露 4 个面向 Markdown 文档协作的受限工具，所有路径参数均强制通过 Rust `fs::vault` 沙箱校验，所有写入均复用 `fs::surgical` 字节保真写回与自写抑制：
+
+| 工具名 | 权限范围 | 能力与工程约束 |
+| :--- | :--- | :--- |
+| `read_doc` | 只读（Vault 沙箱内） | 读取当前 Vault 内指定 `.md` 文件（支持按行号范围分页读取），供模型精确核对上下文。 |
+| `search_vault` | 只读（Vault 沙箱内） | 在当前 Vault 范围内检索文档名称或文本内容匹配行，返回相对路径、行号与上下文片段。 |
+| `surgical_edit` | 字节保真局部写 | 对目标 `.md` 文件的指定精确文本/行区间执行外科手术式替换；校验基准哈希防覆盖外部改动，未触及行、Frontmatter 与缩进保持字节级不变。 |
+| `upsert_html_block` | HTML 块级局部写 | 在目标 `.md` 指定位置插入新的嵌入式 HTML 视觉块，或按精确块边界原地更新既有 HTML 块，保持周围 Markdown 字节级零污染，产出由 Shadow DOM 沙箱隔离渲染。 |
+
+### 6.3 安全、凭证与权限硬约束
+1. **绝不开放任意 Shell 执行**：内置微内核不提供终端命令执行工具，亦不允许读取或修改当前 Vault 根目录之外的文件；需要通用终端/代码库能力时由用户显式切换至本地 CLI / 自定义 ACP 助手。
+2. **凭证仅存本地 `0600` 文件、永不进 Vault**：OpenRouter OAuth PKCE 换取的密钥与 BYOK API Key 仅持久化在本地应用数据目录（`app_support_dir()`，如 macOS `~/Library/Application Support/BeRead[ Dev]/`）下权限严格限定为 `0600` 的配置文件中，**永不写入 Vault 目录**，避免随 Git、iCloud 或 S3/R2 同步泄露。
+3. **统一的快照与审阅安全网**：内置助手每次 Turn 同样受单轮并发护栏约束，自动创建 Pre-AI-Turn 快照，写入结果通过统一事件流触发画布与侧边栏的块级 **Accept / Reject** 与一键整轮回滚。
 
 ---
 
@@ -161,10 +193,11 @@ Turn 结束后（或单个文件变更落盘后），Rust `snapshots::diff` 将 
 - **轻量多会话入口**：侧边栏保持聚焦的单线程视图；顶部提供 **History** 下拉菜单（展示会话标题、时间、所用模型及关联文档，支持按 **全部（All）** 与 **当前文档（Current Doc）** 筛选）与 **New Chat** 按钮。
 - **单轮并发护栏（Single Active Turn Guardrail）**：同一 Vault 内同时仅允许一个活跃 Turn 执行，防止多个并发会话同时修改磁盘 `.md` 文件或污染快照基准。
 
-### 7.3 对话中两级模型 / 提供商切换
-在对话进行中切换模型或提供商时**不清空当前 UI 与时间线**，按两级策略平滑接续：
-1. **同提供商切换模型**：继续复用现有 `externalSessionId`，在恢复会话时传入新模型参数（支持 Claude Code、Codex、Tivano），并在时间线中插入一条轻量内联提示。
-2. **跨提供商切换或原生会话过期**：保留完整可见历史并插入内联交接提示；在新提供商或新会话的**首个 Turn** 自动注入紧凑的 `beread_handoff` 摘要（提炼近期对话轮次与已读写文件清单），保证上下文连续。
+### 7.3 默认 Agent 切换入口与两级模型 / 提供商续接
+- **入口约束**：默认 Agent 统一在**设置 → AI 助手**中切换，对话输入栏仅保留当前助手的模型与访问权限选择以保持阅读界面极简。
+- **无损续接策略**：无论用户在对话输入栏切换当前助手的模型，还是前往**设置 → AI 助手**切换默认 Agent，均**不清空当前 UI 与时间线**，按两级策略平滑接续：
+  1. **同助手切换模型**：对于 `BeRead 内置助手` 及支持同会话切模型的本地后端（如 Claude Code (CLI)、Codex (CLI) 等），继续复用现有会话并在下轮请求中传入新模型参数；对于将外部会话绑定到启动模型的后端（如 Tivano），则释放旧 `externalSessionId` 并以新模型发起 `start_agent_session`，同时携带 `beread_handoff` 摘要续接，并在时间线中插入一条轻量内联提示。
+  2. **切换默认 Agent 或原生会话过期**：在设置页跨层切换默认助手（内置助手 / 本地 CLI 与 App / 自定义 ACP）或底层原生会话过期时，保留完整可见历史并插入内联交接提示；在新助手或新会话的**首个 Turn** 自动注入紧凑的 `beread_handoff` 摘要（提炼近期对话轮次与已读写文件清单），保证上下文连续。
 
 ### 7.4 本地持久化与重启恢复
 - **存储位置**：会话元数据与消息历史统一保存在 `app_support_dir()/sessions/`（macOS 为 `~/Library/Application Support/BeRead[ Dev]/sessions/`），不写入 Vault 目录，保持用户笔记库、Git 仓库与 iCloud 同步目录整洁。

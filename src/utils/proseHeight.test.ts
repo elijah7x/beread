@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CALLOUT_NAME_SET, MATH_FENCE_LANGS } from '../editor/syntaxSpecs';
 import { estimateProseHeight } from './proseHeight';
 
 describe('estimateProseHeight', () => {
@@ -292,5 +293,25 @@ describe('estimateProseHeight', () => {
 
     expect(height).toBeGreaterThan(0);
     expect(elapsed).toBeLessThan(500);
+  });
+
+  it('recognizes all shared CALLOUT_NAME_SET names and MATH_FENCE_LANGS fences', () => {
+    const noteCollapsed = estimateProseHeight('> [!note]-\n> hidden line 1\n> hidden line 2');
+    for (const name of CALLOUT_NAME_SET) {
+      const collapsed = estimateProseHeight(`> [!${name}]-\n> hidden line 1\n> hidden line 2`);
+      const expanded = estimateProseHeight(`> [!${name}]+\n> visible line 1\n> visible line 2`);
+      expect(collapsed).toBeCloseTo(noteCollapsed, 2);
+      expect(expanded).toBeGreaterThan(collapsed);
+    }
+
+    const mathHeight = estimateProseHeight('```math\na + b = c\n```');
+    const plainCodeHeight = estimateProseHeight('```ts\na + b = c\n```');
+    expect(mathHeight).not.toBeCloseTo(plainCodeHeight, 2);
+    for (const lang of MATH_FENCE_LANGS) {
+      expect(estimateProseHeight(`\`\`\`${lang}\na + b = c\n\`\`\``)).toBeCloseTo(
+        mathHeight,
+        2
+      );
+    }
   });
 });

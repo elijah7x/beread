@@ -22,8 +22,11 @@ BeRead 围绕这一新循环而设计：提供安静舒朗的阅读排版、与�
 
 1. **优雅的 Markdown 与无标签 HTML 块就地编辑**
    支持常规 Markdown 与 Shadow DOM 隔离的嵌入式 HTML 视觉块（对比卡片、结构化简报、重点提示等）。点击渲染后的块内文字即可直接修改措辞，而不会瞬间坍缩成满屏源码标签。
-2. **类 Claudian 的 AI Agent 侧边栏**
-   提供原生集成的侧边协作面板，通过与供应商无关的统一协议桥接本地 CLI / ACP Agent（如 Claude Code、Codex、OpenCode），围绕当前文档与选区直接对话改稿。
+2. **类 Claudian 的 AI Agent 侧边栏（三层无锁定接入体系）**
+   提供原生集成的侧边协作面板与画布内聚光灯胶囊，通过 Rust 统一、供应商无关的协议同时支持三层 AI 接入：
+   - **零门槛内置层**：**BeRead 内置助手**（Rust 原生流式 HTTPS 微内核 + 4 个受限文档手术刀工具 `read_doc`/`search_vault`/`surgical_edit`/`upsert_html_block`，支持 OpenRouter OAuth PKCE 一键授权、标准 BYOK API Key 与本地 Ollama；密钥仅存本地应用数据目录 `0600` 文件、永不进入 Vault、绝不开放任意 Shell 执行）。
+   - **本地主力 CLI / App 桥接层**：`Claude Code (CLI)`、`Codex (CLI)`、`Agy (CLI)`、`pi (CLI)`、`DSH (CLI)` 与 `Tivano`。
+   - **开放长尾扩展层**：**自定义 ACP 助手**（任意兼容 Agent Client Protocol JSON-RPC over stdio 的本地 Agent 命令）。
 3. **视觉克制与阅读人体工学**
    从 `quiet-md` 的极简阅读理念中汲取灵感：克制的界面镀层、舒适的栏宽与行距、清晰的排版层级，让工具退居幕后，让内容成为绝对主角。
 4. **Local-First 纯 `.md` 与渐进式用户自有同步**

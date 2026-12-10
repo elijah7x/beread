@@ -18,9 +18,13 @@ import {
   hydrateRichMediaElement,
   hydrateRichMediaInContainer,
   parseMediaEmbedMeta,
+  peekCachedKatex,
+  peekCachedMermaid,
+  renderKatexToHtml,
   renderMermaidToSvg,
   scopeSvgIds,
   stripMediaUrlHash,
+  tryHydrateRichMediaElementSync,
 } from './richMedia';
 
 function extractAllIds(svg: string): string[] {
@@ -363,5 +367,90 @@ describe('media helpers', () => {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
     }
+  });
+
+  it('supports LruCache delete and clear operations', () => {
+    const cache = new LruCache<string, number>(3);
+    cache.set('x', 10);
+    cache.set('y', 20);
+    expect(cache.delete('x')).toBe(true);
+    expect(cache.delete('x')).toBe(false);
+    expect(cache.get('x')).toBeUndefined();
+    expect(cache.get('y')).toBe(20);
+    cache.clear();
+    expect(cache.get('y')).toBeUndefined();
+  });
+});
+
+describe('synchronous rich media cache peek and hydration', () => {
+  beforeEach(() => {
+    mermaidMock.initialize.mockClear();
+    mermaidMock.render.mockClear();
+  });
+
+  it('peeks warmed KaTeX entries and hydrates pending math elements synchronously', async () => {
+    const tex = 'x^2 + y^2 = z^2';
+    expect(peekCachedKatex(tex, false)).toBeUndefined();
+
+    const pendingEl = document.createElement('span');
+    pendingEl.className = 'beread-math-inline beread-math-pending';
+    pendingEl.setAttribute('data-math-src', tex);
+    pendingEl.setAttribute('data-math-display', 'false');
+    expect(tryHydrateRichMediaElementSync(pendingEl, 'light')).toBe(false);
+    expect(pendingEl.classList.contains('beread-math-pending')).toBe(true);
+
+    const rendered = await renderKatexToHtml(tex, false);
+    expect(rendered.error).toBeUndefined();
+    expect(rendered.html).toContain('katex');
+
+    const peeked = peekCachedKatex(tex, false);
+    expect(peeked).toEqual(rendered);
+    expect(peekCachedKatex(tex, true)).toBeUndefined();
+
+    expect(tryHydrateRichMediaElementSync(pendingEl, 'light')).toBe(true);
+    expect(pendingEl.classList.contains('beread-math-pending')).toBe(false);
+    expect(pendingEl.classList.contains('beread-math-rendered')).toBe(true);
+    expect(pendingEl.innerHTML).toContain('katex');
+  });
+
+  it('peeks warmed Mermaid entries with uniquely scoped SVG IDs and hydrates synchronously', async () => {
+    mermaidMock.render.mockImplementation(async (id: string) => ({
+      svg: `<svg id="${id}"><defs><marker id="arr-${id}"></marker></defs><path marker-end="url(#arr-${id})"></path></svg>`,
+    }));
+
+    const code = 'graph TD; SyncA-->SyncB;';
+    expect(peekCachedMermaid(code, 'light')).toBeUndefined();
+
+    const el1 = document.createElement('div');
+    el1.className = 'beread-mermaid-block beread-mermaid-pending';
+    el1.setAttribute('data-mermaid-src', encodeURIComponent(code));
+    expect(tryHydrateRichMediaElementSync(el1, 'light')).toBe(false);
+
+    await renderMermaidToSvg(code, 'light');
+    expect(mermaidMock.render).toHaveBeenCalledTimes(1);
+
+    const peekA = peekCachedMermaid(code, 'light');
+    const peekB = peekCachedMermaid(code, 'light');
+    expect(peekA?.svg).toBeTruthy();
+    expect(peekB?.svg).toBeTruthy();
+    expect(extractAllIds(peekA!.svg)).not.toEqual(extractAllIds(peekB!.svg));
+    expect(peekCachedMermaid(code, 'dark')).toBeUndefined();
+
+    expect(tryHydrateRichMediaElementSync(el1, 'light')).toBe(true);
+    expect(el1.classList.contains('beread-mermaid-pending')).toBe(false);
+    expect(el1.classList.contains('beread-mermaid-rendered')).toBe(true);
+    expect(el1.getAttribute('data-mermaid-theme')).toBe('light');
+
+    const el2 = document.createElement('div');
+    el2.className = 'beread-mermaid-block beread-mermaid-pending';
+    el2.setAttribute('data-mermaid-src', encodeURIComponent(code));
+    expect(tryHydrateRichMediaElementSync(el2, 'light')).toBe(true);
+
+    // Every sync hydration gets disjoint SVG IDs and never re-invokes mermaid.render
+    expect(extractAllIds(el1.innerHTML)).not.toEqual(extractAllIds(el2.innerHTML));
+    expect(mermaidMock.render).toHaveBeenCalledTimes(1);
+
+    // Theme mismatch misses sync cache until dark theme is warmed
+    expect(tryHydrateRichMediaElementSync(el1, 'dark')).toBe(false);
   });
 });

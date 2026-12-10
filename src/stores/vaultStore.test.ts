@@ -41,6 +41,7 @@ vi.mock('../services/bridge', () => ({
   s3LockE2eeVault: vi.fn(),
   s3ChangeE2eePassphrase: vi.fn(),
   s3MigrateVaultToE2ee: vi.fn(),
+  s3CleanupLegacyPlaintext: vi.fn(),
   pickVaultFolder: vi.fn(),
   pickLocalVaultOrFiles: vi.fn(),
   isTauriRuntime: vi.fn(),
@@ -4799,6 +4800,115 @@ describe('vaultStore P0 and P1 actions', () => {
       else expect(useVaultStore.getState().statusMessage).toContain('解锁');
       await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
       expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+      expect(bridge.s3GetVaultStatus).toHaveBeenCalledWith(VAULT_ROOT);
+    } finally {
+      clearLocalTreeMutationsForTest();
+      vi.useRealTimers();
+    }
+  });
+
+  it('handles E2EE_MIGRATION_FOLLOWED_LOCKED even when silent, refreshes new prefix, stops auto-sync, and clears notice on dismiss or unlock', async () => {
+    vi.useFakeTimers();
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().setViewMode('source');
+      useVaultStore.setState({
+        vaultSyncConfigs: { [VAULT_ROOT]: { mode: 's3' } },
+        statusMessage: null,
+        s3Statuses: {
+          [VAULT_ROOT]: {
+            configured: true,
+            provider: 'cloudflare-r2',
+            bucket: 'notes',
+            prefix: 'beread/notes/',
+            autoSyncEnabled: true,
+            encryptionMode: 'standard',
+            e2eeUnlocked: true,
+            phase: 'synced',
+            lastSyncedAtMs: 1700000000000,
+            trackedFileCount: 3,
+            lastSummary: '已同步',
+            lastError: null,
+          },
+        },
+      });
+
+      vi.mocked(bridge.s3SyncVault).mockRejectedValueOnce({
+        code: 'E2EE_MIGRATION_FOLLOWED_LOCKED',
+        message: 'remote migrated to e2ee',
+      });
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValueOnce({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes',
+        prefix: 'beread/notes-e2ee/',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000000000,
+        trackedFileCount: 3,
+        encryptionMode: 'e2ee',
+        e2eeUnlocked: false,
+      });
+
+      const res = await useVaultStore
+        .getState()
+        .syncVaultS3(VAULT_ROOT, { silent: true });
+      expect(res).toBeNull();
+      expect(useVaultStore.getState().statusMessage).toBe(
+        '该工作库已在其他设备升级为端到端加密，请输入加密密码完成解锁'
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.s3GetVaultStatus).toHaveBeenCalledWith(VAULT_ROOT);
+      expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]).toMatchObject({
+        encryptionMode: 'e2ee',
+        e2eeUnlocked: false,
+        phase: 'idle',
+        lastError: null,
+        prefix: 'beread/notes-e2ee/',
+        migrationFollowedNotice: true,
+      });
+
+      // Local edits must not schedule S3 auto-sync while locked
+      useVaultStore.getState().updateContentFromEditor('# A\nEdited while locked');
+      await useVaultStore.getState().saveActiveDocument();
+      await vi.advanceTimersByTimeAsync(S3_AUTO_SYNC_DEBOUNCE_MS * 3);
+      expect(bridge.s3SyncVault).toHaveBeenCalledTimes(1);
+
+      // User dismisses migration banner -> notice clears while vault stays locked
+      useVaultStore.getState().dismissS3MigrationNotice(VAULT_ROOT);
+      expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]).toMatchObject({
+        encryptionMode: 'e2ee',
+        e2eeUnlocked: false,
+        migrationFollowedNotice: false,
+      });
+
+      // Re-arm notice and confirm unlocking via refreshed status clears migrationFollowedNotice
+      useVaultStore.setState((state) => ({
+        s3Statuses: {
+          ...state.s3Statuses,
+          [VAULT_ROOT]: {
+            ...state.s3Statuses[VAULT_ROOT],
+            migrationFollowedNotice: true,
+          },
+        },
+      }));
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValueOnce({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes',
+        prefix: 'beread/notes-e2ee/',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000000000,
+        trackedFileCount: 3,
+        encryptionMode: 'e2ee',
+        e2eeUnlocked: true,
+      });
+      await useVaultStore.getState().refreshS3VaultStatus(VAULT_ROOT);
+      expect(useVaultStore.getState().s3Statuses[VAULT_ROOT]).toMatchObject({
+        encryptionMode: 'e2ee',
+        e2eeUnlocked: true,
+        migrationFollowedNotice: false,
+      });
     } finally {
       clearLocalTreeMutationsForTest();
       vi.useRealTimers();
@@ -5846,5 +5956,310 @@ describe('vaultStore P0 and P1 actions', () => {
     expect(useVaultStore.getState().openTabs).toContain(THIRD_VAULT_DOC);
     expect(useVaultStore.getState().openTabs).toContain(EXT_DOC_BG);
     expect(useVaultStore.getState().activePath).toBe(EXT_DOC_BG);
+  });
+
+  it('syncVaultS3 serializes modified-tab reload behind an in-flight per-path write, preserves concurrent dirty edits as conflict, and keeps live pageWidth without frontmatter', async () => {
+    try {
+      const htmlDoc = '<div>Hello</div>\n';
+      diskFiles.set(FILE_A, { content: htmlDoc, sha256: nextSha('a-s3-init') });
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().setVaultSyncMode(VAULT_ROOT, 's3');
+
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: true,
+        lastSyncedAtMs: 1700000900000,
+        trackedFileCount: 3,
+      });
+
+      // Part 1: Serialize S3 reload behind an in-flight applyHtmlBlockPatch on FILE_A
+      let resolveSync1!: (
+        res: Awaited<ReturnType<typeof bridge.s3SyncVault>>
+      ) => void;
+      let markSync1Started!: () => void;
+      const sync1Started = new Promise<void>((resolve) => {
+        markSync1Started = resolve;
+      });
+      vi.mocked(bridge.s3SyncVault).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSync1 = resolve;
+            markSync1Started();
+          })
+      );
+
+      const sync1Promise = useVaultStore
+        .getState()
+        .syncVaultS3(VAULT_ROOT, { silent: true });
+      await sync1Started;
+
+      // Start an in-flight HTML block patch occupying FILE_A's per-path serial queue
+      let resolvePatch!: (res: { path: string; sha256: string }) => void;
+      let markPatchStarted!: () => void;
+      const patchStarted = new Promise<void>((resolve) => {
+        markPatchStarted = resolve;
+      });
+      vi.mocked(bridge.patchDocumentBytes).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolvePatch = resolve;
+            markPatchStarted();
+          })
+      );
+
+      const patchPromise = useVaultStore.getState().applyHtmlBlockPatch(
+        {
+          filePath: FILE_A,
+          startByte: 5,
+          endByte: 10,
+          expectedOldUtf8: 'Hello',
+          newUtf8: 'World',
+        },
+        'Edit div during S3 sync'
+      );
+      await patchStarted;
+
+      // User also makes a concurrent dirty edit outside the patched slice while patch is in flight
+      useVaultStore
+        .getState()
+        .updateContentFromEditor('<div>Hello</div>\nConcurrent local draft\n');
+
+      // S3 finishes and reports FILE_A modified on disk with a remote revision
+      const s3RemoteSha = nextSha('a-s3-remote');
+      diskFiles.set(FILE_A, {
+        content: '<div>Remote S3</div>\n',
+        sha256: s3RemoteSha,
+      });
+      vi.mocked(bridge.readDocument).mockClear();
+
+      resolveSync1({
+        uploadedCount: 0,
+        downloadedCount: 1,
+        deletedLocalCount: 0,
+        deletedRemoteCount: 0,
+        conflictCount: 0,
+        conflictPaths: [],
+        modifiedLocalPaths: ['a.md'],
+        modifiedLocalShas: { 'a.md': s3RemoteSha },
+        deletedLocalPaths: [],
+        lastSyncedAtMs: 1700000900000,
+        summary: 'Downloaded a.md',
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      // Reload read MUST wait behind the in-flight applyHtmlBlockPatch on FILE_A
+      expect(bridge.readDocument).not.toHaveBeenCalled();
+
+      // Release the in-flight patch -> leaves FILE_A dirty with patched + concurrent draft
+      resolvePatch({ path: FILE_A, sha256: nextSha('a-patched-inflight') });
+      await Promise.all([patchPromise, sync1Promise]);
+
+      expect(bridge.readDocument).toHaveBeenCalledWith(FILE_A);
+      const afterPart1 = useVaultStore.getState();
+      // Concurrent dirty edit was preserved and surfaced as externalConflict instead of clobbered
+      expect(afterPart1.content).toBe('<div>World</div>\nConcurrent local draft\n');
+      expect(afterPart1.isDirty).toBe(true);
+      expect(afterPart1.hasAnyDirtyTab).toBe(true);
+      expect(afterPart1.externalConflict).toEqual({
+        diskContent: '<div>Remote S3</div>\n',
+      });
+      expect(afterPart1.tabDocs[FILE_A]?.externalConflict).toEqual({
+        diskContent: '<div>Remote S3</div>\n',
+      });
+
+      // Part 2: Clean S3 reload preserves live state.pageWidth when synced doc has no frontmatter width
+      await useVaultStore.getState().resolveExternalConflict('reload');
+      expect(useVaultStore.getState().isDirty).toBe(false);
+      expect(useVaultStore.getState().externalConflict).toBeNull();
+      useVaultStore.getState().setPageWidth('standard');
+      expect(useVaultStore.getState().pageWidth).toBe('standard');
+
+      const s3CleanSha = nextSha('a-s3-clean');
+      const syncedNoFrontmatter = '# A\nSynced without frontmatter width\n';
+      diskFiles.set(FILE_A, { content: syncedNoFrontmatter, sha256: s3CleanSha });
+
+      vi.mocked(bridge.s3SyncVault).mockResolvedValueOnce({
+        uploadedCount: 0,
+        downloadedCount: 1,
+        deletedLocalCount: 0,
+        deletedRemoteCount: 0,
+        conflictCount: 0,
+        conflictPaths: [],
+        modifiedLocalPaths: ['a.md'],
+        modifiedLocalShas: { 'a.md': s3CleanSha },
+        deletedLocalPaths: [],
+        lastSyncedAtMs: 1700000905000,
+        summary: 'Downloaded clean a.md',
+      });
+
+      let resolveReloadRead!: (doc: {
+        path: string;
+        content: string;
+        sha256: string;
+      }) => void;
+      let markReloadReadStarted!: () => void;
+      const reloadReadStarted = new Promise<void>((resolve) => {
+        markReloadReadStarted = resolve;
+      });
+      vi.mocked(bridge.readDocument).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveReloadRead = resolve;
+            markReloadReadStarted();
+          })
+      );
+
+      const sync2Promise = useVaultStore
+        .getState()
+        .syncVaultS3(VAULT_ROOT, { silent: true });
+      await reloadReadStarted;
+
+      // User changes pageWidth to 'full' while S3 reload readDocument is in flight
+      useVaultStore.getState().setPageWidth('full');
+      expect(useVaultStore.getState().pageWidth).toBe('full');
+
+      resolveReloadRead({
+        path: FILE_A,
+        content: syncedNoFrontmatter,
+        sha256: s3CleanSha,
+      });
+      await sync2Promise;
+
+      const afterPart2 = useVaultStore.getState();
+      expect(afterPart2.content).toBe(syncedNoFrontmatter);
+      expect(afterPart2.isDirty).toBe(false);
+      expect(afterPart2.pageWidth).toBe('full');
+      expect(afterPart2.tabDocs[FILE_A]?.pageWidth).toBe('full');
+    } finally {
+      clearLocalTreeMutationsForTest();
+    }
+  });
+
+  it('syncVaultS3 prunes fileViewModes and per-path editor caches when clean open tabs are deleted locally by sync', async () => {
+    try {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().setViewMode('edit');
+      setTabEditorViewState(FILE_A, {
+        scrollTop: 80,
+        selectionAnchor: 2,
+        selectionHead: 2,
+      });
+
+      await useVaultStore.getState().selectFile(FILE_B, { newTab: true });
+      useVaultStore.getState().setViewMode('source');
+      setTabEditorViewState(FILE_B, {
+        scrollTop: 140,
+        selectionAnchor: 5,
+        selectionHead: 5,
+      });
+
+      await useVaultStore.getState().selectFile(FILE_C, { newTab: true });
+      useVaultStore.getState().setViewMode('split');
+      setTabEditorViewState(FILE_C, {
+        scrollTop: 220,
+        selectionAnchor: 8,
+        selectionHead: 8,
+      });
+
+      useVaultStore.getState().setVaultSyncMode(VAULT_ROOT, 's3');
+      vi.mocked(bridge.s3GetVaultStatus).mockResolvedValue({
+        configured: true,
+        provider: 'cloudflare-r2',
+        bucket: 'notes-bucket',
+        prefix: '',
+        autoSyncEnabled: false,
+        lastSyncedAtMs: 1700001000000,
+        trackedFileCount: 2,
+      });
+
+      // 1. Delete clean background tab FILE_A (!activeWasRemoved branch)
+      diskFiles.delete(FILE_A);
+      mockTree = [
+        { name: 'b.md', path: FILE_B, isDir: false, isMarkdown: true },
+        { name: 'c.md', path: FILE_C, isDir: false, isMarkdown: true },
+      ];
+      vi.mocked(bridge.s3SyncVault).mockResolvedValueOnce({
+        uploadedCount: 0,
+        downloadedCount: 0,
+        deletedLocalCount: 1,
+        deletedRemoteCount: 0,
+        conflictCount: 0,
+        conflictPaths: [],
+        modifiedLocalPaths: [],
+        deletedLocalPaths: ['a.md'],
+        lastSyncedAtMs: 1700001000000,
+        summary: 'Deleted a.md',
+      });
+
+      await useVaultStore.getState().syncVaultS3(VAULT_ROOT, { silent: true });
+
+      const afterBgDelete = useVaultStore.getState();
+      expect(afterBgDelete.activePath).toBe(FILE_C);
+      expect(afterBgDelete.openTabs).toEqual([FILE_B, FILE_C]);
+      expect(afterBgDelete.tabDocs[FILE_A]).toBeUndefined();
+      expect(afterBgDelete.fileViewModes[FILE_A]).toBeUndefined();
+      expect(afterBgDelete.fileViewModes[FILE_B]).toBe('source');
+      expect(afterBgDelete.fileViewModes[FILE_C]).toBe('split');
+      expect(getTabEditorViewState(FILE_A)).toBeUndefined();
+      expect(getTabEditorViewState(FILE_B)).toEqual({
+        scrollTop: 140,
+        selectionAnchor: 5,
+        selectionHead: 5,
+      });
+
+      flushPrefsForTest();
+      const persistedAfterBg = JSON.parse(
+        ensureLocalStorage().getItem('beread.prefs.v1') || '{}'
+      ) as { fileViewModes?: Record<string, string> };
+      expect(persistedAfterBg.fileViewModes?.[FILE_A]).toBeUndefined();
+      expect(persistedAfterBg.fileViewModes?.[FILE_B]).toBe('source');
+      expect(persistedAfterBg.fileViewModes?.[FILE_C]).toBe('split');
+
+      // 2. Delete clean active tab FILE_C (activeWasRemoved branch)
+      diskFiles.delete(FILE_C);
+      mockTree = [
+        { name: 'b.md', path: FILE_B, isDir: false, isMarkdown: true },
+      ];
+      vi.mocked(bridge.s3SyncVault).mockResolvedValueOnce({
+        uploadedCount: 0,
+        downloadedCount: 0,
+        deletedLocalCount: 1,
+        deletedRemoteCount: 0,
+        conflictCount: 0,
+        conflictPaths: [],
+        modifiedLocalPaths: [],
+        deletedLocalPaths: ['c.md'],
+        lastSyncedAtMs: 1700001005000,
+        summary: 'Deleted c.md',
+      });
+
+      await useVaultStore.getState().syncVaultS3(VAULT_ROOT, { silent: true });
+
+      const afterActiveDelete = useVaultStore.getState();
+      expect(afterActiveDelete.activePath).toBe(FILE_B);
+      expect(afterActiveDelete.viewMode).toBe('source');
+      expect(afterActiveDelete.openTabs).toEqual([FILE_B]);
+      expect(afterActiveDelete.tabDocs[FILE_C]).toBeUndefined();
+      expect(afterActiveDelete.fileViewModes[FILE_C]).toBeUndefined();
+      expect(afterActiveDelete.fileViewModes[FILE_B]).toBe('source');
+      expect(getTabEditorViewState(FILE_C)).toBeUndefined();
+      expect(getTabEditorViewState(FILE_B)).toEqual({
+        scrollTop: 140,
+        selectionAnchor: 5,
+        selectionHead: 5,
+      });
+
+      flushPrefsForTest();
+      const persistedAfterActive = JSON.parse(
+        ensureLocalStorage().getItem('beread.prefs.v1') || '{}'
+      ) as { fileViewModes?: Record<string, string> };
+      expect(persistedAfterActive.fileViewModes?.[FILE_C]).toBeUndefined();
+      expect(persistedAfterActive.fileViewModes?.[FILE_B]).toBe('source');
+    } finally {
+      clearLocalTreeMutationsForTest();
+    }
   });
 });

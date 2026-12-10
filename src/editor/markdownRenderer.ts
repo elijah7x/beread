@@ -1,14 +1,31 @@
 import MarkdownIt from 'markdown-it';
-import DOMPurify from 'dompurify';
 import hljs, {
   ensureHljsLanguage,
+  highlightCodeHtmlCached,
   isSupportedHljsLanguage,
   normalizeHljsLanguage,
 } from './hljs';
+import { extractFrontmatterMeta } from './frontmatter';
 import {
-  FRONTMATTER_RE,
-  extractFrontmatterMeta,
-} from './frontmatter';
+  BRACKET_INLINE_FIELD_RE,
+  CALLOUT_HEADER_RE,
+  CALLOUT_TYPES,
+  LINE_INLINE_FIELD_RE,
+  MATH_FENCE_LANGS,
+  PAREN_INLINE_FIELD_RE,
+  TAG_BODY_RE,
+  TAG_HAS_NON_DIGIT_RE,
+  TAG_PRECEDING_RE,
+  TAG_PRIORITY_RE,
+  isValidInlineFieldKey,
+  renderCalloutIconSvg,
+  stripLeadingFrontmatterBlock,
+} from './syntaxSpecs';
+import {
+  enhanceAbbrHtml,
+  isSafeMarkdownUrl,
+  sanitizeMarkdownHtml,
+} from './sanitization';
 import {
   createHeadingSlugger,
   extractPathBasename,
@@ -29,7 +46,7 @@ import {
   type ParsedMediaEmbedMeta,
 } from './richMedia';
 
-export { extractFrontmatterMeta };
+export { extractFrontmatterMeta, isSafeMarkdownUrl, sanitizeMarkdownHtml };
 
 export type MarkdownReferenceMap = Record<string, { title: string; href: string }>;
 export type MarkdownFootnoteMap = Record<string, { label: string; content: string }>;
@@ -96,47 +113,11 @@ interface MarkdownRenderEnv {
   trustedPdfSlots?: Array<{ slotId: string; html: string }>;
 }
 
-type CalloutTone =
-  | 'note' | 'info' | 'abstract' | 'tip' | 'success'
-  | 'question' | 'warning' | 'important' | 'danger' | 'example' | 'quote';
-
-interface CalloutMeta { label: string; tone: CalloutTone; }
-
-const CALLOUT_TYPES: Record<string, CalloutMeta> = Object.fromEntries(
-  ([
-    ['note', 'Note', 'note'], ['info', 'Info', 'info'], ['todo', 'Todo', 'info'],
-    ['abstract', 'Abstract', 'abstract'], ['summary', 'Summary', 'abstract'], ['tldr', 'TL;DR', 'abstract'],
-    ['tip', 'Tip', 'tip'], ['hint', 'Hint', 'tip'],
-    ['success', 'Success', 'success'], ['check', 'Check', 'success'], ['done', 'Done', 'success'],
-    ['question', 'Question', 'question'], ['help', 'Help', 'question'], ['faq', 'FAQ', 'question'],
-    ['warning', 'Warning', 'warning'], ['attention', 'Attention', 'warning'],
-    ['important', 'Important', 'important'],
-    ['caution', 'Caution', 'danger'], ['fail', 'Fail', 'danger'], ['failure', 'Failure', 'danger'],
-    ['missing', 'Missing', 'danger'], ['danger', 'Danger', 'danger'], ['error', 'Error', 'danger'], ['bug', 'Bug', 'danger'],
-    ['example', 'Example', 'example'], ['quote', 'Quote', 'quote'], ['cite', 'Cite', 'quote'],
-  ] as const).map(([k, label, tone]): [string, CalloutMeta] => [k, { label, tone }])
-);
-
-const CALLOUT_HEADER_RE = new RegExp(
-  `^\\[!(${Object.keys(CALLOUT_TYPES).sort((a, b) => b.length - a.length).join('|')})\\]([+-])?(?:[ \\t]+|$)`,
-  'i'
-);
-
-const MATH_FENCE_LANGS = new Set(['math', 'latex', 'tex', 'katex']);
 const RELATIVE_URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
-const SAFE_URL_SCHEME_RE = /^(?:https?:\/\/|asset:\/\/|mailto:|tel:|file:\/\/\/|file:\/\/localhost\/)/i;
 const FILE_SCHEME_CONTROL_RE = /[\u0000-\u0020\u007F]+/g;
 const FILE_SCHEME_RE = /^file:/i;
 const HTTP_URL_RE = /^https?:\/\//i;
 const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
-const ABBR_TAG_TEST_RE = /<abbr\b/i;
-const ABBR_TAG_RE = /<abbr\b([^>]*)>/gi;
-const ABBR_TITLE_ATTR_RE = /\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
-const ABBR_CLASS_ATTR_RE = /\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
-const ABBR_CLASS_REPLACE_RE = /\bclass\s*=\s*(?:"[^"]*"|'[^']*')/i;
-const ABBR_DATA_TOOLTIP_RE = /\bdata-tooltip\s*=/i;
-const ABBR_ARIA_LABEL_RE = /\baria-label\s*=/i;
-const ABBR_TABINDEX_RE = /\btabindex\s*=/i;
 const INLINE_IMG_TEST_RE = /<img\b/i;
 const INLINE_IMG_SRC_RE = /(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2/gi;
 const TABLE_ALIGN_STYLE_RE = /text-align\s*:\s*(left|center|right)/i;
@@ -150,7 +131,6 @@ const FOOTNOTE_DEDENT_RE = /^(?:\t| {1,4})/;
 const TASK_LIST_PREFIX_RE = /^\[([ xX])\](?:[ \t]+|$)/;
 const FOOTNOTE_REF_ID_RE = /(<sup class="beread-footnote-ref"><a href="#fn-([^"]+)" id=")[^"]*"/g;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
-const SAFE_DATA_IMAGE_URL_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i;
 const SAFE_TABLE_ALIGN_STYLE_RE = /^text-align:(?:left|right|center)$/;
 
 const hasOwn = (obj: object, key: string): boolean =>
@@ -203,21 +183,6 @@ function isRelativeUrl(raw: string): boolean {
 const isFileSchemeUrl = (rawUrl: string): boolean =>
   FILE_SCHEME_RE.test(rawUrl.replace(FILE_SCHEME_CONTROL_RE, ''));
 
-export function isSafeMarkdownUrl(rawUrl: string, allowDataImage = false): boolean {
-  if (!rawUrl || rawUrl !== rawUrl.trim() || CONTROL_CHAR_RE.test(rawUrl)) return false;
-  if (rawUrl.startsWith('#')) return true;
-  if (rawUrl.startsWith('/')) return !rawUrl.startsWith('//') && !rawUrl.startsWith('/\\');
-  if (SAFE_URL_SCHEME_RE.test(rawUrl)) return true;
-  if (allowDataImage && SAFE_DATA_IMAGE_URL_RE.test(rawUrl)) return true;
-  // Relative path: reject colons or backslashes before the first '/', '?', or '#'.
-  for (let i = 0; i < rawUrl.length; i++) {
-    const ch = rawUrl.charCodeAt(i);
-    if (ch === 0x2f || ch === 0x3f || ch === 0x23) return true;
-    if (ch === 0x3a || ch === 0x5c) return false;
-  }
-  return true;
-}
-
 function isSafeMediaSrcUrl(rawUrl: string, allowDataImage = false): boolean {
   return Boolean(rawUrl) && !isFileSchemeUrl(rawUrl) && isSafeMarkdownUrl(rawUrl, allowDataImage);
 }
@@ -235,37 +200,11 @@ function escapeHtmlBasic(str: string): string {
 
 const stripHtmlComments = (raw: string): string => raw.replace(HTML_COMMENT_RE, '');
 
-function enhanceAbbrElements(rawHtml: string): string {
-  if (!ABBR_TAG_TEST_RE.test(rawHtml)) return rawHtml;
-  return rawHtml.replace(ABBR_TAG_RE, (full, attrsRaw: string) => {
-    const titleMatch = attrsRaw.match(ABBR_TITLE_ATTR_RE);
-    if (!titleMatch) return full;
-    const escapedTooltip = (titleMatch[1] ?? titleMatch[2] ?? '').replace(/"/g, '&quot;');
-    let attrs = attrsRaw;
-    const classMatch = attrs.match(ABBR_CLASS_ATTR_RE);
-    if (classMatch) {
-      const existing = (classMatch[1] ?? classMatch[2] ?? '').trim();
-      const parts = existing ? existing.split(WHITESPACE_SPLIT_RE) : [];
-      if (!parts.includes('beread-abbr')) {
-        parts.push('beread-abbr');
-        const escapedClass = parts.join(' ').replace(/"/g, '&quot;');
-        attrs = attrs.replace(ABBR_CLASS_REPLACE_RE, () => `class="${escapedClass}"`);
-      }
-    } else {
-      attrs += ' class="beread-abbr"';
-    }
-    if (!ABBR_DATA_TOOLTIP_RE.test(attrs)) attrs += ` data-tooltip="${escapedTooltip}"`;
-    if (!ABBR_ARIA_LABEL_RE.test(attrs)) attrs += ` aria-label="${escapedTooltip}"`;
-    if (!ABBR_TABINDEX_RE.test(attrs)) attrs += ' tabindex="0"';
-    return `<abbr${attrs}>`;
-  });
-}
-
 function rewriteInlineHtmlAssets(
   rawHtml: string,
   resolveAssetUrl?: (rawSrc: string) => string
 ): string {
-  const enhanced = enhanceAbbrElements(stripHtmlComments(rawHtml));
+  const enhanced = enhanceAbbrHtml(stripHtmlComments(rawHtml));
   if (!resolveAssetUrl || !INLINE_IMG_TEST_RE.test(enhanced)) return enhanced;
   return enhanced.replace(INLINE_IMG_SRC_RE, (full, prefix: string, quote: string, rawSrc: string) => {
     if (!isRelativeUrl(rawSrc)) return full;
@@ -289,6 +228,10 @@ const markdownItInstance = new MarkdownIt({
     const cleanLang = lang.trim().split(WHITESPACE_SPLIT_RE)[0] ?? '';
     const resolvedLang = resolveHljsLang(cleanLang);
     if (resolvedLang) {
+      const cached = highlightCodeHtmlCached(str, resolvedLang);
+      if (cached !== null) {
+        return `<pre class="hljs"><code class="language-${escapeHtmlBasic(cleanLang)}">${cached}</code></pre>`;
+      }
       try {
         const highlighted = hljs.highlight(str, { language: resolvedLang, ignoreIllegals: true }).value;
         return `<pre class="hljs"><code class="language-${escapeHtmlBasic(cleanLang)}">${highlighted}</code></pre>`;
@@ -754,39 +697,13 @@ markdownItInstance.renderer.rules.beread_task_checkbox = (tokens, idx) =>
 markdownItInstance.renderer.rules.beread_li_bullet = () =>
   '<span class="beread-li-bullet" aria-hidden="true"></span>';
 
-const CALLOUT_ICON_ABSTRACT = '<rect x="3" y="2.5" width="10" height="11" rx="1.5"/><path d="M5.5 6h5"/><path d="M5.5 8.5h5"/><path d="M5.5 11h3"/>';
-const CALLOUT_ICON_TIP = '<path d="M8 2.2a4.3 4.3 0 0 0-2.5 7.8c.4.3.7.8.7 1.3V12h3.6v-.7c0-.5.3-1 .7-1.3A4.3 4.3 0 0 0 8 2.2z"/><path d="M6.4 13.8h3.2"/>';
-const CALLOUT_ICON_SUCCESS = '<circle cx="8" cy="8" r="6"/><path d="M5.5 8.2l1.7 1.7 3.3-3.5"/>';
-const CALLOUT_ICON_QUESTION = '<circle cx="8" cy="8" r="6"/><path d="M6.4 6.2a1.7 1.7 0 0 1 3.2.7c0 1.1-1.6 1.3-1.6 2.3"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/>';
-const CALLOUT_ICON_WARNING = '<path d="M8 2.4L14 13H2L8 2.4z"/><path d="M8 6.4v3.2"/><circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none"/>';
-const CALLOUT_ICON_FAIL = '<circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4"/><path d="M10.2 5.8l-4.4 4.4"/>';
-const CALLOUT_ICON_QUOTE = '<path d="M3.5 6.5h3v3.5H4a1.5 1.5 0 0 1 1.5-5M9.5 6.5h3v3.5H10a1.5 1.5 0 0 1 1.5-5"/>';
-
-const CALLOUT_ICON_PATHS: Record<string, string> = {
-  note: '<path d="M11.5 2.5l2 2-7.5 7.5H4v-2l7.5-7.5z"/><path d="M3 13.5h10"/>',
-  info: '<circle cx="8" cy="8" r="6"/><path d="M8 7.5v3.5"/><circle cx="8" cy="5.2" r="0.6" fill="currentColor" stroke="none"/>',
-  todo: '<rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/><path d="M5.5 8.2l1.7 1.7 3.3-3.6"/>',
-  abstract: CALLOUT_ICON_ABSTRACT, summary: CALLOUT_ICON_ABSTRACT, tldr: CALLOUT_ICON_ABSTRACT,
-  tip: CALLOUT_ICON_TIP, hint: CALLOUT_ICON_TIP,
-  success: CALLOUT_ICON_SUCCESS, check: CALLOUT_ICON_SUCCESS, done: CALLOUT_ICON_SUCCESS,
-  question: CALLOUT_ICON_QUESTION, help: CALLOUT_ICON_QUESTION, faq: CALLOUT_ICON_QUESTION,
-  warning: CALLOUT_ICON_WARNING, attention: CALLOUT_ICON_WARNING, caution: CALLOUT_ICON_WARNING,
-  important: '<path d="M8 2.3l1.7 3.5 3.8.5-2.8 2.7.7 3.8L8 11l-3.4 1.8.7-3.8-2.8-2.7 3.8-.5L8 2.3z"/>',
-  fail: CALLOUT_ICON_FAIL, failure: CALLOUT_ICON_FAIL, missing: CALLOUT_ICON_FAIL, error: CALLOUT_ICON_FAIL,
-  danger: '<path d="M9 2L4.2 8.6H8L7 14l4.8-6.6H8L9 2z"/>',
-  bug: '<rect x="5" y="5" width="6" height="7" rx="3"/><path d="M6.5 5V3.5M9.5 5V3.5M3 7.5h2M11 7.5h2M3 10.5h2M11 10.5h2"/>',
-  example: '<path d="M3 4.5h10M3 8h10M3 11.5h6"/>',
-  quote: CALLOUT_ICON_QUOTE, cite: CALLOUT_ICON_QUOTE,
-};
-
 markdownItInstance.renderer.rules.beread_callout_title = (tokens, idx) => {
   const meta = tokens[idx]?.meta as
     | { kind?: string; calloutType?: string; label?: string; isDefaultTitle?: boolean; foldable?: boolean }
     | undefined;
   const label = String(meta?.label ?? 'Note');
   const calloutType = String(meta?.calloutType ?? meta?.kind ?? 'note').toLowerCase();
-  const iconInner = CALLOUT_ICON_PATHS[calloutType] ?? CALLOUT_ICON_PATHS.note;
-  const iconSvg = `<svg class="beread-callout-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${iconInner}</svg>`;
+  const iconSvg = renderCalloutIconSvg(calloutType, 'beread-callout-icon');
   const labelClass = meta?.isDefaultTitle !== false ? 'beread-callout-label is-default-title' : 'beread-callout-label';
   const escapedLabel = escapeHtmlBasic(label);
   const titleInner = `<span class="beread-callout-title-main">${iconSvg}<span class="${labelClass}">${escapedLabel}</span></span>`;
@@ -1994,15 +1911,6 @@ markdownItInstance.core.ruler.after('beread_callouts', 'beread_blockquote_paragr
   if (outTokens) state.tokens = outTokens;
 });
 
-const TAG_PRECEDING_RE = /^[\s([{（【「『《〈，。；：！？、“‘]$/;
-const TAG_BODY_RE = /^([\p{L}\p{N}_-]+(?:\/[\p{L}\p{N}_-]+)*)/u;
-const TAG_HAS_NON_DIGIT_RE = /[\p{L}_]/u;
-const TAG_PRIORITY_RE = /^p[0-3]$/i;
-const LINE_INLINE_FIELD_RE =
-  /^([ \t]*)([^:\s[\]()<>`,.;!?，。；！？、"'=/\\][^:\n[\]()<>`,.;!?，。；！？、"'=/\\]{0,63}?)::[ \t]+(.*)$/;
-const BRACKET_INLINE_FIELD_RE = /^\[([^[\]\n:][^[\]\n]{0,63}?)::[ \t]*([^[\]\n]+?)\]/;
-const PAREN_INLINE_FIELD_RE = /^\(([^()\n:][^()\n]{0,63}?)::[ \t]*([^()\n]+?)\)/;
-
 const RESET_PREV_CHAR_TYPES = new Set([
   'softbreak', 'hardbreak', 'beread_task_label_open', 'beread_inline_field_open',
 ]);
@@ -2012,11 +1920,6 @@ const TRANSPARENT_OPEN_TYPES = new Set([
 const TRANSPARENT_CLOSE_TYPES = new Set([
   'strong_close', 'em_close', 's_close', 'beread_mark_close', 'beread_task_label_close', 'beread_inline_field_close',
 ]);
-
-function isValidInlineFieldKey(rawKey: string): boolean {
-  const key = rawKey.trim();
-  return Boolean(key) && key.length <= 64 && !key.includes('://') && !key.includes('::');
-}
 
 // Parse hierarchical/priority Obsidian `#tags` and inline Dataview fields.
 markdownItInstance.core.ruler.after('linkify', 'beread_tags_and_inline_fields', (state) => {
@@ -2122,7 +2025,9 @@ markdownItInstance.core.ruler.after('linkify', 'beread_tags_and_inline_fields', 
       while (pos < text.length) {
         const ch = text[pos];
         if (ch === '[' || ch === '(') {
-          const fieldMatch = text.slice(pos).match(ch === '[' ? BRACKET_INLINE_FIELD_RE : PAREN_INLINE_FIELD_RE);
+          const fieldRe = ch === '[' ? BRACKET_INLINE_FIELD_RE : PAREN_INLINE_FIELD_RE;
+          fieldRe.lastIndex = pos;
+          const fieldMatch = fieldRe.exec(text);
           const value = fieldMatch?.[2].trim() ?? '';
           if (fieldMatch && isValidInlineFieldKey(fieldMatch[1]) && value) {
             flushText(pos);
@@ -2139,7 +2044,8 @@ markdownItInstance.core.ruler.after('linkify', 'beread_tags_and_inline_fields', 
         }
 
         if (ch === '#' && (curPrev === '' || TAG_PRECEDING_RE.test(curPrev))) {
-          const tagMatch = text.slice(pos + 1).match(TAG_BODY_RE);
+          TAG_BODY_RE.lastIndex = pos + 1;
+          const tagMatch = TAG_BODY_RE.exec(text);
           if (tagMatch) {
             const tagBody = tagMatch[1];
             const endPos = pos + 1 + tagBody.length;
@@ -2304,7 +2210,7 @@ markdownItInstance.core.ruler.after('beread_ai_file_links', 'beread_footnote_tai
 });
 
 export function stripLeadingFrontmatter(markdown: string): string {
-  return markdown.replace(FRONTMATTER_RE, '');
+  return stripLeadingFrontmatterBlock(markdown);
 }
 
 type MarkdownToken = ReturnType<MarkdownIt['parse']>[number];
@@ -2312,43 +2218,6 @@ interface PreparedMarkdownTokens { tokens: MarkdownToken[]; env: MarkdownRenderE
 interface TokenChunkSlice { start: number; end: number; blockCount: number; }
 
 const DEFAULT_MAX_BLOCKS_PER_CHUNK = 25;
-
-const DOMPURIFY_CONFIG = {
-  ALLOWED_TAGS: (
-    'h1 h2 h3 h4 h5 h6 p div section blockquote pre ul ol li hr table colgroup col thead tbody tfoot tr th td dl dt dd figure figcaption button input kbd mark u br sup sub details summary span a img video audio del ins abbr strong em code small b i s q cite time wbr svg path circle line polyline rect'
-  ).split(' '),
-  ALLOWED_ATTR: (
-    'class id href src alt title width height loading decoding controls preload playsinline target rel open start colspan rowspan data-bk-start data-bk-end data-callout data-callout-foldable data-callout-collapsed data-code-lang data-beread-copy-code data-beread-md-link data-beread-file-link data-beread-file-hash data-beread-file-kind data-wikilink-target data-wikilink-heading data-hljs-lang data-math-src data-math-display data-mermaid-src data-child-count data-overflow data-can-scroll-left data-can-scroll-right data-tag data-tag-priority data-embed-target data-embed-heading data-embed-alias data-tooltip data-dv-kind data-field-key data-media-kind data-media-target data-media-page data-media-slot tabindex type checked disabled aria-hidden aria-label role viewBox fill stroke stroke-width stroke-linecap stroke-linejoin d cx cy r x1 y1 x2 y2 points x y rx ry'
-  ).split(' '),
-  ALLOW_DATA_ATTR: false,
-  ALLOW_ARIA_ATTR: false,
-  FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style', 'form'],
-  FORBID_ATTR: ['style'],
-  ALLOWED_URI_REGEXP:
-    /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|asset|tauri):|file:\/\/(?:localhost)?\/|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i,
-};
-
-const SRC_FILE_URL_FORBID_TAGS = new Set(['img', 'video', 'audio', 'source', 'iframe', 'embed', 'object']);
-
-function stripFileSrcAttributeHook(
-  node: Element,
-  data: { attrName: string; attrValue: string; keepAttr: boolean }
-): void {
-  const attrName = data.attrName.toLowerCase();
-  if ((attrName !== 'src' && attrName !== 'data') || !node.tagName) return;
-  if (SRC_FILE_URL_FORBID_TAGS.has(node.tagName.toLowerCase()) && isFileSchemeUrl(data.attrValue)) {
-    data.keepAttr = false;
-  }
-}
-
-export function sanitizeMarkdownHtml(rawHtml: string): string {
-  DOMPurify.addHook('uponSanitizeAttribute', stripFileSrcAttributeHook);
-  try {
-    return DOMPurify.sanitize(stripHtmlComments(rawHtml), DOMPURIFY_CONFIG);
-  } finally {
-    DOMPurify.removeHook('uponSanitizeAttribute');
-  }
-}
 
 export function hasRawHtmlOrUnsafeUrl(tokens: readonly MarkdownToken[]): boolean {
   for (const token of tokens) {
@@ -2435,12 +2304,12 @@ function stripFrontmatterAndBom(
   let text = markdown;
   let lineOffset = 0;
   if (stripFrontmatter) {
-    const fmMatch = markdown.match(FRONTMATTER_RE);
-    if (fmMatch) {
-      const consumed = fmMatch[0];
-      text = markdown.slice(consumed.length);
-      for (let i = 0; i < consumed.length; i++) {
-        if (consumed.charCodeAt(i) === 10) lineOffset++;
+    const stripped = stripLeadingFrontmatterBlock(markdown);
+    if (stripped.length !== markdown.length) {
+      const consumedLen = markdown.length - stripped.length;
+      text = stripped;
+      for (let i = 0; i < consumedLen; i++) {
+        if (markdown.charCodeAt(i) === 10) lineOffset++;
       }
     }
   }
@@ -2635,6 +2504,12 @@ export function highlightCodeBlockElement(preEl: HTMLElement): boolean {
   if (!rawCode) {
     preEl.removeAttribute('data-hljs-lang');
     return false;
+  }
+  const cachedHtml = highlightCodeHtmlCached(rawCode, resolvedLang);
+  if (cachedHtml !== null) {
+    codeEl.innerHTML = cachedHtml;
+    preEl.removeAttribute('data-hljs-lang');
+    return true;
   }
   try {
     codeEl.innerHTML = hljs.highlight(rawCode, { language: resolvedLang, ignoreIllegals: true }).value;

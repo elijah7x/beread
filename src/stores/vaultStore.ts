@@ -695,11 +695,25 @@ function resolveEventAbsolutePath(ev: DiskChangeEvent, vaultPath: string): strin
   return root ? normalizeFsPath(`${root}/${relCandidate.replace(/^\/+/, '')}`) : relCandidate;
 }
 
-function pruneFileViewModes(map: Record<string, ViewMode>): Record<string, ViewMode> {
-  const entries = Object.entries(map);
-  return entries.length <= MAX_FILE_VIEW_MODES
-    ? map
-    : Object.fromEntries(entries.slice(entries.length - MAX_FILE_VIEW_MODES));
+function pruneFileViewModes(
+  map: Record<string, ViewMode>,
+  shouldRemove?: (path: string) => boolean
+): Record<string, ViewMode> {
+  let entries = Object.entries(map);
+  let removed = false;
+  if (shouldRemove) {
+    const filtered = entries.filter(([key]) => !shouldRemove(key));
+    removed = filtered.length !== entries.length;
+    entries = filtered;
+  }
+  if (!removed && entries.length <= MAX_FILE_VIEW_MODES) {
+    return map;
+  }
+  return Object.fromEntries(
+    entries.length <= MAX_FILE_VIEW_MODES
+      ? entries
+      : entries.slice(entries.length - MAX_FILE_VIEW_MODES)
+  );
 }
 
 function setFileViewModeEntry(
@@ -1143,6 +1157,7 @@ function buildS3RuntimeState(
     trackedFileCount: status.trackedFileCount,
     lastSummary: prev?.lastSummary ?? null,
     lastError: isLockedE2ee ? (prev?.lastError ?? null) : null,
+    migrationFollowedNotice: isLockedE2ee ? Boolean(prev?.migrationFollowedNotice) : false,
   };
 }
 
@@ -1503,6 +1518,7 @@ export interface VaultState {
   refreshS3VaultStatus: (vaultPath?: string) => Promise<S3VaultRuntimeState | null>;
   syncVaultS3: (vaultPath?: string, options?: { silent?: boolean }) => Promise<S3SyncResult | null>;
   disconnectVaultS3: (vaultPath: string) => Promise<boolean>;
+  dismissS3MigrationNotice: (vaultPath?: string) => void;
   setSidebarWorkspaceMode: (mode: 'vault' | 'scratch') => void;
   isScratchFile: (path: string | null | undefined) => boolean;
   addScratchFiles: (
@@ -1739,6 +1755,14 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
 
   const recordDiskSha = (path: string, sha256?: string | null): void => {
     if (sha256) lastKnownDiskShaByPath.set(normalizeFsPath(path), sha256);
+  };
+
+  const clearPerPathTabCaches = (path: string): void => {
+    if (!path) return;
+    tabAccessOrder.delete(path);
+    clearTabEditorViewState(path);
+    replacedTabHistoryByPath.delete(path);
+    lastKnownDiskShaByPath.delete(normalizeFsPath(path));
   };
 
   const setStatus = (message: string): void => {
@@ -2317,9 +2341,155 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
     return !isTabCurrentlyDirty(get(), originPath);
   };
 
+  const buildCleanReloadTabPatch = (
+    targetPath: string,
+    diskDoc: Pick<bridge.DocumentReadResult, 'content' | 'sha256'>,
+    undoStack: UndoTransaction[],
+    redoStack: UndoTransaction[],
+    docPageWidth: PageWidth | undefined
+  ): {
+    content: string;
+    savedContent: string;
+    lastDiskContent: string;
+    sha256: string;
+    isDirty: boolean;
+    externalConflict: { diskContent: string } | null;
+    undoStack: UndoTransaction[];
+    redoStack: UndoTransaction[];
+    pageWidth?: PageWidth;
+  } => ({
+    content: diskDoc.content,
+    savedContent: diskDoc.content,
+    lastDiskContent: diskDoc.content,
+    sha256: diskDoc.sha256,
+    isDirty: false,
+    externalConflict: null,
+    undoStack: undoStack.filter((tx) => tx.filePath !== targetPath),
+    redoStack: redoStack.filter((tx) => tx.filePath !== targetPath),
+    ...(docPageWidth !== undefined ? { pageWidth: docPageWidth } : {}),
+  });
+
+  const reloadOpenTabFromDiskLocked = async (
+    targetPath: string,
+    originVaultPath: string,
+    options?: {
+      unloadCleanBackground?: boolean;
+      activeStatusMessage?: string;
+    }
+  ): Promise<boolean> => {
+    let applied = false;
+    await enqueuePathTask(targetPath, async () => {
+      if (get().vaultPath !== originVaultPath) return;
+      const preTab = getLiveTabDoc(get(), targetPath);
+      if (!preTab || preTab.externalConflict) return;
+
+      let diskDoc: bridge.DocumentReadResult;
+      try {
+        diskDoc = await bridge.readDocument(targetPath);
+      } catch {
+        return;
+      }
+      if (get().vaultPath !== originVaultPath) return;
+      recordDiskSha(targetPath, diskDoc.sha256);
+
+      set((state) => {
+        if (state.vaultPath !== originVaultPath) return {};
+        const liveTab = getLiveTabDoc(state, targetPath);
+        if (!liveTab || liveTab.externalConflict) return {};
+
+        const diskChanged =
+          (Boolean(diskDoc.sha256) && diskDoc.sha256 !== liveTab.sha256) ||
+          diskDoc.content !== liveTab.lastDiskContent;
+        const revPatch = diskChanged ? bumpFileRevisions(state, [targetPath]) : {};
+        const isActive = state.activePath === targetPath;
+
+        if (liveTab.isDirty) {
+          if (!diskChanged) return {};
+          applied = true;
+          const conflictPatch = {
+            lastDiskContent: diskDoc.content,
+            externalConflict: { diskContent: diskDoc.content },
+          };
+          return isActive
+            ? {
+                ...revPatch,
+                ...conflictPatch,
+                tabDocs: withSyncedActiveTab(state, conflictPatch),
+              }
+            : {
+                ...revPatch,
+                tabDocs: {
+                  ...state.tabDocs,
+                  [targetPath]: { ...liveTab, ...conflictPatch },
+                },
+              };
+        }
+
+        const docPageWidth = extractDocPageWidth(diskDoc.content);
+        if (isActive) {
+          applied = true;
+          const reloadPatch = buildCleanReloadTabPatch(
+            targetPath,
+            diskDoc,
+            state.undoStack,
+            state.redoStack,
+            docPageWidth
+          );
+          return {
+            ...revPatch,
+            ...reloadPatch,
+            pageWidth: docPageWidth ?? state.pageWidth,
+            tabDocs: withSyncedActiveTab(state, reloadPatch),
+            ...(options?.activeStatusMessage !== undefined
+              ? { statusMessage: options.activeStatusMessage }
+              : {}),
+          };
+        }
+
+        if (options?.unloadCleanBackground) {
+          if (!liveTab.loaded && !diskChanged) return {};
+          applied = true;
+          tabAccessOrder.delete(targetPath);
+          return {
+            ...revPatch,
+            tabDocs: {
+              ...state.tabDocs,
+              [targetPath]: {
+                ...unloadTabDoc(liveTab, diskChanged ? targetPath : undefined),
+                externalConflict: null,
+              },
+            },
+          };
+        }
+
+        if (!liveTab.loaded) return {};
+        applied = true;
+        const reloadPatch = buildCleanReloadTabPatch(
+          targetPath,
+          diskDoc,
+          liveTab.undoStack,
+          liveTab.redoStack,
+          docPageWidth
+        );
+        return {
+          ...revPatch,
+          tabDocs: {
+            ...state.tabDocs,
+            [targetPath]: {
+              ...liveTab,
+              ...reloadPatch,
+              loaded: true,
+            },
+          },
+        };
+      });
+    });
+    return applied;
+  };
+
   const refreshActiveVaultAfterGitSync = async (
     originVaultPath: string,
-    pulled: boolean
+    _pulled: boolean
   ): Promise<void> => {
     if (!originVaultPath || get().vaultPath !== originVaultPath) return;
     cancelScheduledExternalTreeRefresh();
@@ -2333,84 +2503,26 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
 
     if (get().vaultPath !== originVaultPath) return;
     const targetPath = get().activePath;
-    if (targetPath && !get().isDirty) {
-      await enqueuePathTask(targetPath, async () => {
-        if (get().vaultPath !== originVaultPath) return;
-        const preTab = getLiveTabDoc(get(), targetPath);
-        if (!preTab || preTab.isDirty) return;
-
-        try {
-          const diskDoc = await bridge.readDocument(targetPath);
-          if (get().vaultPath !== originVaultPath) return;
-          recordDiskSha(targetPath, diskDoc.sha256);
-          const docPageWidth = extractDocPageWidth(diskDoc.content);
-          set((cur) => {
-            if (cur.vaultPath !== originVaultPath) return {};
-            const liveTab = getLiveTabDoc(cur, targetPath);
-            if (!liveTab) return {};
-            const diskChanged =
-              (Boolean(diskDoc.sha256) && diskDoc.sha256 !== liveTab.sha256) ||
-              diskDoc.content !== liveTab.lastDiskContent;
-            const revPatch = diskChanged ? bumpFileRevisions(cur, [targetPath]) : {};
-            if (liveTab.isDirty) {
-              if (!diskChanged) return {};
-              const conflictPatch = {
-                lastDiskContent: diskDoc.content,
-                externalConflict: { diskContent: diskDoc.content },
-              };
-              return cur.activePath === targetPath
-                ? { ...revPatch, ...conflictPatch, tabDocs: withSyncedActiveTab(cur, conflictPatch) }
-                : { ...revPatch, tabDocs: { ...cur.tabDocs, [targetPath]: { ...liveTab, ...conflictPatch } } };
-            }
-            const cleanPatch = {
-              content: diskDoc.content,
-              savedContent: diskDoc.content,
-              lastDiskContent: diskDoc.content,
-              sha256: diskDoc.sha256,
-              isDirty: false,
-              externalConflict: null,
-              ...(docPageWidth !== undefined ? { pageWidth: docPageWidth } : {}),
-            };
-            return cur.activePath === targetPath
-              ? { ...revPatch, ...cleanPatch, tabDocs: withSyncedActiveTab(cur, cleanPatch) }
-              : {
-                  ...revPatch,
-                  tabDocs: { ...cur.tabDocs, [targetPath]: { ...liveTab, ...cleanPatch, loaded: true } },
-                };
-          });
-        } catch {
-          // Target file may have been removed by sync
-        }
-      });
+    if (targetPath && !get().isDirty && !get().externalConflict) {
+      await reloadOpenTabFromDiskLocked(targetPath, originVaultPath);
     }
 
-    set((cur) => {
-      if (cur.vaultPath !== originVaultPath) return {};
-      let changed = false;
-      const unloadedPaths: string[] = [];
-      const nextTabDocs: Record<string, TabDocumentState> = { ...cur.tabDocs };
-      for (const tabPath of cur.openTabs) {
-        if (tabPath === cur.activePath || tabPath === targetPath) continue;
-        const tab = nextTabDocs[tabPath];
-        if (
-          tab &&
-          !tab.isDirty &&
-          tab.loaded &&
-          tab.externalConflict === null &&
-          !hasInFlightPathTask(tabPath)
-        ) {
-          nextTabDocs[tabPath] = unloadTabDoc(tab);
-          tabAccessOrder.delete(tabPath);
-          unloadedPaths.push(tabPath);
-          changed = true;
-        }
-      }
-      if (!changed) return {};
-      return {
-        ...(pulled ? bumpFileRevisions(cur, unloadedPaths) : {}),
-        tabDocs: nextTabDocs,
-      };
+    const afterActive = get();
+    if (afterActive.vaultPath !== originVaultPath) return;
+    const bgPathsToReload = afterActive.openTabs.filter((tabPath) => {
+      if (tabPath === afterActive.activePath || tabPath === targetPath) return false;
+      const tab = afterActive.tabDocs[tabPath];
+      return Boolean(tab && !tab.isDirty && tab.loaded && tab.externalConflict === null);
     });
+    if (bgPathsToReload.length > 0) {
+      await Promise.all(
+        bgPathsToReload.map((tabPath) =>
+          reloadOpenTabFromDiskLocked(tabPath, originVaultPath, {
+            unloadCleanBackground: true,
+          })
+        )
+      );
+    }
   };
 
   const handleExternalFileChangeInternal = async (
@@ -2670,19 +2782,13 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
 
             if (isActive) {
               const docPageWidth = extractDocPageWidth(loadedDiskDoc.content);
-              const nextUndoStack = state.undoStack.filter((tx) => tx.filePath !== initialTabKey);
-              const nextRedoStack = state.redoStack.filter((tx) => tx.filePath !== initialTabKey);
-              const reloadPatch = {
-                content: loadedDiskDoc.content,
-                savedContent: loadedDiskDoc.content,
-                lastDiskContent: loadedDiskDoc.content,
-                sha256: loadedDiskDoc.sha256,
-                isDirty: false,
-                externalConflict: null,
-                undoStack: nextUndoStack,
-                redoStack: nextRedoStack,
-                ...(docPageWidth !== undefined ? { pageWidth: docPageWidth } : {}),
-              };
+              const reloadPatch = buildCleanReloadTabPatch(
+                initialTabKey,
+                loadedDiskDoc,
+                state.undoStack,
+                state.redoStack,
+                docPageWidth
+              );
               return {
                 ...revPatch,
                 ...reloadPatch,
@@ -4203,6 +4309,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
                   trackedFileCount: prev?.trackedFileCount ?? 0,
                   lastSummary: prev?.lastSummary ?? null,
                   lastError: null,
+                  migrationFollowedNotice: Boolean(prev?.migrationFollowedNotice),
                 },
               },
             };
@@ -4311,6 +4418,9 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
                   trackedFileCount: refreshedStatus?.trackedFileCount ?? prev?.trackedFileCount ?? 0,
                   lastSummary: result.summary || null,
                   lastError: null,
+                  migrationFollowedNotice: effectiveUnlocked
+                    ? false
+                    : Boolean(prev?.migrationFollowedNotice),
                 },
               },
             };
@@ -4343,105 +4453,40 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
             );
             const touchedRevisionPaths = new Set<string>([...modifiedAbsSet, ...deletedAbsSet]);
 
-            // Reload clean active tab if modified locally by sync
-            const stateForActive = get();
-            const activePathNow = stateForActive.activePath;
+            // Reload active + loaded background open tabs whose paths were modified by sync,
+            // serialized per-path via enqueuePathTask inside reloadOpenTabFromDiskLocked.
+            const stateForReload = get();
+            const pathsToReload: string[] = [];
+            const seenReloadPaths = new Set<string>();
+            const activePathNow = stateForReload.activePath;
             if (
               activePathNow &&
               modifiedAbsSet.has(activePathNow) &&
               !deletedAbsSet.has(activePathNow) &&
-              !stateForActive.isDirty &&
-              !stateForActive.externalConflict
+              !stateForReload.externalConflict
             ) {
-              try {
-                const diskDoc = await bridge.readDocument(activePathNow);
-                recordDiskSha(activePathNow, diskDoc.sha256);
-                const latest = get();
-                if (
-                  latest.vaultPath === curActiveVault &&
-                  latest.activePath === activePathNow &&
-                  !latest.isDirty &&
-                  !latest.externalConflict
-                ) {
-                  const docPageWidth = extractDocPageWidth(diskDoc.content);
-                  set((state) => {
-                    const nextUndoStack = state.undoStack.filter((tx) => tx.filePath !== activePathNow);
-                    const nextRedoStack = state.redoStack.filter((tx) => tx.filePath !== activePathNow);
-                    const reloadPatch = {
-                      content: diskDoc.content,
-                      savedContent: diskDoc.content,
-                      lastDiskContent: diskDoc.content,
-                      sha256: diskDoc.sha256,
-                      isDirty: false,
-                      externalConflict: null,
-                      undoStack: nextUndoStack,
-                      redoStack: nextRedoStack,
-                      ...(docPageWidth !== undefined ? { pageWidth: docPageWidth } : {}),
-                    };
-                    return {
-                      ...reloadPatch,
-                      pageWidth: docPageWidth ?? latest.pageWidth,
-                      tabDocs: withSyncedActiveTab(state, reloadPatch),
-                    };
-                  });
-                  touchedRevisionPaths.add(activePathNow);
-                }
-              } catch {
-                // Ignore read failure if file disappeared concurrently.
+              pathsToReload.push(activePathNow);
+              seenReloadPaths.add(activePathNow);
+            }
+            for (const tabPath of stateForReload.openTabs) {
+              if (seenReloadPaths.has(tabPath)) continue;
+              if (!modifiedAbsSet.has(tabPath) || deletedAbsSet.has(tabPath)) continue;
+              const bgTab = stateForReload.tabDocs[tabPath];
+              if (bgTab?.loaded && !bgTab.externalConflict) {
+                pathsToReload.push(tabPath);
+                seenReloadPaths.add(tabPath);
               }
             }
 
-            // Reload clean loaded background open tabs whose paths were modified by sync
-            const stateForBg = get();
-            const bgPathsToReload = stateForBg.openTabs.filter((tabPath) => {
-              if (tabPath === stateForBg.activePath) return false;
-              if (!modifiedAbsSet.has(tabPath) || deletedAbsSet.has(tabPath)) return false;
-              const bgTab = stateForBg.tabDocs[tabPath];
-              return Boolean(bgTab?.loaded && !bgTab.isDirty && !bgTab.externalConflict);
-            });
-
-            if (bgPathsToReload.length > 0) {
-              const reloadedBg = await Promise.all(
-                bgPathsToReload.map(async (tabPath) => {
-                  try {
-                    return { tabPath, diskDoc: await bridge.readDocument(tabPath) };
-                  } catch {
-                    return { tabPath, diskDoc: null };
+            if (pathsToReload.length > 0) {
+              await Promise.all(
+                pathsToReload.map(async (tabPath) => {
+                  const updated = await reloadOpenTabFromDiskLocked(tabPath, curActiveVault);
+                  if (updated) {
+                    touchedRevisionPaths.delete(tabPath);
                   }
                 })
               );
-
-              if (get().vaultPath === curActiveVault) {
-                set((state) => {
-                  let changed = false;
-                  const nextTabDocs: Record<string, TabDocumentState> = { ...state.tabDocs };
-                  for (const { tabPath, diskDoc } of reloadedBg) {
-                    if (!diskDoc) continue;
-                    const bg = nextTabDocs[tabPath];
-                    if (!bg || state.activePath === tabPath || bg.isDirty || bg.externalConflict) {
-                      continue;
-                    }
-                    recordDiskSha(tabPath, diskDoc.sha256);
-                    const docPageWidth = extractDocPageWidth(diskDoc.content);
-                    nextTabDocs[tabPath] = {
-                      ...bg,
-                      content: diskDoc.content,
-                      savedContent: diskDoc.content,
-                      lastDiskContent: diskDoc.content,
-                      sha256: diskDoc.sha256,
-                      isDirty: false,
-                      externalConflict: null,
-                      undoStack: bg.undoStack.filter((tx) => tx.filePath !== tabPath),
-                      redoStack: bg.redoStack.filter((tx) => tx.filePath !== tabPath),
-                      ...(docPageWidth !== undefined ? { pageWidth: docPageWidth } : {}),
-                      loaded: true,
-                    };
-                    touchedRevisionPaths.add(tabPath);
-                    changed = true;
-                  }
-                  return changed ? { tabDocs: nextTabDocs } : {};
-                });
-              }
             }
 
             // Gracefully prune clean open tabs whose files were deleted locally by sync
@@ -4458,10 +4503,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
               if (removablePaths.size > 0) {
                 for (const p of removablePaths) {
                   touchedRevisionPaths.add(p);
-                  tabAccessOrder.delete(p);
-                  clearTabEditorViewState(p);
-                  replacedTabHistoryByPath.delete(p);
-                  lastKnownDiskShaByPath.delete(normalizeFsPath(p));
+                  clearPerPathTabCaches(p);
                 }
                 const matchesRemoved = (p: string) => removablePaths.has(p);
                 const activeWasRemoved = Boolean(
@@ -4476,6 +4518,10 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
                 for (const [k, v] of Object.entries(latestDel.tabDocs)) {
                   if (!removablePaths.has(k)) nextTabDocs[k] = v;
                 }
+                const nextFileViewModes = pruneFileViewModes(
+                  latestDel.fileViewModes,
+                  matchesRemoved
+                );
                 const nextNav = pruneNavHistory(
                   latestDel.navHistory,
                   latestDel.navIndex,
@@ -4487,12 +4533,17 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
                     openTabs: nextOpenTabs,
                     pinnedTabs: nextPinnedTabs,
                     tabDocs: nextTabDocs,
+                    fileViewModes: nextFileViewModes,
                     navHistory: nextNav.navHistory,
                     navIndex: nextNav.navIndex,
                   });
                 } else {
                   selectFileSeq += 1;
-                  set({ navHistory: nextNav.navHistory, navIndex: nextNav.navIndex });
+                  set({
+                    fileViewModes: nextFileViewModes,
+                    navHistory: nextNav.navHistory,
+                    navIndex: nextNav.navIndex,
+                  });
                   let nextTarget: string | null = null;
                   if (nextOpenTabs.length > 0) {
                     const survivorsBefore =
@@ -4538,12 +4589,22 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
           return result;
         } catch (err) {
           const { code, message: errMsg, combined } = extractErrorCodeAndMessage(err);
+          const isE2eeMigrationFollowedLocked =
+            code === 'E2EE_MIGRATION_FOLLOWED_LOCKED' ||
+            errMsg.includes('E2EE_MIGRATION_FOLLOWED_LOCKED') ||
+            combined.includes('E2EE_MIGRATION_FOLLOWED_LOCKED');
           const isE2eeKeyLocked =
             code === 'E2EE_KEY_LOCKED' ||
             errMsg.includes('E2EE_KEY_LOCKED') ||
             combined.includes('E2EE_KEY_LOCKED');
 
-          if (isE2eeKeyLocked) {
+          if (isE2eeMigrationFollowedLocked || isE2eeKeyLocked) {
+            const prevStatus = get().s3Statuses[resolvedVaultPath];
+            const transitionedFromStandard = prevStatus?.encryptionMode === 'standard';
+            const shouldShowMigrationNotice =
+              isE2eeMigrationFollowedLocked || transitionedFromStandard;
+            const migrationFollowedMessage =
+              '该工作库已在其他设备升级为端到端加密，请输入加密密码完成解锁';
             const lockedMessage = '端到端加密密钥已锁定，请在同步设置中输入密码解锁';
             clearS3AutoSyncTimer(resolvedVaultPath);
             s3PendingFollowUpByVault.delete(resolvedVaultPath);
@@ -4564,12 +4625,20 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
                     lastSyncedAtMs: prev?.lastSyncedAtMs ?? null,
                     trackedFileCount: prev?.trackedFileCount ?? 0,
                     lastSummary: prev?.lastSummary ?? null,
-                    lastError: lockedMessage,
+                    lastError: isE2eeMigrationFollowedLocked ? null : lockedMessage,
+                    migrationFollowedNotice: shouldShowMigrationNotice
+                      ? true
+                      : Boolean(prev?.migrationFollowedNotice),
                   },
                 },
               };
             });
-            if (!silent) get().notifyStatus(lockedMessage);
+            void get().refreshS3VaultStatus(resolvedVaultPath);
+            if (shouldShowMigrationNotice) {
+              get().notifyStatus(migrationFollowedMessage);
+            } else if (!silent) {
+              get().notifyStatus(lockedMessage);
+            }
             return null;
           }
 
@@ -4593,6 +4662,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
                   trackedFileCount: prev?.trackedFileCount ?? 0,
                   lastSummary: prev?.lastSummary ?? null,
                   lastError: errorText,
+                  migrationFollowedNotice: Boolean(prev?.migrationFollowedNotice),
                 },
               },
             };
@@ -4642,6 +4712,31 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
         get().notifyStatus(`断开 S3 同步失败：${errMsg || combined}`);
         return false;
       }
+    },
+
+    dismissS3MigrationNotice: (vaultPath?: string) => {
+      const rawTarget = vaultPath ?? get().vaultPath;
+      const normTarget = rawTarget ? normalizeVaultKey(rawTarget) : '';
+      if (!normTarget) return;
+      set((state) => {
+        const key = state.s3Statuses[normTarget]
+          ? normTarget
+          : rawTarget && state.s3Statuses[rawTarget]
+            ? rawTarget
+            : null;
+        if (!key) return {};
+        const existing = state.s3Statuses[key];
+        if (!existing?.migrationFollowedNotice) return {};
+        return {
+          s3Statuses: {
+            ...state.s3Statuses,
+            [key]: {
+              ...existing,
+              migrationFollowedNotice: false,
+            },
+          },
+        };
+      });
     },
 
     setSidebarWorkspaceMode: (sidebarWorkspaceMode: 'vault' | 'scratch') =>
@@ -5646,16 +5741,14 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
 
           updateTabByPath(targetPath, originVaultPath, { bumpRevision: true }, (tab, isActive) => ({
             tabPatch: {
-              content: diskDoc.content,
-              savedContent: diskDoc.content,
-              lastDiskContent: diskDoc.content,
-              sha256: diskDoc.sha256,
-              isDirty: false,
-              externalConflict: null,
-              undoStack: tab.undoStack.filter((tx) => tx.filePath !== targetPath),
-              redoStack: tab.redoStack.filter((tx) => tx.filePath !== targetPath),
+              ...buildCleanReloadTabPatch(
+                targetPath,
+                diskDoc,
+                tab.undoStack,
+                tab.redoStack,
+                docPageWidth
+              ),
               loaded: true,
-              ...(docPageWidth !== undefined ? { pageWidth: docPageWidth } : {}),
             },
             activeExtra: isActive ? { statusMessage: statusMsg } : undefined,
           }));
@@ -5989,15 +6082,19 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
       await drainQueuedFileWrites(matchesEntry);
 
       await bridge.deleteVaultEntry(path);
+      const cachedPathsToClear = new Set<string>([normalizedPath]);
       for (const map of [
         tabAccessOrder,
         tabEditorViewStateByPath,
         replacedTabHistoryByPath,
         lastKnownDiskShaByPath,
       ]) {
-        for (const key of Array.from(map.keys())) {
-          if (matchesEntry(key)) map.delete(key);
+        for (const key of map.keys()) {
+          if (matchesEntry(key)) cachedPathsToClear.add(key);
         }
+      }
+      for (const cachedPath of cachedPathsToClear) {
+        clearPerPathTabCaches(cachedPath);
       }
 
       const nextTree = await refreshTreeAfterMutation(
@@ -6017,12 +6114,8 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
       for (const [key, tab] of Object.entries(latest.tabDocs)) {
         if (!matchesEntry(key)) nextTabDocs[key] = tab;
       }
-      let fileViewModesPruned = false;
-      const nextFileViewModes: Record<string, ViewMode> = {};
-      for (const [key, mode] of Object.entries(latest.fileViewModes)) {
-        if (matchesEntry(key)) fileViewModesPruned = true;
-        else nextFileViewModes[key] = mode;
-      }
+      const nextFileViewModes = pruneFileViewModes(latest.fileViewModes, matchesEntry);
+      const fileViewModesPruned = nextFileViewModes !== latest.fileViewModes;
       const nextNav = pruneNavHistory(latest.navHistory, latest.navIndex, matchesEntry);
       const navChanged =
         nextNav.navHistory.length !== latest.navHistory.length ||

@@ -2601,11 +2601,11 @@ pub(crate) fn vault_write_guard() -> std::sync::RwLockWriteGuard<'static, ()> {
     VAULT_WRITE_LOCK.write().unwrap_or_else(|e| e.into_inner())
 }
 
-fn vault_read_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+pub(crate) fn vault_read_guard() -> std::sync::RwLockReadGuard<'static, ()> {
     VAULT_WRITE_LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
-struct FileWriteGuard {
+pub(crate) struct FileWriteGuard {
     // Field drop order is declaration order: release stripe before shared vault lock.
     _stripe: std::sync::MutexGuard<'static, ()>,
     _vault_read: std::sync::RwLockReadGuard<'static, ()>,
@@ -2618,7 +2618,7 @@ fn stripe_index_for_path(path: &Path) -> usize {
     (hasher.finish() as usize) % FILE_WRITE_LOCK_STRIPES
 }
 
-fn acquire_file_write_guard(
+pub(crate) fn acquire_file_write_guard(
     vault_read: std::sync::RwLockReadGuard<'static, ()>,
     canonical_target: &Path,
 ) -> FileWriteGuard {

@@ -473,6 +473,14 @@ export class LruCache<K, V> {
       }
     }
   }
+
+  delete(key: K): boolean {
+    return this.map.delete(key);
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
 }
 
 const KATEX_CACHE_MAX = 500;
@@ -849,6 +857,29 @@ function formatError(err: unknown): string {
 }
 
 /**
+ * Synchronously peeks a cached KaTeX render result without triggering lazy loading.
+ */
+export function peekCachedKatex(
+  latex: string,
+  displayMode: boolean
+): KatexRenderResult | undefined {
+  return katexCache.get(`${displayMode ? 'D' : 'I'}:${latex}`);
+}
+
+/**
+ * Synchronously peeks a cached Mermaid render result and returns an instance
+ * with freshly scoped SVG IDs so callers never collide on DOM insertion.
+ */
+export function peekCachedMermaid(
+  code: string,
+  colorMode: RichMediaColorMode
+): MermaidRenderResult | undefined {
+  const resolvedMode: RichMediaColorMode = colorMode === 'dark' ? 'dark' : 'light';
+  const cached = mermaidCache.get(`${resolvedMode}:${code}`);
+  return cached ? instantiateCachedMermaid(cached) : undefined;
+}
+
+/**
  * Lazily loads KaTeX + stylesheet on first call and renders LaTeX to HTML+MathML
  * with an LRU cache (max 500 entries).
  */
@@ -944,19 +975,11 @@ function isDisplayMathElement(el: Element): boolean {
 
 const mermaidElementRenderSeq = new WeakMap<HTMLElement, number>();
 
-async function hydrateMathElement(
+function applyKatexResultToElement(
   el: HTMLElement,
-  container?: HTMLElement
-): Promise<void> {
-  const src = el.getAttribute('data-math-src') ?? '';
-  const displayMode = isDisplayMathElement(el);
-  const result = await renderKatexToHtml(src, displayMode);
-  if (!el.isConnected || (container && !container.contains(el))) {
-    return;
-  }
-  if ((el.getAttribute('data-math-src') ?? '') !== src) {
-    return;
-  }
+  src: string,
+  result: KatexRenderResult
+): void {
   el.classList.remove('beread-math-pending');
   if (result.error || !result.html) {
     el.classList.remove('beread-math-rendered');
@@ -973,11 +996,7 @@ async function hydrateMathElement(
   }
 }
 
-async function hydrateMermaidElement(
-  el: HTMLElement,
-  colorMode: RichMediaColorMode,
-  container?: HTMLElement
-): Promise<void> {
+function decodeMermaidElementSrc(el: HTMLElement): { rawAttr: string; src: string } {
   const rawAttr = el.getAttribute('data-mermaid-src') ?? '';
   let src = rawAttr;
   try {
@@ -988,20 +1007,15 @@ async function hydrateMermaidElement(
   if (!src) {
     src = el.querySelector('pre.beread-mermaid-fallback code')?.textContent ?? '';
   }
+  return { rawAttr, src };
+}
 
-  const seq = (mermaidElementRenderSeq.get(el) ?? 0) + 1;
-  mermaidElementRenderSeq.set(el, seq);
-
-  const result = await renderMermaidToSvg(src, colorMode);
-  if (!el.isConnected || (container && !container.contains(el))) {
-    return;
-  }
-  if (mermaidElementRenderSeq.get(el) !== seq) {
-    return;
-  }
-  if ((el.getAttribute('data-mermaid-src') ?? '') !== rawAttr) {
-    return;
-  }
+function applyMermaidResultToElement(
+  el: HTMLElement,
+  src: string,
+  colorMode: RichMediaColorMode,
+  result: MermaidRenderResult
+): void {
   el.classList.remove('beread-mermaid-pending');
   el.removeAttribute('data-mermaid-stale');
   if (result.error || !result.svg) {
@@ -1027,6 +1041,88 @@ async function hydrateMermaidElement(
 }
 
 /**
+ * Synchronously hydrates a KaTeX or Mermaid element when its rendered output is
+ * already warm in the shared LRU cache, returning `true` on hit and `false` on miss.
+ */
+export function tryHydrateRichMediaElementSync(
+  el: HTMLElement,
+  colorMode: RichMediaColorMode
+): boolean {
+  if (
+    el.classList.contains('beread-math-pending') &&
+    el.hasAttribute('data-math-src')
+  ) {
+    const src = el.getAttribute('data-math-src') ?? '';
+    const displayMode = isDisplayMathElement(el);
+    const cached = peekCachedKatex(src, displayMode);
+    if (!cached) {
+      return false;
+    }
+    applyKatexResultToElement(el, src, cached);
+    return true;
+  }
+
+  if (
+    el.hasAttribute('data-mermaid-src') &&
+    (el.classList.contains('beread-mermaid-pending') ||
+      el.hasAttribute('data-mermaid-stale') ||
+      (el.classList.contains('beread-mermaid-rendered') &&
+        el.getAttribute('data-mermaid-theme') !== colorMode))
+  ) {
+    const { src } = decodeMermaidElementSrc(el);
+    const cached = peekCachedMermaid(src, colorMode);
+    if (!cached) {
+      return false;
+    }
+    const seq = (mermaidElementRenderSeq.get(el) ?? 0) + 1;
+    mermaidElementRenderSeq.set(el, seq);
+    applyMermaidResultToElement(el, src, colorMode, cached);
+    return true;
+  }
+
+  return false;
+}
+
+async function hydrateMathElement(
+  el: HTMLElement,
+  container?: HTMLElement
+): Promise<void> {
+  const src = el.getAttribute('data-math-src') ?? '';
+  const displayMode = isDisplayMathElement(el);
+  const result = await renderKatexToHtml(src, displayMode);
+  if (!el.isConnected || (container && !container.contains(el))) {
+    return;
+  }
+  if ((el.getAttribute('data-math-src') ?? '') !== src) {
+    return;
+  }
+  applyKatexResultToElement(el, src, result);
+}
+
+async function hydrateMermaidElement(
+  el: HTMLElement,
+  colorMode: RichMediaColorMode,
+  container?: HTMLElement
+): Promise<void> {
+  const { rawAttr, src } = decodeMermaidElementSrc(el);
+
+  const seq = (mermaidElementRenderSeq.get(el) ?? 0) + 1;
+  mermaidElementRenderSeq.set(el, seq);
+
+  const result = await renderMermaidToSvg(src, colorMode);
+  if (!el.isConnected || (container && !container.contains(el))) {
+    return;
+  }
+  if (mermaidElementRenderSeq.get(el) !== seq) {
+    return;
+  }
+  if ((el.getAttribute('data-mermaid-src') ?? '') !== rawAttr) {
+    return;
+  }
+  applyMermaidResultToElement(el, src, colorMode, result);
+}
+
+/**
  * Hydrates a single pending KaTeX or pending/stale Mermaid placeholder element.
  * Intended for viewport-gated IntersectionObserver hydration.
  */
@@ -1035,6 +1131,9 @@ export async function hydrateRichMediaElement(
   colorMode: RichMediaColorMode
 ): Promise<void> {
   if (!el.isConnected) {
+    return;
+  }
+  if (tryHydrateRichMediaElementSync(el, colorMode)) {
     return;
   }
   if (
@@ -1085,11 +1184,15 @@ export async function hydrateRichMediaInContainer(
   const tasks: Promise<void>[] = [];
 
   for (const el of mathNodes) {
-    tasks.push(hydrateMathElement(el, container));
+    if (!tryHydrateRichMediaElementSync(el, colorMode)) {
+      tasks.push(hydrateMathElement(el, container));
+    }
   }
 
   for (const el of mermaidNodes) {
-    tasks.push(hydrateMermaidElement(el, colorMode, container));
+    if (!tryHydrateRichMediaElementSync(el, colorMode)) {
+      tasks.push(hydrateMermaidElement(el, colorMode, container));
+    }
   }
 
   await Promise.all(tasks);

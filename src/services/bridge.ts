@@ -4,8 +4,11 @@ import type {
   AgentProviderCapabilities,
   AgentProviderId,
   AgentProviderInfo,
+  AgentProviderModel,
   AgentTurnRequest,
+  AiProvidersConfigView,
   AppUpdateSnapshot,
+  CustomAcpConfigView,
   DiskChangeEvent,
   ExternalFileEntry,
   FileTurnDiff,
@@ -24,6 +27,7 @@ import type {
   S3VaultConfigInput,
   S3VaultConfigView,
   S3VaultStatusInfo,
+  SaveBuiltinAiConfigInput,
   SearchMatch,
   StorageUsageInfo,
   SurgicalPatchRequest,
@@ -957,6 +961,38 @@ export async function detectAgents(): Promise<AgentProviderInfo[]> {
   return (await loadDemoBridge()).detectAgents();
 }
 
+export const getAiProvidersConfig = (): Promise<AiProvidersConfigView> =>
+  tauriOrDemo('get_ai_providers_config', (d) => d.getAiProvidersConfig());
+
+export const saveBuiltinAiConfig = (
+  input: SaveBuiltinAiConfigInput
+): Promise<AiProvidersConfigView> =>
+  tauriOrDemo('save_builtin_ai_config', (d) => d.saveBuiltinAiConfig(input), { input });
+
+export async function testBuiltinAiConnection(): Promise<AgentProviderModel[]> {
+  const raw = await tauriOrDemo<AgentProviderModel[]>(
+    'test_builtin_ai_connection',
+    (d) => d.testBuiltinAiConnection()
+  );
+  return (raw ?? []).map((m) => ({
+    id: m.id,
+    label: m.label,
+    providerName: m.providerName ?? undefined,
+    isDefault: Boolean(m.isDefault),
+  }));
+}
+
+export const startOpenRouterPkceLogin = (): Promise<AiProvidersConfigView> =>
+  tauriOrDemo('start_openrouter_pkce_login', (d) => d.startOpenRouterPkceLogin());
+
+export const cancelOpenRouterPkceLogin = (): Promise<void> =>
+  tauriOrDemo<void>('cancel_openrouter_pkce_login', (d) => d.cancelOpenRouterPkceLogin());
+
+export const saveCustomAcpConfig = (
+  input: CustomAcpConfigView
+): Promise<AiProvidersConfigView> =>
+  tauriOrDemo('save_custom_acp_config', (d) => d.saveCustomAcpConfig(input), { input });
+
 const BEREAD_CONTEXT_HEADER_RE =
   /^(?:Active document: |Context \[(?:active_doc|file|html_block|selection)\]\s)/;
 
@@ -1181,7 +1217,10 @@ export async function sendAgentTurn(
       entry.vaultPath === effectiveVaultPath &&
       entry.conversationKey === conversationKey;
     const sameSessionId = requestedSessionId !== undefined && entry.sessionId === requestedSessionId;
-    if ((sameScope || sameSessionId) && entry.permissionMode !== effectivePermissionMode) {
+    if (
+      (sameScope || sameSessionId) &&
+      (entry.permissionMode !== effectivePermissionMode || entry.model !== normalizedModel)
+    ) {
       if (sameSessionId) requestedSessionId = undefined;
       evictAgentSessions({ sessionId: entry.sessionId }, true);
     }
@@ -1740,6 +1779,11 @@ export const s3MigrateVaultToE2ee = (
       rememberDeviceKey: options.rememberDeviceKey ?? true,
       newPrefix: options.newPrefix ?? null,
     }
+  );
+
+export const s3CleanupLegacyPlaintext = (vaultPath: string): Promise<S3VaultConfigView> =>
+  s3VaultBridge(vaultPath, 's3_cleanup_legacy_plaintext', (d) =>
+    d.s3CleanupLegacyPlaintext(vaultPath)
   );
 
 export function resetDemoS3State(): void {

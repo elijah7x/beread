@@ -161,6 +161,7 @@ export interface S3VaultConfigView {
   rememberDeviceKey?: boolean;
   vaultId?: string;
   generatedRecoveryKey?: string | null;
+  legacyPlaintextPrefix?: string | null;
 }
 
 export interface S3BucketDiscoveryInput {
@@ -256,6 +257,7 @@ export interface S3VaultRuntimeState {
   trackedFileCount: number;
   lastSummary: string | null;
   lastError: string | null;
+  migrationFollowedNotice?: boolean;
 }
 
 export interface SurgicalPatchRequest {
@@ -357,7 +359,62 @@ export type PageWidth = 'standard' | 'wide' | 'full';
 
 export type ViewMode = 'read' | 'edit' | 'source' | 'split';
 
-export type AgentProviderId = 'claude' | 'codex' | 'opencode' | 'tivano';
+export type AgentProviderId =
+  | 'builtin'
+  | 'claude'
+  | 'codex'
+  | 'agy'
+  | 'pi'
+  | 'dsh'
+  | 'tivano'
+  | 'custom_acp';
+
+export type BuiltinVendor =
+  | 'openrouter'
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'deepseek'
+  | 'ollama'
+  | 'custom_openai';
+
+export type BuiltinAuthMethod = 'none' | 'api_key' | 'openrouter_pkce';
+
+export interface BuiltinVendorStatusView {
+  baseUrl: string;
+  defaultModel: string;
+  hasApiKey: boolean;
+  maskedApiKey: string | null;
+  authMethod: BuiltinAuthMethod;
+}
+
+export interface BuiltinAiConfigView {
+  vendor: BuiltinVendor;
+  baseUrl: string;
+  defaultModel: string;
+  hasApiKey: boolean;
+  maskedApiKey: string | null;
+  authMethod: BuiltinAuthMethod;
+  vendors: Record<BuiltinVendor, BuiltinVendorStatusView>;
+}
+
+export interface SaveBuiltinAiConfigInput {
+  vendor: BuiltinVendor;
+  baseUrl?: string | null;
+  defaultModel?: string | null;
+  apiKey?: string | null;
+}
+
+export interface CustomAcpConfigView {
+  command: string;
+  args: string[];
+  displayLabel: string;
+}
+
+export interface AiProvidersConfigView {
+  builtin: BuiltinAiConfigView;
+  customAcp: CustomAcpConfigView;
+}
 
 export type AgentPermissionMode = 'vault_only' | 'full_access';
 
@@ -369,7 +426,7 @@ export interface AgentProviderModel {
 }
 
 export interface AgentProviderCapabilities {
-  protocol?: 'acp_stdio' | 'json_rpc_stdio' | 'cli_stream_json';
+  protocol?: 'acp_stdio' | 'json_rpc_stdio' | 'cli_stream_json' | 'builtin_http';
   supportsResume?: boolean;
   supportsPermissionGate?: boolean;
   supportsModelSwitch?: boolean;

@@ -7,11 +7,15 @@ import {
   useVaultStore,
   type VaultState,
 } from '../stores/vaultStore';
-import { useAgentStore } from '../stores/agentStore';
+import { AGENT_PREFS_STORAGE_KEY, useAgentStore } from '../stores/agentStore';
 import { useAppMetaStore, type AppMetaState } from '../stores/appMetaStore';
 import type {
+  AiProvidersConfigView,
   AppUpdateSnapshot,
   AvailableUpdateInfo,
+  BuiltinVendor,
+  CustomAcpConfigView,
+  SaveBuiltinAiConfigInput,
   UpdateChannel,
   VaultAssetEntry,
   VaultSyncMode,
@@ -28,6 +32,39 @@ import {
 } from './AssetManagerModal';
 import { SettingsView } from './SettingsView';
 import { renderQrSvgPath } from '../utils/qrCode';
+
+vi.hoisted(() => {
+  const store = new Map<string, string>();
+  const memoryStorage = {
+    getItem: (key: string) => (store.has(key) ? store.get(key)! : null),
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+    key: (index: number) => Array.from(store.keys())[index] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+  const g = globalThis as unknown as {
+    window?: { localStorage?: typeof memoryStorage };
+    localStorage?: typeof memoryStorage;
+  };
+  if (typeof g.window === 'undefined') {
+    g.window = { localStorage: memoryStorage };
+  } else if (typeof g.window.localStorage?.getItem !== 'function') {
+    Object.defineProperty(g.window, 'localStorage', {
+      value: memoryStorage,
+      configurable: true,
+      writable: true,
+    });
+  }
+});
 
 vi.mock('../utils/qrCode', () => ({
   renderQrSvgPath: vi.fn((_text: string, quietZone = 2) => ({
@@ -72,9 +109,192 @@ vi.mock('../services/bridge', async (importOriginal) => {
     openVersionPageOnLaunch: false,
   };
 
+  const makeDefaultAiProvidersConfig = (): AiProvidersConfigView => ({
+    builtin: {
+      vendor: 'openrouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      defaultModel: '',
+      hasApiKey: false,
+      maskedApiKey: null,
+      authMethod: 'none',
+      vendors: {
+        openrouter: {
+          baseUrl: 'https://openrouter.ai/api/v1',
+          defaultModel: '',
+          hasApiKey: false,
+          maskedApiKey: null,
+          authMethod: 'none',
+        },
+        openai: {
+          baseUrl: 'https://api.openai.com/v1',
+          defaultModel: '',
+          hasApiKey: false,
+          maskedApiKey: null,
+          authMethod: 'none',
+        },
+        anthropic: {
+          baseUrl: 'https://api.anthropic.com',
+          defaultModel: '',
+          hasApiKey: false,
+          maskedApiKey: null,
+          authMethod: 'none',
+        },
+        gemini: {
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+          defaultModel: '',
+          hasApiKey: false,
+          maskedApiKey: null,
+          authMethod: 'none',
+        },
+        deepseek: {
+          baseUrl: 'https://api.deepseek.com/v1',
+          defaultModel: '',
+          hasApiKey: false,
+          maskedApiKey: null,
+          authMethod: 'none',
+        },
+        ollama: {
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          defaultModel: '',
+          hasApiKey: false,
+          maskedApiKey: null,
+          authMethod: 'none',
+        },
+        custom_openai: {
+          baseUrl: '',
+          defaultModel: '',
+          hasApiKey: false,
+          maskedApiKey: null,
+          authMethod: 'none',
+        },
+      },
+    },
+    customAcp: {
+      command: '',
+      args: [],
+      displayLabel: '',
+    },
+  });
+
   return {
     ...actual,
     isTauriRuntime: vi.fn(() => false),
+    stopAgentSession: vi.fn(async () => undefined),
+    invalidateCachedAgentSessions: vi.fn(),
+    detectAgents: vi.fn(async () => [
+      {
+        id: 'builtin' as const,
+        label: 'BeRead 内置助手',
+        available: false,
+        capabilities: { supportsFullAccess: false },
+      },
+      {
+        id: 'claude' as const,
+        label: 'Claude Code (CLI)',
+        available: true,
+        binaryPath: '/usr/local/bin/claude',
+        version: '1.0.0',
+      },
+      {
+        id: 'codex' as const,
+        label: 'Codex (CLI)',
+        available: true,
+        binaryPath: '/usr/local/bin/codex',
+        version: '0.40.0',
+      },
+      {
+        id: 'agy' as const,
+        label: 'Agy (CLI)',
+        available: false,
+      },
+      {
+        id: 'pi' as const,
+        label: 'pi (CLI)',
+        available: false,
+      },
+      {
+        id: 'dsh' as const,
+        label: 'DSH (CLI)',
+        available: true,
+        binaryPath: '/opt/homebrew/bin/dsh',
+        version: '0.2.0',
+      },
+      {
+        id: 'tivano' as const,
+        label: 'Tivano',
+        available: false,
+      },
+      {
+        id: 'custom_acp' as const,
+        label: '自定义 ACP 助手',
+        available: false,
+      },
+    ]),
+    getAiProvidersConfig: vi.fn(async () => makeDefaultAiProvidersConfig()),
+    saveBuiltinAiConfig: vi.fn(async (input: SaveBuiltinAiConfigInput) => {
+      const cfg = makeDefaultAiProvidersConfig();
+      const prev = cfg.builtin.vendors[input.vendor];
+      const hasKey =
+        input.vendor === 'ollama'
+          ? false
+          : typeof input.apiKey === 'string'
+            ? input.apiKey.trim().length > 0
+            : prev.hasApiKey;
+      const masked =
+        hasKey && typeof input.apiKey === 'string'
+          ? `${input.apiKey.trim().slice(0, 5)}••••`
+          : hasKey
+            ? prev.maskedApiKey
+            : null;
+      const updatedVendor = {
+        baseUrl: input.baseUrl ?? prev.baseUrl,
+        defaultModel: input.defaultModel ?? prev.defaultModel,
+        hasApiKey: hasKey,
+        maskedApiKey: masked,
+        authMethod: hasKey ? ('api_key' as const) : ('none' as const),
+      };
+      cfg.builtin = {
+        vendor: input.vendor,
+        ...updatedVendor,
+        vendors: {
+          ...cfg.builtin.vendors,
+          [input.vendor]: updatedVendor,
+        },
+      };
+      return cfg;
+    }),
+    testBuiltinAiConnection: vi.fn(async () => [
+      { id: 'model-a', label: 'Model A', isDefault: true },
+      { id: 'model-b', label: 'Model B', isDefault: false },
+    ]),
+    startOpenRouterPkceLogin: vi.fn(async () => {
+      const cfg = makeDefaultAiProvidersConfig();
+      const openrouter = {
+        ...cfg.builtin.vendors.openrouter,
+        hasApiKey: true,
+        maskedApiKey: 'sk-or-••••1234',
+        authMethod: 'openrouter_pkce' as const,
+      };
+      cfg.builtin = {
+        vendor: 'openrouter',
+        ...openrouter,
+        vendors: {
+          ...cfg.builtin.vendors,
+          openrouter,
+        },
+      };
+      return cfg;
+    }),
+    cancelOpenRouterPkceLogin: vi.fn(async () => undefined),
+    saveCustomAcpConfig: vi.fn(async (input: CustomAcpConfigView) => {
+      const cfg = makeDefaultAiProvidersConfig();
+      cfg.customAcp = {
+        command: input.command,
+        args: [...input.args],
+        displayLabel: input.displayLabel,
+      };
+      return cfg;
+    }),
     listVaultAssets: vi.fn(async () => []),
     readDocument: vi.fn(async (path: string) => ({ path, content: '', sha256: 'sha-empty' })),
     writeDocumentAtomic: vi.fn(async (path: string) => ({ path, sha256: 'sha-next' })),
@@ -120,6 +340,7 @@ vi.mock('../services/bridge', async (importOriginal) => {
     s3LockE2eeVault: vi.fn(async () => null),
     s3ChangeE2eePassphrase: vi.fn(async () => null),
     s3MigrateVaultToE2ee: vi.fn(async () => null),
+    s3CleanupLegacyPlaintext: vi.fn(async () => null),
     s3DeleteVaultConfig: vi.fn(async () => undefined),
     s3TestConnection: vi.fn(async () => ({
       ok: true,
@@ -255,8 +476,18 @@ function resetStores() {
   } as Partial<AppMetaState>);
 
   useAgentStore.setState({
+    providers: [],
+    activeProvider: 'claude',
+    modelByProvider: {},
+    permissionMode: 'full_access',
     defaultAssistantLayout: 'floating',
     assistantLayout: 'floating',
+    loadedVaultPath: null,
+    activeConversationId: null,
+    conversations: [],
+    messages: [],
+    turnDiffsByTurnId: {},
+    isStreaming: false,
   });
 }
 
@@ -640,7 +871,7 @@ describe('SettingsView left sidebar', () => {
     await screen.findByRole('heading', { name: '日志与诊断' });
   });
 
-  it('renders Scheme 2A Vault 管理 without 更换目录…, supports header popover switching, per-vault sync modes including enabled S3, and 管理附件…', async () => {
+  it('renders flat three-section Vault 管理 without 更换目录…, supports header popover switching, per-vault sync modes including enabled S3, and 管理附件…', async () => {
     const activeVault = '/vaults/alpha';
     const secondVault = '/vaults/beta';
     const switchVaultMock = vi.fn(async () => true);
@@ -662,13 +893,21 @@ describe('SettingsView left sidebar', () => {
       }));
     });
 
-    vi.mocked(bridge.gitStatus).mockResolvedValueOnce({
-      isRepo: true,
-      branch: 'docs-main',
-      dirtyCount: 1,
-      ahead: 2,
-      behind: 0,
-    });
+    vi.mocked(bridge.gitStatus)
+      .mockResolvedValueOnce({
+        isRepo: true,
+        branch: 'docs-main',
+        dirtyCount: 1,
+        ahead: 2,
+        behind: 0,
+      })
+      .mockResolvedValueOnce({
+        isRepo: true,
+        branch: 'docs-main',
+        dirtyCount: 0,
+        ahead: 0,
+        behind: 0,
+      });
 
     useVaultStore.setState({
       vaultPath: activeVault,
@@ -707,13 +946,22 @@ describe('SettingsView left sidebar', () => {
       setVaultSyncMode: setVaultSyncModeSpy,
     } as Partial<VaultState>);
 
-    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+    const { container } = render(
+      <SettingsView open initialTab="vault" onClose={vi.fn()} />
+    );
 
     expect(screen.getByRole('heading', { name: 'Vault 管理' })).toBeTruthy();
-    expect(screen.getByText('共 2 个工作库 · 单卡专注配置，抬头右侧随时切换')).toBeTruthy();
+    expect(screen.queryByText(/单卡专注配置/)).toBeNull();
+    expect(container.querySelectorAll('.beread-v2a-stage-card')).toHaveLength(0);
+    expect(container.querySelectorAll('.beread-settings-section')).toHaveLength(3);
+    expect(screen.getByRole('heading', { name: '工作库' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '数据同步' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '附件管理' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '更换目录…' })).toBeNull();
     expect(screen.getByText('当前工作库')).toBeTruthy();
-    expect(screen.getByText('iCloud Drive 云盘目录')).toBeTruthy();
+    expect(
+      screen.getByText('位于 iCloud Drive 云盘目录，由系统云盘自动同步')
+    ).toBeTruthy();
 
     // Quick '+' Add Vault button calls addVaultFromPicker({ switchTo: false })
     fireEvent.click(screen.getByRole('button', { name: '添加 Vault' }));
@@ -729,11 +977,13 @@ describe('SettingsView left sidebar', () => {
     expect(assetDialog).toBeTruthy();
     fireEvent.click(within(assetDialog).getByRole('button', { name: '关闭附件资源管理' }));
 
-    // Elevated sync engine radio pills include local, git, and enabled S3 without 即将支持
+    // Flat segmented sync engine control includes local, git, and enabled S3 without 即将支持
     const syncGroup = screen.getByRole('radiogroup', { name: '同步引擎' });
+    expect(syncGroup.classList.contains('beread-mac-segmented')).toBe(true);
     const localRadio = within(syncGroup).getByRole('radio', { name: /本地 \/ 云盘/ });
     const gitRadio = within(syncGroup).getByRole('radio', { name: /Git 仓库/ });
     const s3Radio = within(syncGroup).getByRole('radio', { name: /S3 存储/ }) as HTMLButtonElement;
+    expect(localRadio.classList.contains('beread-mac-segmented-btn')).toBe(true);
     expect(localRadio.getAttribute('aria-checked')).toBe('true');
     expect(s3Radio.disabled).toBe(false);
     expect(s3Radio.textContent).not.toContain('即将支持');
@@ -774,6 +1024,7 @@ describe('SettingsView left sidebar', () => {
     fireEvent.click(screen.getByRole('button', { name: '立即同步' }));
     await waitFor(() => {
       expect(syncVaultGitMock).toHaveBeenCalledWith(secondVault);
+      expect(screen.getByText('已同步 Beta')).toBeTruthy();
     });
 
     // Switch second vault sync mode back to local
@@ -1661,6 +1912,164 @@ describe('SettingsView left sidebar', () => {
     expect(
       within(await screen.findByLabelText('恢复密钥备份')).getByText('BRK2-MIGRATED')
     ).toBeTruthy();
+    expect(
+      screen.getByText(
+        '已升级为端到端加密；其他已连接设备下次同步时将自动切换，仅需输入一次加密密码即可继续同步。'
+      )
+    ).toBeTruthy();
+  });
+
+  it('refreshes s3Config on background migration follow, auto-focuses the passphrase input, and unlocks with Enter', async () => {
+    const path = '/Users/reader/Notes';
+    const standardConfig = {
+      configured: true,
+      provider: 'cloudflare-r2',
+      endpoint: 'https://example.com',
+      region: 'auto',
+      bucket: 'notes',
+      prefix: 'beread/notes/',
+      accessKeyId: 'access',
+      hasSecretKey: true,
+      autoSyncEnabled: true,
+      encryptionMode: 'standard',
+      e2eeUnlocked: true,
+    };
+    const lockedE2eeConfig = {
+      ...standardConfig,
+      prefix: 'beread/notes-e2ee/',
+      encryptionMode: 'e2ee',
+      e2eeUnlocked: false,
+    };
+    const syncMock = vi.fn(async () => null);
+    useVaultStore.setState({
+      vaultPath: path,
+      vaultName: 'Notes',
+      recentPaths: [path],
+      vaultSyncConfigs: { [path]: { mode: 's3' } },
+      s3Statuses: {
+        [path]: {
+          configured: true,
+          provider: 'cloudflare-r2',
+          bucket: 'notes',
+          prefix: 'beread/notes/',
+          autoSyncEnabled: true,
+          encryptionMode: 'standard',
+          e2eeUnlocked: true,
+          phase: 'synced',
+          lastSyncedAtMs: 1700000000000,
+          trackedFileCount: 5,
+          lastSummary: null,
+          lastError: null,
+        },
+      },
+      syncVaultS3: syncMock,
+    } as Partial<VaultState>);
+
+    vi.mocked(bridge.s3GetVaultConfig)
+      .mockResolvedValueOnce(standardConfig as never)
+      .mockResolvedValueOnce(lockedE2eeConfig as never);
+    vi.mocked(bridge.s3UnlockE2eeVault).mockResolvedValueOnce({
+      ...lockedE2eeConfig,
+      e2eeUnlocked: true,
+    } as never);
+
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+    expect(await screen.findByText('notes / beread/notes')).toBeTruthy();
+
+    // Background migration auto-follow updates store encryptionMode & prefix
+    act(() => {
+      useVaultStore.setState((state) => ({
+        s3Statuses: {
+          ...state.s3Statuses,
+          [path]: {
+            ...state.s3Statuses[path],
+            encryptionMode: 'e2ee',
+            e2eeUnlocked: false,
+            prefix: 'beread/notes-e2ee/',
+            phase: 'idle',
+            lastError: null,
+            migrationFollowedNotice: true,
+          },
+        },
+      }));
+    });
+
+    await waitFor(() => {
+      expect(bridge.s3GetVaultConfig).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('notes / beread/notes-e2ee')).toBeTruthy();
+      const passInput = screen.getByLabelText('加密密码') as HTMLInputElement;
+      expect(document.activeElement).toBe(passInput);
+    });
+
+    const passInput = screen.getByLabelText('加密密码') as HTMLInputElement;
+    fireEvent.change(passInput, { target: { value: 'password1' } });
+    fireEvent.keyDown(passInput, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(bridge.s3UnlockE2eeVault).toHaveBeenCalledWith(
+        path,
+        expect.objectContaining({ passphrase: 'password1' })
+      );
+      expect(syncMock).toHaveBeenCalledWith(path);
+      expect(useVaultStore.getState().s3Statuses[path]?.e2eeUnlocked).toBe(true);
+      expect(
+        useVaultStore.getState().s3Statuses[path]?.migrationFollowedNotice
+      ).toBe(false);
+    });
+  });
+
+  it('renders legacy plaintext cleanup row for unlocked E2EE vaults and clears legacyPlaintextPrefix after inline confirm', async () => {
+    const path = '/Users/reader/Notes';
+    const configWithLegacy = {
+      configured: true,
+      provider: 'cloudflare-r2',
+      endpoint: 'https://example.com',
+      region: 'auto',
+      bucket: 'notes',
+      prefix: 'beread/notes-e2ee/',
+      accessKeyId: 'access',
+      hasSecretKey: true,
+      autoSyncEnabled: true,
+      encryptionMode: 'e2ee',
+      e2eeUnlocked: true,
+      legacyPlaintextPrefix: 'beread/notes/',
+    };
+    useVaultStore.setState({
+      vaultPath: path,
+      vaultName: 'Notes',
+      recentPaths: [path],
+      vaultSyncConfigs: { [path]: { mode: 's3' } },
+    } as Partial<VaultState>);
+
+    vi.mocked(bridge.s3GetVaultConfig).mockResolvedValueOnce(
+      configWithLegacy as never
+    );
+    vi.mocked(bridge.s3CleanupLegacyPlaintext).mockResolvedValueOnce({
+      ...configWithLegacy,
+      legacyPlaintextPrefix: null,
+    } as never);
+
+    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+
+    expect(await screen.findByText('旧明文云端副本')).toBeTruthy();
+    expect(
+      screen.getByText('旧路径 beread/notes/ 下仍保留迁移前的明文备份')
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: '清理旧明文' }));
+    expect(bridge.s3CleanupLegacyPlaintext).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: '确认清理' }));
+    await waitFor(() => {
+      expect(bridge.s3CleanupLegacyPlaintext).toHaveBeenCalledWith(path);
+    });
+
+    expect(
+      await screen.findByText(
+        '已清理云端旧明文副本（保留升级信标供其他设备自动接入）'
+      )
+    ).toBeTruthy();
+    expect(screen.queryByText('旧明文云端副本')).toBeNull();
   });
 
   it('enables S3 setup with smart-paste autofill, bucket discovery, connection test, and verify-and-save flow', async () => {
@@ -1808,7 +2217,7 @@ describe('SettingsView left sidebar', () => {
     }
   });
 
-  it('renders S3 badge, footer status, connected summary actions, inline auto-sync toggle, QR pairing panel, edit secret preservation, and disconnect flow', async () => {
+  it('renders flat connected S3 rows without redundant sync stats, footer status, auto-sync toggle, QR pairing panel, edit secret preservation, and disconnect flow', async () => {
     const activeVault = '/Users/reader/Notes';
     const syncVaultS3Mock = vi.fn(async () => null);
     const disconnectVaultS3Mock = vi.fn(async () => true);
@@ -1858,18 +2267,20 @@ describe('SettingsView left sidebar', () => {
       <SettingsView open initialTab="vault" onClose={vi.fn()} />
     );
 
-    // Vault list shows S3 badge and left-sidebar footer reflects S3 status
-    expect(container.querySelector('.beread-settings-vault-badge.is-s3')?.textContent).toBe('S3');
+    // Vault header omits redundant S3 badge while left-sidebar footer reflects S3 status
+    expect(container.querySelector('.beread-settings-vault-badge.is-s3')).toBeNull();
     expect(container.querySelector('.beread-settings-tray-footer')?.textContent).toContain(
       'Notes · S3 已连接'
     );
 
-    // Connected Summary Card renders provider, status, bucket/prefix, relative time, and tracked count
+    // Flat S3 rows render provider, status, bucket/prefix, auto-sync, and cross-device rows without file-count/time stats
     expect(await screen.findByText('Cloudflare R2')).toBeTruthy();
     expect(screen.getByText('已连接')).toBeTruthy();
     expect(screen.getByText('team-vault / beread/notes')).toBeTruthy();
-    expect(screen.getByText(/3 分钟前/)).toBeTruthy();
-    expect(screen.getByText(/已追踪 24 个文件/)).toBeTruthy();
+    expect(screen.getByText('自动同步')).toBeTruthy();
+    expect(screen.getByText('跨端与安全')).toBeTruthy();
+    expect(screen.queryByText(/3 分钟前/)).toBeNull();
+    expect(screen.queryByText(/已追踪 24 个文件/)).toBeNull();
 
     // Primary 立即同步 triggers syncVaultS3
     fireEvent.click(screen.getByRole('button', { name: '立即同步' }));
@@ -2012,7 +2423,7 @@ describe('SettingsView left sidebar', () => {
     });
   });
 
-  it('renders Scheme 2A empty state when no vaults exist and calls addVaultFromPicker on click', async () => {
+  it('renders flat empty state when no vaults exist and calls addVaultFromPicker on click', async () => {
     const addVaultFromPickerMock = vi.fn(async () => null);
     useVaultStore.setState({
       vaultPath: '',
@@ -2022,10 +2433,15 @@ describe('SettingsView left sidebar', () => {
       addVaultFromPicker: addVaultFromPickerMock,
     } as Partial<VaultState>);
 
-    render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
+    const { container } = render(
+      <SettingsView open initialTab="vault" onClose={vi.fn()} />
+    );
 
     expect(screen.getByRole('heading', { name: 'Vault 管理' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '工作库' })).toBeTruthy();
+    expect(container.querySelectorAll('.beread-settings-section')).toHaveLength(1);
     expect(screen.getByText('尚未添加工作库')).toBeTruthy();
+    expect(screen.getByText('选择一个本地 Markdown 目录作为工作库')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '添加 Vault…' }));
     await waitFor(() => {
@@ -2094,7 +2510,8 @@ describe('SettingsView left sidebar', () => {
       );
 
       const trigger = screen.getByRole('button', { name: /切换工作库 \(3\)/ });
-      expect(trigger.querySelectorAll('.beread-v2a-mini-dot')).toHaveLength(3);
+      expect(trigger.classList.contains('beread-vault-picker-btn')).toBe(true);
+      expect(trigger.querySelectorAll('.beread-v2a-mini-dot')).toHaveLength(0);
 
       // Open popover
       fireEvent.click(trigger);
@@ -2221,7 +2638,7 @@ describe('SettingsView left sidebar', () => {
     ).toContain('已固定');
   });
 
-  it('supports elevated sync engine radio pills and compact popover activation (使用) for non-active vaults', () => {
+  it('supports flat SettingsSegmentedSelect sync engine switching and compact popover activation (使用) for non-active vaults', () => {
     const alphaPath = '/vaults/alpha';
     const betaPath = '/vaults/beta';
     const switchVaultMock = vi.fn(async () => true);
@@ -2268,9 +2685,10 @@ describe('SettingsView left sidebar', () => {
 
     render(<SettingsView open initialTab="vault" onClose={vi.fn()} />);
 
-    // Neutral direct-read/write ticket for non-iCloud local or external-sync folders + Dropbox path recognition
-    expect(screen.getByText('文件系统直读写')).toBeTruthy();
-    expect(screen.getAllByText('直读写').length).toBeGreaterThanOrEqual(1);
+    // Flat sync mode description reflects local direct read/write and Dropbox cloud path recognition
+    expect(
+      screen.getByText('直接读写本地 Markdown 文件，未启用内置同步')
+    ).toBeTruthy();
 
     const dropboxPath = '/Users/demo/Library/CloudStorage/Dropbox/Notes';
     act(() => {
@@ -2280,8 +2698,9 @@ describe('SettingsView left sidebar', () => {
         recentPaths: [dropboxPath, alphaPath, betaPath],
       });
     });
-    expect(screen.getByText('Dropbox 云盘目录')).toBeTruthy();
-    expect(screen.getByText('系统同步中')).toBeTruthy();
+    expect(
+      screen.getByText('位于 Dropbox 云盘目录，由系统云盘自动同步')
+    ).toBeTruthy();
     act(() => {
       useVaultStore.setState({
         vaultPath: alphaPath,
@@ -2290,17 +2709,22 @@ describe('SettingsView left sidebar', () => {
       });
     });
 
-    // Unpinned header pin pill has accessible label '固定 Alpha'
+    // Unpinned header pin button has accessible label '固定 Alpha'
     const pinAlpha = screen.getByRole('button', { name: '固定 Alpha' });
     expect(pinAlpha.getAttribute('aria-pressed')).toBe('false');
 
-    // Switch sync engine via elevated radio pills
+    // Switch sync engine via flat SettingsSegmentedSelect
     const syncGroup = screen.getByRole('radiogroup', { name: '同步引擎' });
+    expect(syncGroup.classList.contains('beread-mac-segmented')).toBe(true);
     const gitRadio = within(syncGroup).getByRole('radio', { name: /Git 仓库/ });
-    expect(gitRadio.classList.contains('beread-v2a-choice-pill')).toBe(true);
+    expect(gitRadio.classList.contains('beread-mac-segmented-btn')).toBe(true);
+    expect(gitRadio.classList.contains('beread-v2a-choice-pill')).toBe(false);
     fireEvent.click(gitRadio);
     expect(setVaultSyncModeSpy).toHaveBeenCalledWith(alphaPath, 'git');
     expect(gitRadio.getAttribute('aria-checked')).toBe('true');
+    expect(
+      screen.getByText('通过 Git 分支提交、拉取与推送笔记变更')
+    ).toBeTruthy();
 
     // Open popover and click compact '使用' button on Beta row
     fireEvent.click(screen.getByRole('button', { name: /切换工作库 \(2\)/ }));
@@ -2437,5 +2861,521 @@ describe('SettingsView left sidebar', () => {
       useVaultStore.setState({ sidebarWidth: 240 });
     });
     expect(overlay.style.getPropertyValue('--sidebar-w')).toBe('240px');
+  });
+
+  it('shows updated local snapshot note and clears agentStore revert state after confirming 清理快照', async () => {
+    const vaultRoot = '/vault-snap-test';
+    const origClear = useAgentStore.getState().clearVaultSnapshotRevertState;
+
+    useVaultStore.setState({
+      vaultPath: vaultRoot,
+      vaultName: 'vault-snap-test',
+    });
+    useAgentStore.setState({
+      loadedVaultPath: vaultRoot,
+      activeConversationId: 'conv-snap',
+      isStreaming: false,
+      turnDiffsByTurnId: {
+        'turn-snap-1': [
+          {
+            path: `${vaultRoot}/note.md`,
+            relPath: 'note.md',
+            diffs: [
+              {
+                blockId: 'diff-1',
+                blockIndex: 0,
+                kind: 'modified',
+                blockType: 'markdown',
+                oldStartByte: 0,
+                oldEndByte: 3,
+                newStartByte: 0,
+                newEndByte: 3,
+                oldText: 'old',
+                newText: 'new',
+              },
+            ],
+          },
+        ],
+      },
+      conversations: [
+        {
+          id: 'conv-snap',
+          title: 'Snap Conv',
+          createdAt: 1,
+          updatedAt: 1,
+          providerId: 'claude',
+          model: 'sonnet',
+          externalSessionIds: {},
+          associatedDocs: [],
+          messages: [
+            {
+              id: 'a-snap',
+              role: 'assistant',
+              displayContent: 'Edited',
+              turnId: 'turn-snap-1',
+              canRevert: true,
+            },
+          ],
+        },
+      ],
+      messages: [
+        {
+          id: 'a-snap',
+          role: 'assistant',
+          displayContent: 'Edited',
+          turnId: 'turn-snap-1',
+          canRevert: true,
+        },
+      ],
+    });
+
+    const clearSpy = vi.spyOn(useAgentStore.getState(), 'clearVaultSnapshotRevertState');
+
+    try {
+      vi.mocked(bridge.getSnapshotStorageUsage).mockResolvedValueOnce({
+        dirPath: '/app-support/turn-snapshots/0123456789abcdef',
+        totalBytes: 4096,
+        cleanableBytes: 4096,
+        fileCount: 2,
+        cleanableCount: 2,
+      });
+      vi.mocked(bridge.clearSnapshotStorage).mockResolvedValueOnce({
+        dirPath: '/app-support/turn-snapshots/0123456789abcdef',
+        totalBytes: 0,
+        cleanableBytes: 0,
+        fileCount: 0,
+        cleanableCount: 0,
+      });
+
+      render(<SettingsView open initialTab="ai" onClose={vi.fn()} />);
+
+      expect(
+        screen.getByText(
+          '保存在本地应用目录，不写入 Vault；仅记录被修改文件的增量快照，自动按最近 20 轮、7 天或 100 MB 上限清理'
+        )
+      ).toBeTruthy();
+
+      const triggerBtn = await waitFor(() => {
+        const btn = screen.getByRole('button', { name: '清理快照' }) as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+        return btn;
+      });
+
+      fireEvent.click(triggerBtn);
+      const confirmBtn = screen.getByRole('button', { name: '确认清理' });
+      fireEvent.click(confirmBtn);
+
+      await waitFor(() => {
+        expect(bridge.clearSnapshotStorage).toHaveBeenCalledWith(vaultRoot);
+        expect(clearSpy).toHaveBeenCalledWith(vaultRoot);
+      });
+
+      expect(useAgentStore.getState().turnDiffsByTurnId).toEqual({});
+      expect(useAgentStore.getState().messages[0]?.canRevert).toBe(false);
+      expect(useAgentStore.getState().conversations[0]?.messages[0]?.canRevert).toBe(false);
+    } finally {
+      clearSpy.mockRestore();
+      useAgentStore.setState({ clearVaultSnapshotRevertState: origClear });
+    }
+  });
+
+  it('auto-probes 8 AI providers and loads config on opening AI 助手 tab, displays status/path, supports 重新检测 and switching providers without extra noise for CLI', async () => {
+    render(<SettingsView open initialTab="ai" onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(bridge.detectAgents).toHaveBeenCalledTimes(1);
+      expect(bridge.getAiProvidersConfig).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('/usr/local/bin/claude')).toBeTruthy();
+    });
+    expect(screen.getByText('已就绪')).toBeTruthy();
+    expect(screen.queryByLabelText('内置助手模型服务配置')).toBeNull();
+    expect(screen.queryByLabelText('自定义 ACP 助手配置')).toBeNull();
+
+    // Open provider dropdown -> all 8 providers rendered with status dots and unconfigured/uninstalled labels
+    const providerBtn = screen.getByRole('button', { name: '默认助手' });
+    expect(providerBtn.textContent).toContain('Claude Code (CLI)');
+    fireEvent.click(providerBtn);
+
+    const menu = screen.getByRole('menu', { name: '默认助手' });
+    const items = within(menu).getAllByRole('menuitem');
+    expect(items).toHaveLength(8);
+    expect(items.map((el) => el.textContent?.trim())).toEqual([
+      'BeRead 内置助手（未配置）',
+      'Claude Code (CLI)',
+      'Codex (CLI)',
+      'Agy (CLI)（未安装）',
+      'pi (CLI)（未安装）',
+      'DSH (CLI)',
+      'Tivano（需要安装并更新 Tivano）',
+      '自定义 ACP 助手（未配置）',
+    ]);
+    expect(menu.querySelectorAll('.beread-provider-status-dot')).toHaveLength(8);
+    expect(menu.querySelectorAll('.beread-provider-status-dot.is-off')).toHaveLength(5);
+
+    // Switch to DSH (CLI) -> updates activeProvider, localStorage, and detected binary path
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'DSH (CLI)' }));
+    expect(useAgentStore.getState().activeProvider).toBe('dsh');
+    expect(
+      JSON.parse(window.localStorage.getItem(AGENT_PREFS_STORAGE_KEY) || '{}').providerId
+    ).toBe('dsh');
+    expect(screen.getByText('/opt/homebrew/bin/dsh')).toBeTruthy();
+    expect(screen.queryByLabelText('内置助手模型服务配置')).toBeNull();
+
+    // Switch to unavailable Agy (CLI) -> shows 未检测到 & missing CLI hint
+    fireEvent.click(screen.getByRole('button', { name: '默认助手' }));
+    fireEvent.click(
+      within(screen.getByRole('menu', { name: '默认助手' })).getByRole('menuitem', {
+        name: 'Agy (CLI)（未安装）',
+      })
+    );
+    expect(useAgentStore.getState().activeProvider).toBe('agy');
+    expect(screen.getByText('未检测到')).toBeTruthy();
+    expect(screen.getByText(/未检测到 agy CLI/)).toBeTruthy();
+
+    // Clicking 重新检测 while Agy is STILL unavailable preserves user's Agy selection (does NOT jump back to Claude)
+    vi.mocked(bridge.detectAgents).mockResolvedValueOnce([
+      {
+        id: 'builtin',
+        label: 'BeRead 内置助手',
+        available: false,
+        capabilities: { supportsFullAccess: false },
+      },
+      {
+        id: 'claude',
+        label: 'Claude Code (CLI)',
+        available: true,
+        binaryPath: '/usr/local/bin/claude',
+      },
+      { id: 'codex', label: 'Codex (CLI)', available: true, binaryPath: '/usr/local/bin/codex' },
+      { id: 'agy', label: 'Agy (CLI)', available: false },
+      { id: 'pi', label: 'pi (CLI)', available: false },
+      { id: 'dsh', label: 'DSH (CLI)', available: true, binaryPath: '/opt/homebrew/bin/dsh' },
+      { id: 'tivano', label: 'Tivano', available: false },
+      { id: 'custom_acp', label: '自定义 ACP 助手', available: false },
+    ]);
+    fireEvent.click(screen.getByRole('button', { name: '重新检测' }));
+    await waitFor(() => {
+      expect(bridge.detectAgents).toHaveBeenCalledTimes(2);
+    });
+    expect(useAgentStore.getState().activeProvider).toBe('agy');
+    expect(screen.getByText('未检测到')).toBeTruthy();
+
+    // Clicking 重新检测 after Agy becomes installed updates status/path to 已就绪
+    vi.mocked(bridge.detectAgents).mockResolvedValueOnce([
+      {
+        id: 'builtin',
+        label: 'BeRead 内置助手',
+        available: false,
+        capabilities: { supportsFullAccess: false },
+      },
+      {
+        id: 'claude',
+        label: 'Claude Code (CLI)',
+        available: true,
+        binaryPath: '/usr/local/bin/claude',
+      },
+      {
+        id: 'codex',
+        label: 'Codex (CLI)',
+        available: true,
+        binaryPath: '/usr/local/bin/codex',
+      },
+      {
+        id: 'agy',
+        label: 'Agy (CLI)',
+        available: true,
+        binaryPath: '/Users/me/.local/bin/agy',
+      },
+      { id: 'pi', label: 'pi (CLI)', available: false },
+      { id: 'dsh', label: 'DSH (CLI)', available: true, binaryPath: '/opt/homebrew/bin/dsh' },
+      { id: 'tivano', label: 'Tivano', available: false },
+      { id: 'custom_acp', label: '自定义 ACP 助手', available: false },
+    ]);
+
+    fireEvent.click(screen.getByRole('button', { name: '重新检测' }));
+    await waitFor(() => {
+      expect(bridge.detectAgents).toHaveBeenCalledTimes(3);
+      expect(screen.getByText('/Users/me/.local/bin/agy')).toBeTruthy();
+    });
+    expect(screen.getByText('已就绪')).toBeTruthy();
+  });
+
+  it('supports builtin OpenRouter PKCE one-click login, cancel, disconnect, Ollama & API key save/test flows', async () => {
+    const createAuthorizedConfig = (
+      vendor: BuiltinVendor = 'openrouter'
+    ): AiProvidersConfigView => ({
+      builtin: {
+        vendor,
+        baseUrl: 'https://openrouter.ai/api/v1',
+        defaultModel: 'anthropic/claude-sonnet-4',
+        hasApiKey: true,
+        maskedApiKey: 'sk-or-••••1234',
+        authMethod: 'openrouter_pkce',
+        vendors: {
+          openrouter: {
+            baseUrl: 'https://openrouter.ai/api/v1',
+            defaultModel: 'anthropic/claude-sonnet-4',
+            hasApiKey: true,
+            maskedApiKey: 'sk-or-••••1234',
+            authMethod: 'openrouter_pkce',
+          },
+          openai: {
+            baseUrl: 'https://api.openai.com/v1',
+            defaultModel: '',
+            hasApiKey: false,
+            maskedApiKey: null,
+            authMethod: 'none',
+          },
+          anthropic: {
+            baseUrl: 'https://api.anthropic.com',
+            defaultModel: '',
+            hasApiKey: false,
+            maskedApiKey: null,
+            authMethod: 'none',
+          },
+          gemini: {
+            baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+            defaultModel: '',
+            hasApiKey: false,
+            maskedApiKey: null,
+            authMethod: 'none',
+          },
+          deepseek: {
+            baseUrl: 'https://api.deepseek.com/v1',
+            defaultModel: '',
+            hasApiKey: false,
+            maskedApiKey: null,
+            authMethod: 'none',
+          },
+          ollama: {
+            baseUrl: 'http://127.0.0.1:11434/v1',
+            defaultModel: '',
+            hasApiKey: false,
+            maskedApiKey: null,
+            authMethod: 'none',
+          },
+          custom_openai: {
+            baseUrl: '',
+            defaultModel: '',
+            hasApiKey: false,
+            maskedApiKey: null,
+            authMethod: 'none',
+          },
+        },
+      },
+      customAcp: { command: '', args: [], displayLabel: '' },
+    });
+
+    render(<SettingsView open initialTab="ai" onClose={vi.fn()} />);
+    await waitFor(() => {
+      expect(bridge.detectAgents).toHaveBeenCalledTimes(1);
+    });
+
+    // Switch to BeRead 内置助手
+    fireEvent.click(screen.getByRole('button', { name: '默认助手' }));
+    fireEvent.click(
+      within(screen.getByRole('menu', { name: '默认助手' })).getByRole('menuitem', {
+        name: 'BeRead 内置助手（未配置）',
+      })
+    );
+    expect(useAgentStore.getState().activeProvider).toBe('builtin');
+    const configBlock = screen.getByLabelText('内置助手模型服务配置');
+    expect(configBlock).toBeTruthy();
+
+    // Access permission locks to 仅当前库 for builtin
+    expect(screen.getByRole('button', { name: '访问权限' }).textContent).toContain('仅当前库');
+
+    // 1. OpenRouter PKCE waiting state + cancel
+    let resolvePendingPkce!: (cfg: AiProvidersConfigView) => void;
+    vi.mocked(bridge.startOpenRouterPkceLogin).mockImplementationOnce(
+      () =>
+        new Promise<AiProvidersConfigView>((resolve) => {
+          resolvePendingPkce = resolve;
+        })
+    );
+    fireEvent.click(screen.getByRole('button', { name: '通过 OpenRouter 一键登录' }));
+    expect(screen.getByText('正在等待浏览器完成授权…')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '取消' }));
+    await waitFor(() => {
+      expect(bridge.cancelOpenRouterPkceLogin).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByText('已取消 OpenRouter 授权')).toBeTruthy();
+    // Late resolution of cancelled login is ignored
+    resolvePendingPkce(createAuthorizedConfig());
+    await Promise.resolve();
+
+    // 2. OpenRouter PKCE login success (with live builtin session + existing messages)
+    useAgentStore.setState({
+      sessionIdByProvider: { builtin: 'builtin-live-sess-1' },
+      messages: [{ id: 'u1', role: 'user', displayContent: '你好' }],
+      pendingHandoffReason: null,
+    });
+    vi.mocked(bridge.startOpenRouterPkceLogin).mockResolvedValueOnce(
+      createAuthorizedConfig()
+    );
+    fireEvent.click(screen.getByRole('button', { name: '通过 OpenRouter 一键登录' }));
+    await waitFor(() => {
+      expect(
+        screen.getByText('已通过 OpenRouter 授权 · sk-or-••••1234')
+      ).toBeTruthy();
+      expect(bridge.stopAgentSession).toHaveBeenCalledWith('builtin-live-sess-1');
+      expect(bridge.invalidateCachedAgentSessions).toHaveBeenCalledWith({
+        providerId: 'builtin',
+      });
+    });
+    expect(useAgentStore.getState().sessionIdByProvider.builtin).toBeUndefined();
+    expect(useAgentStore.getState().pendingHandoffReason).toBe('provider_switch');
+    expect(screen.getByRole('button', { name: '重新授权' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '断开' })).toBeTruthy();
+
+    // 3. Disconnect OpenRouter
+    fireEvent.click(screen.getByRole('button', { name: '断开' }));
+    await waitFor(() => {
+      expect(bridge.saveBuiltinAiConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          vendor: 'openrouter',
+          apiKey: '',
+        })
+      );
+      expect(
+        screen.getByRole('button', { name: '通过 OpenRouter 一键登录' })
+      ).toBeTruthy();
+    });
+
+    // 4. Switch to 本地 Ollama (no API key input) and test connection
+    const vendorGroup = within(configBlock).getByRole('radiogroup', {
+      name: '服务提供方',
+    });
+    fireEvent.click(within(vendorGroup).getByRole('radio', { name: '本地 Ollama' }));
+    expect(screen.queryByLabelText('API Key')).toBeNull();
+    const ollamaUrlInput = screen.getByLabelText('服务地址') as HTMLInputElement;
+    expect(ollamaUrlInput.value).toBe('http://127.0.0.1:11434/v1');
+    fireEvent.change(screen.getByLabelText('默认模型（可选）'), {
+      target: { value: 'qwen2.5:14b' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '测试连接并刷新模型' }));
+    await waitFor(() => {
+      expect(bridge.saveBuiltinAiConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          vendor: 'ollama',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+          defaultModel: 'qwen2.5:14b',
+        })
+      );
+      expect(bridge.testBuiltinAiConnection).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('连接成功，已加载 2 个可用模型')).toBeTruthy();
+    });
+
+    // 5. Switch to OpenAI, save API Key, and test connection
+    fireEvent.click(within(vendorGroup).getByRole('radio', { name: 'OpenAI' }));
+    const apiKeyInput = screen.getByLabelText('API Key') as HTMLInputElement;
+    fireEvent.change(apiKeyInput, { target: { value: 'sk-openai-secret-9999' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => {
+      expect(bridge.saveBuiltinAiConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          vendor: 'openai',
+          apiKey: 'sk-openai-secret-9999',
+        })
+      );
+      expect(screen.getByText('内置助手配置已保存')).toBeTruthy();
+    });
+    expect(apiKeyInput.placeholder).toContain('sk-op••••');
+
+    fireEvent.click(screen.getByRole('button', { name: '测试连接' }));
+    await waitFor(() => {
+      expect(bridge.testBuiltinAiConnection).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('连接成功，已加载 2 个可用模型')).toBeTruthy();
+    });
+  });
+
+  it('saves and detects custom ACP assistant command, args, and optional display label', async () => {
+    render(<SettingsView open initialTab="ai" onClose={vi.fn()} />);
+    await waitFor(() => {
+      expect(bridge.detectAgents).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '默认助手' }));
+    fireEvent.click(
+      within(screen.getByRole('menu', { name: '默认助手' })).getByRole('menuitem', {
+        name: '自定义 ACP 助手（未配置）',
+      })
+    );
+    expect(useAgentStore.getState().activeProvider).toBe('custom_acp');
+    expect(screen.getByLabelText('自定义 ACP 助手配置')).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText('可执行文件 / 命令'), {
+      target: { value: '/opt/homebrew/bin/goose' },
+    });
+    fireEvent.change(screen.getByLabelText('启动参数'), {
+      target: { value: 'acp --stdio' },
+    });
+    fireEvent.change(screen.getByLabelText('显示名称（可选）'), {
+      target: { value: 'Goose ACP' },
+    });
+
+    vi.mocked(bridge.detectAgents).mockResolvedValueOnce([
+      {
+        id: 'builtin',
+        label: 'BeRead 内置助手',
+        available: false,
+        capabilities: { supportsFullAccess: false },
+      },
+      { id: 'claude', label: 'Claude Code (CLI)', available: true },
+      { id: 'codex', label: 'Codex (CLI)', available: true },
+      { id: 'agy', label: 'Agy (CLI)', available: false },
+      { id: 'pi', label: 'pi (CLI)', available: false },
+      { id: 'dsh', label: 'DSH (CLI)', available: true },
+      { id: 'tivano', label: 'Tivano', available: false },
+      {
+        id: 'custom_acp',
+        label: 'Goose ACP',
+        available: true,
+        binaryPath: '/opt/homebrew/bin/goose',
+      },
+    ]);
+
+    useAgentStore.setState({
+      sessionIdByProvider: { custom_acp: 'custom-acp-sess-old' },
+      activeConversationId: 'conv-acp-1',
+      conversations: [
+        {
+          id: 'conv-acp-1',
+          title: 'ACP Chat',
+          createdAt: 1,
+          updatedAt: 1,
+          providerId: 'custom_acp',
+          model: null,
+          externalSessionIds: { custom_acp: 'ext-goose-1' },
+          associatedDocs: [],
+          messages: [{ id: 'u-acp', role: 'user', displayContent: '整理当前文档' }],
+        },
+      ],
+      messages: [{ id: 'u-acp', role: 'user', displayContent: '整理当前文档' }],
+      pendingHandoffReason: null,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '保存并检测' }));
+
+    await waitFor(() => {
+      expect(bridge.saveCustomAcpConfig).toHaveBeenCalledWith({
+        command: '/opt/homebrew/bin/goose',
+        args: ['acp', '--stdio'],
+        displayLabel: 'Goose ACP',
+      });
+      expect(bridge.stopAgentSession).toHaveBeenCalledWith('custom-acp-sess-old');
+      expect(bridge.invalidateCachedAgentSessions).toHaveBeenCalledWith({
+        providerId: 'custom_acp',
+      });
+      expect(
+        screen.getByText('已保存并检测到可执行文件：/opt/homebrew/bin/goose')
+      ).toBeTruthy();
+    });
+    expect(useAgentStore.getState().sessionIdByProvider.custom_acp).toBeUndefined();
+    expect(useAgentStore.getState().pendingHandoffReason).toBe('provider_switch');
+    expect(
+      useAgentStore.getState().conversations[0]?.externalSessionIds.custom_acp
+    ).toBeUndefined();
+    expect(screen.getByText('已就绪')).toBeTruthy();
   });
 });

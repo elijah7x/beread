@@ -1,8 +1,9 @@
 # Tivano CLI Bridge Contract
 
 BeRead integrates with local AI agents behind a provider-neutral `AgentAdapter`
-trait (`src-tauri/src/agent_bridge.rs`). Alongside Claude Code, Codex, and
-OpenCode, the `tivano` adapter drives the Tivano CLI as a per-turn subprocess
+trait (`src-tauri/src/agent_bridge.rs`). Alongside Claude Code (CLI), Codex
+(CLI), Agy (CLI), pi (CLI), and DSH (CLI), the `tivano` adapter drives the
+Tivano CLI as a per-turn subprocess
 that streams NDJSON events over `stdout` and edits files directly inside the
 vault on disk. BeRead's existing pre-turn snapshot and post-turn diff pipeline
 handles change review and revert unchanged.
@@ -73,12 +74,12 @@ Command:
 **Availability & capability caching rule:** A non-zero exit code, timeout, or
 unparsable JSON marks the `tivano` provider `available: false` (for example,
 older Tivano versions without the `agent` subcommand). Capabilities parsed
-during probing are cached per executable on `TivanoAdapter` /
-`TivanoSessionHandle`. If `TivanoSessionHandle::send_turn` runs before
-`probe_agent_providers` has populated the cache for its executable (for example,
-when starting a session directly or using `executableOverride`), it lazily
-probes `<exe> agent models --json` with the same 15-second timeout and caches
-the parsed `capabilities` before falling back to all-`false` defaults.
+during `probe_agent_providers` are cached per executable on `TivanoAdapter` /
+`TivanoProtocol`. If a session created via `start_agent_session` runs a turn
+before `probe_agent_providers` has populated the cache for its executable (for
+example, when starting a session directly or using `executableOverride`), it
+lazily probes `<exe> agent models --json` with the same 15-second timeout and
+caches the parsed `capabilities` before falling back to all-`false` defaults.
 
 ---
 
@@ -118,10 +119,14 @@ Command:
   or errors after meaningful output. If the CLI emits `session` with
   `resumed: false` or a different session ID than requested, BeRead updates the
   stored ID and emits `external_session_bound`.
-- **Model switch**: When the normalized model changes via
-  `set_agent_session_model`, BeRead clears the stored external session ID (and
-  emits `external_session_cleared`) so the next turn does not pass a stale
-  `--session` from the previous model.
+- **Model switch**: Model selection is bound at session launch via
+  `start_agent_session` (`SessionLaunchConfig.model`, choosing from models
+  discovered by `probe_agent_providers`). Because Tivano binds its external
+  session ID to the launched model, switching models drops the stored Tivano
+  `externalSessionId` and starts a fresh session via `start_agent_session`
+  (with `resumeSessionId: null` and the new `model`), passing `<beread_handoff>`
+  on the next turn instead of reusing a stale `--session` from the previous
+  model.
 - **Permissions (`SessionLaunchConfig.permissionMode`)**:
   - `SessionLaunchConfig.permissionMode` accepts `"full_access"` (default when
     omitted) or `"vault_only"`.

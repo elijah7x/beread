@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify';
 import * as parse5 from 'parse5';
 import type { EditableCheckboxBinding, EditableTextBinding, HtmlBlockSlice } from '../types';
+import { LruCache } from '../editor/richMedia';
 import { createUtf16ToByteMapper } from './offsetMapper';
 
 export interface ParseHtmlBlockOptions {
@@ -453,6 +454,86 @@ function sanitizeAnnotatedHtml(
   }
 }
 
+const IMG_TAG_TEST_RE = /<img\b/i;
+const DISPLAY_HTML_CACHE_MAX = 128;
+const PARSED_BLOCK_CACHE_MAX = 128;
+const MAX_CACHED_HTML_BLOCK_CHARS = 500_000;
+const TEMPLATE_BLOCK_ID = '__beread_tpl_blk__';
+const TEMPLATE_ATTR_RE =
+  /(data-beread-(?:text|checkbox)-id=")__beread_tpl_blk__(:(?:t|cb)-\d+")/g;
+
+interface CachedTextBindingTemplate {
+  localSuffix: string;
+  trimmedStartUtf16: number;
+  trimmedEndUtf16: number;
+  localStartByte: number;
+  localEndByte: number;
+  rawText: string;
+  decodedText: string;
+  tagName: string;
+  isSingleLine: boolean;
+}
+
+interface CachedCheckboxBindingTemplate {
+  localSuffix: string;
+  localTagStartByte: number;
+  localTagEndByte: number;
+  rawOpenTag: string;
+  checked: boolean;
+}
+
+interface CachedParsedHtmlBlockTemplate {
+  bindings: readonly CachedTextBindingTemplate[];
+  checkboxBindings: readonly CachedCheckboxBindingTemplate[];
+  annotatedHtml: string;
+}
+
+const displayHtmlCache = new LruCache<string, string>(DISPLAY_HTML_CACHE_MAX);
+const parsedBlockTemplateCache = new LruCache<string, CachedParsedHtmlBlockTemplate>(
+  PARSED_BLOCK_CACHE_MAX
+);
+
+function escapeAttrValue(val: string): string {
+  return val.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+}
+
+function materializeParsedHtmlBlockTemplate(
+  template: CachedParsedHtmlBlockTemplate,
+  blockId: string,
+  fileStartByte: number
+): {
+  bindings: EditableTextBinding[];
+  checkboxBindings: EditableCheckboxBinding[];
+  annotatedHtml: string;
+} {
+  const bindings: EditableTextBinding[] = template.bindings.map((b) => ({
+    nodeId: `${blockId}${b.localSuffix}`,
+    blockId,
+    trimmedStartUtf16: b.trimmedStartUtf16,
+    trimmedEndUtf16: b.trimmedEndUtf16,
+    fileStartByte: fileStartByte + b.localStartByte,
+    fileEndByte: fileStartByte + b.localEndByte,
+    rawText: b.rawText,
+    decodedText: b.decodedText,
+    tagName: b.tagName,
+    isSingleLine: b.isSingleLine,
+  }));
+  const checkboxBindings: EditableCheckboxBinding[] = template.checkboxBindings.map((cb) => ({
+    checkboxId: `${blockId}${cb.localSuffix}`,
+    blockId,
+    tagStartByte: fileStartByte + cb.localTagStartByte,
+    tagEndByte: fileStartByte + cb.localTagEndByte,
+    rawOpenTag: cb.rawOpenTag,
+    checked: cb.checked,
+  }));
+  const escapedBlockId = escapeAttrValue(blockId);
+  const annotatedHtml = template.annotatedHtml.replace(
+    TEMPLATE_ATTR_RE,
+    (_m, prefix: string, suffix: string) => `${prefix}${escapedBlockId}${suffix}`
+  );
+  return { bindings, checkboxBindings, annotatedHtml };
+}
+
 /**
  * Sanitizes a block for read-only display with exactly the editable policy,
  * skipping parse5 and edit-binding annotation.
@@ -461,7 +542,21 @@ export function sanitizeHtmlBlockForDisplay(
   rawHtml: string,
   resolveAssetUrl?: (rawSrc: string) => string
 ): string {
-  return sanitizeAnnotatedHtml(rawHtml, resolveAssetUrl);
+  const canUseCache =
+    rawHtml.length <= MAX_CACHED_HTML_BLOCK_CHARS &&
+    (!resolveAssetUrl || !IMG_TAG_TEST_RE.test(rawHtml));
+  if (canUseCache) {
+    const cached = displayHtmlCache.get(rawHtml);
+    if (cached !== undefined) return cached;
+  }
+  const sanitized = sanitizeAnnotatedHtml(
+    rawHtml,
+    canUseCache ? undefined : resolveAssetUrl
+  );
+  if (canUseCache) {
+    displayHtmlCache.set(rawHtml, sanitized);
+  }
+  return sanitized;
 }
 
 interface SourceSplice {
@@ -470,21 +565,18 @@ interface SourceSplice {
   replacement: string;
 }
 
-/**
- * Parses an `HtmlBlockSlice` with `parse5` (preserving exact source locations),
- * extracts editable text and checkbox bindings with exact UTF-8 byte offsets,
- * and builds sanitized `annotatedHtml` ready for Shadow DOM injection.
- */
-export function parseHtmlBlockBindings(
-  slice: HtmlBlockSlice,
-  options?: ParseHtmlBlockOptions
+function computeHtmlBlockBindings(
+  rawHtml: string,
+  blockId: string,
+  fileStartByte: number,
+  resolveAssetUrl?: (rawSrc: string) => string
 ): {
   bindings: EditableTextBinding[];
   checkboxBindings: EditableCheckboxBinding[];
   annotatedHtml: string;
 } {
-  const fragment = parse5.parseFragment(slice.rawHtml, { sourceCodeLocationInfo: true });
-  const toFileByte = createUtf16ToByteMapper(slice.rawHtml, slice.fileStartByte);
+  const fragment = parse5.parseFragment(rawHtml, { sourceCodeLocationInfo: true });
+  const toFileByte = createUtf16ToByteMapper(rawHtml, fileStartByte);
   const bindings: EditableTextBinding[] = [];
   const checkboxBindings: EditableCheckboxBinding[] = [];
   const splices: SourceSplice[] = [];
@@ -502,11 +594,11 @@ export function parseHtmlBlockBindings(
       if (tag === 'input' && startTagLoc) {
         const typeAttr = node.attrs.find((a) => a.name.toLowerCase() === 'type');
         if (typeAttr?.value.trim().toLowerCase() === 'checkbox') {
-          const rawOpenTag = slice.rawHtml.slice(startTagLoc.startOffset, startTagLoc.endOffset);
-          const checkboxId = `${slice.blockId}:cb-${checkboxCounter++}`;
+          const rawOpenTag = rawHtml.slice(startTagLoc.startOffset, startTagLoc.endOffset);
+          const checkboxId = `${blockId}:cb-${checkboxCounter++}`;
           checkboxBindings.push({
             checkboxId,
-            blockId: slice.blockId,
+            blockId,
             tagStartByte: toFileByte(startTagLoc.startOffset),
             tagEndByte: toFileByte(startTagLoc.endOffset),
             rawOpenTag,
@@ -527,10 +619,10 @@ export function parseHtmlBlockBindings(
       ) {
         const insertUtf16 = startTagLoc.endOffset;
         const insertByte = toFileByte(insertUtf16);
-        const nodeId = `${slice.blockId}:t-${textCounter++}`;
+        const nodeId = `${blockId}:t-${textCounter++}`;
         bindings.push({
           nodeId,
-          blockId: slice.blockId,
+          blockId,
           trimmedStartUtf16: insertUtf16,
           trimmedEndUtf16: insertUtf16,
           fileStartByte: insertByte,
@@ -555,21 +647,21 @@ export function parseHtmlBlockBindings(
     if (isTextNode(node)) {
       if (!parentTagName || !EDITABLE_TAGS.has(parentTagName) || !node.sourceCodeLocation) return;
       const { startOffset, endOffset } = node.sourceCodeLocation;
-      const rawSlice = slice.rawHtml.slice(startOffset, endOffset);
+      const rawSlice = rawHtml.slice(startOffset, endOffset);
       const trimmedStartUtf16 = startOffset + (rawSlice.match(/^[ \t\r\n\f]+/)?.[0].length ?? 0);
       const trimmedEndUtf16 = endOffset - (rawSlice.match(/[ \t\r\n\f]+$/)?.[0].length ?? 0);
       if (trimmedEndUtf16 <= trimmedStartUtf16) return;
 
-      const rawText = slice.rawHtml.slice(trimmedStartUtf16, trimmedEndUtf16);
+      const rawText = rawHtml.slice(trimmedStartUtf16, trimmedEndUtf16);
       const decodedText = node.value.replace(/^[ \t\r\n\f]+/, '').replace(/[ \t\r\n\f]+$/, '');
       if (!rawText.length || !decodedText.length) return;
 
-      const nodeId = `${slice.blockId}:t-${textCounter++}`;
+      const nodeId = `${blockId}:t-${textCounter++}`;
       const isSingleLine =
         SINGLE_LINE_TAGS.has(parentTagName) || (parentTagName === 'div' && !decodedText.includes('\n'));
       bindings.push({
         nodeId,
-        blockId: slice.blockId,
+        blockId,
         trimmedStartUtf16,
         trimmedEndUtf16,
         fileStartByte: toFileByte(trimmedStartUtf16),
@@ -602,14 +694,79 @@ export function parseHtmlBlockBindings(
   let cursor = 0;
   for (const splice of splices) {
     if (splice.startUtf16 < cursor) continue;
-    chunks.push(slice.rawHtml.slice(cursor, splice.startUtf16), splice.replacement);
+    chunks.push(rawHtml.slice(cursor, splice.startUtf16), splice.replacement);
     cursor = splice.endUtf16;
   }
-  chunks.push(slice.rawHtml.slice(cursor));
+  chunks.push(rawHtml.slice(cursor));
 
   return {
     bindings,
     checkboxBindings,
-    annotatedHtml: sanitizeAnnotatedHtml(chunks.join(''), options?.resolveAssetUrl),
+    annotatedHtml: sanitizeAnnotatedHtml(chunks.join(''), resolveAssetUrl),
   };
+}
+
+/**
+ * Parses an `HtmlBlockSlice` with `parse5` (preserving exact source locations),
+ * extracts editable text and checkbox bindings with exact UTF-8 byte offsets,
+ * and builds sanitized `annotatedHtml` ready for Shadow DOM injection.
+ */
+export function parseHtmlBlockBindings(
+  slice: HtmlBlockSlice,
+  options?: ParseHtmlBlockOptions
+): {
+  bindings: EditableTextBinding[];
+  checkboxBindings: EditableCheckboxBinding[];
+  annotatedHtml: string;
+} {
+  const canUseCache =
+    slice.rawHtml.length <= MAX_CACHED_HTML_BLOCK_CHARS &&
+    (!options?.resolveAssetUrl || !IMG_TAG_TEST_RE.test(slice.rawHtml)) &&
+    !slice.rawHtml.includes(TEMPLATE_BLOCK_ID);
+
+  if (canUseCache) {
+    let template = parsedBlockTemplateCache.get(slice.rawHtml);
+    if (!template) {
+      const base = computeHtmlBlockBindings(
+        slice.rawHtml,
+        TEMPLATE_BLOCK_ID,
+        0,
+        undefined
+      );
+      template = {
+        bindings: base.bindings.map((b) => ({
+          localSuffix: b.nodeId.slice(TEMPLATE_BLOCK_ID.length),
+          trimmedStartUtf16: b.trimmedStartUtf16,
+          trimmedEndUtf16: b.trimmedEndUtf16,
+          localStartByte: b.fileStartByte,
+          localEndByte: b.fileEndByte,
+          rawText: b.rawText,
+          decodedText: b.decodedText,
+          tagName: b.tagName,
+          isSingleLine: b.isSingleLine,
+        })),
+        checkboxBindings: base.checkboxBindings.map((cb) => ({
+          localSuffix: cb.checkboxId.slice(TEMPLATE_BLOCK_ID.length),
+          localTagStartByte: cb.tagStartByte,
+          localTagEndByte: cb.tagEndByte,
+          rawOpenTag: cb.rawOpenTag,
+          checked: cb.checked,
+        })),
+        annotatedHtml: base.annotatedHtml,
+      };
+      parsedBlockTemplateCache.set(slice.rawHtml, template);
+    }
+    return materializeParsedHtmlBlockTemplate(
+      template,
+      slice.blockId,
+      slice.fileStartByte
+    );
+  }
+
+  return computeHtmlBlockBindings(
+    slice.rawHtml,
+    slice.blockId,
+    slice.fileStartByte,
+    options?.resolveAssetUrl
+  );
 }

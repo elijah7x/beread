@@ -17,6 +17,12 @@ import { SLASH_MENU_ITEMS } from '../editor/livePreview/overlays';
 import { summarizeFrontmatterMeta } from '../editor/frontmatter';
 import { applySurgicalPatchInMemory } from '../html_blocks/writeback';
 import { clearTabEditorViewState, useVaultStore } from '../stores/vaultStore';
+import { useAgentStore } from '../stores/agentStore';
+import {
+  decodeHashHeadingSlug,
+  formatHtmlBlockExcerpt,
+  resolveVaultWikilinkAsset,
+} from '../editor/navigationAndAssets';
 import { clearAiTypingActivity } from '../utils/aiTypingActivity';
 import type { SurgicalPatchRequest } from '../types';
 
@@ -2737,5 +2743,94 @@ describe('LivePreviewEditor', () => {
     // `---` immediately after `段落` renders as a HorizontalRule widget
     const hrWidgets = container.querySelectorAll<HTMLElement>('.beread-lp-hr-widget');
     expect(hrWidgets).toHaveLength(1);
+  });
+
+  it('wires shared navigationAndAssets helpers for heading slug navigation, wikilink assets, and HTML block AI chips', async () => {
+    const openFileAtTarget = vi.fn().mockResolvedValue(undefined);
+    const addContextChip = vi.fn();
+    const openAssistant = vi.fn();
+    const prevAgentState = useAgentStore.getState();
+
+    const tree = [
+      { name: 'shared-helpers.md', path: '/DemoVault/shared-helpers.md', isDir: false },
+      { name: 'Target.md', path: '/DemoVault/Target.md', isDir: false },
+      {
+        name: 'assets',
+        path: '/DemoVault/assets',
+        isDir: true,
+        children: [
+          { name: 'hero.png', path: '/DemoVault/assets/hero.png', isDir: false },
+        ],
+      },
+    ];
+
+    const doc = [
+      'Caret anchor line',
+      '',
+      'Jump [Section](Target.md#%E4%B8%AD%E6%96%87%20Heading)',
+      '',
+      '![[hero.png]]',
+      '',
+      '<div class="card"><p>Ask AI HTML block</p></div>',
+    ].join('\n');
+
+    try {
+      setupDocument(doc, '/DemoVault/shared-helpers.md');
+      useVaultStore.setState({
+        tree,
+        openFileAtTarget,
+      });
+      useAgentStore.setState({
+        addContextChip,
+        openAssistant,
+      });
+
+      const { container } = render(<LivePreviewEditor colorMode="light" />);
+      await act(async () => {
+        vi.advanceTimersByTime(20);
+      });
+
+      // 1. Relative markdown link with encoded hash uses shared decodeHashHeadingSlug
+      const linkEl = container.querySelector<HTMLElement>(
+        '.beread-lp-link[data-lp-href="Target.md#%E4%B8%AD%E6%96%87%20Heading"]'
+      );
+      expect(linkEl).not.toBeNull();
+      fireEvent.mouseDown(linkEl!, { button: 0, metaKey: true });
+      fireEvent.click(linkEl!, { button: 0, metaKey: true });
+      expect(openFileAtTarget).toHaveBeenCalledWith('/DemoVault/Target.md', {
+        headingSlug: decodeHashHeadingSlug('Target.md#%E4%B8%AD%E6%96%87%20Heading'),
+      });
+
+      // 2. Wikilink image uses shared resolveVaultWikilinkAsset
+      const imgEl = container.querySelector<HTMLImageElement>('img.beread-lp-image');
+      expect(imgEl).not.toBeNull();
+      expect(imgEl!.getAttribute('src')).toBe(
+        resolveVaultWikilinkAsset('hero.png', tree, '/DemoVault/shared-helpers.md', '/DemoVault')
+      );
+
+      // 3. HTML block "问 AI" button builds context chip via shared buildHtmlBlockChip
+      const askAiBtn = Array.from(
+        container.querySelectorAll<HTMLButtonElement>('.beread-html-toolbar-btn')
+      ).find((btn) => btn.textContent?.trim() === '问 AI');
+      expect(askAiBtn).toBeDefined();
+      fireEvent.click(askAiBtn!);
+
+      expect(addContextChip).toHaveBeenCalledTimes(1);
+      const chip = addContextChip.mock.calls[0][0];
+      expect(chip).toMatchObject({
+        kind: 'html_block',
+        label: 'shared-helpers.md L7-7',
+        path: '/DemoVault/shared-helpers.md',
+        startLine: 7,
+        endLine: 7,
+        excerpt: formatHtmlBlockExcerpt('<div class="card"><p>Ask AI HTML block</p></div>'),
+      });
+      expect(openAssistant).toHaveBeenCalledTimes(1);
+    } finally {
+      useAgentStore.setState({
+        addContextChip: prevAgentState.addContextChip,
+        openAssistant: prevAgentState.openAssistant,
+      });
+    }
   });
 });

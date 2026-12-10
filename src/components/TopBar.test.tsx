@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useVaultStore } from '../stores/vaultStore';
@@ -797,5 +798,151 @@ describe('TopBar TB3 equal-width tabs, overflow popover, and IC1 menus', () => {
 
     const settingsItem = within(menu).getByRole('menuitem', { name: '设置…' });
     expect(settingsItem.querySelector('.beread-popover-shortcut')?.textContent).toBe('⌘;');
+  });
+
+  it('applies .is-hidden to the topbar when hidden is true', () => {
+    const { container, rerender } = render(<TopBar {...baseProps} hidden={false} />);
+    const header = container.querySelector('.beread-topbar');
+    expect(header?.classList.contains('is-hidden')).toBe(false);
+
+    rerender(<TopBar {...baseProps} hidden />);
+    expect(container.querySelector('.beread-topbar')?.classList.contains('is-hidden')).toBe(true);
+  });
+
+  it('automatically closes open tabs popover and context menu when settingsOpen becomes true', () => {
+    const onContextMenuOpenChange = vi.fn();
+    const { rerender } = render(
+      <TopBar
+        {...baseProps}
+        settingsOpen={false}
+        onContextMenuOpenChange={onContextMenuOpenChange}
+      />
+    );
+
+    const listBtn = screen.getByRole('button', { name: '所有已打开页签' });
+    fireEvent.click(listBtn);
+    expect(screen.getByRole('dialog', { name: '所有已打开页签' })).toBeTruthy();
+    expect(onContextMenuOpenChange).toHaveBeenLastCalledWith(true);
+
+    rerender(
+      <TopBar
+        {...baseProps}
+        settingsOpen
+        onContextMenuOpenChange={onContextMenuOpenChange}
+      />
+    );
+    expect(screen.queryByRole('dialog', { name: '所有已打开页签' })).toBeNull();
+    expect(onContextMenuOpenChange).toHaveBeenLastCalledWith(false);
+
+    rerender(
+      <TopBar
+        {...baseProps}
+        settingsOpen={false}
+        onContextMenuOpenChange={onContextMenuOpenChange}
+      />
+    );
+    const tabs = screen.getAllByRole('tab');
+    fireEvent.contextMenu(tabs[0], { clientX: 200, clientY: 18 });
+    expect(screen.getByRole('menu', { name: '文档操作菜单' })).toBeTruthy();
+    expect(onContextMenuOpenChange).toHaveBeenLastCalledWith(true);
+
+    rerender(
+      <TopBar
+        {...baseProps}
+        settingsOpen
+        onContextMenuOpenChange={onContextMenuOpenChange}
+      />
+    );
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(onContextMenuOpenChange).toHaveBeenLastCalledWith(false);
+
+    rerender(
+      <TopBar
+        {...baseProps}
+        settingsOpen={false}
+        onContextMenuOpenChange={onContextMenuOpenChange}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+    expect(screen.getByRole('menu', { name: '更多操作菜单' })).toBeTruthy();
+
+    rerender(
+      <TopBar
+        {...baseProps}
+        settingsOpen
+        onContextMenuOpenChange={onContextMenuOpenChange}
+      />
+    );
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(onContextMenuOpenChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it('keeps top-right view mode switcher and more actions button rendered and interactive when assistant sidebar is open in docked or floating mode', () => {
+    const onSelectViewMode = vi.fn();
+    const onOpenSettings = vi.fn();
+    const onOpenQuickSwitcher = vi.fn();
+    const manyTabs = Array.from({ length: 8 }, (_, idx) => `/vault/docs/note-${idx + 1}.md`);
+
+    const renderInShell = (shellClassName: string, viewMode: 'read' | 'edit' | 'source' = 'read') => (
+      <div
+        className={shellClassName}
+        style={{ '--ai-dock-w': '388px' } as CSSProperties}
+      >
+        <div className="beread-workspace">
+          <main className="beread-main-plane">
+            <TopBar
+              {...baseProps}
+              activeFilePath={manyTabs[0]}
+              openTabs={manyTabs}
+              viewMode={viewMode}
+              onSelectViewMode={onSelectViewMode}
+              onOpenSettings={onOpenSettings}
+              onOpenQuickSwitcher={onOpenQuickSwitcher}
+            />
+          </main>
+        </div>
+      </div>
+    );
+
+    // Docked assistant sidebar state (.is-assistant-open.is-assistant-sidebar)
+    const { container, rerender } = render(
+      renderInShell('beread-shell is-assistant-open is-assistant-sidebar', 'read')
+    );
+
+    const dockedTopbarRight = container.querySelector('.beread-topbar-right') as HTMLElement;
+    expect(dockedTopbarRight).toBeTruthy();
+    expect(container.querySelector('.beread-topbar-left')).toBeTruthy();
+    expect(container.querySelector('.beread-topbar-drag-spacer')).toBeTruthy();
+
+    const dockedModeGroup = within(dockedTopbarRight).getByRole('radiogroup', { name: '视图模式' });
+    fireEvent.click(within(dockedModeGroup).getByRole('radio', { name: '可视化编辑' }));
+    expect(onSelectViewMode).toHaveBeenNthCalledWith(1, 'edit');
+
+    const dockedMoreBtn = within(dockedTopbarRight).getByRole('button', { name: '更多操作' });
+    fireEvent.click(dockedMoreBtn);
+    const dockedMoreMenu = screen.getByRole('menu', { name: '更多操作菜单' });
+    fireEvent.click(within(dockedMoreMenu).getByRole('menuitem', { name: '设置…' }));
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+
+    // Floating assistant panel state (.is-assistant-open without .is-assistant-sidebar)
+    rerender(renderInShell('beread-shell is-assistant-open', 'edit'));
+
+    const floatingShell = container.querySelector('.beread-shell') as HTMLElement;
+    expect(floatingShell.classList.contains('is-assistant-open')).toBe(true);
+    expect(floatingShell.classList.contains('is-assistant-sidebar')).toBe(false);
+
+    const floatingTopbarRight = container.querySelector('.beread-topbar-right') as HTMLElement;
+    expect(floatingTopbarRight).toBeTruthy();
+
+    const floatingModeGroup = within(floatingTopbarRight).getByRole('radiogroup', { name: '视图模式' });
+    expect(floatingModeGroup.getAttribute('data-active-mode')).toBe('edit');
+    fireEvent.click(within(floatingModeGroup).getByRole('radio', { name: '源码模式' }));
+    expect(onSelectViewMode).toHaveBeenNthCalledWith(2, 'source');
+
+    const floatingMoreBtn = within(floatingTopbarRight).getByRole('button', { name: '更多操作' });
+    fireEvent.click(floatingMoreBtn);
+    const floatingMoreMenu = screen.getByRole('menu', { name: '更多操作菜单' });
+    fireEvent.click(within(floatingMoreMenu).getByRole('menuitem', { name: '快速打开文档…' }));
+    expect(onOpenQuickSwitcher).toHaveBeenCalledTimes(1);
   });
 });

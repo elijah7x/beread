@@ -5,6 +5,7 @@
 //! provider-neutral CLI/ACP agent bridge.
 
 mod agent_bridge;
+mod builtin_agent;
 mod chat_sessions;
 mod fs;
 mod git_sync;
@@ -281,7 +282,6 @@ mod macos_traffic_lights {
 pub const APP_OPEN_EXTERNAL_FILES_EVENT: &str = "app:open-external-files";
 pub const APP_QUIT_REQUESTED_EVENT: &str = "app://quit-requested";
 const QUIT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
-const WINDOW_REVEAL_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Tracks the graceful quit handshake so the frontend can flush dirty tabs
 /// before the process exits.
@@ -374,6 +374,7 @@ fn cancel_app_exit(app: tauri::AppHandle) {
 fn reveal_window_if_hidden(window: &tauri::WebviewWindow) {
     if !window.is_visible().unwrap_or(false) {
         let _ = window.show();
+        let _ = window.set_focus();
     }
     #[cfg(target_os = "macos")]
     macos_traffic_lights::align_window(window);
@@ -534,6 +535,8 @@ pub fn run() {
     log::info!("BeRead v{} starting up", env!("CARGO_PKG_VERSION"));
 
     let suppression = watcher::SuppressionRegistry::default();
+    let ai_providers = builtin_agent::AiProvidersStore::default();
+    let agent_bridge_state = agent_bridge::AgentBridgeState::new(ai_providers.clone());
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -549,7 +552,8 @@ pub fn run() {
         .manage(suppression)
         .manage(watcher::WatcherManager::default())
         .manage(snapshots::SnapshotStore::default())
-        .manage(agent_bridge::AgentBridgeState::default())
+        .manage(ai_providers)
+        .manage(agent_bridge_state)
         .manage(s3_sync::S3SyncManager::default())
         .on_window_event(|window, event| {
             if window.label() != "main" {
@@ -573,19 +577,14 @@ pub fn run() {
                     macos_traffic_lights::align_window(&window);
                     macos_traffic_lights::install_observers(&window);
                 }
-                let fallback_window = window.clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(WINDOW_REVEAL_FALLBACK_TIMEOUT).await;
-                    if !fallback_window.is_visible().unwrap_or(false) {
-                        let _ = fallback_window.show();
-                        #[cfg(target_os = "macos")]
-                        macos_traffic_lights::align_window(&fallback_window);
-                    }
-                });
+                reveal_window_if_hidden(&window);
             }
+            let app_data_dir = fs::resolve_app_data_dir(app.handle());
             if let Some(external) = app.try_state::<fs::ExternalFileRegistry>() {
-                let app_data_dir = fs::resolve_app_data_dir(app.handle());
                 external.register_loose_assets_root(app_data_dir.join("loose-assets"));
+            }
+            if let Some(ai_store) = app.try_state::<builtin_agent::AiProvidersStore>() {
+                ai_store.set_app_data_dir(app_data_dir);
             }
             authorize_and_dispatch_external_files(app.handle(), collect_cli_file_candidates());
             if let Some(log_state) = app.try_state::<logging::LogState>() {
@@ -643,6 +642,13 @@ pub fn run() {
             agent_bridge::cancel_agent_turn,
             agent_bridge::respond_agent_permission,
             agent_bridge::stop_agent_session,
+            // Builtin Markdown microkernel & custom ACP configuration
+            builtin_agent::get_ai_providers_config,
+            builtin_agent::save_builtin_ai_config,
+            builtin_agent::test_builtin_ai_connection,
+            builtin_agent::start_openrouter_pkce_login,
+            builtin_agent::cancel_openrouter_pkce_login,
+            builtin_agent::save_custom_acp_config,
             // Local Vault-scoped chat session persistence
             chat_sessions::load_vault_chat_sessions,
             chat_sessions::save_vault_chat_sessions,
@@ -666,6 +672,7 @@ pub fn run() {
             s3_sync::s3_lock_e2ee_vault,
             s3_sync::s3_change_e2ee_passphrase,
             s3_sync::s3_migrate_vault_to_e2ee,
+            s3_sync::s3_cleanup_legacy_plaintext,
             // Rolling logs & diagnostics
             logging::log_frontend_event,
             logging::get_log_info,
