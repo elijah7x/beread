@@ -12,11 +12,11 @@
     <filter id="c3-fav-back-shadow" x="100" y="100" width="824" height="824" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
       <feGaussianBlur in="SourceAlpha" stdDeviation="13" result="castBlur" />
       <feOffset in="castBlur" dx="6" dy="11" result="castOffset" />
-      <feFlood flood-color="#8FB0D8" flood-opacity="0.16" result="castColor" />
+      <feFlood flood-color="#1D53BE" flood-opacity="0.24" result="castColor" />
       <feComposite in="castColor" in2="castOffset" operator="in" result="castShadow" />
       <feGaussianBlur in="SourceAlpha" stdDeviation="3.5" result="contactBlur" />
       <feOffset in="contactBlur" dx="0" dy="2" result="contactOffset" />
-      <feFlood flood-color="#8FB0D8" flood-opacity="0.11" result="contactColor" />
+      <feFlood flood-color="#215EC8" flood-opacity="0.18" result="contactColor" />
       <feComposite in="contactColor" in2="contactOffset" operator="in" result="contactShadow" />
       <feMerge>
         <feMergeNode in="castShadow" />
@@ -24,13 +24,13 @@
       </feMerge>
     </filter>
 
-    <!-- Subtle overlap shadow cast by the front reading sheet onto the peeking blue sheet -->
+    <!-- Subtle overlap shadow cast by the front reading sheet onto the peeking pale-grey sheet -->
     <filter id="c3-fav-overlap-shadow" x="100" y="100" width="824" height="824" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
       <feGaussianBlur in="SourceAlpha" stdDeviation="11" result="softBlur" />
-      <feFlood flood-color="#2A65C3" flood-opacity="0.18" result="softColor" />
+      <feFlood flood-color="#8C9EB5" flood-opacity="0.24" result="softColor" />
       <feComposite in="softColor" in2="softBlur" operator="in" result="softShadow" />
       <feGaussianBlur in="SourceAlpha" stdDeviation="3.5" result="closeBlur" />
-      <feFlood flood-color="#2A65C3" flood-opacity="0.24" result="closeColor" />
+      <feFlood flood-color="#8C9EB5" flood-opacity="0.30" result="closeColor" />
       <feComposite in="closeColor" in2="closeBlur" operator="in" result="closeShadow" />
       <feMerge>
         <feMergeNode in="softShadow" />
@@ -38,15 +38,15 @@
       </feMerge>
     </filter>
 
-    <!-- Cool-porcelain float & perimeter contact shadow behind the front reading sheet -->
+    <!-- Deep azure float & perimeter contact shadow behind the front reading sheet -->
     <filter id="c3-fav-front-shadow" x="100" y="100" width="824" height="824" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
       <feGaussianBlur in="SourceAlpha" stdDeviation="14" result="floatBlur" />
       <feOffset in="floatBlur" dx="7" dy="13" result="floatOffset" />
-      <feFlood flood-color="#85A7D2" flood-opacity="0.22" result="floatColor" />
+      <feFlood flood-color="#1D53BE" flood-opacity="0.26" result="floatColor" />
       <feComposite in="floatColor" in2="floatOffset" operator="in" result="floatShadow" />
       <feGaussianBlur in="SourceAlpha" stdDeviation="4.5" result="perimBlur" />
       <feOffset in="perimBlur" dx="2" dy="3.5" result="perimOffset" />
-      <feFlood flood-color="#85A7D2" flood-opacity="0.24" result="perimColor" />
+      <feFlood flood-color="#215EC8" flood-opacity="0.24" result="perimColor" />
       <feComposite in="perimColor" in2="perimOffset" operator="in" result="perimShadow" />
       <feMerge>
         <feMergeNode in="floatShadow" />
@@ -54,12 +54,12 @@
       </feMerge>
     </filter>
 
-    <!-- Whisper-Tinted White Porcelain plate ramp -->
+    <!-- Clear-Sky Deep Azure plate ramp -->
     <linearGradient id="c3-fav-plate-bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F9FBFD" />
-      <stop offset="32%" stop-color="#F4F8FC" />
-      <stop offset="65%" stop-color="#EEF4FA" />
-      <stop offset="100%" stop-color="#E5EEF7" />
+      <stop offset="0%" stop-color="#77BAF5" />
+      <stop offset="28%" stop-color="#62AAF2" />
+      <stop offset="55%" stop-color="#4C97EB" />
+      <stop offset="100%" stop-color="#2F74DB" />
     </linearGradient>
 
     <radialGradient id="c3-fav-plate-glow" cx="250" cy="220" r="420" gradientUnits="userSpaceOnUse">
@@ -67,17 +67,17 @@
       <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
     </radialGradient>
 
-    <!-- Back AI sheet: Brand Satin Sky-Blue glaze -->
+    <!-- Back AI sheet: pale grey porcelain paper -->
     <linearGradient id="c3-fav-back-glaze" x1="473.7" y1="245.8" x2="473.7" y2="731.2" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#589FF0" />
-      <stop offset="50%" stop-color="#478FE8" />
-      <stop offset="100%" stop-color="#387EE0" />
+      <stop offset="0%" stop-color="#EEF1F5" />
+      <stop offset="50%" stop-color="#E8ECF1" />
+      <stop offset="100%" stop-color="#DFE5EC" />
     </linearGradient>
 
     <linearGradient id="c3-fav-back-rim" x1="271.4" y1="245.8" x2="676.0" y2="731.2" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#D5EAFE" stop-opacity="0.40" />
-      <stop offset="45%" stop-color="#D5EAFE" stop-opacity="0.08" />
-      <stop offset="100%" stop-color="#2A65C3" stop-opacity="0.22" />
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.58" />
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#9EADC0" stop-opacity="0.34" />
     </linearGradient>
 
     <!-- Comparison card subtle glaze ramps -->
@@ -93,30 +93,30 @@
       <stop offset="100%" stop-color="#DBE9F9" />
     </linearGradient>
 
-    <!-- Satin porcelain top bevel rim -->
+    <!-- Azure vessel top bevel rim -->
     <linearGradient id="c3-fav-rim-top" x1="160" y1="100" x2="620" y2="560" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.68" />
-      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.20" />
-      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+      <stop offset="0%" stop-color="#EBF8FF" stop-opacity="0.38" />
+      <stop offset="48%" stop-color="#EBF8FF" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#EBF8FF" stop-opacity="0" />
     </linearGradient>
   </defs>
 
   <g clip-path="url(#c3-fav-plate-clip)">
-    <!-- Whisper-Tinted White Porcelain plate -->
+    <!-- Clear-Sky Deep Azure plate -->
     <rect x="100" y="100" width="824" height="824" fill="url(#c3-fav-plate-bg)" />
     <rect x="100" y="100" width="824" height="824" fill="url(#c3-fav-plate-glow)" />
 
     <!-- Back AI sheet plate shadow -->
     <g filter="url(#c3-fav-back-shadow)">
-      <rect x="271.4" y="245.8" width="404.6" height="485.4" rx="41.2" transform="rotate(-8 473.7 488.5)" fill="#478FE8" />
+      <rect x="271.4" y="245.8" width="404.6" height="485.4" rx="41.2" transform="rotate(-8 473.7 488.5)" fill="#E8ECF1" />
     </g>
 
-    <!-- Back AI sheet: Brand Satin Sky-Blue glaze (-8.0 deg CCW for small-size readability) + seam shadow -->
+    <!-- Back AI sheet: pale grey porcelain paper (-8.0 deg CCW for small-size readability) + seam shadow -->
     <g clip-path="url(#c3-fav-back-clip)">
       <rect x="271.4" y="245.8" width="404.6" height="485.4" rx="41.2" transform="rotate(-8 473.7 488.5)" fill="url(#c3-fav-back-glaze)" />
       <rect x="272.65" y="247.05" width="402.1" height="482.9" rx="39.95" transform="rotate(-8 473.7 488.5)" stroke="url(#c3-fav-back-rim)" stroke-width="2.5" />
       <g filter="url(#c3-fav-overlap-shadow)">
-        <rect x="330.3" y="279.2" width="412.8" height="494.4" rx="41.2" transform="rotate(1.2 536.7 526.4)" fill="#2A65C3" />
+        <rect x="330.3" y="279.2" width="412.8" height="494.4" rx="41.2" transform="rotate(1.2 536.7 526.4)" fill="#8C9EB5" />
       </g>
     </g>
 
@@ -128,7 +128,7 @@
     <!-- Front Hasami white porcelain reading sheet (+1.2 deg subtle poise) -->
     <g transform="rotate(1.2 536.7 526.4)">
       <rect x="330.3" y="279.2" width="412.8" height="494.4" rx="41.2" fill="#FEFFFF" />
-      <rect x="331.8" y="280.7" width="409.8" height="491.4" rx="39.7" stroke="#A8C2E2" stroke-opacity="0.88" stroke-width="3" />
+      <rect x="331.8" y="280.7" width="409.8" height="491.4" rx="39.7" stroke="#A7CDF2" stroke-opacity="0.88" stroke-width="3" />
 
       <!-- Optically bolder Mineral Ink editorial headings (H1 & H2) -->
       <rect x="366.1" y="346.1" width="264.9" height="35.1" rx="17.55" fill="#282F3A" />
@@ -142,8 +142,8 @@
       <rect x="568.8" y="562.3" width="91.9" height="18.0" rx="9.0" fill="#78A4DE" />
     </g>
 
-    <!-- Porcelain plate top bevel rim & outer hairline -->
+    <!-- Azure vessel top bevel rim & outer hairline -->
     <rect x="103" y="103" width="818" height="818" rx="182" stroke="url(#c3-fav-rim-top)" stroke-width="5" />
-    <rect x="101.25" y="101.25" width="821.5" height="821.5" rx="183.75" stroke="#8AB0DA" stroke-opacity="0.30" stroke-width="2.5" />
+    <rect x="101.25" y="101.25" width="821.5" height="821.5" rx="183.75" stroke="#2461CC" stroke-opacity="0.22" stroke-width="2.5" />
   </g>
 </svg>

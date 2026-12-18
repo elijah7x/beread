@@ -35,8 +35,8 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
   const innerBarRightX = isSmall ? 568.8 : 569.9;
 
   const overlapSpread = isSmall ? 30 : 26;
-  const overlapOpacity = isSmall ? 0.24 : 0.2;
-  const overlapMidOpacity = isSmall ? 0.095 : 0.08;
+  const overlapOpacity = isSmall ? 0.3 : 0.25;
+  const overlapMidOpacity = isSmall ? 0.12 : 0.1;
   const overlapCornerRadius = 41.2 + overlapSpread;
   const overlapCornerInnerStop = Math.round((41.2 / overlapCornerRadius) * 100);
   const overlapCornerMidStop = Math.round(
@@ -70,10 +70,10 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
         </clipPath>
 
         <linearGradient id={id('plate-bg')} x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#F9FBFD" />
-          <stop offset="32%" stopColor="#F4F8FC" />
-          <stop offset="65%" stopColor="#EEF4FA" />
-          <stop offset="100%" stopColor="#E5EEF7" />
+          <stop offset="0%" stopColor="#77BAF5" />
+          <stop offset="28%" stopColor="#62AAF2" />
+          <stop offset="55%" stopColor="#4C97EB" />
+          <stop offset="100%" stopColor="#2F74DB" />
         </linearGradient>
 
         <radialGradient id={id('plate-glow')} cx="250" cy="220" r="420" gradientUnits="userSpaceOnUse">
@@ -83,11 +83,11 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
         </radialGradient>
 
         <linearGradient id={id('plate-bevel')} x1="220" y1="100" x2="804" y2="924" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity={isSmall ? 0.68 : 0.72} />
-          <stop offset="30%" stopColor="#FFFFFF" stopOpacity="0.22" />
-          <stop offset="55%" stopColor="#FFFFFF" stopOpacity="0" />
-          <stop offset="84%" stopColor="#DCE9F7" stopOpacity={isSmall ? 0.14 : 0.16} />
-          <stop offset="100%" stopColor="#F6E4CF" stopOpacity={isSmall ? 0.07 : 0.08} />
+          <stop offset="0%" stopColor="#EBF8FF" stopOpacity={isSmall ? 0.38 : 0.42} />
+          <stop offset="35%" stopColor="#EBF8FF" stopOpacity="0.14" />
+          <stop offset="60%" stopColor="#FFFFFF" stopOpacity="0" />
+          <stop offset="85%" stopColor="#76C8FF" stopOpacity="0.14" />
+          <stop offset="100%" stopColor="#C2EDFF" stopOpacity="0.18" />
         </linearGradient>
 
         <linearGradient
@@ -98,9 +98,9 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           y2="731.15"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#589FF0" />
-          <stop offset="50%" stopColor="#478FE8" />
-          <stop offset="100%" stopColor="#387EE0" />
+          <stop offset="0%" stopColor="#EEF1F5" />
+          <stop offset="50%" stopColor="#E8ECF1" />
+          <stop offset="100%" stopColor="#DFE5EC" />
         </linearGradient>
 
         <linearGradient
@@ -111,9 +111,9 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           y2="731.15"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#D5EAFE" stopOpacity="0.45" />
-          <stop offset="40%" stopColor="#D5EAFE" stopOpacity="0.12" />
-          <stop offset="100%" stopColor="#2A65C3" stopOpacity="0.22" />
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.58" />
+          <stop offset="45%" stopColor="#FFFFFF" stopOpacity="0.16" />
+          <stop offset="100%" stopColor="#9EADC0" stopOpacity="0.34" />
         </linearGradient>
 
         <linearGradient
@@ -125,8 +125,8 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           gradientUnits="userSpaceOnUse"
         >
           <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.72" />
-          <stop offset="26%" stopColor="#A8C2E2" stopOpacity={isSmall ? 0.85 : 0.72} />
-          <stop offset="100%" stopColor="#A8C2E2" stopOpacity={isSmall ? 0.92 : 0.84} />
+          <stop offset="26%" stopColor="#A7CDF2" stopOpacity={isSmall ? 0.85 : 0.72} />
+          <stop offset="100%" stopColor="#A7CDF2" stopOpacity={isSmall ? 0.92 : 0.84} />
         </linearGradient>
 
         <linearGradient
@@ -156,11 +156,11 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
         </linearGradient>
 
         <radialGradient id={id('back-shadow-ambient')} cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0%" stopColor="#8FB0D8" stopOpacity="0.18" />
-          <stop offset="62%" stopColor="#8FB0D8" stopOpacity="0.14" />
-          <stop offset="78%" stopColor="#8FB0D8" stopOpacity="0.075" />
-          <stop offset="91%" stopColor="#8FB0D8" stopOpacity="0.02" />
-          <stop offset="100%" stopColor="#8FB0D8" stopOpacity="0" />
+          <stop offset="0%" stopColor="#1D53BE" stopOpacity="0.24" />
+          <stop offset="62%" stopColor="#1D53BE" stopOpacity="0.18" />
+          <stop offset="78%" stopColor="#1D53BE" stopOpacity="0.10" />
+          <stop offset="91%" stopColor="#1D53BE" stopOpacity="0.028" />
+          <stop offset="100%" stopColor="#1D53BE" stopOpacity="0" />
         </radialGradient>
 
         <linearGradient
@@ -171,9 +171,9 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           y2="735.15"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#8FB0D8" stopOpacity="0.05" />
-          <stop offset="55%" stopColor="#8FB0D8" stopOpacity="0.11" />
-          <stop offset="100%" stopColor="#8FB0D8" stopOpacity="0.16" />
+          <stop offset="0%" stopColor="#215EC8" stopOpacity="0.06" />
+          <stop offset="55%" stopColor="#215EC8" stopOpacity="0.13" />
+          <stop offset="100%" stopColor="#215EC8" stopOpacity="0.19" />
         </linearGradient>
 
         <linearGradient
@@ -184,9 +184,9 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           y2="0"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#2A65C3" stopOpacity="0" />
-          <stop offset="55%" stopColor="#2A65C3" stopOpacity={overlapMidOpacity} />
-          <stop offset="100%" stopColor="#2A65C3" stopOpacity={overlapOpacity} />
+          <stop offset="0%" stopColor="#8C9EB5" stopOpacity="0" />
+          <stop offset="55%" stopColor="#8C9EB5" stopOpacity={overlapMidOpacity} />
+          <stop offset="100%" stopColor="#8C9EB5" stopOpacity={overlapOpacity} />
         </linearGradient>
 
         <linearGradient
@@ -197,9 +197,9 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           y2="279.2"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#2A65C3" stopOpacity="0" />
-          <stop offset="55%" stopColor="#2A65C3" stopOpacity={overlapMidOpacity} />
-          <stop offset="100%" stopColor="#2A65C3" stopOpacity={overlapOpacity} />
+          <stop offset="0%" stopColor="#8C9EB5" stopOpacity="0" />
+          <stop offset="55%" stopColor="#8C9EB5" stopOpacity={overlapMidOpacity} />
+          <stop offset="100%" stopColor="#8C9EB5" stopOpacity={overlapOpacity} />
         </linearGradient>
 
         <radialGradient
@@ -209,26 +209,26 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           r={overlapCornerRadius}
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#2A65C3" stopOpacity={overlapOpacity} />
+          <stop offset="0%" stopColor="#8C9EB5" stopOpacity={overlapOpacity} />
           <stop
             offset={`${overlapCornerInnerStop}%`}
-            stopColor="#2A65C3"
+            stopColor="#8C9EB5"
             stopOpacity={overlapOpacity}
           />
           <stop
             offset={`${overlapCornerMidStop}%`}
-            stopColor="#2A65C3"
+            stopColor="#8C9EB5"
             stopOpacity={overlapMidOpacity}
           />
-          <stop offset="100%" stopColor="#2A65C3" stopOpacity="0" />
+          <stop offset="100%" stopColor="#8C9EB5" stopOpacity="0" />
         </radialGradient>
 
         <radialGradient id={id('front-shadow-ambient')} cx="0.5" cy="0.5" r="0.5">
-          <stop offset="0%" stopColor="#85A7D2" stopOpacity="0.22" />
-          <stop offset="62%" stopColor="#85A7D2" stopOpacity="0.17" />
-          <stop offset="78%" stopColor="#85A7D2" stopOpacity="0.09" />
-          <stop offset="91%" stopColor="#85A7D2" stopOpacity="0.025" />
-          <stop offset="100%" stopColor="#85A7D2" stopOpacity="0" />
+          <stop offset="0%" stopColor="#1D53BE" stopOpacity="0.28" />
+          <stop offset="62%" stopColor="#1D53BE" stopOpacity="0.21" />
+          <stop offset="78%" stopColor="#1D53BE" stopOpacity="0.11" />
+          <stop offset="91%" stopColor="#1D53BE" stopOpacity="0.03" />
+          <stop offset="100%" stopColor="#1D53BE" stopOpacity="0" />
         </radialGradient>
 
         <linearGradient
@@ -239,18 +239,18 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           y2="776.6"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#85A7D2" stopOpacity="0.08" />
-          <stop offset="50%" stopColor="#85A7D2" stopOpacity="0.15" />
-          <stop offset="100%" stopColor="#85A7D2" stopOpacity="0.22" />
+          <stop offset="0%" stopColor="#215EC8" stopOpacity="0.09" />
+          <stop offset="50%" stopColor="#215EC8" stopOpacity="0.17" />
+          <stop offset="100%" stopColor="#215EC8" stopOpacity="0.24" />
         </linearGradient>
       </defs>
 
       <g clipPath={`url(#${id('plate-clip')})`}>
-        {/* Porcelain squircle plate */}
+        {/* Clear-Sky Deep Azure squircle plate */}
         <rect x="100" y="100" width="824" height="824" rx="185" fill={`url(#${id('plate-bg')})`} />
         <rect x="100" y="100" width="824" height="824" rx="185" fill={`url(#${id('plate-glow')})`} />
 
-        {/* Back brand satin sky-blue AI sheet */}
+        {/* Back pale-grey porcelain AI sheet */}
         <g transform={`rotate(${backAngle} 473.7 488.5)`}>
           <rect
             x="192.7"
@@ -389,7 +389,7 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           />
         </g>
 
-        {/* Inner porcelain bevel highlight & outer hairline */}
+        {/* Inner azure vessel rim highlight & outer hairline */}
         <rect
           x="103"
           y="103"
@@ -405,8 +405,8 @@ export function BeReadAppIcon({ size = 64, className }: BeReadAppIconProps) {
           width="824"
           height="824"
           rx="185"
-          stroke="#8AB0DA"
-          strokeOpacity="0.22"
+          stroke="#2461CC"
+          strokeOpacity="0.20"
           strokeWidth={isSmall ? 5 : 3.5}
         />
       </g>
