@@ -10,6 +10,7 @@ mod chat_sessions;
 mod fs;
 mod git_sync;
 mod logging;
+mod proxy_rules;
 pub mod s3_crypto;
 mod s3_sync;
 mod snapshots;

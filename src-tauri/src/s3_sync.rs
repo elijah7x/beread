@@ -73,6 +73,7 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 static STORE_IO_LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
 static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
 static E2EE_VMK_CACHE: OnceLock<RwLock<HashMap<String, VaultMasterKey>>> = OnceLock::new();
 static E2EE_LOCK_EPOCHS: OnceLock<RwLock<HashMap<String, u64>>> = OnceLock::new();
 
@@ -107,7 +108,7 @@ fn shared_http_client() -> Result<reqwest::Client, CommandError> {
     if let Some(client) = SHARED_HTTP_CLIENT.get() {
         return Ok(client.clone());
     }
-    let built = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .use_rustls_tls()
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -115,14 +116,14 @@ fn shared_http_client() -> Result<reqwest::Client, CommandError> {
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(HTTP_REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(format!("BeRead/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| {
-            CommandError::new(
-                "HTTP_CLIENT_ERROR",
-                format!("Failed to initialize HTTP client: {e}"),
-            )
-        })?;
+        .user_agent(format!("BeRead/{}", env!("CARGO_PKG_VERSION")));
+    // Follow the user's proxy and its exception list (env or macOS system settings).
+    let built = crate::proxy_rules::configure(builder).build().map_err(|e| {
+        CommandError::new(
+            "HTTP_CLIENT_ERROR",
+            format!("Failed to initialize HTTP client: {e}"),
+        )
+    })?;
     let _ = SHARED_HTTP_CLIENT.set(built.clone());
     Ok(SHARED_HTTP_CLIENT.get().cloned().unwrap_or(built))
 }
