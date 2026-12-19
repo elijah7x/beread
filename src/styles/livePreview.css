@@ -1224,8 +1224,7 @@
   width: 100%;
   max-width: 100%;
   border-radius: var(--beread-radius-md);
-  background-color: var(--beread-bg-card);
-  box-shadow: inset 0 0 0 1px var(--beread-rim-subtle);
+  background-color: var(--beread-doc-table-bg);
   overflow: hidden;
 }
 
@@ -1356,7 +1355,7 @@
   height: 25px;
   box-sizing: border-box;
   padding: 0 6px;
-  border-bottom: 0.5px solid var(--beread-border-subtle);
+  border-bottom: none;
   line-height: 24px;
   font-size: 0;
   overflow: visible;
@@ -1367,7 +1366,7 @@
   height: 25px;
   box-sizing: border-box;
   padding: 0 4px;
-  border-bottom: 0.5px solid var(--beread-border-subtle);
+  border-bottom: none;
   line-height: 24px;
   font-size: 0;
   overflow: visible;
@@ -1463,7 +1462,7 @@
   padding: 8px 12px;
   border: none;
   border-right: none;
-  border-bottom: 0.5px solid var(--beread-border-subtle);
+  border-bottom: 0.5px solid var(--beread-doc-table-border);
   color: var(--beread-doc-text, var(--beread-text-primary));
   font-family: var(--beread-font-sans);
   text-align: left;
@@ -1480,9 +1479,10 @@
 }
 
 .beread-lp-table-th {
-  font-weight: 600;
-  background-color: transparent;
-  border-bottom: 1px solid var(--beread-border-default);
+  font-weight: 500;
+  color: var(--beread-text-secondary);
+  background-color: var(--beread-doc-th-bg);
+  border-bottom: none;
   word-break: keep-all;
   overflow-wrap: break-word;
 }
@@ -1494,6 +1494,7 @@
 .beread-lp-table-th a,
 .beread-lp-table-td a {
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .beread-lp-table-th[contenteditable='true']:focus,
@@ -1502,8 +1503,9 @@
   background-color: var(--beread-accent-soft);
 }
 
-.beread-lp-table tbody tr:hover .beread-lp-table-td:not(:focus) {
-  background-color: var(--beread-doc-table-row-hover, rgba(15, 23, 42, 0.018));
+.beread-lp-table tbody tr:hover .beread-lp-table-td:not(:focus),
+.beread-lp-table tbody tr:hover .beread-lp-table-row-actions {
+  background-color: var(--beread-doc-table-row-hover, rgba(15, 23, 42, 0.016));
 }
 
 /* Inline markdown typography inside table cells */
@@ -1543,20 +1545,22 @@
   max-width: 36px;
   padding: 4px;
   border: none;
-  border-bottom: 0.5px solid var(--beread-border-subtle);
+  border-bottom: 0.5px solid var(--beread-doc-table-border);
   text-align: center;
   vertical-align: middle;
   user-select: none;
   -webkit-user-select: none;
+  transition: background-color 120ms ease;
 }
 
 .beread-lp-table-row-action-head {
   background-color: transparent;
+  border-bottom: none;
 }
 
 .beread-lp-table-header-row .beread-lp-table-row-action-head {
-  background-color: transparent;
-  border-bottom: 1px solid var(--beread-border-default);
+  background-color: var(--beread-doc-th-bg);
+  border-bottom: none;
 }
 
 .beread-lp-table tbody tr:last-child > .beread-lp-table-td,
@@ -1567,22 +1571,22 @@
 /* Match outer corner cell radii to .beread-lp-table-frame so focus rings & cell tints curve cleanly */
 .beread-lp-table thead tr.beread-lp-table-col-controls-row > th:first-child,
 .beread-lp-table-wrap:not(:hover):not(:focus-within) .beread-lp-table thead tr.beread-lp-table-header-row > .beread-lp-table-th:first-child {
-  border-top-left-radius: var(--beread-radius-md);
+  border-top-left-radius: calc(var(--beread-radius-md) - 1px);
 }
 
 .beread-lp-table thead tr.beread-lp-table-col-controls-row > th:last-child,
 .beread-lp-table-wrap:not(:hover):not(:focus-within) .beread-lp-table thead tr.beread-lp-table-header-row > :last-child {
-  border-top-right-radius: var(--beread-radius-md);
+  border-top-right-radius: calc(var(--beread-radius-md) - 1px);
 }
 
 .beread-lp-table-frame[data-overflow='false'] .beread-lp-table tbody tr:last-child > .beread-lp-table-td:first-child,
 .beread-lp-table-frame[data-overflow='false'] .beread-lp-table:has(> tbody:empty) thead tr.beread-lp-table-header-row > .beread-lp-table-th:first-child {
-  border-bottom-left-radius: var(--beread-radius-md);
+  border-bottom-left-radius: calc(var(--beread-radius-md) - 1px);
 }
 
 .beread-lp-table-frame[data-overflow='false'] .beread-lp-table tbody tr:last-child > :last-child,
 .beread-lp-table-frame[data-overflow='false'] .beread-lp-table:has(> tbody:empty) thead tr.beread-lp-table-header-row > :last-child {
-  border-bottom-right-radius: var(--beread-radius-md);
+  border-bottom-right-radius: calc(var(--beread-radius-md) - 1px);
 }
 
 /* --------------------------------------------------------------------------
@@ -2448,6 +2452,10 @@
    -------------------------------------------------------------------------- */
 
 @media (prefers-reduced-transparency: reduce) {
+  .beread-lp-table-frame {
+    box-shadow: inset 0 0 0 0.5px var(--beread-rim-subtle);
+  }
+
   .beread-lp-bubble,
   .beread-lp-slash-menu,
   .beread-lp-wikilink-menu,

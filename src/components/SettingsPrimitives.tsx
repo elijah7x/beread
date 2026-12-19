@@ -8,7 +8,6 @@ export function formatErrorMessage(err: unknown): string {
 export interface SettingsPanelProps {
   title: string;
   className?: string;
-  headerExtra?: React.ReactNode;
   customHeader?: React.ReactNode;
   children: React.ReactNode;
 }
@@ -16,24 +15,15 @@ export interface SettingsPanelProps {
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   title,
   className,
-  headerExtra,
   customHeader,
   children,
 }) => (
   <div
     className={`beread-settings-panel${className ? ` ${className}` : ''}`}
     role="tabpanel"
+    aria-label={title}
   >
-    {customHeader ? (
-      customHeader
-    ) : headerExtra ? (
-      <div className="beread-version-header">
-        <h2 className="beread-settings-page-title">{title}</h2>
-        {headerExtra}
-      </div>
-    ) : (
-      <h2 className="beread-settings-page-title">{title}</h2>
-    )}
+    {customHeader}
     {children}
   </div>
 );

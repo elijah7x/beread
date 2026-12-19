@@ -37,7 +37,7 @@ const MAX_SAMPLE_ROWS = 30;
 const MAX_COL_SPAN = 100;
 const MAX_MEASURED_CACHE_ENTRIES = 256;
 const EM_PX = 14;
-const CELL_HORIZONTAL_PADDING_PX = 22;
+const CELL_HORIZONTAL_PADDING_PX = 24;
 const COMPACT_MIN_PX = 52;
 const COMPACT_MAX_PX = 112;
 const MEDIUM_MIN_PX = 112;
@@ -78,6 +78,8 @@ interface ColumnMetrics {
   headerEm: number;
   maxEm: number;
   p85Em: number;
+  maxUnbreakableEm: number;
+  isSlashPathCol: boolean;
   naturalPx: number;
   hasExplicitLineBreak: boolean;
 }
@@ -176,39 +178,58 @@ function measureVisualEmNormalized(clean: string): number {
   return em;
 }
 
-/** Longest unbreakable non-CJK token in `em`, capped at 12em for URLs and long runs. */
+const DATE_TOKEN_RE = /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/;
+const TIME_TOKEN_RE = /^\d{2}:\d{2}(:\d{2})?$/;
+const SHORT_IDENT_TOKEN_RE = /^[A-Za-z0-9._:#+-]{2,20}$/;
+const NON_CJK_RUN_RE = /[A-Za-z0-9._:~@#%=+-]+/g;
+
+/** Longest unbreakable non-CJK token in `em`, splitting slash paths at `/` and capping at 12em. */
 function measureLongestUnbreakableEmNormalized(clean: string): number {
   let longest = 0;
   for (const token of clean.split(' ')) {
     if (!token) continue;
-    if (
-      /^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(token) ||
-      /^\d{2}:\d{2}(:\d{2})?$/.test(token) ||
-      /^[A-Za-z0-9._:#+-]{2,20}$/.test(token)
-    ) {
+    if (DATE_TOKEN_RE.test(token) || TIME_TOKEN_RE.test(token) || SHORT_IDENT_TOKEN_RE.test(token)) {
       longest = Math.max(longest, measureVisualEmNormalized(token));
       continue;
     }
     const segments = /^https?:\/\//i.test(token) || token.includes('/') ? token.split('/') : [token];
     let best = 0;
-    for (const seg of segments) {
-      const runs = seg.match(/[A-Za-z0-9._:#+-]+/g);
+    for (let s = 0; s < segments.length; s++) {
+      const runs = segments[s].match(NON_CJK_RUN_RE);
       if (!runs) continue;
-      for (const run of runs) best = Math.max(best, measureVisualEmNormalized(run));
+      const hasTrailingSlash = segments.length > 1 && s < segments.length - 1;
+      for (let r = 0; r < runs.length; r++) {
+        const slashEm = hasTrailingSlash && r === runs.length - 1 ? 0.36 : 0;
+        best = Math.max(best, measureVisualEmNormalized(runs[r]) + slashEm);
+      }
     }
     longest = Math.max(longest, Math.min(12, best));
   }
   return longest;
 }
 
+function measureSlashPathTokenEm(clean: string): number {
+  let em = 0;
+  for (const token of clean.split(' ')) {
+    if (!token || !token.includes('/') || /^\/+$/.test(token) || DATE_TOKEN_RE.test(token)) continue;
+    em += measureVisualEmNormalized(token);
+  }
+  return em;
+}
+
 function measureCellText(rawText: string) {
   const trimmed = rawText.trim();
-  if (!trimmed) return { visualEm: 0, unbreakableEm: 0, hasExplicitLineBreak: false };
+  if (!trimmed) {
+    return { visualEm: 0, unbreakableEm: 0, hasExplicitLineBreak: false, isSlashPath: false };
+  }
   const clean = trimmed.replace(/\s+/g, ' ');
+  const visualEm = measureVisualEmNormalized(clean);
+  const unbreakableEm = measureLongestUnbreakableEmNormalized(clean);
   return {
-    visualEm: measureVisualEmNormalized(clean),
-    unbreakableEm: measureLongestUnbreakableEmNormalized(clean),
+    visualEm,
+    unbreakableEm,
     hasExplicitLineBreak: trimmed.includes('\n'),
+    isSlashPath: visualEm > 0 && measureSlashPathTokenEm(clean) / visualEm >= 0.75,
   };
 }
 
@@ -357,6 +378,8 @@ function buildTableMeasuredModel(scan: TableGridScan): TableMeasuredModel {
     maxUnbreakableEm: 0,
     hasExplicitLineBreak: false,
     hasSingleCell: false,
+    nonEmptyBodyCells: 0,
+    slashPathBodyCells: 0,
     cellEms: [] as number[],
   }));
   const spanned: Array<{
@@ -366,6 +389,7 @@ function buildTableMeasuredModel(scan: TableGridScan): TableMeasuredModel {
     visualEm: number;
     unbreakableEm: number;
     hasExplicitLineBreak: boolean;
+    isSlashPath: boolean;
   }> = [];
 
   for (const p of sampled) {
@@ -380,6 +404,10 @@ function buildTableMeasuredModel(scan: TableGridScan): TableMeasuredModel {
         if (m.visualEm > acc.headerEm) acc.headerEm = m.visualEm;
       } else {
         acc.cellEms.push(m.visualEm);
+        if (m.visualEm > 0) {
+          acc.nonEmptyBodyCells++;
+          if (m.isSlashPath) acc.slashPathBodyCells++;
+        }
       }
     } else {
       spanned.push({ colStart: p.colStart, colSpan: p.colSpan, isHeader: p.isHeader, ...m });
@@ -417,11 +445,20 @@ function buildTableMeasuredModel(scan: TableGridScan): TableMeasuredModel {
   for (let c = 0; c < colCount; c++) {
     if (fixedActionCols.has(c)) {
       baseColumns.push({ index: c, tier: 'compact', width: LP_ACTION_COL_WIDTH_PX, nowrap: true });
-      colMetrics.push({ headerEm: 0, maxEm: 0, p85Em: 0, naturalPx: LP_ACTION_COL_WIDTH_PX, hasExplicitLineBreak: false });
+      colMetrics.push({
+        headerEm: 0,
+        maxEm: 0,
+        p85Em: 0,
+        maxUnbreakableEm: 0,
+        isSlashPathCol: false,
+        naturalPx: LP_ACTION_COL_WIDTH_PX,
+        hasExplicitLineBreak: false,
+      });
       continue;
     }
 
-    const { headerEm, maxUnbreakableEm, hasExplicitLineBreak, cellEms } = accs[c];
+    const { headerEm, maxUnbreakableEm, hasExplicitLineBreak, nonEmptyBodyCells, slashPathBodyCells, cellEms } = accs[c];
+    const isSlashPathCol = nonEmptyBodyCells > 0 && slashPathBodyCells * 2 >= nonEmptyBodyCells;
     const sorted = (cellEms.length > 0 ? cellEms : [headerEm]).slice().sort((a, b) => a - b);
     const maxCellEm = sorted[sorted.length - 1] ?? headerEm;
     const p85CellEm = percentile(sorted, 0.85);
@@ -437,6 +474,10 @@ function buildTableMeasuredModel(scan: TableGridScan): TableMeasuredModel {
       compactNaturalPx = Math.ceil(Math.max(headerEm, maxCellEm, maxUnbreakableEm) * EM_PX + CELL_HORIZONTAL_PADDING_PX);
       width = clamp(compactNaturalPx, COMPACT_MIN_PX, COMPACT_MAX_PX);
       nowrap = !hasExplicitLineBreak && compactNaturalPx <= width;
+    } else if (isSlashPathCol) {
+      tier = 'medium';
+      const wrappedEm = Math.max(headerEm, maxUnbreakableEm * 1.15, Math.min(12, p85CellEm * 0.5));
+      width = clamp(Math.ceil(wrappedEm * EM_PX + CELL_HORIZONTAL_PADDING_PX), MEDIUM_MIN_PX, MEDIUM_MAX_PX);
     } else if (p85CellEm > 18 || maxEm > 24) {
       tier = 'prose';
       width =
@@ -450,7 +491,15 @@ function buildTableMeasuredModel(scan: TableGridScan): TableMeasuredModel {
     }
 
     baseColumns.push({ index: c, tier, width, nowrap });
-    colMetrics.push({ headerEm, maxEm, p85Em: p85CellEm, naturalPx: compactNaturalPx, hasExplicitLineBreak });
+    colMetrics.push({
+      headerEm,
+      maxEm,
+      p85Em: p85CellEm,
+      maxUnbreakableEm,
+      isSlashPathCol,
+      naturalPx: compactNaturalPx,
+      hasExplicitLineBreak,
+    });
   }
 
   // Proportionally distribute any spanning-cell deficit within each column's tier ceiling.
@@ -511,6 +560,16 @@ function buildTableMeasuredModel(scan: TableGridScan): TableMeasuredModel {
       return Math.min(
         col.width,
         clamp(Math.ceil(Math.max(m.headerEm, m.maxEm) * EM_PX + CELL_HORIZONTAL_PADDING_PX), COMPACT_MIN_PX, COMPACT_MAX_PX)
+      );
+    }
+    if (m.isSlashPathCol) {
+      return Math.min(
+        col.width,
+        clamp(
+          Math.ceil(Math.max(m.headerEm, m.maxUnbreakableEm) * EM_PX + CELL_HORIZONTAL_PADDING_PX),
+          COMPACT_MIN_PX,
+          MEDIUM_MAX_PX
+        )
       );
     }
     if (col.tier === 'medium') {

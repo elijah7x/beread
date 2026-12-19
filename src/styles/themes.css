@@ -67,9 +67,6 @@
 
   --beread-doc-table-size: 14px;
   --beread-doc-table-lh: 20px;
-  --beread-doc-table-border: rgba(0, 0, 0, 0.09);
-  --beread-doc-table-row-hover: rgba(15, 23, 42, 0.018);
-  --beread-doc-th-bg: rgba(15, 23, 42, 0.036);
   --beread-doc-ul-marker: inherit;
   --beread-doc-ol-marker: inherit;
 
@@ -96,9 +93,6 @@
 
   --beread-doc-quote-color: var(--beread-text-quote, #b4b7be);
   --beread-doc-hr-color: var(--beread-hr-dot-color, rgba(228, 229, 231, 0.30));
-  --beread-doc-table-border: rgba(255, 255, 255, 0.1);
-  --beread-doc-table-row-hover: rgba(255, 255, 255, 0.024);
-  --beread-doc-th-bg: rgba(255, 255, 255, 0.048);
 }
 
 /* ==========================================================================
@@ -769,6 +763,14 @@
   padding: 1px 5px;
 }
 
+.beread-prose th code,
+.beread-prose td code,
+.beread-lp-table th code,
+.beread-lp-table td code {
+  border: 0;
+  background-color: var(--beread-doc-table-code-bg, rgba(15, 23, 42, 0.0225));
+}
+
 .beread-prose .beread-code-block {
   margin: 20px 0;
   border: 1px solid var(--beread-doc-pre-border, var(--beread-rim-subtle));
@@ -868,33 +870,28 @@
   max-width: 100%;
   margin: 20px 0;
   border-radius: var(--beread-radius-md);
-  background-color: var(--beread-bg-card);
-  box-shadow: inset 0 0 0 1px var(--beread-rim-subtle);
+  background-color: var(--beread-doc-table-bg);
   overflow: hidden;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .beread-prose .beread-table-frame {
+    box-shadow: inset 0 0 0 0.5px var(--beread-rim-subtle);
+  }
 }
 
 .beread-prose .beread-table-wrap {
   width: 100%;
   max-width: 100%;
-  margin: 20px 0;
+  margin: 0;
   overflow-x: auto;
   overflow-y: hidden;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
-  border-radius: var(--beread-radius-md);
-  background-color: var(--beread-bg-card);
-  box-shadow: inset 0 0 0 1px var(--beread-rim-subtle);
 }
 
 .beread-prose .beread-table-wrap::-webkit-scrollbar {
   display: none;
-}
-
-.beread-prose .beread-table-frame > .beread-table-wrap {
-  margin: 0;
-  border-radius: 0;
-  background-color: transparent;
-  box-shadow: none;
 }
 
 .beread-prose .beread-table-frame[data-can-scroll-left='true'] > .beread-table-wrap,
@@ -920,27 +917,14 @@
   padding-bottom: 14px;
 }
 
-.beread-prose .beread-table-wrap > table {
-  margin: 0;
-  width: 100%;
-  table-layout: auto;
-  background-color: transparent;
-  box-shadow: none;
-  border-radius: 0;
-  overflow: visible;
-}
-
 .beread-prose table {
   width: 100%;
   table-layout: auto;
-  margin: 20px 0;
+  margin: 0;
   border-collapse: separate;
   border-spacing: 0;
-  background-color: var(--beread-bg-card);
+  background-color: transparent;
   border: 0;
-  box-shadow: inset 0 0 0 1px var(--beread-rim-subtle);
-  border-radius: var(--beread-radius-md);
-  overflow: hidden;
   font-size: var(--beread-doc-table-size, 14px);
   line-height: var(--beread-doc-table-lh, 20px);
   font-variant-numeric: tabular-nums;
@@ -955,10 +939,10 @@
 .beread-prose th,
 .beread-prose td {
   min-width: 3.2em;
-  padding: 8px 11px;
+  padding: 8px 12px;
   border: none;
   border-right: none;
-  border-bottom: 0.5px solid var(--beread-border-subtle);
+  border-bottom: 0.5px solid var(--beread-doc-table-border);
   text-align: left;
   vertical-align: top;
   word-break: normal;
@@ -1084,8 +1068,10 @@
 }
 
 .beread-prose th {
-  background-color: transparent;
-  font-weight: 600;
+  background-color: var(--beread-doc-th-bg);
+  border-bottom: none;
+  color: var(--beread-text-secondary);
+  font-weight: 500;
   word-break: keep-all;
   overflow-wrap: break-word;
 }
@@ -1095,10 +1081,7 @@
 .beread-prose th a,
 .beread-prose td a {
   overflow-wrap: anywhere;
-}
-
-.beread-prose thead th {
-  border-bottom: 1px solid var(--beread-border-default);
+  word-break: break-word;
 }
 
 .beread-prose tbody tr:last-child > td,
@@ -1152,7 +1135,7 @@
 }
 
 .beread-prose tbody tr:hover td {
-  background-color: var(--beread-doc-table-row-hover, rgba(15, 23, 42, 0.018));
+  background-color: var(--beread-doc-table-row-hover, rgba(15, 23, 42, 0.016));
 }
 
 /* D2 Centered Three Micro-Dots Chapter Divider */

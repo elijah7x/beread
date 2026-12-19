@@ -1356,6 +1356,93 @@ fn extract_update_build(raw_json: &serde_json::Value, download_url: &Url, base_v
     0
 }
 
+fn is_allowed_download_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "raw.githubusercontent.com"
+                    | "elijah7x.github.io"
+            )
+        )
+}
+
+fn accepts_manifest(raw: &serde_json::Value, version: &AppVersion, group: &str) -> bool {
+    let Some(channel) = version.update_channel() else { return false };
+    // latest.json is stable only. The two dedicated Tauri feeds carry prereleases.
+    if group != "custom-feed" && group != channel.as_str() {
+        return false;
+    }
+    if raw.get("channel").is_some_and(|v| v.as_str() != Some(channel.as_str()))
+        || raw.get("draft").is_some_and(|v| v.as_bool() != Some(false))
+    {
+        return false;
+    }
+    // GitHub releases carry both flags. Plain Tauri manifests omit both.
+    match raw.get("prerelease") {
+        Some(flag) => flag.as_bool() == Some(version.is_prerelease()),
+        None => raw.get("draft").is_none(),
+    }
+}
+
+fn manifest_version(raw: &serde_json::Value, url: &Url, group: &str) -> Option<AppVersion> {
+    let base = AppVersion::parse_strict(raw.get("version")?.as_str()?).ok()?;
+    // A developer-supplied custom feed (BEREAD_UPDATE_FEED_URL) may host its
+    // archive on the same trusted local/private origin it was allowed to use.
+    let url_trusted = is_allowed_download_url(url)
+        || (group == "custom-feed"
+            && is_allowed_custom_endpoint_url(url.as_str(), cfg!(debug_assertions)).is_some());
+    if !url_trusted || !accepts_manifest(raw, &base, group) {
+        return None;
+    }
+    let tag = raw.get("tag_name").or_else(|| raw.get("tagName"));
+    let mut legacy_tag = false;
+    if let Some(value) = tag {
+        let tagged = parse_release_tag(value.as_str()?).ok()?;
+        if !tagged.same_marketing_version(&base) {
+            return None;
+        }
+        legacy_tag = tagged.build == 0;
+    }
+    let build = match raw.get("build") {
+        Some(value) if value.is_string() => parse_positive_num(value.as_str()?, "build").ok()?,
+        // Earlier releases used zero with an unnumbered tag.
+        Some(value) if value.as_u64() == Some(0) && legacy_tag => extract_update_build(raw, url, &base),
+        Some(value) => value.as_u64().filter(|n| *n > 0)?,
+        None => extract_update_build(raw, url, &base),
+    };
+    Some(base.with_build(build))
+}
+
+#[derive(Default)]
+struct MirrorMetadata {
+    sha256: Option<String>,
+    size: Option<u64>,
+    conflict: bool,
+}
+
+impl MirrorMetadata {
+    fn record(&mut self, sha256: Option<&str>, size: Option<u64>) {
+        // Missing fields in older manifests provide no evidence either way.
+        if let Some(hash) = sha256 {
+            self.conflict |= hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || self.sha256.as_deref().is_some_and(|old| old != hash);
+            self.sha256.get_or_insert_with(|| hash.to_owned());
+        }
+        if let Some(n) = size {
+            self.conflict |= n == 0 || self.size.is_some_and(|old| old != n);
+            self.size.get_or_insert(n);
+        }
+    }
+}
+
 fn build_available_update_info(update: &Update, ver: &AppVersion, group_label: &str) -> AvailableUpdateInfo {
     let version = ver.to_string();
     let tag_name = raw_json_str(&update.raw_json, &["tag_name", "tagName"])
@@ -1373,19 +1460,17 @@ fn build_available_update_info(update: &Update, ver: &AppVersion, group_label: &
         .map(str::to_string)
         .or_else(|| update.download_url.path_segments().and_then(|mut s| s.next_back()).filter(|s| !s.is_empty()).map(str::to_string))
         .unwrap_or_else(|| format!("BeRead_{version}.app.tar.gz"));
-    let platform_key = format!("{}-{}", update.target, std::env::consts::ARCH);
-    let asset_size = ["asset_size", "assetSize", "size"]
-        .iter()
-        .find_map(|k| update.raw_json.get(*k).and_then(|v| v.as_u64()).filter(|&n| n > 0))
-        .or_else(|| {
-            let platforms = update.raw_json.get("platforms")?;
-            platforms
-                .get(&platform_key)
-                .or_else(|| platforms.get(&update.target))
-                .and_then(|e| e.get("size"))
-                .and_then(|v| v.as_u64())
-                .filter(|&n| n > 0)
-        });
+    let platform = update.raw_json.get("platforms").and_then(|p| p.as_object()).and_then(|entries| {
+        entries.values().find(|entry| {
+            entry.get("url").and_then(|u| u.as_str()) == Some(update.download_url.as_str())
+        })
+    });
+    let asset_size = platform.and_then(|p| p.get("size"))
+        .or_else(|| ["asset_size", "assetSize", "size"].iter().find_map(|k| update.raw_json.get(*k)))
+        .map(|v| v.as_u64().unwrap_or(0));
+    let sha256 = platform.and_then(|p| p.get("sha256"))
+        .or_else(|| update.raw_json.get("sha256"))
+        .map(|v| v.as_str().unwrap_or_default().to_owned());
     AvailableUpdateInfo {
         version,
         build: ver.build,
@@ -1397,7 +1482,7 @@ fn build_available_update_info(update: &Update, ver: &AppVersion, group_label: &
         asset_name,
         download_url: update.download_url.to_string(),
         asset_size,
-        sha256: raw_json_str(&update.raw_json, &["sha256"]).map(str::to_string),
+        sha256,
         prerelease: ver.is_prerelease(),
         source: format!("tauri-updater:{group_label}"),
     }
@@ -1471,64 +1556,81 @@ async fn query_channel_updates(
 ) -> Result<Option<(AppVersion, &'static str, Update)>, String> {
     let groups = endpoint_groups_for_channel(user_channel, custom_endpoint_url());
     let current_os = current_macos_version();
-    let mut best: Option<(AppVersion, &'static str, Update)> = None;
+    let mut candidates = Vec::new();
+    let mut mirrors = std::collections::BTreeMap::<AppVersion, MirrorMetadata>::new();
     let mut any_succeeded = false;
-    let mut first_hard_err: Option<String> = None;
-    let mut last_err: Option<String> = None;
+    let mut first_hard_err = None;
+    let mut last_err = None;
 
     for (group_label, urls) in groups {
-        if urls.is_empty() {
-            continue;
+        // A single plugin check stops at the first successful mirror.
+        let mut checks = Vec::new();
+        for url in urls {
+            let current_no_build = current_ver.clone().with_build(0);
+            let updater = app.updater_builder()
+                .endpoints(vec![url])
+                .map_err(|e| format!("更新源地址无效 ({group_label}): {e}"))?
+                .timeout(CHECK_TIMEOUT)
+                .version_comparator(move |_cur, remote| {
+                    AppVersion::parse_strict(&remote.version.to_string()).is_ok_and(|candidate| {
+                        candidate.update_channel().is_some_and(|ch| user_channel.includes(ch))
+                            && candidate >= current_no_build
+                    })
+                })
+                .build()
+                .map_err(|e| format!("初始化更新检查器失败 ({group_label}): {e}"))?;
+            checks.push(async move { updater.check().await });
         }
-        let current_no_build = current_ver.clone().with_build(0);
-        let updater = app
-            .updater_builder()
-            .endpoints(urls)
-            .map_err(|e| format!("更新源地址无效 ({group_label}): {e}"))?
-            .timeout(CHECK_TIMEOUT)
-            .version_comparator(move |_cur, remote| {
-                let Ok(candidate) = AppVersion::parse_strict(&remote.version.to_string()) else {
-                    return false;
-                };
-                candidate.update_channel().is_some_and(|ch| user_channel.includes(ch))
-                    && candidate >= current_no_build
-            })
-            .build()
-            .map_err(|e| format!("初始化更新检查器失败 ({group_label}): {e}"))?;
-
-        match updater.check().await {
-            Ok(Some(update)) => {
-                any_succeeded = true;
-                let Ok(base_ver) = AppVersion::parse_strict(update.version.trim()) else { continue };
-                let build = extract_update_build(&update.raw_json, &update.download_url, &base_ver);
-                let candidate = base_ver.with_build(build);
-                if !is_version_eligible_for_channel(&candidate, current_ver, user_channel) {
+        let mut succeeded = false;
+        let mut group_error = None;
+        for result in futures_util::future::join_all(checks).await {
+            let update = match result {
+                Ok(update) => {
+                    succeeded = true;
+                    let Some(update) = update else { continue };
+                    update
+                }
+                Err(err) => {
+                    let msg = format!("检查更新失败 ({group_label}): {err}");
+                    if !is_ignorable_channel_error(&err, group_label != "stable") {
+                        group_error.get_or_insert_with(|| msg.clone());
+                    }
+                    last_err = Some(msg);
                     continue;
                 }
-                let min_os = raw_json_str(&update.raw_json, &["minimum_system_version", "minimumSystemVersion"]);
-                if !meets_minimum_system_version(current_os.as_deref(), min_os).unwrap_or(false) {
-                    log::info!("updater: skipping v{} (requires macOS >= {:?})", candidate.staged_id(), min_os);
-                    continue;
-                }
-                if best.as_ref().map_or(true, |(b, _, _)| candidate > *b) {
-                    best = Some((candidate, group_label, update));
-                }
+            };
+            let Some(candidate) = manifest_version(&update.raw_json, &update.download_url, group_label) else {
+                continue;
+            };
+            if !is_version_eligible_for_channel(&candidate, current_ver, user_channel) {
+                continue;
             }
-            Ok(None) => any_succeeded = true,
-            Err(err) => {
-                let msg = format!("检查更新失败 ({group_label}): {err}");
-                if is_ignorable_channel_error(&err, group_label != "stable") {
-                    any_succeeded = true;
-                    log::debug!("updater: no candidate on {group_label}: {err}");
-                } else {
-                    log::warn!("updater: {msg}");
-                    first_hard_err.get_or_insert_with(|| msg.clone());
-                }
-                last_err = Some(msg);
+            let min_os = raw_json_str(&update.raw_json, &["minimum_system_version", "minimumSystemVersion"]);
+            if !meets_minimum_system_version(current_os.as_deref(), min_os).unwrap_or(false) {
+                continue;
             }
+            let info = build_available_update_info(&update, &candidate, group_label);
+            mirrors
+                .entry(candidate.clone())
+                .or_default()
+                .record(info.sha256.as_deref(), info.asset_size);
+            candidates.push((candidate, group_label, update));
+        }
+        if !succeeded && group_error.is_some() {
+            first_hard_err = first_hard_err.or(group_error);
+        } else {
+            any_succeeded = true;
         }
     }
 
+    // Mirrors that disagree on the newest version's archive are an integrity
+    // failure, not "up to date": surface it so the staged state is preserved.
+    if let Some(newest) = candidates.iter().map(|(v, _, _)| v).max() {
+        if mirrors[newest].conflict {
+            return Err(format!("更新源对版本 {newest} 的文件校验信息不一致，已暂停本次更新，请稍后重试"));
+        }
+    }
+    let best = candidates.into_iter().rev().max_by(|a, b| a.0.cmp(&b.0));
     finalize_channel_query_outcome(best, any_succeeded, first_hard_err, last_err)
 }
 
@@ -1646,6 +1748,42 @@ async fn perform_check(app: &AppHandle, state: &UpdaterState, manual: bool) -> A
     state.snapshot()
 }
 
+// Use the app's HTTP client so the same policy applies to every redirect.
+// Keep the plugin's Minisign verification before any bytes reach staging.
+async fn download_verified(
+    update: &Update,
+    mut on_chunk: impl FnMut(usize, Option<u64>),
+    on_finish: impl FnOnce(),
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_download_url(&update.download_url) {
+        return Err("更新包下载地址不受信任".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 || !is_allowed_download_url(attempt.url()) {
+                attempt.error("disallowed update redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut response = client.get(update.download_url.clone())
+        .header(reqwest::header::ACCEPT, "application/octet-stream")
+        .send().await.and_then(reqwest::Response::error_for_status)
+        .map_err(|e| e.without_url().to_string())?;
+    let total = response.content_length();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url().to_string())? {
+        bytes.extend_from_slice(&chunk);
+        on_chunk(chunk.len(), total);
+    }
+    on_finish();
+    update.verify(&bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 async fn stage_update_bytes(
     app: &AppHandle,
     state: &UpdaterState,
@@ -1653,6 +1791,13 @@ async fn stage_update_bytes(
     update: &Update,
     silent: bool,
 ) -> Result<Vec<u8>, String> {
+    // The channel may have changed before the caller acquired stage_lock.
+    {
+        let g = state.lock_inner();
+        if !is_staged_identifier_eligible(staged_id, &g.current_app_version(), g.effective_update_channel()) {
+            return Err("更新包不再符合当前渠道或版本要求".to_string());
+        }
+    }
     if !silent && state.foreground_progress_active.load(AtomicOrdering::SeqCst) {
         state.update_and_emit(app, |g| {
             g.install_progress = Some(UpdateInstallProgressInfo::with_bytes(
@@ -1667,15 +1812,12 @@ async fn stage_update_bytes(
         });
     }
 
-    let mut download_update = update.clone();
-    download_update.timeout = Some(DOWNLOAD_TIMEOUT);
-
     let (mut downloaded, mut last_emit, mut last_fraction) = (0u64, None::<Instant>, -1.0f64);
     let (app_cb, state_cb, staged_cb) = (app.clone(), state.clone(), staged_id.to_string());
     let (app_fin, state_fin, staged_fin) = (app.clone(), state.clone(), staged_id.to_string());
 
-    let bytes = download_update
-        .download(
+    let bytes = download_verified(
+            update,
             move |chunk_len, content_length| {
                 downloaded = downloaded.saturating_add(chunk_len as u64);
                 if silent || !state_cb.foreground_progress_active.load(AtomicOrdering::SeqCst) {
@@ -2329,6 +2471,187 @@ pub fn open_release_page(app: AppHandle, url: String) -> Result<(), CommandError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_strict_vectors() {
+        for (version, build, valid) in [
+            ("0.1.0", "1", true),
+            ("0.6.0", "5", true),
+            ("1.2.3", "42", true),
+            ("0.7.0-preview.1", "10", true),
+            ("0.7.0-beta.1", "9", true),
+            ("2.0.0-beta.12", "100", true),
+            ("0.6", "5", false),
+            ("1.2.3.4", "1", false),
+            ("01.2.3", "1", false),
+            ("1.02.3", "1", false),
+            ("1.2.03", "1", false),
+            ("1.2.3-preview.0", "1", false),
+            ("1.2.3-beta.0", "1", false),
+            ("1.2.3-preview.01", "1", false),
+            ("1.2.3-beta.02", "1", false),
+            ("1.2.3-alpha.1", "1", false),
+            ("1.2.3-rc.1", "1", false),
+            ("v1.2.3", "1", false),
+            ("1.2.3+20261207", "1", false),
+            ("1.2.3", "0", false),
+            ("1.2.3", "05", false),
+            ("1.2.3", "-3", false),
+            ("1.2.3", "abc", false),
+        ] {
+            assert_eq!(parse_release_tag(&format!("v{version}-b{build}")).is_ok(), valid, "{version} {build}");
+        }
+    }
+
+    #[test]
+    fn ordering_vectors() {
+        for (left, lb, right, rb, expected) in [
+            ("0.6", 5, "0.6.0", 5, Ordering::Equal),
+            ("0.6", 5, "0.6.0", 6, Ordering::Less),
+            ("0.6.0", 10, "0.6", 2, Ordering::Greater),
+            ("0.6.0-beta.1", 1, "0.6.0-preview.1", 1, Ordering::Less),
+            ("0.6.0-beta.9", 99, "0.6.0-preview.1", 1, Ordering::Less),
+            ("0.6.0-preview.1", 1, "0.6.0", 1, Ordering::Less),
+            ("0.6.0-preview.9", 99, "0.6.0", 1, Ordering::Less),
+            ("0.6.0-beta.1", 50, "0.6.0", 1, Ordering::Less),
+            ("0.6.0", 1, "0.6.0-preview.1", 50, Ordering::Greater),
+            ("0.6.0-beta.2", 5, "0.6.0-beta.10", 5, Ordering::Less),
+            ("0.6.0-preview.10", 5, "0.6.0-preview.2", 5, Ordering::Greater),
+            ("0.6.0", 2, "0.6.0", 10, Ordering::Less),
+            ("0.6.0", 10, "0.6.0", 2, Ordering::Greater),
+            ("0.6.0-beta.1", 2, "0.6.0-beta.1", 10, Ordering::Less),
+            ("0.9.0", 99, "0.10.0", 1, Ordering::Less),
+            ("0.6.1-beta.1", 1, "0.6.0", 999, Ordering::Greater),
+            ("1.0.0-beta.1", 1, "0.9.9", 500, Ordering::Greater),
+            ("0.6.0-preview.2", 7, "0.6.0-preview.2", 7, Ordering::Equal),
+        ] {
+            let lhs = AppVersion::parse(left).unwrap().with_build(lb);
+            let rhs = AppVersion::parse(right).unwrap().with_build(rb);
+            assert_eq!(lhs.cmp(&rhs), expected, "{left} {lb} vs {right} {rb}");
+        }
+    }
+
+    #[test]
+    fn channel_push_vectors() {
+        use UpdateChannel::{Beta, Preview, Stable};
+        for (installed, ib, candidate, cb, flag, channel, expected) in [
+            ("1.0.0", 5, "1.1.0", 6, Some(false), Stable, true),
+            ("1.0.0", 5, "1.1.0-preview.1", 6, Some(true), Stable, false),
+            ("1.0.0", 5, "1.1.0-beta.1", 6, Some(true), Stable, false),
+            ("1.0.0", 5, "1.1.0", 6, Some(false), Preview, true),
+            ("1.0.0", 5, "1.1.0-preview.1", 6, Some(true), Preview, true),
+            ("1.0.0", 5, "1.1.0-beta.1", 6, Some(true), Preview, false),
+            ("1.0.0", 5, "1.1.0", 6, Some(false), Beta, true),
+            ("1.0.0", 5, "1.1.0-preview.1", 6, Some(true), Beta, true),
+            ("1.0.0", 5, "1.1.0-beta.1", 6, Some(true), Beta, true),
+            ("1.0.0", 5, "1.0.0", 5, None, Stable, false),
+            ("0.6", 5, "0.6.0", 5, None, Stable, false),
+            ("1.1.0", 10, "1.0.0", 12, None, Stable, false),
+            ("1.0.0", 10, "1.0.0-preview.2", 11, Some(true), Preview, false),
+            ("1.0.0-preview.1", 8, "1.0.0-beta.5", 9, Some(true), Beta, false),
+            ("1.0.0", 10, "1.0.0", 9, None, Stable, false),
+            ("1.0.0", 9, "1.0.0", 10, None, Stable, true),
+            ("1.0.0-beta.2", 4, "1.0.0-preview.1", 5, Some(true), Beta, true),
+            ("1.0.0-preview.2", 5, "1.0.0", 6, None, Preview, true),
+            ("1.0.0", 5, "1.1.0", 6, None, Stable, true),
+            ("1.0.0-beta.1", 3, "1.0.0", 6, None, Beta, true),
+            ("1.0.0", 5, "1.1.0-preview.1", 6, None, Stable, false),
+            ("1.0.0", 5, "1.1.0-preview.1", 6, None, Preview, false),
+            ("1.0.0", 5, "1.1.0-beta.1", 6, None, Beta, false),
+            ("1.0.0", 5, "1.1.0", 6, Some(true), Stable, false),
+            ("1.0.0", 5, "1.1.0", 6, Some(true), Preview, false),
+            ("1.0.0", 5, "1.1.0", 6, Some(true), Beta, false),
+            ("1.0.0", 5, "1.1.0-preview.1", 6, Some(false), Stable, false),
+            ("1.0.0", 5, "1.1.0-preview.1", 6, Some(false), Preview, false),
+            ("1.0.0", 5, "1.1.0-preview.1", 6, Some(false), Beta, false),
+            ("1.0.0", 5, "1.1.0-beta.1", 6, Some(false), Stable, false),
+            ("1.0.0", 5, "1.1.0-beta.1", 6, Some(false), Preview, false),
+            ("1.0.0", 5, "1.1.0-beta.1", 6, Some(false), Beta, false),
+            ("1.0.0", 5, "1.1.0-alpha.1", 6, Some(true), Beta, false),
+            ("1.0.0", 5, "1.1.0-rc.1", 6, Some(true), Preview, false),
+            ("1.0.0", 5, "1.1.0-beta.0", 6, Some(true), Beta, false),
+        ] {
+            let current = AppVersion::parse(installed).unwrap().with_build(ib);
+            let (group, raw) = match flag {
+                Some(value) => ("custom-feed", serde_json::json!({"prerelease": value})),
+                None => ("stable", serde_json::json!({})),
+            };
+            let offered = AppVersion::parse_strict(candidate).is_ok_and(|version| {
+                accepts_manifest(&raw, &version, group)
+                    && is_version_eligible_for_channel(&version.with_build(cb), &current, channel)
+            });
+            assert_eq!(offered, expected, "{installed} -> {candidate} on {channel:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_channel_and_legacy_build() {
+        let url = Url::parse("https://github.com/elijah7x/beread/releases/download/v1.1.0-beta.1/app").unwrap();
+        let mut raw = serde_json::json!({"version":"1.1.0-beta.1", "tag_name":"v1.1.0-beta.1", "build":0});
+        assert_eq!(manifest_version(&raw, &url, "beta").unwrap().build, 0);
+        assert!(manifest_version(&raw, &url, "preview").is_none());
+        raw["build"] = serde_json::json!("05");
+        assert!(manifest_version(&raw, &url, "beta").is_none());
+        raw["build"] = serde_json::json!("10");
+        assert_eq!(manifest_version(&raw, &url, "beta").unwrap().build, 10);
+        for extra in [
+            serde_json::json!({"channel":"stable"}),
+            serde_json::json!({"draft":true, "prerelease":true}),
+            serde_json::json!({"draft":false}),
+            serde_json::json!({"prerelease":"true"}),
+        ] {
+            let mut manifest = raw.clone();
+            manifest.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(manifest_version(&manifest, &url, "beta").is_none());
+        }
+    }
+
+    #[test]
+    fn download_and_redirect_allowlist() {
+        for (url, allowed) in [
+            ("https://github.com:443/app", true),
+            ("https://release-assets.githubusercontent.com/app", true),
+            ("https://objects.githubusercontent.com/app", true),
+            ("https://raw.githubusercontent.com/app", true),
+            ("https://elijah7x.github.io/app", true),
+            ("http://github.com/app", false),
+            ("https://github.com:8443/app", false),
+            ("https://github.com.example.org/app", false),
+            ("https://user@github.com/app", false),
+        ] {
+            assert_eq!(is_allowed_download_url(&Url::parse(url).unwrap()), allowed, "{url}");
+        }
+    }
+
+    #[test]
+    fn mirror_conflicts_are_sticky() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        for (hash, size) in [(&a, 43), (&b, 42)] {
+            let mut metadata = MirrorMetadata::default();
+            metadata.record(None, Some(42));
+            metadata.record(Some(&a), Some(42));
+            assert!(!metadata.conflict);
+            metadata.record(Some(hash), Some(size));
+            metadata.record(Some(&a), Some(42));
+            assert!(metadata.conflict);
+        }
+    }
+
+    #[test]
+    fn switching_to_stable_purges_incompatible_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = AppVersion::parse_strict("1.0.0-beta.2").unwrap().with_build(4);
+        for id in ["0.9.9-b500", "1.1.0-beta.1-b6", "1.0.0-b6"] {
+            let path = dir.path().join(id);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(STAGED_ARCHIVE_NAME), b"archive").unwrap();
+        }
+        assert!(purge_incompatible_staged_artifacts(dir.path(), &current, UpdateChannel::Stable));
+        assert!(!dir.path().join("0.9.9-b500").exists());
+        assert!(!dir.path().join("1.1.0-beta.1-b6").exists());
+        assert!(dir.path().join("1.0.0-b6").exists());
+    }
 
     #[test]
     fn four_tier_version_ordering_and_strict_parsing() {

@@ -1,0 +1,214 @@
+/* --------------------------------------------------------------------------
+   Version Page — Colophon (book title page) + update group extras
+   Imported by VersionSettingsTab.tsx. Prefix: .beread-colophon-*
+   -------------------------------------------------------------------------- */
+
+.beread-colophon-top {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Top-right capsule group (identity + status/action); replaces the page h2. */
+.beread-colophon-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-height: 28px;
+}
+
+/* Title page: sits directly on the window material, no card surface. */
+.beread-colophon {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 40px 24px 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+
+.beread-colophon.is-entering {
+  animation: beread-colophon-enter 240ms ease-out both;
+}
+
+@keyframes beread-colophon-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.beread-colophon-mark {
+  display: block;
+  width: 88px;
+  height: 88px;
+  flex: none;
+  /* drop-shadow follows the squircle plate exactly; single soft layer, no rim. */
+  filter: drop-shadow(0 12px 32px rgba(15, 23, 42, 0.1));
+}
+
+.beread-colophon-icon {
+  display: block;
+  width: 88px;
+  height: 88px;
+}
+
+html[data-color-mode='dark'] .beread-colophon-mark {
+  filter: drop-shadow(0 10px 24px rgba(0, 0, 0, 0.26));
+}
+
+@media (prefers-color-scheme: dark) {
+  html:not([data-color-mode='light']) .beread-colophon-mark {
+    filter: drop-shadow(0 10px 24px rgba(0, 0, 0, 0.26));
+  }
+}
+
+.beread-colophon-name {
+  margin: 20px 0 0;
+  font-family: 'New York', ui-serif, 'Songti SC', serif;
+  font-size: 26px;
+  font-weight: 500;
+  line-height: 1.15;
+  letter-spacing: -0.012em;
+  color: var(--beread-text-primary);
+  font-kerning: normal;
+  text-rendering: optimizeLegibility;
+}
+
+/* Three centred dots instead of a rule — never a horizontal line. */
+.beread-colophon-ornament {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 3px;
+  margin: 15px 0 13px;
+  color: var(--beread-text-tertiary);
+  opacity: 0.6;
+}
+
+.beread-colophon-ornament > span {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background-color: currentColor;
+}
+
+.beread-colophon-slogan {
+  margin: 0;
+  font-family: 'New York', ui-serif, 'Songti SC', serif;
+  font-size: 15px;
+  font-style: italic;
+  font-weight: 400;
+  line-height: 1.45;
+  letter-spacing: 0.004em;
+  color: var(--beread-text-secondary);
+  font-kerning: normal;
+}
+
+/* Imprint line, like a copyright page. Also the 5-click diagnostics target. */
+.beread-colophon-version {
+  margin: 14px 0 0;
+  font-family: 'SF Mono', ui-monospace, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.08em;
+  color: var(--beread-text-tertiary);
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Status capsule tone dot (stands in for the family's SF Symbol). */
+.beread-colophon-pill-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--beread-text-tertiary);
+}
+
+.beread-colophon-pill-dot.is-ok {
+  background-color: var(--beread-status-success);
+}
+
+.beread-colophon-pill-dot.is-busy,
+.beread-colophon-pill-dot.is-accent {
+  background-color: var(--beread-accent-primary);
+}
+
+.beread-colophon-pill-dot.is-warn {
+  background-color: var(--beread-status-modified);
+}
+
+.beread-colophon-pill-dot.is-error {
+  background-color: currentColor;
+}
+
+/* 软件更新 row description: the one full-sentence status. */
+.beread-colophon-status {
+  font-variant-numeric: tabular-nums;
+}
+
+.beread-colophon-status.is-accent {
+  color: var(--beread-accent-primary);
+}
+
+.beread-colophon-status.is-warn {
+  color: var(--beread-status-modified);
+}
+
+.beread-colophon-status.is-error {
+  color: var(--beread-status-danger);
+  word-break: break-word;
+}
+
+.beread-colophon-progress {
+  position: relative;
+  width: 100%;
+  max-width: 180px;
+  height: 3px;
+  margin-top: 7px;
+  border-radius: 999px;
+  background-color: var(--beread-bg-control-track);
+  overflow: hidden;
+}
+
+.beread-colophon-progress-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background-color: var(--beread-accent-primary);
+  transition: width 240ms var(--beread-ease);
+}
+
+/* Channel explanation under the card. */
+.beread-colophon-footnote {
+  margin: -4px 0 0;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--beread-text-secondary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .beread-colophon.is-entering {
+    animation: none;
+  }
+
+  .beread-colophon-progress-fill {
+    transition: none;
+  }
+}
+
+.beread-colophon-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}

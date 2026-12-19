@@ -377,6 +377,68 @@ describe('smartTableLayout', () => {
     expect(table.style.width).toBe(`${layout.totalWidth}px`);
   });
 
+  it('wraps slash-separated code path columns at / segments so narrow containers fit without horizontal overflow and narrower containers overflow less', () => {
+    const buildPathTable = (sep: '/' | '_'): HTMLTableElement => {
+      const table = document.createElement('table');
+      const p1 = `${sep}Users${sep}elijah${sep}Universe${sep}Oort${sep}hushwood${sep}beread${sep}src${sep}styles${sep}themes.css`;
+      const p2 = `${sep}Users${sep}elijah${sep}Universe${sep}Oort${sep}hushwood${sep}beread${sep}src${sep}styles${sep}livePreview.css`;
+      const p3 = `${sep}Users${sep}elijah${sep}Universe${sep}Oort${sep}hushwood${sep}beread${sep}src${sep}styles${sep}shadowBridge.css`;
+      table.innerHTML = `
+        <thead>
+          <tr>
+            <th>模块</th>
+            <th>路径</th>
+            <th>职责说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>样式</td>
+            <td><code>${p1}</code></td>
+            <td>阅读态无外框轻量表格与表头弱化排版样式规则</td>
+          </tr>
+          <tr>
+            <td>预览</td>
+            <td><code>${p2}</code></td>
+            <td>实时预览表格组件底色行分隔线与聚焦态圆角贴合</td>
+          </tr>
+          <tr>
+            <td>隔离</td>
+            <td><code>${p3}</code></td>
+            <td>嵌入式块级隔离根节点零特异性轻量表格基线样式</td>
+          </tr>
+        </tbody>
+      `;
+      return table;
+    };
+
+    const slashTable = buildPathTable('/');
+    const unsegmentedTable = buildPathTable('_');
+
+    // At 440px narrow container: slash-segmented code paths shrink below prose floor and fit without overflow.
+    const narrowSlash = applySmartTableColumnWidths(slashTable, 440);
+    const narrowUnsegmented = computeSmartTableColumnWidths(unsegmentedTable, 440);
+
+    expect(narrowSlash.overflows).toBe(false);
+    expect(narrowSlash.totalWidth).toBe(440);
+    expect(narrowSlash.columns[1].tier).toBe('medium');
+    expect(narrowSlash.columns[1].nowrap).toBe(false);
+    expect(narrowSlash.columns[1].width).toBeLessThan(200);
+    expect(slashTable.style.width).toBe('100%');
+    expect(slashTable.querySelector('tbody td:nth-child(2) code')?.textContent).toBe(
+      '/Users/elijah/Universe/Oort/hushwood/beread/src/styles/themes.css'
+    );
+
+    expect(narrowUnsegmented.overflows).toBe(true);
+    expect(narrowUnsegmented.totalWidth).toBeGreaterThan(440);
+
+    // At ultra-narrow 340px where overflow is unavoidable, slash-path total overflow width is also smaller.
+    const ultraNarrowSlash = computeSmartTableColumnWidths(buildPathTable('/'), 340);
+    const ultraNarrowUnsegmented = computeSmartTableColumnWidths(buildPathTable('_'), 340);
+    expect(ultraNarrowSlash.overflows).toBe(true);
+    expect(ultraNarrowSlash.totalWidth).toBeLessThan(ultraNarrowUnsegmented.totalWidth);
+  });
+
   it('syncs dataset attributes, thumb geometry, scroll hold timer, track click, thumb drag, and dispose() cleanup', () => {
     vi.useFakeTimers();
 

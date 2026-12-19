@@ -971,11 +971,47 @@ const PanelOpacityControl = React.memo<PanelOpacityControlProps>(({ open }) => {
     useVaultStore.getState().setPanelOpacity(PANEL_OPACITY_DEFAULT);
   };
 
-  const isDefaultPanelOpacity =
-    Math.abs(draftPanelOpacity - PANEL_OPACITY_DEFAULT) < 0.005;
+  const isOffDefaultPanelOpacity =
+    Math.abs(draftPanelOpacity - PANEL_OPACITY_DEFAULT) >= 0.005;
+  const opacityPercent = Math.round(draftPanelOpacity * 100);
+  const fillPercent =
+    PANEL_OPACITY_MAX > PANEL_OPACITY_MIN
+      ? ((draftPanelOpacity - PANEL_OPACITY_MIN) /
+          (PANEL_OPACITY_MAX - PANEL_OPACITY_MIN)) *
+        100
+      : 0;
 
   return (
     <div className="beread-settings-range-wrap">
+      {isOffDefaultPanelOpacity && (
+        <button
+          type="button"
+          className="beread-settings-range-reset"
+          title="恢复默认不透明度"
+          aria-label="恢复默认窗口不透明度"
+          onClick={handleResetPanelOpacity}
+        >
+          <ResetCounterClockwiseIcon size={12} />
+        </button>
+      )}
+      <svg
+        className="beread-settings-range-icon"
+        width={12}
+        height={12}
+        viewBox="0 0 12 12"
+        fill="none"
+        aria-hidden="true"
+      >
+        <circle
+          cx="6"
+          cy="6"
+          r="4.5"
+          stroke="currentColor"
+          strokeWidth="1.25"
+          strokeLinecap="round"
+          strokeDasharray="1.4 2.134"
+        />
+      </svg>
       <input
         type="range"
         className="beread-settings-range"
@@ -983,25 +1019,25 @@ const PanelOpacityControl = React.memo<PanelOpacityControlProps>(({ open }) => {
         max={PANEL_OPACITY_MAX}
         step={0.01}
         value={draftPanelOpacity}
+        style={{ '--fill': `${fillPercent}%` } as React.CSSProperties}
         aria-label="窗口不透明度"
+        aria-valuetext={`${opacityPercent}%`}
         onChange={handlePanelOpacityChange}
         onPointerUp={commitPanelOpacity}
         onPointerCancel={commitPanelOpacity}
         onKeyUp={commitPanelOpacity}
         onBlur={commitPanelOpacity}
       />
-      <span className="beread-settings-range-value">
-        {`${Math.round(draftPanelOpacity * 100)}%`}
-      </span>
-      <SettingsButton
-        className="beread-settings-range-reset"
-        title="恢复默认不透明度"
-        aria-label="恢复默认窗口不透明度"
-        disabled={isDefaultPanelOpacity}
-        onClick={handleResetPanelOpacity}
+      <svg
+        className="beread-settings-range-icon"
+        width={12}
+        height={12}
+        viewBox="0 0 12 12"
+        fill="none"
+        aria-hidden="true"
       >
-        <ResetCounterClockwiseIcon size={14} />
-      </SettingsButton>
+        <circle cx="6" cy="6" r="5" fill="currentColor" />
+      </svg>
     </div>
   );
 });
@@ -6814,7 +6850,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               customHeader={
                 <div className="beread-shortcuts-header">
                   <div className="beread-shortcuts-header-main">
-                    <h2 className="beread-settings-page-title">快捷键</h2>
                     <p className="beread-shortcuts-subtitle">
                       点击任意快捷键即可重新录制，按 Delete / Backspace 留空，Esc 取消
                     </p>

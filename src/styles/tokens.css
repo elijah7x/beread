@@ -60,7 +60,6 @@
   --beread-bg-floating-panel: rgba(255, 255, 255, 0.86);
   --beread-bg-elevated: #ffffff;
   --beread-bg-card: rgba(15, 23, 42, 0.03);
-  --beread-table-sticky-bg: #eef0f3;
   --beread-bg-muted: rgba(15, 23, 42, 0.042);
   --beread-bg-code: rgba(15, 23, 42, 0.032);
   --beread-bg-code-chip: rgba(15, 23, 42, 0.05);
@@ -151,8 +150,12 @@
   --beread-mark-rim: rgba(58, 133, 247, 0.34);
   --beread-mark-text: #1f2225;
 
-  /* Wide Table Edge Fade & Bottom Hover Scrollbar (Light) */
-  --beread-table-fade-bg: #f7f8fa;
+  /* Table Surfaces, Dividers & Bottom Hover Scrollbar (Light) */
+  --beread-doc-table-bg: rgba(15, 23, 42, 0.022);
+  --beread-doc-th-bg: rgba(15, 23, 42, 0.03);
+  --beread-doc-table-border: rgba(15, 23, 42, 0.04);
+  --beread-doc-table-row-hover: rgba(15, 23, 42, 0.016);
+  --beread-doc-table-code-bg: rgba(15, 23, 42, 0.0225);
   --beread-xbar-track-bg: rgba(15, 23, 42, 0.08);
   --beread-xbar-track-hover-bg: rgba(15, 23, 42, 0.12);
   --beread-xbar-track-rim: rgba(15, 23, 42, 0.06);
@@ -279,7 +282,6 @@
   --beread-bg-floating-panel: rgba(30, 30, 33, 0.86);
   --beread-bg-elevated: #27292e;
   --beread-bg-card: rgba(255, 255, 255, 0.038);
-  --beread-table-sticky-bg: #212226;
   --beread-bg-muted: rgba(255, 255, 255, 0.055);
   --beread-bg-code: rgba(255, 255, 255, 0.042);
   --beread-bg-code-chip: rgba(255, 255, 255, 0.075);
@@ -370,8 +372,12 @@
   --beread-mark-rim: rgba(82, 150, 255, 0.42);
   --beread-mark-text: #e4e5e7;
 
-  /* Wide Table Edge Fade & Bottom Hover Scrollbar (Dark) */
-  --beread-table-fade-bg: #25262a;
+  /* Table Surfaces, Dividers & Bottom Hover Scrollbar (Dark) */
+  --beread-doc-table-bg: rgba(255, 255, 255, 0.028);
+  --beread-doc-th-bg: rgba(255, 255, 255, 0.035);
+  --beread-doc-table-border: rgba(255, 255, 255, 0.045);
+  --beread-doc-table-row-hover: rgba(255, 255, 255, 0.02);
+  --beread-doc-table-code-bg: rgba(255, 255, 255, 0.035);
   --beread-xbar-track-bg: rgba(255, 255, 255, 0.095);
   --beread-xbar-track-hover-bg: rgba(255, 255, 255, 0.14);
   --beread-xbar-track-rim: rgba(255, 255, 255, 0.08);
@@ -466,6 +472,12 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-color-mode='light']) {
+    --beread-rim-subtle: rgba(172, 191, 209, 0.07);
+    --beread-doc-table-bg: rgba(255, 255, 255, 0.028);
+    --beread-doc-th-bg: rgba(255, 255, 255, 0.035);
+    --beread-doc-table-border: rgba(255, 255, 255, 0.045);
+    --beread-doc-table-row-hover: rgba(255, 255, 255, 0.02);
+    --beread-doc-table-code-bg: rgba(255, 255, 255, 0.035);
     --beread-ai-panel-bg: rgba(32, 36, 44, 0.91);
     --beread-ai-panel-bg-solid: #20242c;
     --beread-ai-panel-shadow:

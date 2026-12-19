@@ -570,7 +570,8 @@ describe('SettingsView left sidebar', () => {
       expect(tabs[i].classList.contains('is-active')).toBe(false);
       expect(tabs[i].tabIndex).toBe(-1);
     }
-    expect(screen.getByRole('heading', { name: '快捷键' })).toBeTruthy();
+    expect(screen.getByRole('tabpanel', { name: '快捷键' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: '快捷键' })).toBeNull();
 
     rerender(<SettingsView open={false} onClose={vi.fn()} />);
     for (const tab of tabs) {
@@ -818,7 +819,8 @@ describe('SettingsView left sidebar', () => {
     expect(within(tablist).getByRole('tab', { name: '外观' }).getAttribute('aria-selected')).toBe(
       'true'
     );
-    expect(screen.getByRole('heading', { name: '外观' })).toBeTruthy();
+    expect(screen.getByRole('tabpanel', { name: '外观' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: '外观' })).toBeNull();
 
     // Switch to 版本 tab and click the version badge 4 times (still locked)
     fireEvent.click(within(tablist).getByRole('tab', { name: '版本' }));
@@ -840,7 +842,8 @@ describe('SettingsView left sidebar', () => {
 
     fireEvent.click(diagnosticsTab);
     expect(diagnosticsTab.getAttribute('aria-selected')).toBe('true');
-    await screen.findByRole('heading', { name: '日志与诊断' });
+    await screen.findByRole('tabpanel', { name: '日志与诊断' });
+    expect(screen.queryByRole('heading', { name: '日志与诊断' })).toBeNull();
 
     // Closing and reopening resets session-only unlock and falls back to appearance
     rerender(<SettingsView open={false} onClose={vi.fn()} />);
@@ -868,7 +871,7 @@ describe('SettingsView left sidebar', () => {
     expect(within(tablist).getAllByRole('tab')).toHaveLength(6);
     const diagnosticsTab = within(tablist).getByRole('tab', { name: '日志与诊断' });
     expect(diagnosticsTab.getAttribute('aria-selected')).toBe('true');
-    await screen.findByRole('heading', { name: '日志与诊断' });
+    await screen.findByRole('tabpanel', { name: '日志与诊断' });
   });
 
   it('renders flat three-section Vault 管理 without 更换目录…, supports header popover switching, per-vault sync modes including enabled S3, and 管理附件…', async () => {
@@ -950,7 +953,9 @@ describe('SettingsView left sidebar', () => {
       <SettingsView open initialTab="vault" onClose={vi.fn()} />
     );
 
-    expect(screen.getByRole('heading', { name: 'Vault 管理' })).toBeTruthy();
+    expect(screen.getByRole('tabpanel', { name: 'Vault 管理' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Vault 管理' })).toBeNull();
+    expect(container.querySelector('.beread-settings-page-title')).toBeNull();
     expect(screen.queryByText(/单卡专注配置/)).toBeNull();
     expect(container.querySelectorAll('.beread-v2a-stage-card')).toHaveLength(0);
     expect(container.querySelectorAll('.beread-settings-section')).toHaveLength(3);
@@ -1602,7 +1607,7 @@ describe('SettingsView left sidebar', () => {
       />
     );
 
-    await screen.findByRole('heading', { name: '日志与诊断' });
+    await screen.findByRole('tabpanel', { name: '日志与诊断' });
     expect(
       screen.getByText('1 MB × 2 自动轮转与隐私脱敏（上限 2 MB）')
     ).toBeTruthy();
@@ -2437,7 +2442,7 @@ describe('SettingsView left sidebar', () => {
       <SettingsView open initialTab="vault" onClose={vi.fn()} />
     );
 
-    expect(screen.getByRole('heading', { name: 'Vault 管理' })).toBeTruthy();
+    expect(screen.getByRole('tabpanel', { name: 'Vault 管理' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: '工作库' })).toBeTruthy();
     expect(container.querySelectorAll('.beread-settings-section')).toHaveLength(1);
     expect(screen.getByText('尚未添加工作库')).toBeTruthy();
@@ -2531,8 +2536,10 @@ describe('SettingsView left sidebar', () => {
       // Reopen popover and dismiss via outside pointerdown
       fireEvent.click(trigger);
       expect(screen.getByRole('dialog', { name: '全部工作库' })).toBeTruthy();
-      const pageHeading = container.querySelector('.beread-settings-page-title') as HTMLElement;
-      fireEvent.pointerDown(pageHeading);
+      const vaultPanel = screen.getByRole('tabpanel', { name: 'Vault 管理' });
+      expect(container.querySelector('.beread-settings-page-title')).toBeNull();
+      expect(screen.queryByRole('heading', { name: 'Vault 管理' })).toBeNull();
+      fireEvent.pointerDown(vaultPanel);
       expect(screen.queryByRole('dialog', { name: '全部工作库' })).toBeNull();
 
       // Reopen popover and trigger footer '+ 添加本地 Vault…'
@@ -2741,7 +2748,8 @@ describe('SettingsView left sidebar', () => {
     );
     const overlay = container.querySelector('.beread-settings-overlay');
     expect(overlay?.classList.contains('is-open')).toBe(true);
-    expect(screen.getByRole('heading', { name: '快捷键' })).toBeTruthy();
+    expect(screen.getByRole('tabpanel', { name: '快捷键' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: '快捷键' })).toBeNull();
 
     rerender(<SettingsView open={false} initialTab="shortcuts" onClose={vi.fn()} />);
     expect(container.querySelector('.beread-settings-overlay')).toBe(overlay);
