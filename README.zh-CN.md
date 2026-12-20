@@ -47,3 +47,7 @@ BeRead 围绕这一新循环而设计：提供安静舒朗的阅读排版、与�
   - [视觉系统与阅读排版规范](docs/design/VISUAL_SYSTEM.md)
   - [Local-First 存储与渐进同步](docs/design/SYNC.md)
 - [编码 Agent 工程规范](AGENTS.md)
+
+## 许可证
+
+本项目采用 MITNC-1.0 许可证。详见 [LICENSE](LICENSE) 与 [https://github.com/the-shop/mitnc](https://github.com/the-shop/mitnc)。

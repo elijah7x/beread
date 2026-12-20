@@ -46,3 +46,7 @@ The repository currently establishes the product specification, system architect
   - [Visual System & Reading Ergonomics](docs/design/VISUAL_SYSTEM.md)
   - [Local-First Storage & Sync](docs/design/SYNC.md)
 - [Agent Engineering Rules](AGENTS.md)
+
+## License
+
+This project is licensed under MITNC-1.0. See [LICENSE](LICENSE) and [https://github.com/the-shop/mitnc](https://github.com/the-shop/mitnc).
