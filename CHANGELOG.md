@@ -4,6 +4,18 @@ All notable changes to BeRead are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-22
+
+### English
+
+#### Bug fixes
+- Fixed the 0.2.3 in-app update package, which downloaded but could not be installed.
+
+### 简体中文
+
+#### 问题修复
+- 修复 0.2.3 的应用内更新包能下载但无法安装的问题。
+
 ## [0.2.3] - 2026-12-22
 
 ### English

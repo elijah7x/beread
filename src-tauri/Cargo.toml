@@ -1,6 +1,6 @@
 [package]
 name = "beread"
-version = "0.2.3"
+version = "0.2.4"
 description = "Local-first Markdown reader, in-place HTML block editor, and AI agent workspace"
 authors = ["BeRead Contributors"]
 license = "LicenseRef-MITNC-1.0"

@@ -1274,9 +1274,20 @@ PY
     updater_sig="${updater_tar}.sig"
     rm -f "$updater_tar" "$updater_sig"
     log "Creating updater archive from notarized+stapled app: ${updater_tar}"
-    tar -czf "$updater_tar" -C "$app_stage_dir" "$APP_BUNDLE_NAME"
+    # Without these, macOS tar stores xattrs (e.g. com.apple.provenance) as "._*" entries, and the
+    # in-app updater fails to unpack them.
+    COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -czf "$updater_tar" -C "$app_stage_dir" "$APP_BUNDLE_NAME"
     [[ -f "$updater_tar" && -s "$updater_tar" ]] \
       || die "failed to create non-empty updater archive: ${updater_tar}"
+    python3 -I - "$updater_tar" "$APP_BUNDLE_NAME" <<'PY' || die "updater archive contains entries the in-app updater cannot install: ${updater_tar}"
+import sys, tarfile
+with tarfile.open(sys.argv[1]) as archive:
+    names = archive.getnames()
+bad = [n for n in names if n.split("/")[0] != sys.argv[2] or any(p.startswith("._") for p in n.split("/"))]
+if bad or not names:
+    print("Unexpected entries:", bad[:5], file=sys.stderr)
+    sys.exit(1)
+PY
 
     log "Signing updater archive with Tauri signer: ${updater_sig}"
     if [[ -n "$TAURI_KEY_FILE" ]]; then
