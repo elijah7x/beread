@@ -1889,6 +1889,68 @@ describe('LivePreviewEditor', () => {
     expect(frame!.classList.contains('is-scrolling-x')).toBe(false);
   });
 
+  describe('table cell edited while the document changes externally', () => {
+    const base = ['| A | B |', '| --- | --- |', '| one | two |', '| three | four |', '', 'End'].join('\n');
+    const setup = () => {
+      setupDocument(base);
+      const notifyStatus = vi.fn();
+      useVaultStore.setState({ notifyStatus });
+      const { container } = render(<LivePreviewEditor colorMode="light" />);
+      const view = getEditorView(container);
+      const cell = (row: number, col: number) =>
+        container.querySelector<HTMLElement>(`[data-lp-table-cell][data-row="${row}"][data-col="${col}"]`)!;
+      const replace = async (from: string, to: string) => {
+        await act(async () => {
+          const at = view.state.doc.toString().indexOf(from);
+          view.dispatch({ changes: { from: at, to: at + from.length, insert: to } });
+          await Promise.resolve();
+        });
+      };
+      return { container, view, cell, replace, notifyStatus };
+    };
+
+    it('follows the external value when the focused cell is untouched', async () => {
+      const { view, cell, replace, notifyStatus } = setup();
+      act(() => cell(0, 0).focus());
+      await replace('one', 'ONE');
+      act(() => cell(0, 0).blur());
+      expect(view.state.doc.toString()).toContain('| ONE | two |');
+      expect(notifyStatus).not.toHaveBeenCalled();
+    });
+
+    it('keeps the user version and says so when both changed the cell', async () => {
+      const { view, cell, replace, notifyStatus } = setup();
+      act(() => cell(0, 0).focus());
+      cell(0, 0).textContent = 'mine';
+      await replace('one', 'ONE');
+      act(() => cell(0, 0).blur());
+      expect(view.state.doc.toString()).toContain('| mine | two |');
+      expect(notifyStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it('moves the draft along when a row is inserted above, and reports it when its row is gone', async () => {
+      const { view, cell, replace, notifyStatus } = setup();
+      act(() => cell(1, 0).focus());
+      cell(1, 0).textContent = 'draft';
+      await replace('| one | two |', '| new | row |\n| one | two |');
+      expect(document.activeElement).toBe(cell(2, 0));
+      expect(cell(2, 0).textContent).toBe('draft');
+      await replace('| three | four |\n', '');
+      expect(notifyStatus.mock.calls[0][0]).toContain('draft');
+      expect(view.state.doc.toString()).not.toContain('draft');
+    });
+
+    it('commits the focused cell before a table button rewrites the table', () => {
+      const { container, view, cell } = setup();
+      act(() => cell(0, 0).focus());
+      cell(0, 0).textContent = 'mine';
+      act(() => container.querySelector<HTMLElement>('.beread-lp-table-btn')!.click());
+      const text = view.state.doc.toString();
+      expect(text).toContain('mine');
+      expect(text.split('\n').filter((l) => l.startsWith('|'))).toHaveLength(5);
+    });
+  });
+
   it('places CM6 cursor inside the fence when clicking a rendered DiagramBlockWidget body', () => {
     const doc = ['Intro', '', '$$', 'E = mc^2', '$$', '', 'Outro'].join('\n');
     setupDocument(doc, '/DemoVault/diagram-click.md');

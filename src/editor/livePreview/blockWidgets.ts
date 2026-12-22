@@ -2036,6 +2036,30 @@ interface TableCellMeta {
   colIdx: number;
   cancelled: boolean;
   renderedText: string | undefined;
+  /** Cell value the current edit started from; detects external changes to the same cell. */
+  entryValue?: string;
+}
+
+interface TableCellDraft {
+  rowIdx: number;
+  colIdx: number;
+  text: string;
+}
+
+/** Row that holds the edited cell after the table was reshaped, or null when it cannot be told. */
+function findDraftRow(prev: ParsedGfmTable, next: ParsedGfmTable, draft: TableCellDraft): number | null {
+  const { rowIdx, colIdx } = draft;
+  const rowOf = (table: ParsedGfmTable, r: number) => (r === -1 ? table.headers : table.rows[r]);
+  const prevRow = rowOf(prev, rowIdx) ?? [];
+  const isSameRow = (row: string[] | undefined) =>
+    Boolean(row && row.length === prevRow.length && row.every((cell, i) => cell === prevRow[i]));
+  if (isSameRow(rowOf(next, rowIdx))) return rowIdx;
+  if (rowIdx !== -1) {
+    const matches = next.rows.flatMap((row, r) => (isSameRow(row) ? [r] : []));
+    if (matches.length === 1) return matches[0];
+  }
+  const entry = prevRow[colIdx];
+  return entry && rowOf(next, rowIdx)?.[colIdx] === entry ? rowIdx : null;
 }
 
 const tableControllers = new WeakMap<HTMLElement, TableWidgetController>();
@@ -2862,6 +2886,23 @@ class TableBlockWidget extends WidgetType {
       e.preventDefault();
     };
     wrap.addEventListener('mousedown', handleNonCellMouseDown);
+    // WebKit keeps the cell focused when a table button is clicked: commit it before the table is rewritten.
+    wrap.addEventListener(
+      'click',
+      (e) => {
+        const active = document.activeElement;
+        if (
+          e.target instanceof Element &&
+          e.target.closest('button') &&
+          active instanceof HTMLElement &&
+          active.matches('[data-lp-table-cell]') &&
+          tableEl.contains(active)
+        ) {
+          active.blur();
+        }
+      },
+      true
+    );
 
     const controller: TableWidgetController = {
       block: this.block,
@@ -3095,12 +3136,27 @@ class TableBlockWidget extends WidgetType {
       return extracted;
     };
 
+    /** Value to commit for a cell, taking external changes made during the edit into account. */
+    const resolveEditedValue = (cellEl: HTMLTableCellElement, meta: TableCellMeta): string => {
+      const edited = readCellValue(cellEl, meta);
+      const current = getCurrentValue(meta);
+      if (meta.entryValue === undefined || current === meta.entryValue || edited === current) return edited;
+      if (edited === meta.entryValue) return current;
+      useVaultStore.getState().notifyStatus(
+        t(
+          '该单元格刚被外部修改，已保留您的版本；撤销可恢复外部版本',
+          'This cell was also changed externally. Kept your version; undo restores the external one'
+        )
+      );
+      return edited;
+    };
+
     const commitCell = (
       cellEl: HTMLTableCellElement,
       meta: TableCellMeta
     ): ParsedGfmTable => {
       const currentView = controller.view;
-      const nextVal = readCellValue(cellEl, meta);
+      const nextVal = resolveEditedValue(cellEl, meta);
       const curVal = getCurrentValue(meta);
       let resultTable = controller.block.table;
       if (nextVal !== curVal) {
@@ -3130,7 +3186,12 @@ class TableBlockWidget extends WidgetType {
         }
         resultTable = updated;
       }
-      if (document.activeElement !== cellEl) renderCell(cellEl, meta, nextVal);
+      if (document.activeElement !== cellEl) {
+        meta.entryValue = undefined;
+        renderCell(cellEl, meta, nextVal);
+      } else {
+        meta.entryValue = nextVal;
+      }
       return resultTable;
     };
 
@@ -3147,7 +3208,7 @@ class TableBlockWidget extends WidgetType {
             controller.block.table,
             meta.rowIdx,
             meta.colIdx,
-            readCellValue(cellEl, meta)
+            resolveEditedValue(cellEl, meta)
           )
         );
         controller.pendingFocus = { row: curRows, col: targetCol };
@@ -3200,6 +3261,7 @@ class TableBlockWidget extends WidgetType {
       if (!hit) return;
       const { cellEl, meta } = hit;
       meta.cancelled = false;
+      meta.entryValue = getCurrentValue(meta);
       const clickInfo =
         lastMouseDown?.cellEl === cellEl && Date.now() - lastMouseDown.time < 500
           ? lastMouseDown
@@ -3297,6 +3359,7 @@ class TableBlockWidget extends WidgetType {
           const syncedVal = getCurrentValue(meta);
           cellEl.dataset.rendered = 'false';
           cellEl.dataset.rawValue = syncedVal;
+          meta.entryValue = syncedVal;
           if ((cellEl.textContent ?? '') !== syncedVal) {
             cellEl.textContent = syncedVal;
             collapseSelectionToEnd(cellEl);
@@ -3386,8 +3449,25 @@ class TableBlockWidget extends WidgetType {
     dom.dataset.blockKey = this.block.key;
     observedElementCacheKeys.set(dom, this.heightCacheKey);
 
+    const active = document.activeElement;
+    const activeCell =
+      active instanceof HTMLTableCellElement && ctrl.tableEl.contains(active) ? active : null;
+    const activeMeta = activeCell ? tableCellMeta.get(activeCell) : undefined;
+    const activeText = activeCell ? extractTableCellMarkdown(activeCell) : '';
+    const isActiveEdited = activeMeta?.entryValue !== undefined && activeText !== activeMeta.entryValue;
+
     if (sameShape) {
-      const active = document.activeElement;
+      if (activeCell && activeMeta && !isActiveEdited && activeMeta.entryValue !== undefined) {
+        const { rowIdx, colIdx } = activeMeta;
+        const latest = rowIdx === -1 ? next.headers[colIdx] : next.rows[rowIdx]?.[colIdx];
+        if (latest !== undefined && latest !== activeText) {
+          // Focused but untouched: follow the external change instead of reverting it on blur.
+          activeCell.textContent = latest;
+          activeCell.dataset.rawValue = latest;
+          activeMeta.entryValue = latest;
+          collapseSelectionToEnd(activeCell);
+        }
+      }
       ctrl.tableEl.querySelectorAll<HTMLElement>('[data-lp-table-cell]').forEach((cell) => {
         if (cell === active) return;
         const meta = tableCellMeta.get(cell);
@@ -3408,7 +3488,34 @@ class TableBlockWidget extends WidgetType {
       return true;
     }
 
+    const draft: TableCellDraft | null =
+      activeMeta && isActiveEdited && !ctrl.pendingFocus
+        ? { rowIdx: activeMeta.rowIdx, colIdx: activeMeta.colIdx, text: activeText }
+        : null;
+    // The old cell is about to be removed; it must not commit against the new table.
+    if (activeMeta) activeMeta.cancelled = true;
     ctrl.renderTable(view);
+    if (draft) {
+      const row = findDraftRow(prev, next, draft);
+      queueMicrotask(() => {
+        if (
+          row !== null &&
+          !ctrl.destroyed &&
+          TableBlockWidget.focusCell(ctrl.tableEl, row, draft.colIdx) &&
+          document.activeElement instanceof HTMLElement
+        ) {
+          document.activeElement.textContent = draft.text;
+          collapseSelectionToEnd(document.activeElement);
+          ctrl.caretController.sync(true);
+          return;
+        }
+        useVaultStore.getState().notifyStatus(
+          t('表格已被外部修改，未写入的单元格内容：{text}', 'Table changed externally. Unsaved cell text: {text}', {
+            text: draft.text,
+          })
+        );
+      });
+    }
     return true;
   }
 

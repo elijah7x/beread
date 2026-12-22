@@ -988,6 +988,82 @@ describe('vaultStore multi-tab state', () => {
     expect(useVaultStore.getState().openTabs).toEqual([]);
   });
 
+  describe('edits typed while an async tab operation is running', () => {
+    // Stands in for a mounted editor whose debounced text has not reached the store yet.
+    let pending: string | null = null;
+    let unregister: () => void = () => {};
+    beforeEach(() => {
+      pending = null;
+      unregister = useVaultStore.getState().registerBeforeFlushHook(() => {
+        if (pending !== null && useVaultStore.getState().updateContentFromEditor(pending) !== false) pending = null;
+      });
+    });
+    afterEach(() => unregister());
+
+    const typeDuringNextWrite = (text: string) => {
+      vi.mocked(bridge.writeDocumentAtomic).mockImplementationOnce(async (path: string, content: string) => {
+        pending = text;
+        const sha256 = nextSha('w');
+        diskFiles.set(path, { content, sha256 });
+        return { path, sha256 };
+      });
+    };
+
+    it('closeTab keeps the tab open with text that only the editor holds', async () => {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().updateContentFromEditor('# A\nFirst');
+      typeDuringNextWrite('# A\nFirst and more');
+      await useVaultStore.getState().closeTab(FILE_A);
+      expect(useVaultStore.getState().openTabs).toContain(FILE_A);
+      expect(useVaultStore.getState().content).toBe('# A\nFirst and more');
+    });
+
+    it('closeOtherTabs keeps the active tab when it gains text during the save', async () => {
+      await useVaultStore.getState().selectFile(FILE_B);
+      await useVaultStore.getState().selectFile(FILE_A, { newTab: true });
+      useVaultStore.getState().updateContentFromEditor('# A\nFirst');
+      typeDuringNextWrite('# A\nFirst and more');
+      await useVaultStore.getState().closeOtherTabs(FILE_B);
+      expect(useVaultStore.getState().openTabs).toContain(FILE_A);
+      expect(useVaultStore.getState().content).toBe('# A\nFirst and more');
+    });
+
+    it('conflict reload also backs up text typed after the first backup', async () => {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().updateContentFromEditor('# A\nLocal');
+      diskFiles.set(FILE_A, { content: '# A\nDisk', sha256: nextSha('disk') });
+      await useVaultStore.getState().handleExternalFileChange([{ kind: 'modified', path: FILE_A }]);
+      vi.mocked(bridge.saveUnsavedBackup).mockClear();
+      vi.mocked(bridge.saveUnsavedBackup).mockImplementationOnce(async () => {
+        pending = '# A\nLocal and more';
+        return 'backup-1';
+      });
+      await useVaultStore.getState().resolveExternalConflict('reload');
+      expect(vi.mocked(bridge.saveUnsavedBackup).mock.calls.map((c) => c[1])).toEqual([
+        '# A\nLocal',
+        '# A\nLocal and more',
+      ]);
+      expect(useVaultStore.getState().content).toBe('# A\nDisk');
+    });
+
+    it('vault switch saves the last edits, then locks the editor until it finishes', async () => {
+      await useVaultStore.getState().selectFile(FILE_A);
+      useVaultStore.getState().updateContentFromEditor('# A\nFirst');
+      typeDuringNextWrite('# A\nFirst and more');
+      let lockedDuringOpen: boolean | undefined;
+      vi.mocked(bridge.openVault).mockImplementationOnce(async () => {
+        lockedDuringOpen = useVaultStore.getState().isVaultSwitchLocked;
+        expect(useVaultStore.getState().updateContentFromEditor('too late')).toBe(false);
+        throw new Error('cannot open');
+      });
+      await useVaultStore.getState().initVault('/broken-vault');
+      expect(diskFiles.get(FILE_A)?.content).toBe('# A\nFirst and more');
+      expect(lockedDuringOpen).toBe(true);
+      expect(useVaultStore.getState().isVaultSwitchLocked).toBe(false);
+      expect(useVaultStore.getState().updateContentFromEditor('# A\nstill editable')).toBe(true);
+    });
+  });
+
   it('undo/redo applies completion to originating tab if user switched tabs mid-write', async () => {
     await useVaultStore.getState().selectFile(FILE_A);
     await useVaultStore.getState().selectFile(FILE_B, { newTab: true });

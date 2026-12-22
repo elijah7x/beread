@@ -283,6 +283,7 @@ export const App: React.FC = () => {
     needsOnboarding,
     vaultUnavailable,
     isSwitchingVault,
+    isVaultSwitchLocked,
     activeSyncMode,
   } = useVaultStore(
     useShallow((s) => {
@@ -313,6 +314,7 @@ export const App: React.FC = () => {
         needsOnboarding: s.needsOnboarding,
         vaultUnavailable: s.vaultUnavailable,
         isSwitchingVault: s.isSwitchingVault,
+        isVaultSwitchLocked: s.isVaultSwitchLocked,
         activeSyncMode,
       };
     })
@@ -1771,7 +1773,7 @@ export const App: React.FC = () => {
             </div>
           )}
 
-          <div className="beread-editor-viewport" ref={viewportRef}>
+          <div className="beread-editor-viewport" ref={viewportRef} inert={isVaultSwitchLocked}>
             {vaultUnavailable ? (
               <section
                 className="beread-vault-recovery-view"

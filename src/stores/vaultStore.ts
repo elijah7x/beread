@@ -1477,6 +1477,8 @@ export interface VaultState {
   sidebarWorkspaceMode: 'vault' | 'scratch';
   isVaultSwitcherOpen: boolean;
   isSwitchingVault: boolean;
+  /** Document edits are rejected while true; the editor area must not accept input. */
+  isVaultSwitchLocked: boolean;
   needsOnboarding: boolean;
   vaultUnavailable: { path: string; error: string } | null;
   tree: TreeNode[];
@@ -1552,8 +1554,9 @@ export interface VaultState {
   reorderTabs: (fromPath: string, toPath: string, placeAfter?: boolean) => void;
   activateTabByIndex: (index: number) => Promise<void>;
   cycleTab: (direction: 1 | -1) => Promise<void>;
-  updateContentFromEditor: (nextContent: string) => void;
-  updateTabContent: (targetPath: string, nextContent: string) => void;
+  /** Returns false when the edit was rejected and the editor must keep it as unsynced. */
+  updateContentFromEditor: (nextContent: string) => boolean;
+  updateTabContent: (targetPath: string, nextContent: string) => boolean;
   registerBeforeFlushHook: (
     hook: (targetPath?: string) => void | Promise<void>
   ) => () => void;
@@ -3329,6 +3332,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
     sidebarWorkspaceMode: 'vault',
     isVaultSwitcherOpen: false,
     isSwitchingVault: false,
+    isVaultSwitchLocked: false,
     needsOnboarding: false,
     vaultUnavailable: null,
     tree: [],
@@ -3475,7 +3479,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
         }
 
         if (isSwitchingToDifferentVault) {
-          switchCommitLocked = true;
+          // Collect the last edits before locking: the lock rejects every later one.
           if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
             const el = document.activeElement;
             if (
@@ -3487,6 +3491,9 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
               el.blur();
             }
           }
+          await get().runBeforeFlushHooks();
+          switchCommitLocked = true;
+          set({ isVaultSwitchLocked: true });
           if (collectDirtyTabPaths(get(), false).size > 0) {
             const finalFlush = await flushDirtyTabsForVaultSwitch();
             if (finalFlush === null) return false;
@@ -4043,7 +4050,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
         return true;
       } finally {
         switchCommitLocked = false;
-        set({ isSwitchingVault: false });
+        set({ isSwitchingVault: false, isVaultSwitchLocked: false });
       }
     },
 
@@ -4626,6 +4633,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
             }
 
             // Gracefully prune clean open tabs whose files were deleted locally by sync
+            if (deletedAbsSet.size > 0) await get().runBeforeFlushHooks();
             if (deletedAbsSet.size > 0 && get().vaultPath === curActiveVault) {
               const latestDel = get();
               const removablePaths = new Set<string>();
@@ -5395,6 +5403,8 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
         return;
       }
 
+      // Edits typed during the save may still sit in the editor only.
+      await get().runBeforeFlushHooks(path);
       const latest = get();
       const closedIndex = latest.openTabs.indexOf(path);
       if (closedIndex === -1) return;
@@ -5463,6 +5473,8 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
             })
           : undefined;
 
+      // Edits typed during the saves may still sit in the editor only.
+      await get().runBeforeFlushHooks();
       const latest = get();
       const latestPinned = new Set(latest.pinnedTabs);
       for (const p of Array.from(closable)) {
@@ -5569,31 +5581,31 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
     },
 
     updateContentFromEditor: (nextContent: string) => {
-      if (switchCommitLocked) return;
+      if (switchCommitLocked) return false;
       const { content, savedContent } = get();
-      if (nextContent === content) return;
+      if (nextContent === content) return true;
       const nextIsDirty = nextContent !== savedContent;
       set((state) => ({
         content: nextContent,
         isDirty: nextIsDirty,
         tabDocs: withSyncedActiveTab(state, { content: nextContent, isDirty: nextIsDirty }),
       }));
+      return true;
     },
 
     updateTabContent: (targetPath: string, nextContent: string) => {
-      if (switchCommitLocked || !targetPath) return;
+      if (switchCommitLocked) return false;
+      if (!targetPath) return true;
       const current = get();
-      if (current.activePath === targetPath) {
-        current.updateContentFromEditor(nextContent);
-        return;
-      }
+      if (current.activePath === targetPath) return current.updateContentFromEditor(nextContent);
       const bgTab = current.tabDocs[targetPath];
-      if (!bgTab || bgTab.content === nextContent) return;
+      if (!bgTab || bgTab.content === nextContent) return true;
       updateTabByPath(targetPath, current.vaultPath, {}, (tab) =>
         tab.content === nextContent
           ? null
           : { tabPatch: { content: nextContent, isDirty: nextContent !== tab.savedContent } }
       );
+      return true;
     },
 
     registerBeforeFlushHook: (hook: (targetPath?: string) => void | Promise<void>) =>
@@ -5956,7 +5968,26 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
             );
             return;
           }
-          if (beforeFlushHooks.size > 0) await get().runBeforeFlushHooks(targetPath);
+          // Edits typed since the first backup would be replaced too: back up the latest text as well.
+          let coveredContent = targetTab.content;
+          for (;;) {
+            await get().runBeforeFlushHooks(targetPath);
+            const liveContent = getLiveTabDoc(get(), targetPath)?.content;
+            if (liveContent === undefined || liveContent === coveredContent) break;
+            try {
+              await bridge.saveUnsavedBackup(targetPath, liveContent);
+            } catch {
+              set({
+                statusMessage: t(
+                  '重新加载期间有新修改且备份失败，已保留您的内容',
+                  'New edits made during reload could not be backed up; kept your version'
+                ),
+              });
+              return;
+            }
+            coveredContent = liveContent;
+            backupSaved = true;
+          }
           recordDiskSha(targetPath, diskDoc.sha256);
           const docPageWidth = extractDocPageWidth(diskDoc.content);
           const statusMsg = backupSaved

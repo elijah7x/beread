@@ -1291,9 +1291,21 @@ export function useEditorSyncAndSave(options: UseEditorSyncAndSaveOptions) {
       const liveContent = store.activePath === effectivePath ? store.content : store.tabDocs[effectivePath]?.content;
       if (nextDoc === lastEmittedContentRef.current && liveContent === nextDoc) return false;
 
+      const accepted =
+        store.activePath === effectivePath
+          ? store.updateContentFromEditor(nextDoc)
+          : store.updateTabContent?.(effectivePath, nextDoc);
+      if (accepted === false) {
+        // Rejected while the vault is switching: stay unsynced and retry, in case the switch fails.
+        hasUnsyncedDocRef.current = true;
+        editBaselineRef.current = baseline;
+        storeSyncTimerRef.current = setTimeout(() => {
+          storeSyncTimerRef.current = null;
+          flushEditorToStoreRef.current(null, true);
+        }, EDITOR_STORE_SYNC_DEBOUNCE_MS);
+        return false;
+      }
       lastEmittedContentRef.current = nextDoc;
-      if (store.activePath === effectivePath) store.updateContentFromEditor(nextDoc);
-      else if (typeof store.updateTabContent === 'function') store.updateTabContent(effectivePath, nextDoc);
 
       if (scheduleSave) scheduleDebouncedSave(effectivePath);
       return true;

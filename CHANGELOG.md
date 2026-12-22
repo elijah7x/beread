@@ -4,6 +4,24 @@ All notable changes to BeRead are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-22
+
+### English
+
+#### Bug fixes
+- Text typed while a vault is being switched is no longer lost: the last edits are saved first, and the editor pauses until the switch finishes.
+- A tab that receives new text while it is being closed or removed by sync now stays open with that text.
+- Choosing "Reload" on a file conflict now also backs up anything typed while the reload was running.
+- Table cell edits are no longer dropped when you click a table button mid-edit, and are carried along or reported when the table changes underneath them.
+
+### 简体中文
+
+#### 问题修复
+- 修复切换知识库期间输入的文字可能丢失的问题：会先保存最后的修改，切换完成前编辑区暂停输入。
+- 标签页在关闭或被同步移除的过程中若又有新输入，现在会保持打开并保留内容。
+- 文件冲突时选择重新加载，加载途中新输入的内容现在也会一并备份。
+- 正在编辑表格单元格时点击表格按钮，不再丢失刚输入的内容；编辑途中表格发生变化时，草稿会随原单元格保留或给出提示。
+
 ## [0.2.2] - 2026-12-22
 
 ### English
