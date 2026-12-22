@@ -44,5 +44,9 @@ Treat these four invariants as hard constraints across all design and implementa
 
 - **Verification**: `pnpm typecheck`, `pnpm test`, `pnpm build`, and `cargo test --manifest-path src-tauri/Cargo.toml`.
 - **Versioning**: `scripts/set_version.py` (`--show`, stepping bumps `patch|minor|major|build|preview|beta|stable`, or explicit `<X.Y.Z>`, keeping `package.json`, `Cargo.toml`, `tauri.conf.json` monotonic `bundleVersion`/`CFBundleVersion`, and `CHANGELOG.md` in sync).
+- **Version stepping (shared by all Hushwood products)**:
+  - Last number (`patch`): the default. Step it once each time code changes land on `main` (`python3 scripts/set_version.py patch`), including fixes, small features and polish. Docs, CI and script-only changes do not step it.
+  - Middle number (`minor`): enough changes have accumulated, or there is a clearly visible feature or large change. First number (`major`): the framework or look is substantially reworked, or a flagship feature lands. The maintainer decides both; agents may suggest them but never step them on their own.
+  - A release ships the version already on `main`, and a released version is never reused. **Never release with only a higher build**: the build rises with each version step, and a build-only bump is reserved for repackaging the same unreleased version with unchanged code after packaging or notarization failed, or for the next prerelease of the same target version.
 - **Release & notarization**: `scripts/release_notarize.sh` (local Developer ID signing, ULMO DMG packaging, Apple notarization, stapling, and optional `--install`; run with `--help` or `--check-only`).
 - **Architecture & contracts**: see `docs/ARCHITECTURE.md`, `docs/PRODUCT.md`, and `docs/TIVANO_BRIDGE.md`.

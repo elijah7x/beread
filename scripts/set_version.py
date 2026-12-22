@@ -334,6 +334,41 @@ def find_max_tag_build(root: Path, strict: bool = False) -> tuple[int | None, st
     return max_tag_build, max_tag_name
 
 
+def find_release_tag(root: Path, version: str) -> str | None:
+    """Return an existing tag that already released this exact version, if any."""
+    proc = subprocess.run(
+        ["git", "-C", str(root), "tag", "--list", f"v{version}", f"v{version}-b*"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"failed to list git tags in {root}: {proc.stderr.strip()}")
+    pattern = re.compile(rf"^v{re.escape(version)}(?:-b\d+)?$")
+    return next((tag for tag in proc.stdout.split() if pattern.match(tag)), None)
+
+
+def code_changed_since_version_set(root: Path) -> list[str]:
+    """List app files changed (committed or not) since the version last changed."""
+
+    def git(*argv: str) -> str:
+        proc = subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git {argv[0]} failed in {root}: {proc.stderr.strip()}")
+        return proc.stdout
+
+    tauri_conf = "src-tauri/tauri.conf.json"
+    commit = git(
+        "log", "-1", "--format=%H", '-G^[[:space:]]*"version"[[:space:]]*:', "--", tauri_conf
+    ).strip()
+    if not commit:
+        return []
+    ignored = ("*.md", "docs", "scripts", ".github", ".gitignore", "LICENSE", tauri_conf)
+    out = git(
+        "diff", "--name-only", commit, "--", ".", *(f":(exclude){item}" for item in ignored)
+    )
+    return [line for line in out.splitlines() if line]
+
+
 def update_cargo_package_version(path: Path, new_version: str, dry_run: bool) -> tuple[str, bool]:
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines(keepends=True)
@@ -519,6 +554,30 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
+
+    if not args.check and target == pkg_ver and (root / ".git").exists():
+        # Same version, higher build: only for repackaging unchanged, unreleased code.
+        try:
+            released = find_release_tag(root, target)
+            changed_files = code_changed_since_version_set(root)
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if released:
+            print(
+                f"error: {target} is already released as {released}; a build-only bump cannot "
+                "ship it again. Use 'patch'.",
+                file=sys.stderr,
+            )
+            return 1
+        if changed_files:
+            more = ", ..." if len(changed_files) > 3 else ""
+            print(
+                f"error: code changed since version {target} was set "
+                f"({', '.join(changed_files[:3])}{more}); use 'patch' (or 'preview' / 'beta').",
+                file=sys.stderr,
+            )
+            return 1
 
     is_prerelease = "-" in target
     if args.stable_only and is_prerelease:
@@ -778,10 +837,15 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         try:
+            released = find_release_tag(root, target)
             max_tag_build, max_tag_name = find_max_tag_build(root, strict=True)
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+
+        if released:
+            check_failed = True
+            print(f"mismatch: version {target} is already released as {released}; step the version")
 
         if max_tag_build is not None:
             if effective_build <= max_tag_build:

@@ -52,11 +52,17 @@ BeRead 采用**营销版本号（`version`）+ 单调递增构建号（`build`�
 - 严禁任何数值段出现前导零（如 `01.2.0`、`0.02.0`、`0.2.0-beta.01`）；
 - 预发布序号 `N` 必须满足 `N >= 1`（严禁 `0.2.0-beta.0` 或无序号的 `0.2.0-beta`）。
 
+**版本步进（Hushwood 家族统一）**：
+
+- 末位（`patch`）：默认档。每次把代码改动合入 `main` 就步进一次（`python3 scripts/set_version.py patch`），修 bug、小功能、优化都算；只改文档、CI 或脚本不步进。
+- 中间位（`minor`）：积累的变化足够多，或有很明显的新功能、大改动时步进。首位（`major`）：框架逻辑或外观明显重做，或加入非常重磅的功能。这两档由维护者决定，Agent 只建议，不自行步进。
+- 发版直接用 `main` 当前版本号，已发布的版本号不复用。**不能只升 build 就发版**：`build` 随版本自动递增，单独升 `build` 只用于代码没变、因打包或公证失败而重打同一个未发布版本，或同一目标版本的下一个预发布包。
+
 #### 1.1.2 单调递增 Build 号（`build` / `CFBundleVersion`）
 
 - **类型与语义**：`build` 为全局单调递增的正整数（`u64`，`build >= 1`，无前导零），直接映射至 macOS 应用包 `Info.plist` 的 `CFBundleVersion`，作为每次构建的唯一发布身份编码进不可变 Git Tag `v<version>-b<build>`，并同步记录于发布元数据与更新源中。
 - **跨分支与跨渠道单调性不变量**：
-  - 每次对外发布的构建（无论属于 `Beta`、`Preview`、`Stable`，还是同一营销版本下的紧急重签名/重打包）都必须分配一个新的 `build` 与新的不可变 Tag `v<version>-b<build>`；
+  - 每次对外发布的构建（无论属于 `Beta`、`Preview` 还是 `Stable`）都必须使用尚未发布过的 `version`，并分配一个新的 `build` 与新的不可变 Tag `v<version>-b<build>`；
   - **跨分支切回 Stable 时**：新发布的 `build` **必须严格大于仓库历史所有 Git Tag 中记录的最高 `build`**（历史遗留无 `-b<build>` 后缀的旧 `v<version>` Tag 按 `build = 0` 参与扫描），即：
     $$\text{build}_{\text{new}} > \max_{t \in \text{AllTags}} \text{build}(t)$$
   - 例如：若预发布序列已发布 `0.2.0-beta.3 (build=108)` 与 `0.2.0-preview.2 (build=110)`，随后切回主干发布 `0.2.0` Stable 或维护分支热修 `0.1.5`，新发布的 `build` 必须至少为 `111`，严禁复用或回退至更小的 `CFBundleVersion`，避免 macOS LaunchServices 缓存错乱及更新器去重冲突。
@@ -70,7 +76,7 @@ BeRead 采用**营销版本号（`version`）+ 单调递增构建号（`build`�
 2. **渠道稳定性等级（`channel_rank`）**：严格满足
    $$\text{beta}\ (0) < \text{preview}\ (1) < \text{stable}\ (2)$$
 3. **预发布序号（`prerelease_num`）**：当两者同为 `beta` 或同为 `preview` 时，按数值比较 `N`（Stable 视为 `None` / 无序号）；
-4. **构建号（`build`）**：当 `marketing`、渠道等级与预发布序号完全相同时，按数值比较 `build`（支持同一营销版本下的紧急重签名/热修重打包升级；当清单或本地构建未提供 `build` 时视为 `0` 仅作兼容比较）。
+4. **构建号（`build`）**：当 `marketing`、渠道等级与预发布序号完全相同时，按数值比较 `build`（仅为客户端兼容比较保留，发布侧不得用同一 `version` 再次发布；当清单或本地构建未提供 `build` 时视为 `0` 仅作兼容比较）。
 
 **排序示例（严格递增）**：
 
@@ -80,7 +86,7 @@ BeRead 采用**营销版本号（`version`）+ 单调递增构建号（`build`�
 | 2 | `0.2.0-beta.2` | `102` | `(0, 2, 0, 0, 0, 2, 102)` |
 | 3 | `0.2.0-preview.1` | `103` | `(0, 2, 0, 0, 1, 1, 103)` |
 | 4 | `0.2.0` | `104` | `(0, 2, 0, 0, 2, 0, 104)` |
-| 5 | `0.2.0`（同版本重打包） | `105` | `(0, 2, 0, 0, 2, 0, 105)` |
+| 5 | `0.2.0`（仅供客户端比较） | `105` | `(0, 2, 0, 0, 2, 0, 105)` |
 | 6 | `0.2.1-beta.1` | `106` | `(0, 2, 1, 0, 0, 1, 106)` |
 
 #### 1.1.4 客户端宽容解析（Lenient Parsing）
@@ -306,8 +312,8 @@ BeRead 更新下载与安装全流程由官方 `tauri-plugin-updater` 托管，�
 | :--- | :--- | :--- | :--- |
 | 1 | **清洁工作树校验** | `git status --porcelain` 输出为空，无未提交改动与未跟踪构建脏文件 | 阻断发布 |
 | 2 | **版本号格式与三文件同步** | 目标 `version` 严格匹配 1.1.1 正则；`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 完全一致 | 阻断发布 |
-| 3 | **唯一构建 Tag 与 Build 单调性** | 唯一构建 Tag `v<version>-b<build>` 尚不存在；目标 `build` 为正整数且**严格大于**所有历史 Tag 中的最高 `build`；若历史已存在同 `<version>` 的 Tag（`v<version>` 或 `v<version>-b<prev>`），必须显式传入 `--repackage` 授权同版本重打包且满足 `build > prev`；与 `Info.plist` `CFBundleVersion` 完全一致 | 阻断发布 |
-| 4 | **双语 CHANGELOG 非空校验** | `CHANGELOG.md` 存在 `## <version> - YYYY-MM-DD`（或同版本重打包节 `## <version> (build <build>) - YYYY-MM-DD`）；同时存在非空的 `### English` 与 `### 简体中文`；两区均仅使用固定三分类标题且至少含 1 条有效条目 | 阻断发布 |
+| 3 | **唯一构建 Tag 与 Build 单调性** | 唯一构建 Tag `v<version>-b<build>` 尚不存在；目标 `build` 为正整数且**严格大于**所有历史 Tag 中的最高 `build`；若历史已存在同 `<version>` 的 Tag（`v<version>` 或 `v<version>-b<prev>`），一律拒绝，须先步进版本号；与 `Info.plist` `CFBundleVersion` 完全一致 | 阻断发布 |
+| 4 | **双语 CHANGELOG 非空校验** | `CHANGELOG.md` 存在 `## <version> - YYYY-MM-DD`；同时存在非空的 `### English` 与 `### 简体中文`；两区均仅使用固定三分类标题且至少含 1 条有效条目 | 阻断发布 |
 | 5 | **更新归档与签名校验** | `bundle.createUpdaterArtifacts: true` 与 `TAURI_SIGNING_PRIVATE_KEY` 正常产出非空的 `.app.tar.gz` 与 `.app.tar.gz.sig`；`Info.plist` 的 `CFBundleIdentifier` / `CFBundleShortVersionString` / `CFBundleVersion` 匹配；生产包通过 Apple Developer ID 签名与公证评估 | 阻断发布 |
 | 6 | **渠道清单生成与匹配校验** | `scripts/generate_update_feed.py` 按渠道输出对应静态清单（`latest.json` / `latest-preview.json` / `latest-beta.json`），`--channel` 与版本后缀一致、`platforms["darwin-<arch>"]` 含有效 Minisign 签名与 HTTPS 下载地址、同 `(version, build)` 多架构合并完整 | 阻断发布 |
 
@@ -500,7 +506,7 @@ Log Storage: total=412890 bytes (2 files, quota=2 MiB), cleanable=184320 bytes (
 - [ ] **`scripts/set_version.py`**
   - [ ] 收紧 `SEMVER_RE` 至 1.1.1 发布侧严格正则（拒绝 `-alpha`/`-rc`/`+metadata`/`v` 前缀/前导零/`N=0`）
   - [ ] 新增 `--build <int>` 参数与 `build` 字段读写同步（写入 `src-tauri/tauri.conf.json` 的 `bundle.macOS` / `CFBundleVersion` 源及 Rust 构建元数据源）
-  - [ ] 扩展 `--check` 门禁：清洁工作树检查、三文件版本与 `build` 一致性、唯一构建 Tag `v<version>-b<build>` 未占用校验（同版本重打包需显式 `--repackage`）、历史 Git Tag 最高 `build` 严格单调性校验、双语 `CHANGELOG.md`（`### English` + `### 简体中文` + 固定三分类）非空校验
+  - [ ] 扩展 `--check` 门禁：清洁工作树检查、三文件版本与 `build` 一致性、唯一构建 Tag `v<version>-b<build>` 未占用校验（同版本已发布则拒绝）、历史 Git Tag 最高 `build` 严格单调性校验、双语 `CHANGELOG.md`（`### English` + `### 简体中文` + 固定三分类）非空校验
 - [ ] **`scripts/generate_update_feed.py`**
   - [ ] 生成 Tauri v2 官方静态签名清单（按渠道默认输出 `latest.json` / `latest-preview.json` / `latest-beta.json`），校验规范 SemVer 与 `--channel` 一致性
   - [ ] 读取 `.app.tar.gz` 与非空 Minisign `.sig` 文件，写入 `platforms["darwin-<arch>"]` 及供 `Update.raw_json` 消费的 `build`、`channel`、`tag_name`、`release_url`、`minimum_system_version`、`asset_size`
