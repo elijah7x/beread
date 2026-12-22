@@ -38,6 +38,7 @@ import {
 } from './commands';
 import { resolveLocalAssetUrl } from '../../services/bridge';
 import { useVaultStore } from '../../stores/vaultStore';
+import { isEscapeDismissEvent } from '../../utils/overlayUtils';
 import { SparklesAiIcon } from '../../components/ChromeIcons';
 import { t as translate, useI18n } from '../../i18n';
 import {
@@ -373,7 +374,7 @@ function useDismissOnOutsideAndEscape(
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (isEscapeDismissEvent(e)) {
         if (stopEscape) {
           e.preventDefault();
           e.stopPropagation();

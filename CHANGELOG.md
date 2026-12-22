@@ -4,6 +4,22 @@ All notable changes to BeRead are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-22
+
+### English
+
+#### Bug fixes
+- Extended the input method fix to table cells, HTML blocks, the HTML source box, the AI composer, and sidebar naming: an interrupted composition no longer blocks keys or holds back edits.
+- Clicking another line in the middle of a composition no longer leaves the edit unsaved until the next key press.
+- Pressing Enter or Escape for an input method candidate no longer sends the selection prompt, submits the sync unlock form, or closes link and image popovers, menus, and draft notices.
+
+### 简体中文
+
+#### 问题修复
+- 输入法卡死修复扩展到表格单元格、HTML 块、HTML 源码框、AI 输入框和侧栏命名：组词意外中断后，按键不再失效，修改也不再滞留。
+- 组词途中点击其他行后，已输入内容会及时保存，不必等到下一次按键。
+- 用回车或 Esc 操作输入法候选词时，不再误发圈选提问、误提交同步解锁，也不再误关链接与图片弹窗、菜单和草稿提示。
+
 ## [0.2.1] - 2026-12-22
 
 ### English

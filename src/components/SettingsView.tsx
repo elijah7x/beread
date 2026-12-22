@@ -45,6 +45,7 @@ import type {
   VaultSyncMode,
 } from '../types';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { isComposingKeyboardEvent } from '../utils/overlayUtils';
 import { lazyComponent } from '../utils/lazyComponent';
 import { applyPanelOpacity } from '../utils/panelOpacity';
 import { formatBytes } from '../utils/releaseNotes';
@@ -6823,7 +6824,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                             setUnlockError(null);
                                           }}
                                           onKeyDown={(e) => {
-                                            if (e.key === 'Enter') {
+                                            if (e.key === 'Enter' && !isComposingKeyboardEvent(e)) {
                                               e.preventDefault();
                                               void handleUnlockE2ee();
                                             }
@@ -6854,7 +6855,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                                               setUnlockError(null);
                                             }}
                                             onKeyDown={(e) => {
-                                              if (e.key === 'Enter') {
+                                              if (e.key === 'Enter' && !isComposingKeyboardEvent(e)) {
                                                 e.preventDefault();
                                                 void handleUnlockE2ee();
                                               }

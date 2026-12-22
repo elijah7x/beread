@@ -51,6 +51,7 @@ import {
 } from '../editor/cmShared';
 import { matchesShortcut, resolveShortcut } from '../utils/shortcuts';
 import { createNormalizedCursorLayer } from '../editor/cmNormalizedCursor';
+import { compositionRecoveryExtension } from '../editor/cmCompositionRecovery';
 import { useI18n } from '../i18n';
 import type { ColorMode, ShortcutOverrides } from '../types';
 
@@ -263,6 +264,7 @@ const BASE_EXTENSIONS = [
   drawSelection(),
   createNormalizedCursorLayer(),
   history(),
+  compositionRecoveryExtension,
   lineFlashField,
   sourceFindHighlightExtension,
   markdown({

@@ -16,6 +16,7 @@ import {
 } from '../stores/agentStore';
 import { useVaultStore } from '../stores/vaultStore';
 import { lazyComponent } from '../utils/lazyComponent';
+import { isComposingKeyboardEvent } from '../utils/overlayUtils';
 import {
   formatShortcutForDisplay,
   formatShortcutTooltip,
@@ -375,7 +376,7 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({ onOpenAiSettings }) =>
   useEffect(() => {
     if (!assistantOpen) return;
     const handleWindowKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || isComposingKeyboardEvent(e)) return;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if (document.querySelector(BLOCKING_OVERLAY_SELECTOR)) {
         return;
@@ -395,7 +396,6 @@ export const AiAssistant: React.FC<AiAssistantProps> = ({ onOpenAiSettings }) =>
       if (assistantLayout === 'sidebar') {
         return;
       }
-      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       closeAssistant();
     };

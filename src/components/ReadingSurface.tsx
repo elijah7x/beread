@@ -63,6 +63,7 @@ import {
   notifyAiTypingActivity,
 } from '../utils/aiTypingActivity';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { isComposingKeyboardEvent } from '../utils/overlayUtils';
 import {
   createHeadingSlugger,
   decodeFileUrlToPosixPath,
@@ -563,7 +564,7 @@ const SpotlightCapsule = React.memo(function SpotlightCapsule({
           onCompositionUpdate={() => notifyAiTypingActivity()}
           onBlur={clearAiTypingActivity}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
+            if (isComposingKeyboardEvent(e)) return;
             if (e.key === 'Escape') {
               e.preventDefault();
               e.stopPropagation();
@@ -4436,7 +4437,7 @@ const ReadingSurfaceInner: React.FC<ReadingSurfaceProps> = ({
       if (!sel || sel.isCollapsed || !sel.toString().trim()) setTextSelPill((prev) => (prev ? null : prev));
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.key !== 'Escape') return;
+      if (e.defaultPrevented || isComposingKeyboardEvent(e) || e.key !== 'Escape') return;
       if (textSelPillRef.current) { e.preventDefault(); setTextSelPill(null); return; }
       if (capsuleOpenRef.current || spotlightTargetsRef.current.length > 0 || attachedQuoteRef.current) {
         e.preventDefault();

@@ -47,6 +47,7 @@ import {
   findWikilinksInLine,
   resolveWikilinkTarget,
 } from '../../utils/markdownLink';
+import { isRecoveredCompositionEnd } from '../../utils/compositionRecovery';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { useVaultStore } from '../../stores/vaultStore';
 import { attachSmartTableFrame } from '../../utils/smartTableLayout';
@@ -3263,9 +3264,9 @@ class TableBlockWidget extends WidgetType {
     tableEl.addEventListener('compositionstart', () => {
       isTableComposing = true;
     });
-    tableEl.addEventListener('compositionend', () => {
+    tableEl.addEventListener('compositionend', (e) => {
       isTableComposing = false;
-      lastTableCompositionEndTs = Date.now();
+      lastTableCompositionEndTs = isRecoveredCompositionEnd(e) ? 0 : Date.now();
     });
 
     const exitTable = (direction: 'before' | 'after') => {

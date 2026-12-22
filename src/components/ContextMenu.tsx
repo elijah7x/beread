@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n';
 import { CheckmarkIcon } from './ChromeIcons';
-import { useOverlayDismiss, useOverlayPosition } from '../utils/overlayUtils';
+import { isComposingKeyboardEvent, useOverlayDismiss, useOverlayPosition } from '../utils/overlayUtils';
 
 export type ContextMenuItem =
   | { type: 'divider'; id: string }
@@ -106,6 +106,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       itemRefs.current[index]?.focus();
     };
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isComposingKeyboardEvent(e)) return;
       const indices = selectableIndicesRef.current;
       if (indices.length === 0) return;
 

@@ -1647,6 +1647,14 @@ describe('ReadingSurface SpotlightCapsule & inline diff review', () => {
         '核查一致性',
       ]);
 
+      // WebKit reports the Enter / Escape that operates an IME candidate as keyCode 229, isComposing false.
+      const capsuleInput = container.querySelector<HTMLInputElement>('.beread-s1-capsule-input')!;
+      fireEvent.change(capsuleInput, { target: { value: '帮我gai' } });
+      fireEvent.keyDown(capsuleInput, { key: 'Enter', keyCode: 229 });
+      fireEvent.keyDown(capsuleInput, { key: 'Escape', keyCode: 229 });
+      expect(sendPrompt).not.toHaveBeenCalled();
+      expect(container.querySelector('.beread-s1-capsule-input')).toBe(capsuleInput);
+
       fireEvent.click(chips[0]);
       expect(sendPrompt).toHaveBeenCalledTimes(1);
       const [polishPrompt, polishOptions] = sendPrompt.mock.calls[0];

@@ -32,6 +32,7 @@ import {
   resolveVaultWikilinkAsset,
 } from '../editor/navigationAndAssets';
 import { clearAiTypingActivity } from '../utils/aiTypingActivity';
+import { installCompositionRecovery } from '../utils/compositionRecovery';
 import type { SurgicalPatchRequest } from '../types';
 
 const INITIAL_STORE_STATE = useVaultStore.getState();
@@ -51,6 +52,7 @@ function makeZeroDomRect(): DOMRect {
 }
 
 beforeAll(() => {
+  installCompositionRecovery();
   if (typeof globalThis.ResizeObserver === 'undefined') {
     globalThis.ResizeObserver = class ResizeObserver {
       observe() {}
@@ -1459,6 +1461,27 @@ describe('LivePreviewEditor', () => {
     });
     expect(view.compositionStarted).toBe(false);
     expect(useVaultStore.getState().content).toBe('都在这你儿了。<br>');
+  });
+
+  it('saves and unblocks the editor when a click on another line abandons a composition', () => {
+    setupDocument('都在这儿了。<br>\n\n第二段');
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+    act(() => {
+      view.dispatch({ selection: { anchor: 3 } });
+      fireEvent.compositionStart(view.contentDOM);
+      view.dispatch({ changes: { from: 3, insert: 'ni' }, selection: { anchor: 5 } });
+      view.dispatch({ selection: { anchor: 4 }, userEvent: 'select.pointer' });
+      vi.advanceTimersByTime(100);
+    });
+    expect(view.compositionStarted).toBe(true);
+
+    act(() => {
+      view.dispatch({ selection: { anchor: view.state.doc.length }, userEvent: 'select.pointer' });
+      vi.advanceTimersByTime(1000);
+    });
+    expect(view.compositionStarted).toBe(false);
+    expect(useVaultStore.getState().content).toContain('都在这ni儿了');
   });
 
   it('keeps arrows and deletion working at every caret position around <br> and blank lines', () => {

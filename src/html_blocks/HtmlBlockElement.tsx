@@ -1,6 +1,8 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t as tStatic, useI18n } from '../i18n';
 import { useVaultStore } from '../stores/vaultStore';
+import { isRecoveredCompositionEnd } from '../utils/compositionRecovery';
+import { isComposingKeyboardEvent } from '../utils/overlayUtils';
 import type {
   EditableCheckboxBinding,
   EditableTextBinding,
@@ -1513,9 +1515,9 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
       pendingCommitAfterCompositionRef.current = null;
     };
 
-    const handleCompositionEnd = () => {
+    const handleCompositionEnd = (e: Event) => {
       isComposingRef.current = false;
-      lastCompositionEndTsRef.current = Date.now();
+      lastCompositionEndTsRef.current = isRecoveredCompositionEnd(e) ? 0 : Date.now();
       const pending = pendingCommitAfterCompositionRef.current;
       pendingCommitAfterCompositionRef.current = null;
 
@@ -2042,7 +2044,7 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
       data-start-line={slice.startLine}
       data-end-line={slice.endLine}
       onKeyDown={(e) => {
-        if (e.key === 'Escape' && staleDraftNotice) {
+        if (e.key === 'Escape' && staleDraftNotice && !isComposingKeyboardEvent(e)) {
           e.preventDefault();
           e.stopPropagation();
           resolveStaleDraft(false);
@@ -2135,9 +2137,9 @@ const HtmlBlockElementInner: React.FC<HtmlBlockElementProps> = ({
             onCompositionStart={() => {
               isRawComposingRef.current = true;
             }}
-            onCompositionEnd={() => {
+            onCompositionEnd={(e) => {
               isRawComposingRef.current = false;
-              lastRawCompositionEndTsRef.current = Date.now();
+              lastRawCompositionEndTsRef.current = isRecoveredCompositionEnd(e.nativeEvent) ? 0 : Date.now();
             }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || isRawComposingRef.current || e.keyCode === 229) return;
