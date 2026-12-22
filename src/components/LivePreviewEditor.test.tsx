@@ -1395,6 +1395,95 @@ describe('LivePreviewEditor', () => {
     });
   });
 
+  it('recovers arrow and delete keys when WebKit drops compositionend', () => {
+    const content = '第一段\n\n都在这儿了。<br>\n为什么？\n\n\n\n最后一段';
+    setupDocument(content);
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+    const caret = content.indexOf('<br>') + 4;
+
+    act(() => {
+      view.dispatch({ selection: { anchor: caret } });
+      fireEvent.compositionStart(view.contentDOM);
+    });
+
+    // Keys that belong to a live composition must not end it.
+    act(() => {
+      fireEvent.keyDown(view.contentDOM, { key: 'ArrowLeft', keyCode: 37, isComposing: true });
+      fireEvent.keyDown(view.contentDOM, { key: 'Backspace', keyCode: 229 });
+    });
+    expect(view.compositionStarted).toBe(true);
+    expect(view.state.selection.main.head).toBe(caret);
+
+    act(() => {
+      fireEvent.keyDown(view.contentDOM, { key: 'ArrowLeft', keyCode: 37 });
+    });
+    expect(view.compositionStarted).toBe(false);
+    expect(view.state.selection.main.head).toBe(caret - 1);
+
+    act(() => {
+      fireEvent.keyDown(view.contentDOM, { key: 'Backspace', keyCode: 8 });
+    });
+    expect(view.state.doc.toString()).toBe(content.replace('<br>', '<b>'));
+
+    // A printable key must reach the browser's default text insertion again.
+    let notPrevented = false;
+    act(() => {
+      notPrevented = fireEvent.keyDown(view.contentDOM, { key: 'a', keyCode: 65 });
+    });
+    expect(notPrevented).toBe(true);
+  });
+
+  it('ends a silently cancelled composition once its text is committed as plain insertText', () => {
+    setupDocument('都在这儿了。<br>');
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+    const commit = () =>
+      view.contentDOM.dispatchEvent(
+        new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '你' })
+      );
+
+    act(() => {
+      fireEvent.compositionStart(view.contentDOM);
+      commit();
+      // The next word starts right away: its composition must survive the pending cleanup.
+      fireEvent.compositionStart(view.contentDOM);
+      vi.advanceTimersByTime(100);
+    });
+    expect(view.compositionStarted).toBe(true);
+
+    act(() => {
+      view.dispatch({ changes: { from: 3, insert: '你' } });
+      commit();
+      vi.advanceTimersByTime(1000);
+    });
+    expect(view.compositionStarted).toBe(false);
+    expect(useVaultStore.getState().content).toBe('都在这你儿了。<br>');
+  });
+
+  it('keeps arrows and deletion working at every caret position around <br> and blank lines', () => {
+    const content = '第一段\n\n都在这儿了。<br>\n为什么？\n\n\n\n<br>\n\n最后一段\n';
+    setupDocument(content);
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+    for (let pos = 1; pos <= content.length; pos += 1) {
+      act(() => {
+        view.dispatch({ selection: { anchor: pos } });
+        fireEvent.keyDown(view.contentDOM, { key: 'ArrowLeft', keyCode: 37 });
+      });
+      expect(view.state.selection.main.head).toBe(pos - 1);
+    }
+    act(() => {
+      view.dispatch({ selection: { anchor: content.length } });
+    });
+    for (let left = content.length - 1; left >= 0; left -= 1) {
+      act(() => {
+        fireEvent.keyDown(view.contentDOM, { key: 'Backspace', keyCode: 8 });
+      });
+      expect(view.state.doc.length).toBe(left);
+    }
+  });
+
   it('detects Markdown links with balanced parentheses in URLs', () => {
     const wikiLine =
       'See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) for details.';

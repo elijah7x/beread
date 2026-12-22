@@ -1954,6 +1954,34 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
       isPointerDownRef.current = false;
       if (viewRef.current === view) syncOverlaysFromView(view);
     };
+    // CodeMirror re-inserts inline widgets (`<br>`, math, …) on every edit of their line. WebKit reacts by
+    // silently cancelling the composition: no `compositionend`, and the chosen text arrives as a plain
+    // `insertText`. Left alone, the stale composing state swallows every key and holds back saving, so
+    // close it once the browser itself reports non-composing input.
+    let staleCompositionTimer: ReturnType<typeof setTimeout> | undefined;
+    const closeStaleComposition = () => {
+      if (!isComposingRef.current && !view.compositionStarted) return;
+      view.contentDOM.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      // CodeMirror ignores the first Safari key after compositionend; the next key here is a real one.
+      const { inputState } = view as unknown as { inputState?: { compositionPendingKey?: boolean } };
+      if (inputState) inputState.compositionPendingKey = false;
+    };
+    const cancelStaleCompositionTimer = () => clearTimeout(staleCompositionTimer);
+    // Capture phase: must run before CodeMirror's own composition guard.
+    const handleStaleCompositionKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      closeStaleComposition();
+    };
+    const handleStaleCompositionInput = (event: Event) => {
+      const { inputType, isComposing } = event as InputEvent;
+      if (inputType !== 'insertText' || isComposing) return;
+      // Leave time for a regular compositionend and for CodeMirror to read the inserted text.
+      cancelStaleCompositionTimer();
+      staleCompositionTimer = setTimeout(closeStaleComposition, 30);
+    };
+    view.dom.addEventListener('keydown', handleStaleCompositionKeyDown, true);
+    view.dom.addEventListener('input', handleStaleCompositionInput, true);
+    view.dom.addEventListener('compositionstart', cancelStaleCompositionTimer, true);
     const endEvents = ['mouseup', 'pointercancel', 'dragend', 'blur'] as const;
     view.dom.addEventListener('mousedown', handlePointerDown, true);
     for (const ev of endEvents) window.addEventListener(ev, handlePointerEnd);
@@ -1971,6 +1999,10 @@ const LivePreviewEditorInner: React.FC<LivePreviewEditorProps> = ({
       clearTimer(scrollSettleTimerRef);
       cancelRestoreScroll?.();
       cancelRestoreScroll = null;
+      cancelStaleCompositionTimer();
+      view.dom.removeEventListener('keydown', handleStaleCompositionKeyDown, true);
+      view.dom.removeEventListener('input', handleStaleCompositionInput, true);
+      view.dom.removeEventListener('compositionstart', cancelStaleCompositionTimer, true);
       view.dom.removeEventListener('mousedown', handlePointerDown, true);
       for (const ev of endEvents) window.removeEventListener(ev, handlePointerEnd);
       view.scrollDOM.removeEventListener('scroll', handleScroll);

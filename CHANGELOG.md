@@ -4,6 +4,18 @@ All notable changes to BeRead are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
+### English
+
+#### Bug fixes
+- Fixed arrow keys, delete, and typing getting stuck, and edits not being saved promptly, after using an input method on a Live Preview line that contains `<br>` or other inline rendered content.
+
+### 简体中文
+
+#### 问题修复
+- 修复可视化编辑中，在含有 `<br>` 等行内渲染内容的行使用输入法后，方向键、删除和输入全部失效，以及内容未能及时保存的问题。
+
 ## [0.2.0] - 2026-12-22
 
 ### English
