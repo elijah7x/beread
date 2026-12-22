@@ -1,0 +1,166 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -3399,7 +3399,8 @@ class DocView {
+     }
+     measureTextSize() {
+         let lineMeasure = this.tile.blockTiles(tile => {
+-            if (tile.isLine() && tile.children.length && tile.length <= 20) {
++            // Lines with their own style can be taller. Using them drops all measured heights.
++            if (tile.isLine() && tile.children.length && tile.length <= 20 && tile.dom.className == "cm-line") {
+                 let totalWidth = 0, textHeight;
+                 for (let child of tile.children) {
+                     if (!child.isText() || /[^ -~]/.test(child.text))
+@@ -4560,6 +4561,8 @@ class InputState {
+         // iOS, to work around an issue where Safari will abort the scroll
+         // momentum if we set scrollTop
+         this.lastIOSMomentumScroll = 0;
++        this.lastUserScroll = 0;
++        this.expectedScrollTop = -1;
+         // When enabled (>-1), tab presses are not given to key handlers,
+         // leaving the browser's default behavior. If >0, the mode expires
+         // at that timestamp, and any other keypress clears it.
+@@ -4992,7 +4995,11 @@
+ }
+ observers.scroll = view => {
+     let iState = view.inputState;
+-    iState.lastScrollTop = view.scrollDOM.scrollTop;
++    let st = view.scrollDOM.scrollTop;
++    if (iState.expectedScrollTop < 0 || Math.abs(st - iState.expectedScrollTop) > 1)
++        iState.lastUserScroll = Date.now();
++    iState.expectedScrollTop = -1;
++    iState.lastScrollTop = st;
+     iState.lastScrollLeft = view.scrollDOM.scrollLeft;
+     if (browser.ios && !iState.touchActive)
+         iState.lastIOSMomentumScroll = Date.now();
+@@ -7234,6 +7241,8 @@ class DOMObserver {
+         this.onResize = this.onResize.bind(this);
+         this.onPrint = this.onPrint.bind(this);
+         this.onScroll = this.onScroll.bind(this);
++        this.onWheel = () => { this.view.inputState.lastUserScroll = Date.now(); };
++        view.scrollDOM.addEventListener("wheel", this.onWheel, { passive: true });
+         if (window.matchMedia)
+             this.printQuery = window.matchMedia("print");
+         if (typeof ResizeObserver == "function") {
+@@ -7604,6 +7613,7 @@ class DOMObserver {
+         (_c = this.resizeScroll) === null || _c === void 0 ? void 0 : _c.disconnect();
+         for (let dom of this.scrollTargets)
+             dom.removeEventListener("scroll", this.onScroll);
++        this.view.scrollDOM.removeEventListener("wheel", this.onWheel);
+         this.removeWindowListeners(this.win);
+         clearTimeout(this.parentCheck);
+         clearTimeout(this.resizeTimeout);
+@@ -8293,6 +8303,8 @@ class EditorView {
+                     if (this.viewState.editorHeight) {
+                         if (this.viewState.scrollTarget) {
+                             this.docView.scrollIntoView(this.viewState.scrollTarget);
++                            if (scroll == this.scrollDOM)
++                                this.inputState.expectedScrollTop = scroll.scrollTop;
+                             this.viewState.scrollTarget = null;
+                             scrollAnchorHeight = -1;
+                             continue;
+@@ -8301,7 +8313,12 @@ class EditorView {
+                             let newAnchorHeight = scrollAnchorPos < 0 ? this.viewState.heightMap.height :
+                                 this.viewState.lineBlockAt(scrollAnchorPos).top;
+                             let diff = (newAnchorHeight / this.viewState.scaleY) - (scrollAnchorHeight / scrollScale);
++                            let now = Date.now();
++                            let isUserScrolling = Math.max(this.inputState.lastUserScroll, this.inputState.lastWheelEvent) > now - 250;
++                            let hasScrollBounds = Boolean(scroll && (scroll.scrollHeight > 0 || scroll.clientHeight > 0));
++                            let isOverscrolled = Boolean(scroll && (scroll.scrollTop < 0 || (hasScrollBounds && scroll.scrollTop > scroll.scrollHeight - scroll.clientHeight + 1)));
+                             if ((diff > 1 || diff < -1) &&
++                                !isUserScrolling && !isOverscrolled &&
+                                 !(browser.ios && this.inputState.lastIOSMomentumScroll > Date.now() - 100) &&
+                                 (scroll == this.scrollDOM || this.hasFocus ||
+                                     Math.max(this.inputState.lastWheelEvent, this.inputState.lastTouchTime) > Date.now() - 100)) {
+@@ -8312,6 +8329,8 @@ class EditorView {
+                                     scroll.scrollTop = scroll.scrollHeight;
+                                 else
+                                     scroll.scrollTop += diff;
++                                if (scroll == this.scrollDOM)
++                                    this.inputState.expectedScrollTop = scroll.scrollTop;
+                                 scrollAnchorHeight = -1;
+                                 continue;
+                             }
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -3395,7 +3395,8 @@ class DocView {
+     }
+     measureTextSize() {
+         let lineMeasure = this.tile.blockTiles(tile => {
+-            if (tile.isLine() && tile.children.length && tile.length <= 20) {
++            // Lines with their own style can be taller. Using them drops all measured heights.
++            if (tile.isLine() && tile.children.length && tile.length <= 20 && tile.dom.className == "cm-line") {
+                 let totalWidth = 0, textHeight;
+                 for (let child of tile.children) {
+                     if (!child.isText() || /[^ -~]/.test(child.text))
+@@ -4556,6 +4557,8 @@ class InputState {
+         // iOS, to work around an issue where Safari will abort the scroll
+         // momentum if we set scrollTop
+         this.lastIOSMomentumScroll = 0;
++        this.lastUserScroll = 0;
++        this.expectedScrollTop = -1;
+         // When enabled (>-1), tab presses are not given to key handlers,
+         // leaving the browser's default behavior. If >0, the mode expires
+         // at that timestamp, and any other keypress clears it.
+@@ -4988,7 +4991,11 @@
+ }
+ observers.scroll = view => {
+     let iState = view.inputState;
+-    iState.lastScrollTop = view.scrollDOM.scrollTop;
++    let st = view.scrollDOM.scrollTop;
++    if (iState.expectedScrollTop < 0 || Math.abs(st - iState.expectedScrollTop) > 1)
++        iState.lastUserScroll = Date.now();
++    iState.expectedScrollTop = -1;
++    iState.lastScrollTop = st;
+     iState.lastScrollLeft = view.scrollDOM.scrollLeft;
+     if (browser.ios && !iState.touchActive)
+         iState.lastIOSMomentumScroll = Date.now();
+@@ -7229,6 +7236,8 @@ class DOMObserver {
+         this.onResize = this.onResize.bind(this);
+         this.onPrint = this.onPrint.bind(this);
+         this.onScroll = this.onScroll.bind(this);
++        this.onWheel = () => { this.view.inputState.lastUserScroll = Date.now(); };
++        view.scrollDOM.addEventListener("wheel", this.onWheel, { passive: true });
+         if (window.matchMedia)
+             this.printQuery = window.matchMedia("print");
+         if (typeof ResizeObserver == "function") {
+@@ -7599,6 +7608,7 @@ class DOMObserver {
+         (_c = this.resizeScroll) === null || _c === void 0 ? void 0 : _c.disconnect();
+         for (let dom of this.scrollTargets)
+             dom.removeEventListener("scroll", this.onScroll);
++        this.view.scrollDOM.removeEventListener("wheel", this.onWheel);
+         this.removeWindowListeners(this.win);
+         clearTimeout(this.parentCheck);
+         clearTimeout(this.resizeTimeout);
+@@ -8288,6 +8298,8 @@ class EditorView {
+                     if (this.viewState.editorHeight) {
+                         if (this.viewState.scrollTarget) {
+                             this.docView.scrollIntoView(this.viewState.scrollTarget);
++                            if (scroll == this.scrollDOM)
++                                this.inputState.expectedScrollTop = scroll.scrollTop;
+                             this.viewState.scrollTarget = null;
+                             scrollAnchorHeight = -1;
+                             continue;
+@@ -8296,7 +8308,12 @@ class EditorView {
+                             let newAnchorHeight = scrollAnchorPos < 0 ? this.viewState.heightMap.height :
+                                 this.viewState.lineBlockAt(scrollAnchorPos).top;
+                             let diff = (newAnchorHeight / this.viewState.scaleY) - (scrollAnchorHeight / scrollScale);
++                            let now = Date.now();
++                            let isUserScrolling = Math.max(this.inputState.lastUserScroll, this.inputState.lastWheelEvent) > now - 250;
++                            let hasScrollBounds = Boolean(scroll && (scroll.scrollHeight > 0 || scroll.clientHeight > 0));
++                            let isOverscrolled = Boolean(scroll && (scroll.scrollTop < 0 || (hasScrollBounds && scroll.scrollTop > scroll.scrollHeight - scroll.clientHeight + 1)));
+                             if ((diff > 1 || diff < -1) &&
++                                !isUserScrolling && !isOverscrolled &&
+                                 !(browser.ios && this.inputState.lastIOSMomentumScroll > Date.now() - 100) &&
+                                 (scroll == this.scrollDOM || this.hasFocus ||
+                                     Math.max(this.inputState.lastWheelEvent, this.inputState.lastTouchTime) > Date.now() - 100)) {
+@@ -8307,6 +8324,8 @@ class EditorView {
+                                     scroll.scrollTop = scroll.scrollHeight;
+                                 else
+                                     scroll.scrollTop += diff;
++                                if (scroll == this.scrollDOM)
++                                    this.inputState.expectedScrollTop = scroll.scrollTop;
+                                 scrollAnchorHeight = -1;
+                                 continue;
+                             }

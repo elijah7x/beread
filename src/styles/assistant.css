@@ -1,0 +1,557 @@
+/* ==========================================================================
+   BeRead AI Assistant — Tivano-Aligned Floating Tray, Composer & Activity Tree
+   ========================================================================== */
+
+:root {
+  --beread-mod-bar: rgba(58, 133, 247, 0.35);
+
+  --beread-ease-open: cubic-bezier(0.22, 1, 0.36, 1);
+  --beread-ease-close: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --beread-ease-snappy: cubic-bezier(0.2, 0, 0, 1);
+}
+
+[data-color-mode='dark'] {
+  --beread-mod-bar: rgba(82, 150, 255, 0.35);
+}
+
+@keyframes beread-orb-breathe {
+  0%,
+  100% {
+    transform: scale(0.85);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+  }
+}
+
+@keyframes beread-fade-slide-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   Fixed Bottom-Right Floating Orb & Completion Toast
+   -------------------------------------------------------------------------- */
+
+.beread-assistant-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 60;
+}
+
+/* --------------------------------------------------------------------------
+   DS1 Mirrored Cool-Mist Floating Tray — Docked Right Sidebar Shell & Resizer
+   -------------------------------------------------------------------------- */
+
+.beread-assistant-dock {
+  position: relative;
+  flex-shrink: 0;
+  height: 100%;
+  min-width: 0;
+  max-width: max(320px, calc(100vw - 360px));
+  padding: 8px 8px 8px 0;
+  display: flex;
+  flex-direction: column;
+  background-color: transparent;
+  z-index: 25;
+  box-sizing: border-box;
+  -webkit-app-region: drag;
+}
+
+.beread-assistant-dock::before {
+  content: '';
+  position: absolute;
+  top: 8px;
+  left: 0;
+  right: 8px;
+  bottom: 8px;
+  border-radius: var(--beread-radius-tray);
+  background: transparent;
+  box-shadow:
+    0 0 0 24px var(--beread-window-tint),
+    0 0 0 24px var(--beread-bg-window);
+  clip-path: inset(-8px -8px -8px 0);
+  pointer-events: none;
+}
+
+.beread-assistant-dock > .beread-assistant-panel {
+  position: relative;
+  z-index: 1;
+  -webkit-app-region: no-drag;
+}
+
+.beread-shell:not(.is-sidebar-collapsed) .beread-assistant-dock {
+  max-width: max(320px, calc(100vw - var(--sidebar-w, 276px) - 360px));
+}
+
+.beread-assistant-dock.is-resizing {
+  transition: none;
+}
+
+.beread-ai-resizer {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: -5px;
+  width: 9px;
+  cursor: col-resize;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  -webkit-app-region: no-drag;
+}
+
+.beread-ai-resizer::after {
+  content: '';
+  width: 3px;
+  height: 44px;
+  border-radius: 999px;
+  background-color: var(--beread-accent-primary);
+  opacity: 0;
+  transform: scaleY(0.7);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.beread-ai-resizer:hover::after,
+.beread-assistant-dock.is-resizing .beread-ai-resizer::after,
+body.is-resizing-ai .beread-ai-resizer::after {
+  opacity: 0.65;
+  transform: scaleY(1);
+}
+
+body.is-resizing-ai {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+body.is-resizing-ai * {
+  cursor: col-resize !important;
+}
+
+.beread-orb-wrap {
+  position: fixed;
+  right: 16px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+.beread-orb-btn {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 999px;
+  border: 0;
+  background-color: var(--beread-ai-panel-orb-bg);
+  backdrop-filter: var(--beread-ai-panel-backdrop);
+  -webkit-backdrop-filter: var(--beread-ai-panel-backdrop);
+  box-shadow: var(--beread-ai-panel-orb-shadow);
+  color: var(--beread-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0) scale(1);
+  transition:
+    transform 180ms var(--beread-ease-open),
+    opacity 160ms var(--beread-ease-close),
+    visibility 0ms linear 0ms,
+    backdrop-filter 0ms linear 0ms,
+    -webkit-backdrop-filter 0ms linear 0ms,
+    background-color 150ms var(--beread-ease-snappy),
+    border-color 150ms var(--beread-ease-snappy),
+    color 150ms var(--beread-ease-snappy),
+    box-shadow 150ms var(--beread-ease-snappy);
+}
+
+.beread-orb-btn:hover:not(.is-concealed) {
+  background-color: var(--beread-ai-panel-orb-hover-bg);
+  transform: translateY(-1px);
+}
+
+.beread-orb-btn:active:not(.is-concealed) {
+  transform: translateY(0) scale(0.96);
+}
+
+.beread-orb-btn:focus-visible {
+  outline: 2px solid var(--beread-accent-primary);
+  outline-offset: 2px;
+}
+
+.beread-orb-btn.is-concealed {
+  opacity: 0;
+  visibility: hidden;
+  transform: scale(0.84);
+  pointer-events: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  transition:
+    transform 160ms var(--beread-ease-close),
+    opacity 150ms var(--beread-ease-close),
+    visibility 0ms linear 160ms,
+    backdrop-filter 0ms linear 160ms,
+    -webkit-backdrop-filter 0ms linear 160ms,
+    background-color 150ms var(--beread-ease-snappy);
+}
+
+.beread-orb-btn.is-concealed,
+.beread-orb-btn.is-concealed * {
+  animation-play-state: paused !important;
+}
+
+.beread-orb-icon {
+  display: block;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.beread-orb-btn.has-pending-permission {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--beread-status-modified) 38%, transparent),
+    var(--beread-ai-panel-orb-shadow);
+}
+
+.beread-orb-pending-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background-color: var(--beread-status-modified);
+  color: #ffffff;
+  box-shadow: 0 0 0 2px var(--beread-ai-panel-bg-solid);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--beread-font-sans);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+[data-color-mode='dark'] .beread-orb-pending-badge {
+  color: #141518;
+}
+
+.beread-orb-stream-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: var(--beread-accent-primary);
+  box-shadow: 0 0 0 2px var(--beread-ai-panel-bg-solid);
+  pointer-events: none;
+  animation: beread-orb-breathe 1.6s ease-in-out infinite;
+}
+
+.beread-orb-tooltip,
+.beread-orb-toast {
+  position: absolute;
+  background-color: var(--beread-bg-popover);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 0;
+  box-shadow:
+    inset 0 0 0 1px var(--beread-rim-floating),
+    var(--beread-shadow-popover);
+  color: var(--beread-text-primary);
+  white-space: nowrap;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.beread-orb-tooltip {
+  right: 0;
+  bottom: calc(100% + 10px);
+  padding: 5px 9px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  transform: translateY(4px);
+  transition:
+    opacity 140ms var(--beread-ease-snappy),
+    transform 140ms var(--beread-ease-snappy),
+    visibility 0ms linear 140ms;
+}
+
+.beread-orb-tooltip kbd {
+  margin-left: 6px;
+  font-family: var(--beread-font-sans);
+  font-size: 11px;
+  color: var(--beread-text-tertiary);
+}
+
+.beread-orb-btn:hover:not(.is-concealed) .beread-orb-tooltip {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+  backdrop-filter: var(--beread-backdrop-popover);
+  -webkit-backdrop-filter: var(--beread-backdrop-popover);
+  transition:
+    opacity 140ms var(--beread-ease-snappy),
+    transform 140ms var(--beread-ease-snappy),
+    visibility 0ms linear 0ms;
+}
+
+.beread-orb-btn.is-concealed .beread-orb-tooltip {
+  opacity: 0;
+  visibility: hidden;
+}
+
+/* Completion Toast Sliding Out Left of the Orb */
+
+.beread-orb-toast {
+  right: calc(100% + 10px);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: 999px;
+  font-size: 12px;
+  transform: translateX(12px);
+  transition:
+    opacity 200ms var(--beread-ease-open),
+    transform 220ms var(--beread-ease-open),
+    visibility 0ms linear 200ms,
+    backdrop-filter 0ms linear 200ms,
+    -webkit-backdrop-filter 0ms linear 200ms;
+}
+
+.beread-orb-toast.is-visible {
+  opacity: 1;
+  visibility: visible;
+  transform: translateX(0);
+  pointer-events: auto;
+  backdrop-filter: var(--beread-backdrop-popover);
+  -webkit-backdrop-filter: var(--beread-backdrop-popover);
+  transition:
+    opacity 200ms var(--beread-ease-open),
+    transform 220ms var(--beread-ease-open),
+    visibility 0ms linear 0ms,
+    backdrop-filter 0ms linear 0ms,
+    -webkit-backdrop-filter 0ms linear 0ms;
+}
+
+.beread-orb-toast-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--beread-accent-primary);
+  flex-shrink: 0;
+}
+
+.beread-orb-toast-sep {
+  color: var(--beread-text-tertiary);
+  opacity: 0.6;
+}
+
+.beread-orb-toast-link {
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--beread-accent-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.beread-orb-toast-link:hover {
+  background-color: var(--beread-accent-soft);
+}
+
+.beread-orb-toast-link.is-muted {
+  color: var(--beread-text-secondary);
+  font-weight: 400;
+}
+
+.beread-orb-toast-link.is-muted:hover {
+  background-color: var(--beread-bg-control-hover);
+  color: var(--beread-text-primary);
+}
+
+
+/* --------------------------------------------------------------------------
+   Subtle Inline Document Edit Annotations (ReadingSurface)
+   2px left-margin accent line at 35% opacity, no background fill,
+   hover-only '对比' and '撤销' text buttons, faint old-version expansion.
+   -------------------------------------------------------------------------- */
+
+.beread-ai-mod-block {
+  position: relative;
+}
+
+.beread-ai-mod-block.is-modified::before {
+  content: '';
+  position: absolute;
+  left: -16px;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: 1px;
+  background-color: var(--beread-mod-bar);
+  pointer-events: none;
+}
+
+.beread-ai-mod-gutter {
+  position: absolute;
+  right: calc(100% + 18px);
+  top: 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  padding-right: 18px;
+  margin-right: -18px;
+  opacity: 0;
+  transform: translateX(4px);
+  pointer-events: none;
+  transition:
+    opacity 160ms var(--beread-ease-snappy),
+    transform 160ms var(--beread-ease-snappy);
+  user-select: none;
+  z-index: 4;
+}
+
+.beread-ai-mod-block.is-modified:hover .beread-ai-mod-gutter,
+.beread-ai-mod-block.is-modified.is-comparing .beread-ai-mod-gutter,
+.beread-ai-mod-block.is-modified:focus-within .beread-ai-mod-gutter {
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+}
+
+.beread-ai-mod-btn {
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--beread-text-tertiary);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.beread-ai-mod-btn:hover {
+  color: var(--beread-text-primary);
+  background-color: var(--beread-bg-hover);
+}
+
+.beread-ai-mod-btn.is-active {
+  color: var(--beread-accent-text);
+}
+
+.beread-ai-mod-btn.is-accept:hover {
+  color: var(--beread-status-added);
+  background-color: var(--beread-status-added-soft);
+}
+
+.beread-ai-mod-btn.is-undo:hover {
+  color: var(--beread-status-danger);
+  background-color: var(--beread-status-danger-soft);
+}
+
+.beread-ai-old-version {
+  margin: 8px 0 12px;
+  padding: 7px 0 7px 12px;
+  border-left: 1.5px solid var(--beread-border-default);
+  color: var(--beread-text-tertiary);
+  font-size: 13.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  word-break: break-word;
+  animation: beread-fade-slide-down 180ms var(--beread-ease-open) both;
+}
+
+.beread-ai-old-tag {
+  display: inline-block;
+  margin-right: 6px;
+  font-size: 10.5px;
+  color: var(--beread-text-tertiary);
+  text-decoration: none;
+  opacity: 0.8;
+}
+
+.beread-ai-old-text {
+  text-decoration: line-through;
+  color: var(--beread-text-secondary);
+  opacity: 0.72;
+}
+
+.beread-ai-removed-stub {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--beread-text-tertiary);
+  padding: 2px 0;
+  margin: 6px 0;
+}
+
+
+.beread-assistant-layer[data-ai-typing='true'] .beread-orb-stream-dot,
+html[data-ai-typing='true'] .beread-orb-stream-dot {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .beread-assistant-dock::before {
+    box-shadow: 0 0 0 24px var(--beread-bg-window);
+  }
+
+  .beread-orb-btn {
+    background-color: var(--beread-ai-panel-bg-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .beread-orb-stream-dot {
+    animation: none;
+  }
+
+  .beread-orb-btn,
+  .beread-orb-btn.is-concealed,
+  .beread-orb-tooltip,
+  .beread-orb-btn:hover:not(.is-concealed) .beread-orb-tooltip,
+  .beread-orb-toast,
+  .beread-orb-toast.is-visible,
+  .beread-ai-resizer::after,
+  .beread-ai-mod-gutter,
+  .beread-ai-old-version {
+    transition: none;
+    animation: none;
+  }
+
+  .beread-orb-btn:hover:not(.is-concealed),
+  .beread-orb-btn:active:not(.is-concealed) {
+    transform: none;
+  }
+}

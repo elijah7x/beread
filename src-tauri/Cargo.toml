@@ -1,0 +1,92 @@
+[package]
+name = "beread"
+version = "0.2.0"
+description = "Local-first Markdown reader, in-place HTML block editor, and AI agent workspace"
+authors = ["BeRead Contributors"]
+license = "LicenseRef-MITNC-1.0"
+repository = "https://github.com/elijah7x/beread"
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "beread_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+perf-probe = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["macos-private-api", "protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-clipboard-manager = "2"
+argon2 = "0.5"
+async-trait = "0.1"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
+futures-util = "0.3"
+getrandom = "0.2"
+hkdf = "0.12"
+libc = "0.2"
+log = { version = "0.4", features = ["std"] }
+memchr = "2"
+notify = "8"
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+rfd = { version = "0.17", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+trash = "5"
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }
+tauri-plugin-updater = "2"
+ipnet = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.7"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSButton",
+    "NSColor",
+    "NSControl",
+    "NSGraphics",
+    "NSResponder",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSGeometry",
+    "NSNotification",
+    "NSOperation",
+    "NSString",
+    "block2",
+    "objc2-core-foundation",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.argon2]
+opt-level = 3
+
+[profile.release.package.chacha20poly1305]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

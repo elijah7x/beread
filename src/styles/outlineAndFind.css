@@ -1,0 +1,417 @@
+/* ==========================================================================
+   Floating Outline TOC, In-Page Find/Replace Bar & Target Line Flash
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Serene Floating Right-Side Outline Rail & Frosted Popover
+   -------------------------------------------------------------------------- */
+
+.beread-outline-rail {
+  position: absolute;
+  top: 50%;
+  right: 14px;
+  transform: translateY(-50%);
+  z-index: 24;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: right 220ms var(--beread-ease);
+}
+
+.beread-shell.is-assistant-open:not(.is-assistant-sidebar) .beread-outline-rail {
+  display: none;
+}
+
+.beread-outline-ticks {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 7px;
+  padding: 8px 6px;
+  border-radius: var(--beread-radius-sm);
+  cursor: pointer;
+  opacity: 0.72;
+  visibility: visible;
+  transition: opacity 160ms var(--beread-ease), visibility 0s linear 0s;
+}
+
+.beread-outline-rail:hover .beread-outline-ticks {
+  opacity: 1;
+}
+
+.beread-outline-rail.is-open .beread-outline-ticks {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 160ms var(--beread-ease), visibility 0s linear 160ms;
+}
+
+.beread-outline-tick {
+  display: block;
+  height: 2px;
+  border-radius: 999px;
+  background-color: var(--beread-text-tertiary);
+  opacity: 0.55;
+  transition: background-color 140ms var(--beread-ease), opacity 140ms var(--beread-ease), transform 140ms var(--beread-ease);
+}
+
+.beread-outline-tick.is-active {
+  background-color: var(--beread-accent-primary);
+  opacity: 1;
+  transform: scaleX(1.12);
+  transform-origin: right center;
+}
+
+[data-color-mode='dark'] .beread-outline-ticks {
+  opacity: 0.88;
+}
+
+[data-color-mode='dark'] .beread-outline-rail:hover .beread-outline-ticks {
+  opacity: 1;
+}
+
+[data-color-mode='dark'] .beread-outline-rail.is-open .beread-outline-ticks {
+  opacity: 0;
+}
+
+[data-color-mode='dark'] .beread-outline-tick {
+  opacity: 0.70;
+}
+
+[data-color-mode='dark'] .beread-outline-rail:hover .beread-outline-tick,
+[data-color-mode='dark'] .beread-outline-ticks:hover .beread-outline-tick,
+[data-color-mode='dark'] .beread-outline-ticks:focus-visible .beread-outline-tick,
+[data-color-mode='dark'] .beread-outline-tick:hover,
+[data-color-mode='dark'] .beread-outline-tick.is-active {
+  opacity: 1;
+}
+
+.beread-outline-popover {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  width: min(248px, calc(100cqi - 32px));
+  max-width: calc(100cqi - 32px);
+  max-height: min(60vh, 460px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: bereadOutlinePopIn 140ms var(--beread-ease);
+}
+
+@keyframes bereadOutlinePopIn {
+  from {
+    opacity: 0;
+    transform: translate(6px, -50%);
+  }
+  to {
+    opacity: 1;
+    transform: translate(0, -50%);
+  }
+}
+
+.beread-outline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 8px 7px 12px;
+  border-bottom: 1px solid var(--beread-rim-subtle);
+  flex-shrink: 0;
+}
+
+.beread-outline-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--beread-text-secondary);
+}
+
+.beread-outline-pin-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--beread-radius-xs);
+  background: transparent;
+  color: var(--beread-text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.beread-outline-pin-btn:hover {
+  background-color: var(--beread-row-hover);
+  color: var(--beread-text-primary);
+}
+
+.beread-outline-pin-btn.is-pinned {
+  background-color: var(--beread-accent-soft);
+  color: var(--beread-accent-text);
+}
+
+.beread-outline-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.beread-outline-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: var(--beread-radius-row, 7px);
+  background: transparent;
+  color: var(--beread-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.beread-outline-item:hover {
+  background-color: var(--beread-row-hover);
+  color: var(--beread-text-primary);
+}
+
+.beread-outline-item.is-active {
+  background-color: var(--beread-accent-soft);
+  color: var(--beread-accent-text);
+  font-weight: 550;
+}
+
+/* --------------------------------------------------------------------------
+   Floating In-Page Find / Replace Bar
+   -------------------------------------------------------------------------- */
+
+.beread-find-bar {
+  position: absolute;
+  top: calc(var(--topbar-h, 54px) + 10px);
+  right: 16px;
+  z-index: 32;
+  width: min(392px, calc(100% - 32px));
+  max-width: calc(100% - 32px);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  pointer-events: auto;
+  transition: top 180ms var(--beread-ease), right 220ms var(--beread-ease);
+}
+
+.beread-main-plane > .beread-topbar.is-hidden ~ .beread-editor-viewport .beread-find-bar {
+  top: 12px;
+}
+
+.beread-shell.is-focus-mode .beread-find-bar {
+  top: 52px;
+}
+
+.beread-shell.is-assistant-open:not(.is-assistant-sidebar) .beread-find-bar {
+  right: clamp(16px, calc(var(--ai-sidebar-w) + 28px), max(16px, calc(100% - 236px)));
+  width: min(392px, max(220px, calc(100% - var(--ai-sidebar-w) - 44px)));
+  max-width: calc(100% - 32px);
+}
+
+.beread-find-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.beread-find-toggle-spacer {
+  width: 24px;
+  flex-shrink: 0;
+}
+
+.beread-find-input-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--beread-radius-row, 7px);
+  border: 0;
+  background-color: var(--beread-bg-control-fill);
+  transition: box-shadow 120ms ease, background-color 120ms ease;
+}
+
+.beread-find-input-wrap:focus-within {
+  box-shadow: inset 0 0 0 1px var(--beread-accent-soft-border);
+  background-color: var(--beread-bg-popover);
+}
+
+.beread-find-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--beread-text-primary);
+  font-size: 12.5px;
+  line-height: 1.3;
+  outline: none;
+}
+
+.beread-find-input::placeholder {
+  color: var(--beread-text-tertiary);
+}
+
+.beread-find-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--beread-text-tertiary);
+  white-space: nowrap;
+}
+
+.beread-find-badge.is-empty {
+  color: var(--beread-status-danger);
+}
+
+.beread-find-icon-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--beread-radius-row, 7px);
+  background: transparent;
+  color: var(--beread-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.beread-find-icon-btn:hover:not(:disabled) {
+  background-color: var(--beread-row-hover);
+  color: var(--beread-text-primary);
+}
+
+.beread-find-icon-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
+}
+
+.beread-find-prev-icon {
+  transform: rotate(180deg);
+}
+
+.beread-find-toggle-btn svg {
+  transform: rotate(-90deg);
+  transition: transform 140ms var(--beread-ease);
+}
+
+.beread-find-toggle-btn.is-expanded svg {
+  transform: rotate(0deg);
+}
+
+.beread-find-case-btn {
+  width: 26px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.beread-find-case-btn.is-active {
+  background-color: var(--beread-accent-soft);
+  color: var(--beread-accent-text);
+}
+
+.beread-find-action-btn {
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--beread-rim-subtle);
+  border-radius: var(--beread-radius-row, 7px);
+  background-color: var(--beread-bg-control-fill);
+  color: var(--beread-text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.beread-find-action-btn:hover:not(:disabled) {
+  background-color: var(--beread-bg-control-hover);
+  border-color: var(--beread-rim-floating);
+}
+
+.beread-find-action-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* --------------------------------------------------------------------------
+   Reading Surface Find Highlights & Target Line Flash
+   -------------------------------------------------------------------------- */
+
+.beread-reading-find-mark {
+  background-color: var(--beread-accent-soft);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.beread-reading-find-mark.is-current {
+  background-color: color-mix(in srgb, var(--beread-accent-primary) 30%, transparent);
+  outline: 1.5px solid var(--beread-accent-primary);
+  outline-offset: 0.5px;
+}
+
+@keyframes bereadTargetLineFlash {
+  0% {
+    background-color: color-mix(in srgb, var(--beread-accent-primary) 24%, transparent);
+  }
+  45% {
+    background-color: var(--beread-accent-soft);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.beread-line-flash {
+  border-radius: var(--beread-radius-xs);
+  animation: bereadTargetLineFlash 1.4s var(--beread-ease) 1;
+}
+
+/* --------------------------------------------------------------------------
+   Reduced Motion Overrides
+   -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .beread-outline-rail,
+  .beread-outline-ticks,
+  .beread-outline-tick,
+  .beread-outline-popover,
+  .beread-outline-pin-btn,
+  .beread-outline-item,
+  .beread-find-bar,
+  .beread-find-toggle-btn svg,
+  .beread-line-flash {
+    transition: none;
+    animation: none;
+  }
+}

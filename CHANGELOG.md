@@ -1,0 +1,75 @@
+# Changelog
+
+All notable changes to BeRead are documented in this file.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-22
+
+### English
+
+#### New features
+- Client-side end-to-end encrypted (E2EE) S3 and Cloudflare R2 vault sync with Argon2id passphrase wrapping, `BRK2-` recovery keys, `bereadsync1:` / `bereadsync2:` quick pairing codes, and non-destructive `.conflict-*` file preservation.
+- Full bilingual Simplified Chinese and English user interface with automatic system-language detection and an in-app language switcher in Settings.
+- First-launch desktop welcome screen for opening a local folder, opening standalone Markdown files, or exploring temporary sample notes.
+- Release channel switching across Stable, Preview, and Beta with Minisign signature verification and automatic non-downgrade graduation.
+- One-click redacted diagnostics summary export from the diagnostics panel.
+
+#### Refinements
+- Hardened three-tier AI sidebar compatibility and safety across the built-in Rust assistant (OpenRouter OAuth PKCE, BYOK HTTPS endpoints, local Ollama), local CLI/App bridges, and Custom ACP over stdio, enforcing default Vault-only scope, `0600` credential storage outside the Vault, and undo-first turn/block review.
+- Refined Read, Live Preview, Source, and Split workflows alongside cover-unless-pinned tabs, customizable keyboard shortcuts, and a cleaner borderless settings layout.
+- Locale-aware bilingual release notes presentation in the version view.
+- Asynchronous `1 MB × 2` rolling log rotation (`beread.log` and `beread.log.1`) with expanded pre-write credential and home-path redaction.
+
+#### Bug fixes
+- Opening a folder that contains a Git repository no longer asks you to install Apple's developer tools; Git status stays hidden when Git isn't available.
+- Settings scrollbars remain hidden while idle instead of staying visible on hover.
+- Preserved unsaved drafts and saved vault preferences when concurrent external edits occur or a previously opened vault path is unavailable.
+
+### 简体中文
+
+#### 新功能
+- 新增支持客户端端到端加密（E2EE）的 S3 / Cloudflare R2 知识库同步，提供 Argon2id 口令加密、`BRK2-` 恢复密钥、`bereadsync1:` / `bereadsync2:` 快捷配对码及不覆写正文的 `.conflict-*` 冲突副本保留。
+- 新增完整简体中文与 English 双语界面，支持自动跟随系统语言及在设置中手动切换界面语言。
+- 新增桌面端首次启动欢迎引导，支持直接打开本地文件夹、打开单个 Markdown 文件或体验临时示例笔记。
+- 版本设置支持在 Stable、Preview 与 Beta 更新渠道间切换，配合 Minisign 签名校验并在切回更稳定渠道时保持不降级平滑过渡。
+- 诊断面板支持一键导出已脱敏的诊断日志摘要。
+
+#### 优化改进
+- 增强三层 AI 侧边栏兼容性与安全边界：覆盖内置 Rust 助手（OpenRouter OAuth PKCE、BYOK HTTPS 接口、本地 Ollama）、本地 CLI/App 桥接与自定义 ACP 协议，默认启用仅限当前知识库（Vault-only）权限隔离、Vault 外部 `0600` 凭据存储与撤回式变更审阅。
+- 打磨阅读、可视化编辑（Live Preview）、源码与分栏视图切换体验，优化覆盖式页签、自定义快捷键及去分割线的轻量设置页层级。
+- 版本更新说明支持中英双语结构并按当前界面语言智能呈现。
+- 本地滚动日志采用后台异步写入与 `1 MB × 2` 双文件轮转（`beread.log` 与 `beread.log.1`），并扩展落盘前凭据与主目录路径脱敏覆盖。
+
+#### 问题修复
+- 修复打开含 Git 仓库的文件夹时弹出 Apple 开发者工具安装提示的问题；没有可用的 Git 时会隐藏 Git 状态。
+- 设置页面滚动条在静止状态下自动隐藏，不再因悬停持续显示。
+- 修复外部并发改稿或历史知识库路径不可用时的边界保护，避免静默覆盖未保存草稿或冲掉已记住的知识库配置。
+
+## [0.1.0] - 2026-12-01
+
+### English
+
+#### New features
+- Local-first Markdown reading and editing workspace with folder tree navigation, quick switching, outline, and full-text search.
+- Interactive visual cards rendered inside Markdown documents while preserving the original plain-text format.
+- Built-in AI assistant sidebar for document Q&A and rewriting around the active note or selected passage.
+- Automatic pre-edit snapshots before AI revisions with block-level diff review and one-click restore.
+- In-app update checking and restart-to-install workflow.
+
+#### Refinements
+- Native macOS window styling with calm reading typography and flexible page width controls.
+- One-click Git repository sync and on-demand iCloud Drive document downloads.
+
+### 简体中文
+
+#### 新功能
+- 本地优先的 Markdown 阅读与编辑工作区，支持目录树浏览、快速切换、文档大纲与全文检索。
+- 文档内直接呈现与微调可视化卡片块，同时保持原始 Markdown 纯文本格式不变。
+- 内置 AI 助手侧边栏，围绕当前文档与选中内容进行问答与改写。
+- AI 改稿前自动保留修订快照，支持逐块对比差异与一键恢复。
+- 应用内版本检查与重启更新流程。
+
+#### 优化改进
+- 贴合 macOS 窗口风格的简洁界面、舒展的阅读排版与灵活的页面宽度调节。
+- 一键同步本地 Git 仓库与按需下载 iCloud Drive 文档。
