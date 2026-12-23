@@ -4,6 +4,20 @@ All notable changes to BeRead are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-23
+
+### English
+
+#### Bug fixes
+- Files opened on their own now refresh when another app changes them, even with no vault open.
+- Restarting after an in-app update no longer leaves a second BeRead icon in the Dock next to the pinned one.
+
+### 简体中文
+
+#### 问题修复
+- 单独打开的文件被其他程序修改后会实时刷新，没有打开知识库时也一样。
+- 应用内更新重启后，程序坞里不再在固定图标之外多出一个 BeRead。
+
 ## [0.2.6] - 2026-12-23
 
 ### English
