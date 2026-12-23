@@ -4,7 +4,6 @@ set -euo pipefail
 readonly BUNDLE_ID="app.beread.desktop"
 readonly APP_NAME="BeRead"
 readonly APP_BUNDLE_NAME="BeRead.app"
-readonly VOLUME_NAME="BeRead"
 readonly RUNNING_APP_PATTERN='/BeRead\.app/Contents/MacOS/beread$'
 readonly INSTALL_TARGET="/Applications/BeRead.app"
 
@@ -221,7 +220,7 @@ parse_args() {
 }
 
 check_required_tools() {
-  local tools=(git python3 codesign security diskutil shasum ditto)
+  local tools=(git python3 codesign security hdiutil shasum ditto)
   local tool
   if [[ "$SKIP_BUILD" -eq 0 || -n "${TAURI_SIGNING_PRIVATE_KEY:-}" || -n "$TAURI_KEY_FILE" ]]; then
     tools+=(pnpm)
@@ -941,7 +940,7 @@ main() {
     TAURI_KEY_FILE="$(normalize_abs_path "$TAURI_KEY_FILE")"
   fi
 
-  local script_dir repo_root version artifacts_root release_dir app_stage_dir staged_app staging_dir dmg_path
+  local script_dir repo_root version artifacts_root release_dir app_stage_dir staged_app dmg_path
   script_dir="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
   repo_root="$(git -C "${script_dir}/.." rev-parse --show-toplevel)" \
     || die "unable to locate Git repository root from ${script_dir}/.."
@@ -994,7 +993,6 @@ main() {
   release_dir="${artifacts_root}/beread/${version}-${BUILD_NUMBER}"
   app_stage_dir="${release_dir}/app"
   staged_app="${app_stage_dir}/${APP_BUNDLE_NAME}"
-  staging_dir="${release_dir}/DMG"
   dmg_path="${artifacts_root}/${APP_NAME}-${version}-${BUILD_NUMBER}.dmg"
 
   assert_outside_repo "$repo_root" "$artifacts_root" "artifacts root"
@@ -1099,7 +1097,7 @@ PY
   verify_app_info_plist "$source_app" "$BUNDLE_ID" "$version"
 
   tmp_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/beread-release.XXXXXX")"
-  rm -rf "$app_stage_dir" "$staging_dir"
+  rm -rf "$app_stage_dir"
   mkdir -p "$app_stage_dir"
 
   log "Copying ${source_app} to ${staged_app}"
@@ -1117,6 +1115,11 @@ PY
   log "Verifying staged bundle Info.plist (${BUNDLE_ID}, ${version}, CFBundleVersion=${expected_bundle_version:-<present>})"
   verify_app_info_plist "$staged_app" "$BUNDLE_ID" "$version" "$expected_bundle_version"
 
+  # The DMG shows only the app and Applications, so both license texts travel inside the app.
+  if [[ -f "${repo_root}/LICENSE" ]]; then
+    mkdir -p "${staged_app}/Contents/Resources"
+    cp "${repo_root}/LICENSE" "${staged_app}/Contents/Resources/LICENSE"
+  fi
   if [[ -f "${repo_root}/THIRD_PARTY_NOTICES.md" ]]; then
     mkdir -p "${staged_app}/Contents/Resources"
     cp "${repo_root}/THIRD_PARTY_NOTICES.md" "${staged_app}/Contents/Resources/THIRD_PARTY_NOTICES.md"
@@ -1138,21 +1141,10 @@ PY
   verify_app_signature "$staged_app" "$TEAM_ID"
 
   build_and_sign_dmg() {
-    rm -rf "$staging_dir"
-    mkdir -p "$staging_dir"
-    ditto "$staged_app" "${staging_dir}/${APP_BUNDLE_NAME}"
-    if [[ -f "${repo_root}/LICENSE" ]]; then
-      cp "${repo_root}/LICENSE" "${staging_dir}/LICENSE"
-    fi
-    if [[ -f "${repo_root}/THIRD_PARTY_NOTICES.md" ]]; then
-      cp "${repo_root}/THIRD_PARTY_NOTICES.md" "${staging_dir}/THIRD_PARTY_NOTICES.md"
-    fi
-    ln -s /Applications "${staging_dir}/Applications"
-
     tmp_dmg="${release_dir}/.${APP_NAME}-${version}-${BUILD_NUMBER}.tmp.$$.dmg"
     rm -f "$tmp_dmg"
     log "Creating ULMO DMG at ${dmg_path}"
-    diskutil image create from --format ULMO --volumeName "$VOLUME_NAME" "$staging_dir" "$tmp_dmg"
+    "${repo_root}/scripts/package_dmg.sh" --app "$staged_app" --output "$tmp_dmg"
     mv -f "$tmp_dmg" "$dmg_path"
     tmp_dmg=""
 
