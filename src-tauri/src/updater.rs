@@ -1503,6 +1503,27 @@ fn current_app_bundle_path() -> Option<PathBuf> {
     (app_dir.extension()?.to_str()? == "app").then(|| app_dir.to_path_buf())
 }
 
+/// Opens `bundle` once process `pid` is gone. Starting the new copy while the old one still runs
+/// (what `AppHandle::restart` does) makes the Dock show a second icon next to the pinned one.
+#[cfg(target_os = "macos")]
+fn spawn_relaunch_after_exit(pid: u32, bundle: &Path, opener: &Path) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const SCRIPT: &str = r#"n=0
+while kill -0 "$1" 2>/dev/null && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n+1)); done
+exec "$3" "$2""#;
+    Command::new("/bin/sh")
+        .args(["-c", SCRIPT, "beread-relaunch"])
+        .arg(pid.to_string())
+        .arg(bundle)
+        .arg(opener)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
 #[cfg(target_os = "macos")]
 fn check_target_bundle_writable(target_app: &Path) -> Result<PathBuf, String> {
     let target_str = target_app.to_string_lossy();
@@ -2372,6 +2393,16 @@ pub async fn install_available_update(
     let _ = fs::remove_dir_all(updates_dir.join(&staged_id));
     state.handoff_launched.store(true, AtomicOrdering::SeqCst);
     log::info!("updater: installed BeRead v{staged_id}; restarting app");
+    #[cfg(target_os = "macos")]
+    if let Some(bundle) = current_app_bundle_path() {
+        match spawn_relaunch_after_exit(std::process::id(), &bundle, Path::new("/usr/bin/open")) {
+            Ok(_) => {
+                app.exit(0);
+                return Ok(state.lock_inner().to_snapshot());
+            }
+            Err(err) => log::warn!("updater: relaunch helper failed, restarting directly: {err}"),
+        }
+    }
     app.restart()
 }
 
@@ -2692,6 +2723,21 @@ mod tests {
         assert_eq!(endpoint_groups_for_channel(UpdateChannel::Stable, None).len(), 1);
         assert_eq!(endpoint_groups_for_channel(UpdateChannel::Preview, None).len(), 2);
         assert_eq!(endpoint_groups_for_channel(UpdateChannel::Beta, None).len(), 3);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn relaunch_waits_until_the_old_process_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("Be Read's.app");
+        let mut old = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut helper = spawn_relaunch_after_exit(old.id(), &marker, Path::new("/usr/bin/touch")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!marker.exists(), "opened while the old process was still running");
+        old.kill().unwrap();
+        old.wait().unwrap();
+        assert!(helper.wait().unwrap().success());
+        assert!(marker.exists());
     }
 
     #[test]
