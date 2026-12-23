@@ -687,6 +687,16 @@ function isPathInsideVault(path: string, vaultPath: string): boolean {
   return !normPath.startsWith('/') || matchesPathPrefix(normPath, normVault);
 }
 
+/** Loose files plus tabs restored from outside the vault: everything the vault watcher does not cover. */
+function externalPathsToWatch(
+  state: Pick<VaultState, 'scratchFiles' | 'openTabs' | 'vaultPath'>
+): string[] {
+  const outsideTabs = state.openTabs.filter(
+    (path) => path.startsWith('/') && !isPathInsideVault(path, state.vaultPath ?? '')
+  );
+  return Array.from(new Set([...state.scratchFiles, ...outsideTabs]));
+}
+
 function resolveEventAbsolutePath(ev: DiskChangeEvent, vaultPath: string): string {
   const rawPath = ev.path ? normalizeFsPath(ev.path) : '';
   if (rawPath.startsWith('/') || ev.vaultRoot === SCRATCH_VAULT_ROOT) return rawPath;
@@ -2545,6 +2555,36 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
     }
   };
 
+  const onExternalFilesChanged = (events: DiskChangeEvent[]): void => {
+    const { scratchFiles, openTabs, activePath } = get();
+    const known = new Set([...scratchFiles, ...openTabs, activePath]);
+    const relevant = events.filter((ev) => known.has(ev.path));
+    if (relevant.length > 0) void handleExternalFileChangeInternal(relevant, { skipTreeRefresh: true });
+  };
+
+  /** Saved loose files need registering and watching again when startup ends without an open vault. */
+  const restoreLooseFilesWithoutVault = async (): Promise<void> => {
+    const saved = get().scratchFiles;
+    if (saved.length === 0) return;
+    try {
+      const entries = await bridge.registerExternalFiles(saved);
+      if (!Array.isArray(entries) || entries.length === 0) return;
+      const registered = entries.filter((entry) => Boolean(entry?.path));
+      set((state) => ({
+        scratchFileEntries: {
+          ...state.scratchFileEntries,
+          ...Object.fromEntries(registered.map((entry) => [entry.path, entry])),
+        },
+      }));
+      await bridge.watchExternalFiles(
+        registered.map((entry) => entry.path),
+        onExternalFilesChanged
+      );
+    } catch {
+      // Non-fatal: the files stay listed and can still be added again.
+    }
+  };
+
   const handleExternalFileChangeInternal = async (
     changes: DiskChangeEvent[] | string[],
     options?: { skipTreeRefresh?: boolean }
@@ -3407,6 +3447,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
             needsOnboarding: true,
             vaultUnavailable: null,
           });
+          await restoreLooseFilesWithoutVault();
           if (
             !hasDrainedPendingOpenedFiles &&
             typeof bridge.takePendingOpenedFiles === 'function'
@@ -3543,6 +3584,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
               needsOnboarding: false,
               statusMessage: t('无法打开工作库：{msg}', 'Cannot open vault: {msg}', { msg }),
             });
+            await restoreLooseFilesWithoutVault();
             return false;
           }
           if (!isColdLaunch) {
@@ -3669,7 +3711,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
           }
           const pathsToWatch = Array.from(registeredExternalSet);
           if (pathsToWatch.length > 0 && typeof bridge.watchExternalFiles === 'function') {
-            void bridge.watchExternalFiles(pathsToWatch).catch(() => {});
+            void bridge.watchExternalFiles(pathsToWatch, onExternalFilesChanged).catch(() => {});
           }
         }
 
@@ -3907,15 +3949,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
             const normalizedPrefix = activeVaultPath.endsWith('/')
               ? activeVaultPath
               : `${activeVaultPath}/`;
-            const scratchSet = new Set(currentState.scratchFiles);
             const filtered = events.filter((ev) => {
-              if (ev.vaultRoot === SCRATCH_VAULT_ROOT) {
-                return (
-                  scratchSet.has(ev.path) ||
-                  currentState.openTabs.includes(ev.path) ||
-                  currentState.activePath === ev.path
-                );
-              }
               if (ev.vaultRoot !== undefined && ev.vaultRoot !== activeVaultPath) return false;
               return ev.path === activeVaultPath || ev.path.startsWith(normalizedPrefix);
             });
@@ -4949,7 +4983,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
           });
           if (typeof bridge.watchExternalFiles === 'function') {
             try {
-              await bridge.watchExternalFiles(get().scratchFiles);
+              await bridge.watchExternalFiles(externalPathsToWatch(get()), onExternalFilesChanged);
             } catch {
               // Non-fatal external watch failure.
             }
@@ -5025,7 +5059,7 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
       }
       if (typeof bridge.watchExternalFiles === 'function') {
         try {
-          await bridge.watchExternalFiles(get().scratchFiles);
+          await bridge.watchExternalFiles(externalPathsToWatch(get()), onExternalFilesChanged);
         } catch {
           // Non-fatal watch update failure.
         }

@@ -3798,7 +3798,7 @@ describe('vaultStore P0 and P1 actions', () => {
     );
     expect(useVaultStore.getState().activePath).toBe(EXT_FILE);
     expect(useVaultStore.getState().content).toBe('# Loose Note\nExternal body');
-    expect(bridge.watchExternalFiles).toHaveBeenCalledWith([EXT_FILE]);
+    expect(bridge.watchExternalFiles).toHaveBeenCalledWith([EXT_FILE], expect.any(Function));
 
     // Selecting an unregistered external .md directly auto-registers it into scratchFiles
     await useVaultStore.getState().selectFile(EXT_FILE_2, { newTab: true });
@@ -3807,9 +3807,8 @@ describe('vaultStore P0 and P1 actions', () => {
 
     // Watcher events with vaultRoot === '__scratch__' reload scratch file without refreshing vault tree
     let watchHandler: ((events: DiskChangeEvent[]) => void) | null = null;
-    vi.mocked(bridge.watchVault).mockImplementationOnce(async (_root, cb) => {
+    vi.mocked(bridge.watchExternalFiles).mockImplementation(async (_paths, cb) => {
       watchHandler = cb;
-      return () => {};
     });
     vi.mocked(bridge.takePendingOpenedFiles).mockResolvedValueOnce([]);
     flushPrefsForTest();
@@ -3840,7 +3839,7 @@ describe('vaultStore P0 and P1 actions', () => {
     expect(useVaultStore.getState().isScratchFile(EXT_FILE)).toBe(false);
     expect(useVaultStore.getState().openTabs).not.toContain(EXT_FILE);
     expect(bridge.unregisterExternalFile).toHaveBeenCalledWith(EXT_FILE);
-    expect(bridge.watchExternalFiles).toHaveBeenLastCalledWith([EXT_FILE_2]);
+    expect(bridge.watchExternalFiles).toHaveBeenLastCalledWith([EXT_FILE_2], expect.any(Function));
 
     // Startup drains bridge.takePendingOpenedFiles() into scratchFiles
     const PENDING_EXT = '/Users/reader/Desktop/opened-from-finder.md';
@@ -4530,6 +4529,70 @@ describe('vaultStore P0 and P1 actions', () => {
   });
 
   // ── Step 9: initVault preserves restored outside-vault tabs ────────────────
+
+  it('reloads loose files changed on disk while no vault is open, and keeps watching other outside tabs', async () => {
+    const LOOSE = '/Users/reader/Desktop/loose-live.md';
+    const RESTORED = '/Users/reader/Desktop/restored-tab.md';
+    diskFiles.set(LOOSE, { content: '# Loose\nv1', sha256: nextSha('loose-v1') });
+    diskFiles.set(RESTORED, { content: '# Restored', sha256: nextSha('restored-v1') });
+    let onChanged: ((events: DiskChangeEvent[]) => void) | null = null;
+    vi.mocked(bridge.watchExternalFiles).mockImplementation(async (_paths, cb) => {
+      onChanged = cb;
+    });
+    useVaultStore.setState({ vaultPath: '', openTabs: [RESTORED], scratchFiles: [] });
+
+    await useVaultStore.getState().addScratchFiles([LOOSE], { activateFirst: true, openInTab: true });
+    expect(bridge.watchVault).not.toHaveBeenCalled();
+    expect(vi.mocked(bridge.watchExternalFiles).mock.calls.at(-1)?.[0]).toEqual([LOOSE, RESTORED]);
+    expect(useVaultStore.getState().content).toBe('# Loose\nv1');
+
+    diskFiles.set(LOOSE, { content: '# Loose\nv2', sha256: nextSha('loose-v2') });
+    onChanged!([{ kind: 'modified', path: LOOSE, vaultRoot: '__scratch__' }]);
+    await vi.waitFor(() => expect(useVaultStore.getState().content).toBe('# Loose\nv2'));
+
+    vi.mocked(bridge.readDocument).mockClear();
+    onChanged!([{ kind: 'modified', path: '/Users/reader/Desktop/other.md', vaultRoot: '__scratch__' }]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(bridge.readDocument).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { startup: 'no vault was ever opened', savedVault: '' },
+    { startup: 'the saved vault cannot be opened', savedVault: '/Volumes/Offline/Notes' },
+  ])('registers and watches saved loose files when $startup', async ({ savedVault }) => {
+    const LOOSE = '/Users/reader/Desktop/saved-loose.md';
+    diskFiles.set(LOOSE, { content: '# Saved\nv1', sha256: nextSha('saved-v1') });
+    let onChanged: ((events: DiskChangeEvent[]) => void) | null = null;
+    vi.mocked(bridge.watchExternalFiles).mockImplementation(async (_paths, cb) => {
+      onChanged = cb;
+    });
+    vi.mocked(bridge.isTauriRuntime).mockReturnValue(true);
+    if (savedVault) vi.mocked(bridge.openVault).mockRejectedValueOnce(new Error('Disk not mounted'));
+    window.localStorage.setItem(
+      'beread.prefs.v1',
+      JSON.stringify({ vaultPath: savedVault, scratchFiles: [LOOSE] })
+    );
+    useVaultStore.setState({
+      vaultPath: savedVault,
+      vaultName: '',
+      openTabs: [],
+      tabDocs: {},
+      activePath: null,
+      scratchFiles: [],
+      scratchFileEntries: {},
+    });
+
+    expect(await useVaultStore.getState().initVault()).toBe(!savedVault);
+    expect(bridge.registerExternalFiles).toHaveBeenCalledWith([LOOSE]);
+    expect(bridge.watchExternalFiles).toHaveBeenCalledWith([LOOSE], expect.any(Function));
+    expect(useVaultStore.getState().scratchFiles).toEqual([LOOSE]);
+
+    await useVaultStore.getState().selectFile(LOOSE);
+    expect(useVaultStore.getState().content).toBe('# Saved\nv1');
+    diskFiles.set(LOOSE, { content: '# Saved\nv2', sha256: nextSha('saved-v2') });
+    onChanged!([{ kind: 'modified', path: LOOSE, vaultRoot: '__scratch__' }]);
+    await vi.waitFor(() => expect(useVaultStore.getState().content).toBe('# Saved\nv2'));
+  });
 
   it('initVault preserves restored outside-vault tabs even when not listed in scratchFiles', async () => {
     const OUTSIDE_TAB = '/Users/reader/Desktop/outside-restored.md';

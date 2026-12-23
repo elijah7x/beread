@@ -422,8 +422,30 @@ export const registerExternalFiles = (paths: string[]): Promise<ExternalFileEntr
 export const unregisterExternalFile = (path: string): Promise<void> =>
   invokeTauriVoid(isTauriRuntime(), 'unregister_external_file', { path });
 
-export const watchExternalFiles = (paths: string[]): Promise<void> =>
-  invokeTauriVoid(isTauriRuntime(), 'watch_external_files', { paths });
+let externalFilesHandler: ((events: DiskChangeEvent[]) => void) | null = null;
+let externalFilesSubscription: TauriEventSubscription | null = null;
+
+/** Watches files outside the vault. Works on its own, so it also covers having no vault open. */
+export async function watchExternalFiles(
+  paths: string[],
+  onChanged: (events: DiskChangeEvent[]) => void
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  externalFilesHandler = onChanged;
+  externalFilesSubscription ??= subscribeVaultFileChanged((events) => {
+    const external = events.filter((item) => item.vaultRoot === SCRATCH_VAULT_ROOT);
+    if (external.length > 0) externalFilesHandler?.(external);
+  });
+  const sub = externalFilesSubscription;
+  try {
+    await sub.ready;
+  } catch (err) {
+    sub.dispose();
+    if (externalFilesSubscription === sub) externalFilesSubscription = null;
+    throw err;
+  }
+  await invokeTauriVoid(true, 'watch_external_files', { paths });
+}
 
 export const takePendingOpenedFiles = async (): Promise<string[]> =>
   isTauriRuntime() ? invoke<string[]>('take_pending_opened_files') : [];
@@ -828,7 +850,10 @@ export async function watchVault(
 
   if (!isDemoPath(rootPath)) {
     desiredRealVaultWatch = true;
-    const sub = subscribeVaultFileChanged(onChanged);
+    const sub = subscribeVaultFileChanged((events) => {
+      const inVault = events.filter((item) => item.vaultRoot !== SCRATCH_VAULT_ROOT);
+      if (inVault.length > 0) onChanged(inVault);
+    });
     let stopped = false;
     const cleanup = () => {
       if (stopped) return;
@@ -891,30 +916,14 @@ export async function watchVault(
   const stopDemoWatch = demo.watchVault(rootPath, (events) => {
     if (!stopped && activeTauriWatchToken === token) onChanged(events);
   });
-  const sub = subscribeVaultFileChanged((events) => {
-    const scratchEvents = events.filter((item) => item.vaultRoot === SCRATCH_VAULT_ROOT);
-    if (scratchEvents.length > 0) onChanged(scratchEvents);
-  });
   const cleanup = () => {
     if (stopped) return;
     stopped = true;
     stopDemoWatch();
-    sub.dispose();
     if (activeWatchCleanup === cleanup) activeWatchCleanup = null;
     if (activeTauriWatchToken === token) activeTauriWatchToken = 0;
   };
   activeWatchCleanup = cleanup;
-
-  try {
-    await sub.ready;
-  } catch {
-    // Non-fatal if Tauri event plugin is unavailable in partial test mocks.
-    sub.dispose();
-  }
-  if (stopped || activeTauriWatchToken !== token) {
-    cleanup();
-    return () => {};
-  }
   return cleanup;
 }
 

@@ -136,6 +136,7 @@ import {
   setUpdateChannel,
   statVaultFile,
   stripContextFromPrompt,
+  watchExternalFiles,
   watchVault,
   writeVaultBinaryAsset,
 } from './bridge';
@@ -1168,7 +1169,7 @@ describe('sendAgentTurn Tauri Channel lifecycle', () => {
     }
   });
 
-  it('releases watchVault registrations on stop and vault switch for both real vaults and DemoVault scratch watches', async () => {
+  it('releases watchVault registrations on stop and vault switch for both real vaults and DemoVault', async () => {
     mockInvoke.mockResolvedValue(undefined);
 
     const realEvents: DiskChangeEvent[][] = [];
@@ -1199,62 +1200,47 @@ describe('sendAgentTurn Tauri Channel lifecycle', () => {
     });
     expect(realEvents).toHaveLength(1);
 
-    // Switching from an active real vault directly to DemoVault stops the Rust watcher
-    // and binds a DemoVault + scratch listener that releases cleanly on switch/stop.
+    // Switching from an active real vault directly to DemoVault stops the Rust watcher.
     mockInvoke.mockClear();
     const stopReal2 = await watchVault('/Users/test/Vault2', () => {});
     const demoEvents: DiskChangeEvent[][] = [];
-    const stopDemo = await watchVault('/DemoVault', (ev) =>
-      demoEvents.push(ev)
-    );
+    const stopDemo = await watchVault('/DemoVault', (ev) => demoEvents.push(ev));
     expect(mockInvoke).toHaveBeenCalledWith('stop_watching');
     stopReal2();
-    expect(tauriEventListeners.get('vault:file-changed')?.size).toBe(1);
-
-    // Non-scratch Tauri events are ignored while __scratch__ events are forwarded.
-    emitTauriEvent('vault:file-changed', {
-      kind: 'modified',
-      path: '/Users/test/Vault2/stale.md',
-      vaultRoot: '/Users/test/Vault2',
-    });
-    emitTauriEvent('vault:file-changed', {
-      kind: 'modified',
-      path: '/Users/test/Desktop/scratch.md',
-      vaultRoot: '__scratch__',
-    });
-    expect(demoEvents).toHaveLength(1);
-    expect(demoEvents[0]?.[0]?.path).toBe('/Users/test/Desktop/scratch.md');
+    expect(tauriEventListeners.get('vault:file-changed')?.size).toBe(0);
 
     await createVaultFile('/DemoVault/watch-release-test.md', '# Watch Test');
-    expect(demoEvents).toHaveLength(2);
-
-    // Stopping releases both the Tauri scratch listener and demoWatchers entry.
+    expect(demoEvents).toHaveLength(1);
     stopDemo();
-    expect(tauriEventListeners.get('vault:file-changed')?.size).toBe(0);
-
-    emitTauriEvent('vault:file-changed', {
-      kind: 'modified',
-      path: '/Users/test/Desktop/scratch.md',
-      vaultRoot: '__scratch__',
-    });
     await deleteVaultEntry('/DemoVault/watch-release-test.md');
-    expect(demoEvents).toHaveLength(2);
+    expect(demoEvents).toHaveLength(1);
+  });
 
-    // Switching away from DemoVault to a real vault without calling stopDemo first
-    // also releases the previous DemoVault scratch watch registration.
-    const demoEvents2: DiskChangeEvent[][] = [];
-    await watchVault('/DemoVault', (ev) => demoEvents2.push(ev));
-    expect(tauriEventListeners.get('vault:file-changed')?.size).toBe(1);
-    const stopReal3 = await watchVault('/Users/test/Vault3', () => {});
-    expect(tauriEventListeners.get('vault:file-changed')?.size).toBe(1);
-    emitTauriEvent('vault:file-changed', {
-      kind: 'modified',
-      path: '/Users/test/Desktop/scratch.md',
-      vaultRoot: '__scratch__',
-    });
-    expect(demoEvents2).toHaveLength(0);
-    stopReal3();
-    expect(tauriEventListeners.get('vault:file-changed')?.size).toBe(0);
+  it('delivers changes of files outside the vault with or without an open vault, exactly once', async () => {
+    mockInvoke.mockResolvedValue(undefined);
+    const loose = { kind: 'modified', path: '/Users/test/Desktop/loose.md', vaultRoot: '__scratch__' };
+    const external: DiskChangeEvent[][] = [];
+    const vault: DiskChangeEvent[][] = [];
+
+    await watchExternalFiles([loose.path], (ev) => external.push(ev));
+    expect(mockInvoke).toHaveBeenCalledWith('watch_external_files', { paths: [loose.path] });
+    emitTauriEvent('vault:file-changed', [loose]);
+    expect(external).toHaveLength(1);
+
+    const stop = await watchVault('/Users/test/Vault', (ev) => vault.push(ev));
+    const inVault = { kind: 'modified', path: '/Users/test/Vault/a.md', vaultRoot: '/Users/test/Vault' };
+    emitTauriEvent('vault:file-changed', [loose, inVault]);
+    expect(external).toHaveLength(2);
+    expect(external[1]).toEqual([loose]);
+    expect(vault).toEqual([[inVault]]);
+
+    // A later call replaces the handler instead of adding a second listener.
+    const replaced: DiskChangeEvent[][] = [];
+    await watchExternalFiles([loose.path], (ev) => replaced.push(ev));
+    stop();
+    emitTauriEvent('vault:file-changed', [loose]);
+    expect(external).toHaveLength(2);
+    expect(replaced).toHaveLength(1);
   });
 
   it('loads demoBridge dynamically in non-Tauri mode and keeps resolveLocalAssetUrl synchronous', async () => {
