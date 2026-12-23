@@ -26,6 +26,7 @@ import {
   useVaultStore,
 } from '../stores/vaultStore';
 import { useAgentStore } from '../stores/agentStore';
+import * as bridge from '../services/bridge';
 import {
   decodeHashHeadingSlug,
   formatHtmlBlockExcerpt,
@@ -1903,7 +1904,7 @@ describe('LivePreviewEditor', () => {
         await act(async () => {
           const at = view.state.doc.toString().indexOf(from);
           view.dispatch({ changes: { from: at, to: at + from.length, insert: to } });
-          await Promise.resolve();
+          for (let i = 0; i < 10; i++) await Promise.resolve();
         });
       };
       return { container, view, cell, replace, notifyStatus };
@@ -1935,8 +1936,54 @@ describe('LivePreviewEditor', () => {
       await replace('| one | two |', '| new | row |\n| one | two |');
       expect(document.activeElement).toBe(cell(2, 0));
       expect(cell(2, 0).textContent).toBe('draft');
+      const backup = vi.spyOn(bridge, 'saveUnsavedBackup').mockResolvedValue('/v/.beread/snapshots/unsaved-1-a.md');
+      onTestFinished(() => backup.mockRestore());
       await replace('| three | four |\n', '');
+      expect(notifyStatus).toHaveBeenCalledTimes(1);
       expect(notifyStatus.mock.calls[0][0]).toContain('draft');
+      expect(notifyStatus.mock.calls[0][0]).toMatch(/冲突|conflict/);
+      expect(notifyStatus.mock.calls[0][0]).toContain('unsaved-1-a.md');
+      expect(backup.mock.calls[0][1]).toContain('| draft | four |');
+      expect(backup.mock.calls[0][1]).toContain('End');
+      expect(view.state.doc.toString()).not.toContain('draft');
+    });
+
+    it('does not move a draft into the row that replaced its deleted row', async () => {
+      const { view, cell, replace, notifyStatus } = setup();
+      await replace('| three | four |', '| one | four |');
+      const backup = vi.spyOn(bridge, 'saveUnsavedBackup').mockRejectedValue(new Error('disk full'));
+      onTestFinished(() => backup.mockRestore());
+      act(() => cell(0, 0).focus());
+      cell(0, 0).textContent = 'draft';
+      await replace('| one | two |\n', '');
+      expect(notifyStatus).toHaveBeenCalledTimes(1);
+      expect(notifyStatus.mock.calls[0][0]).toContain('draft');
+      act(() => (document.activeElement as HTMLElement | null)?.blur());
+      expect(view.state.doc.toString()).toContain('| one | four |');
+      expect(view.state.doc.toString()).not.toContain('draft');
+    });
+
+    it('keeps the draft with its row when rows are reordered', async () => {
+      const { view, cell, replace, notifyStatus } = setup();
+      act(() => cell(0, 0).focus());
+      cell(0, 0).textContent = 'draft';
+      await replace('| one | two |\n| three | four |', '| three | four |\n| one | two |');
+      expect(document.activeElement).toBe(cell(1, 0));
+      act(() => cell(1, 0).blur());
+      expect(view.state.doc.toString()).toContain('| three | four |\n| draft | two |');
+      expect(notifyStatus).not.toHaveBeenCalled();
+    });
+
+    it('backs up the draft when its row cannot be told apart after a same-size change', async () => {
+      const { view, cell, replace, notifyStatus } = setup();
+      const backup = vi.spyOn(bridge, 'saveUnsavedBackup').mockResolvedValue('/v/.beread/snapshots/unsaved-1-a.md');
+      onTestFinished(() => backup.mockRestore());
+      act(() => cell(0, 0).focus());
+      cell(0, 0).textContent = 'draft';
+      await replace('| one | two |', '| five | six |');
+      expect(notifyStatus).toHaveBeenCalledTimes(1);
+      expect(backup.mock.calls[0][1]).toContain('| draft | two |');
+      expect(view.state.doc.toString()).toContain('| five | six |');
       expect(view.state.doc.toString()).not.toContain('draft');
     });
 

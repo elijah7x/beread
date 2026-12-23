@@ -4,6 +4,20 @@ All notable changes to BeRead are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-23
+
+### English
+
+#### Bug fixes
+- A table cell draft now follows its row when rows are reordered externally, and is never written into a different row.
+- If the edited row is gone or cannot be identified, the draft is backed up with the document and a visible warning is shown.
+
+### 简体中文
+
+#### 问题修复
+- 表格行被外部重新排序时，正在编辑的单元格草稿会跟随原来的行，不再写进别的行。
+- 原来的行已被删除或无法确认时，草稿会连同文档一起备份，并弹出明确提示。
+
 ## [0.2.4] - 2026-12-22
 
 ### English

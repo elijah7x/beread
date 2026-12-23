@@ -49,6 +49,7 @@ import {
 } from '../../utils/markdownLink';
 import { isRecoveredCompositionEnd } from '../../utils/compositionRecovery';
 import { copyTextToClipboard } from '../../utils/clipboard';
+import { saveUnsavedBackup } from '../../services/bridge';
 import { useVaultStore } from '../../stores/vaultStore';
 import { attachSmartTableFrame } from '../../utils/smartTableLayout';
 import {
@@ -1937,6 +1938,8 @@ interface TableWidgetController {
   onOpenLink: (href: string) => void;
   resolveAssetUrl: (src: string) => string;
   pendingFocus: { row: number; col: number } | null;
+  /** True while a cell commit is dispatching, so its own change is not taken for an external one. */
+  committing: boolean;
   disposeSmartTable: (() => void) | null;
   caretController: NormalizedContentEditableCaretController;
   disposeMouseDownGuard: () => void;
@@ -2044,22 +2047,94 @@ interface TableCellDraft {
   rowIdx: number;
   colIdx: number;
   text: string;
+  /** Cell value the draft started from. */
+  entryValue: string;
 }
 
-/** Row that holds the edited cell after the table was reshaped, or null when it cannot be told. */
-function findDraftRow(prev: ParsedGfmTable, next: ParsedGfmTable, draft: TableCellDraft): number | null {
-  const { rowIdx, colIdx } = draft;
-  const rowOf = (table: ParsedGfmTable, r: number) => (r === -1 ? table.headers : table.rows[r]);
-  const prevRow = rowOf(prev, rowIdx) ?? [];
-  const isSameRow = (row: string[] | undefined) =>
-    Boolean(row && row.length === prevRow.length && row.every((cell, i) => cell === prevRow[i]));
-  if (isSameRow(rowOf(next, rowIdx))) return rowIdx;
-  if (rowIdx !== -1) {
-    const matches = next.rows.flatMap((row, r) => (isSameRow(row) ? [r] : []));
-    if (matches.length === 1) return matches[0];
+/** Column of `next` that holds column `col` of `prev`, or null when it was removed or is ambiguous. */
+function mapTableColumn(prev: string[], next: string[], col: number): number | null {
+  const name = prev[col];
+  if (prev.length === next.length && next[col] === name) return col;
+  const matches = next.flatMap((header, c) => (header === name ? [c] : []));
+  if (matches.length === 1 && prev.filter((header) => header === name).length === 1) return matches[0];
+  // Renamed in place.
+  return matches.length === 0 && prev.length === next.length && !prev.includes(next[col]) ? col : null;
+}
+
+/** Cell that holds the draft after the table changed, or null when it cannot be told for certain. */
+function locateDraftCell(
+  prev: ParsedGfmTable,
+  next: ParsedGfmTable,
+  { rowIdx, colIdx }: TableCellDraft
+): { row: number; col: number } | null {
+  const colMap = prev.headers.map((_, c) => mapTableColumn(prev.headers, next.headers, c));
+  const col = colMap[colIdx] ?? null;
+  if (col === null) return null;
+  if (rowIdx === -1) return { row: -1, col };
+
+  // Compare rows over the columns both tables share.
+  const shared = colMap.flatMap((nextCol, prevCol) => (nextCol === null ? [] : [{ prevCol, nextCol }]));
+  const prevRows = prev.rows.map((row) => shared.map((c) => row[c.prevCol] ?? ''));
+  const nextRows = next.rows.map((row) => shared.map((c) => row[c.nextCol] ?? ''));
+  const prevKeys = prevRows.map((row) => JSON.stringify(row));
+  const nextKeys = nextRows.map((row) => JSON.stringify(row));
+  const key = prevKeys[rowIdx];
+  if (key === undefined) return null;
+  const indexesOf = (keys: string[], k: string) => keys.flatMap((other, r) => (other === k ? [r] : []));
+
+  const nextSame = indexesOf(nextKeys, key);
+  if (nextSame.length > 0) {
+    // Identical rows are only told apart by their order, which needs all of them to be still there.
+    const prevSame = indexesOf(prevKeys, key);
+    return prevSame.length === nextSame.length ? { row: nextSame[prevSame.indexOf(rowIdx)], col } : null;
   }
-  const entry = prevRow[colIdx];
-  return entry && rowOf(next, rowIdx)?.[colIdx] === entry ? rowIdx : null;
+
+  // The row itself was changed: look for it among rows that are not an unchanged row of the old table.
+  const unmatched = (keys: string[], others: string[]) => {
+    const left = new Map<string, number>();
+    for (const k of others) left.set(k, (left.get(k) ?? 0) + 1);
+    return keys.flatMap((k, r) => {
+      const n = left.get(k) ?? 0;
+      if (n > 0) left.set(k, n - 1);
+      return n > 0 ? [] : [r];
+    });
+  };
+  const prevLeft = unmatched(prevKeys, nextKeys);
+  const nextLeft = unmatched(nextKeys, prevKeys);
+  if (prevLeft.length > nextLeft.length) return null;
+  const score = (p: number, n: number) =>
+    prevRows[p].filter((cell, c) => cell !== '' && cell === nextRows[n][c]).length;
+  const scores = nextLeft.map((n) => score(rowIdx, n));
+  const best = Math.max(...scores);
+  if (best === 0 || scores.filter((value) => value === best).length !== 1) return null;
+  const row = nextLeft[scores.indexOf(best)];
+  return prevLeft.some((p) => p !== rowIdx && score(p, row) >= best) ? null : { row, col };
+}
+
+/** Saves a draft that has no cell to return to as a full copy of the document, and tells the user. */
+async function preserveOrphanedDraft(path: string, content: string, text: string): Promise<void> {
+  let backupPath: string | null = null;
+  try {
+    backupPath = await saveUnsavedBackup(path, content);
+  } catch {
+    // Reported below together with the full text.
+  }
+  useVaultStore.getState().notifyStatus(
+    backupPath
+      ? t(
+          '表格编辑冲突：原单元格已被外部修改，您输入的“{text}”已备份到 {file}',
+          'Table edit conflict: the cell was changed externally. Your text "{text}" was backed up to {file}',
+          {
+            text: text.length > 60 ? `${text.slice(0, 60)}…` : text,
+            file: `.beread/snapshots/${backupPath.split('/').pop() ?? ''}`,
+          }
+        )
+      : t(
+          '表格编辑冲突：原单元格已被外部修改，且备份失败，您输入的是：{text}',
+          'Table edit conflict: the cell was changed externally and the backup failed. Your text: {text}',
+          { text }
+        )
+  );
 }
 
 const tableControllers = new WeakMap<HTMLElement, TableWidgetController>();
@@ -2914,6 +2989,7 @@ class TableBlockWidget extends WidgetType {
       onOpenLink: this.onOpenLink,
       resolveAssetUrl: this.resolveAssetUrl,
       pendingFocus: null,
+      committing: false,
       disposeSmartTable: null,
       caretController,
       disposeMouseDownGuard: () => {
@@ -3144,8 +3220,8 @@ class TableBlockWidget extends WidgetType {
       if (edited === meta.entryValue) return current;
       useVaultStore.getState().notifyStatus(
         t(
-          '该单元格刚被外部修改，已保留您的版本；撤销可恢复外部版本',
-          'This cell was also changed externally. Kept your version; undo restores the external one'
+          '单元格编辑冲突：该单元格刚被外部修改，已保留您的版本；撤销可恢复外部版本',
+          'Cell edit conflict: this cell was also changed externally. Kept your version; undo restores the external one'
         )
       );
       return edited;
@@ -3173,16 +3249,21 @@ class TableBlockWidget extends WidgetType {
         );
         const currentRaw = currentView.state.doc.sliceString(from, to);
         const cellPatch = patchGfmTableCell(currentRaw, meta.rowIdx, meta.colIdx, nextVal);
-        if (cellPatch) {
-          const patchFrom = from + cellPatch.from;
-          const patchTo = from + cellPatch.to;
-          if (currentView.state.doc.sliceString(patchFrom, patchTo) !== cellPatch.insert) {
-            currentView.dispatch({
-              changes: { from: patchFrom, to: patchTo, insert: cellPatch.insert },
-            });
+        controller.committing = true;
+        try {
+          if (cellPatch) {
+            const patchFrom = from + cellPatch.from;
+            const patchTo = from + cellPatch.to;
+            if (currentView.state.doc.sliceString(patchFrom, patchTo) !== cellPatch.insert) {
+              currentView.dispatch({
+                changes: { from: patchFrom, to: patchTo, insert: cellPatch.insert },
+              });
+            }
+          } else {
+            TableBlockWidget.commitTable(currentView, controller.block, updated, wrap);
           }
-        } else {
-          TableBlockWidget.commitTable(currentView, controller.block, updated, wrap);
+        } finally {
+          controller.committing = false;
         }
         resultTable = updated;
       }
@@ -3434,7 +3515,8 @@ class TableBlockWidget extends WidgetType {
   updateDOM(dom: HTMLElement, view: EditorView): boolean {
     const ctrl = tableControllers.get(dom);
     if (!ctrl || ctrl.locale !== this.locale) return false;
-    const prev = ctrl.block.table;
+    const prevBlock = ctrl.block;
+    const prev = prevBlock.table;
     const next = this.block.table;
     const sameShape =
       prev.headers.length === next.headers.length &&
@@ -3455,8 +3537,20 @@ class TableBlockWidget extends WidgetType {
     const activeMeta = activeCell ? tableCellMeta.get(activeCell) : undefined;
     const activeText = activeCell ? extractTableCellMarkdown(activeCell) : '';
     const isActiveEdited = activeMeta?.entryValue !== undefined && activeText !== activeMeta.entryValue;
+    const draft: TableCellDraft | null =
+      activeMeta?.entryValue !== undefined && isActiveEdited && !ctrl.pendingFocus && !ctrl.committing
+        ? {
+            rowIdx: activeMeta.rowIdx,
+            colIdx: activeMeta.colIdx,
+            text: activeText,
+            entryValue: activeMeta.entryValue,
+          }
+        : null;
+    const target = draft ? locateDraftCell(prev, next, draft) : null;
+    const draftStays =
+      !draft || (target !== null && target.row === draft.rowIdx && target.col === draft.colIdx);
 
-    if (sameShape) {
+    if (sameShape && draftStays) {
       if (activeCell && activeMeta && !isActiveEdited && activeMeta.entryValue !== undefined) {
         const { rowIdx, colIdx } = activeMeta;
         const latest = rowIdx === -1 ? next.headers[colIdx] : next.rows[rowIdx]?.[colIdx];
@@ -3488,35 +3582,49 @@ class TableBlockWidget extends WidgetType {
       return true;
     }
 
-    const draft: TableCellDraft | null =
-      activeMeta && isActiveEdited && !ctrl.pendingFocus
-        ? { rowIdx: activeMeta.rowIdx, colIdx: activeMeta.colIdx, text: activeText }
-        : null;
     // The old cell is about to be removed; it must not commit against the new table.
     if (activeMeta) activeMeta.cancelled = true;
     ctrl.renderTable(view);
     if (draft) {
-      const row = findDraftRow(prev, next, draft);
+      const path = this.filePath || useVaultStore.getState().activePath || '';
+      const recovery = this.buildDraftRecovery(view, prevBlock, draft);
       queueMicrotask(() => {
         if (
-          row !== null &&
+          target &&
           !ctrl.destroyed &&
-          TableBlockWidget.focusCell(ctrl.tableEl, row, draft.colIdx) &&
+          ctrl.block.table === next &&
+          TableBlockWidget.focusCell(ctrl.tableEl, target.row, target.col) &&
           document.activeElement instanceof HTMLElement
         ) {
-          document.activeElement.textContent = draft.text;
-          collapseSelectionToEnd(document.activeElement);
+          const cell = document.activeElement;
+          cell.textContent = draft.text;
+          // Keep the original starting value, so a change to this very cell is still reported.
+          const meta = tableCellMeta.get(cell);
+          if (meta) meta.entryValue = draft.entryValue;
+          collapseSelectionToEnd(cell);
           ctrl.caretController.sync(true);
           return;
         }
-        useVaultStore.getState().notifyStatus(
-          t('表格已被外部修改，未写入的单元格内容：{text}', 'Table changed externally. Unsaved cell text: {text}', {
-            text: draft.text,
-          })
-        );
+        void preserveOrphanedDraft(path, recovery, draft.text);
       });
     }
     return true;
+  }
+
+  /** Current document with this table as it was before the external change, plus the draft. */
+  private buildDraftRecovery(view: EditorView, prevBlock: TableBlockDescriptor, draft: TableCellDraft): string {
+    const raw = prevBlock.rawText;
+    const { doc } = view.state;
+    const sep = raw.includes('\r') ? '\n' : getDocLineEnding(view.state);
+    const patch = patchGfmTableCell(raw, draft.rowIdx, draft.colIdx, draft.text);
+    const table = patch
+      ? raw.slice(0, patch.from) + patch.insert + raw.slice(patch.to)
+      : serializeGfmTable(updateTableCell(prevBlock.table, draft.rowIdx, draft.colIdx, draft.text));
+    return (
+      doc.sliceString(0, this.block.from, sep) +
+      (sep === '\r\n' ? table.replace(/\r?\n/g, sep) : table) +
+      doc.sliceString(this.block.to, doc.length, sep)
+    );
   }
 
   destroy(dom: HTMLElement): void {
