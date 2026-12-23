@@ -4,6 +4,16 @@ All notable changes to BeRead are documented in this file.
 
 ## [Unreleased]
 
+### English
+
+#### Refinements
+- The installer window has a new look: an open book, with BeRead on one page and Applications on the other.
+
+### 简体中文
+
+#### 优化改进
+- 安装窗口换了新设计：一本摊开的书，BeRead 与「应用程序」各在一页。
+
 ## [0.2.6] - 2026-12-23
 
 ### English
