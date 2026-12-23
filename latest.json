@@ -1,18 +1,18 @@
 {
-  "version": "0.2.6",
-  "notes": "### English\n\n#### Refinements\n- The installer window has a new look: an open book, with BeRead on one page and Applications on the other.\n\n#### Bug fixes\n- A `<br>` at the end of a line no longer adds an extra blank row in reading or editing, so line spacing in AI-written documents stays even.\n- A table cell draft now follows its row when rows are reordered externally, and is never written into a different row.\n- If the edited row is gone or cannot be identified, the draft is backed up with the document and a visible warning is shown.\n\n### 简体中文\n\n#### 优化改进\n- 安装窗口换了新设计：一本摊开的书，BeRead 与「应用程序」各在一页。\n\n#### 问题修复\n- 行尾的 `<br>` 在阅读和编辑时不再多出一行空白，AI 写的文档行距恢复整齐。\n- 表格行被外部重新排序时，正在编辑的单元格草稿会跟随原来的行，不再写进别的行。\n- 原来的行已被删除或无法确认时，草稿会连同文档一起备份，并弹出明确提示。",
-  "pub_date": "2026-12-23T08:03:25Z",
+  "version": "0.2.7",
+  "notes": "### English\n\n#### Bug fixes\n- Files opened on their own now refresh when another app changes them, even with no vault open.\n- Reopening BeRead with no vault open shows the last file again instead of a blank page.\n- Restarting after an in-app update no longer leaves a second BeRead icon in the Dock next to the pinned one.\n\n### 简体中文\n\n#### 问题修复\n- 单独打开的文件被其他程序修改后会实时刷新，没有打开知识库时也一样。\n- 没有打开知识库时重新启动，上次打开的文件会正常显示，不再是一片空白。\n- 应用内更新重启后，程序坞里不再在固定图标之外多出一个 BeRead。",
+  "pub_date": "2026-12-23T08:39:24Z",
   "platforms": {
     "darwin-aarch64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVROFJIUmpTRWcrWU14Si9FRkUvQlhjOSs1R29pajY2cWZuTmtJNitNQTRpZjloWEFhWkhIU3FxUnNGZkdVOERUaVRKUEduT3hkbmpmandEbW9RTmNNYld3QWV3NkRkQmdrPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDEyNzMyCWZpbGU6QmVSZWFkLmFwcC50YXIuZ3oKZVlNVTMxQjJMcFFFSHkzQXdZK1ZGTkZoQlB4a1BSVnlTVjJhL2YrUkNDeml2aFF5a2tOanZSdmQxNjZqL3dIeFZTc3RvK3RzNVZIMjlEbDc1THE0Q0E9PQo=",
-      "url": "https://github.com/elijah7x/beread/releases/download/v0.2.6-b8/BeRead.app.tar.gz",
-      "size": 7335117,
-      "sha256": "e335fbf40802232e39bf704f1cf9a919c7ffddb5c669b9da962271caa1d39220"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVROFJIUmpTRWcrWUZ3cGEvekx2Z1VUdXJjbnNFclcwbEsxWlM1a2hJQVNNSmNaVXdBSkw5NFlBUytwNi9MUWl6bE5yWlEvZ29tanNKV0lVQnRpZXljOFhML0pjWmtWTkFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDE1MDYwCWZpbGU6QmVSZWFkLmFwcC50YXIuZ3oKd1JNZEpSdDB4WHpRZDRBS25zL084Z3pFWWJWNzVQMk9QMk1MSEc4VXh4bnJyNkp4TXdGdlJlSXhKemluSWQwNlUwaWYzRk9YSS9EYVRaUUxDZm9NRFE9PQo=",
+      "url": "https://github.com/elijah7x/beread/releases/download/v0.2.7-b9/BeRead.app.tar.gz",
+      "size": 7336026,
+      "sha256": "d0338032afa2a68177b916d656beb9efe3b32c3a4964cf53b1879ff54392cd63"
     }
   },
-  "build": 8,
+  "build": 9,
   "channel": "stable",
-  "tag_name": "v0.2.6-b8",
-  "release_url": "https://github.com/elijah7x/beread/releases/tag/v0.2.6-b8",
+  "tag_name": "v0.2.7-b9",
+  "release_url": "https://github.com/elijah7x/beread/releases/tag/v0.2.7-b9",
   "minimum_system_version": "13.0"
 }
