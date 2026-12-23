@@ -2172,6 +2172,28 @@ function scanFootnoteRefsOnLine(
   }
 }
 
+/** Whether only invisible syntax (closing marks, a hard break) follows column `col` of the line. */
+function isVisualLineEnd(state: EditorState, lineText: string, lineFrom: number, col: number): boolean {
+  const tree = syntaxTree(state);
+  while (col < lineText.length) {
+    if (/\s/.test(lineText[col])) {
+      col += 1;
+      continue;
+    }
+    if (lineText.startsWith('==', col) && lineText.slice(0, col).includes('==')) {
+      col += 2;
+      continue;
+    }
+    const node = tree.resolveInner(lineFrom + col, 1);
+    if (node.name === 'HardBreak') return true;
+    if (node.name !== 'EmphasisMark' && node.name !== 'StrikethroughMark') return false;
+    // An opening mark has visible text after it.
+    if (node.to !== node.parent?.to) return false;
+    col = node.to - lineFrom;
+  }
+  return true;
+}
+
 function scanSafeInlineHtmlOnLine(
   lineText: string,
   lineFrom: number,
@@ -2189,11 +2211,15 @@ function scanSafeInlineHtmlOnLine(
     if (excludedSpans.overlaps(lineNum, absFrom, absTo)) continue;
     excludedSpans.add(lineNum, absFrom, absTo);
     if (!selectionOverlapsRange(state, absFrom, absTo)) {
+      // A `<br>` that ends the line is already shown by the line end; drawing it too leaves a blank row.
+      const isLineEndBr = !match[1] && isVisualLineEnd(state, lineText, lineFrom, match.index + match[0].length);
       addReplace(
         lineNum,
         absFrom,
         absTo,
-        Decoration.replace({ widget: new InlineHtmlWidget(match[0]) })
+        isLineEndBr
+          ? EMPTY_REPLACE_DECO
+          : Decoration.replace({ widget: new InlineHtmlWidget(match[0]) })
       );
     }
   }

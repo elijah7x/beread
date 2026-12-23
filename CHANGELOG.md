@@ -4,6 +4,18 @@ All notable changes to BeRead are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-23
+
+### English
+
+#### Bug fixes
+- A `<br>` at the end of a line no longer adds an extra blank row in reading or editing, so line spacing in AI-written documents stays even.
+
+### 简体中文
+
+#### 问题修复
+- 行尾的 `<br>` 在阅读和编辑时不再多出一行空白，AI 写的文档行距恢复整齐。
+
 ## [0.2.5] - 2026-12-23
 
 ### English

@@ -2567,6 +2567,27 @@ describe('V2 Markdown renderer capabilities', () => {
     expect(plainRoot.textContent).toContain('[Weekly Plan](1. Now/Weekly Plan.md)');
   });
 
+  it('counts a <br> followed by a newline as one line break', () => {
+    const brCount = (md: string) => {
+      const root = document.createElement('div');
+      root.innerHTML = renderMarkdownProse(md);
+      return root.querySelectorAll('br').length;
+    };
+    expect(brCount('第一句<br>\n第二句')).toBe(1);
+    expect(brCount('第一句<br/>  \n第二句')).toBe(1);
+    expect(brCount('第一句<BR /> \n第二句')).toBe(1);
+    expect(brCount('第一句\n第二句')).toBe(1);
+    expect(brCount('第一句<br>第二句')).toBe(1);
+    expect(brCount('**第一句<br>**\n第二句')).toBe(1);
+    expect(brCount('***~~第一句<br>~~***\n第二句')).toBe(1);
+    expect(brCount('==第一句<br>==\n第二句')).toBe(1);
+    expect(brCount('第一句<br>\\\n第二句')).toBe(1);
+    expect(brCount('第一句<br>**粗**\n第二句')).toBe(2);
+    // An explicit extra <br> still adds an empty row.
+    expect(brCount('第一句<br><br>\n第二句')).toBe(2);
+    expect(brCount('第一句<kbd>K</kbd>\n第二句')).toBe(1);
+  });
+
   it('renders single-Enter line breaks as <br> inside paragraphs without breaking fences, display math, tables, or HTML blocks', () => {
     const md = [
       '硬件定位： OS的身体',

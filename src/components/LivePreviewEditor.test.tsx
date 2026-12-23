@@ -1485,6 +1485,36 @@ describe('LivePreviewEditor', () => {
     expect(useVaultStore.getState().content).toContain('都在这ni儿了');
   });
 
+  it('draws no extra row for a <br> at the end of a line', () => {
+    const content = '开头\n\n第一句<br>\n第二句<br/>  \n句中<br>换行\n空一行<br><br>\n结尾';
+    setupDocument(content);
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    const view = getEditorView(container);
+    const widgetBrs = (n: number) =>
+      container.querySelectorAll('.cm-line')[n - 1].querySelectorAll('span br').length;
+    expect([3, 4, 5, 6].map(widgetBrs)).toEqual([0, 0, 1, 1]);
+    expect(container.querySelector('.cm-content')!.textContent).not.toContain('<br');
+    // The source is untouched and shows up again under the caret.
+    act(() => view.dispatch({ selection: { anchor: content.indexOf('<br>') + 2 } }));
+    expect(container.querySelector('.cm-content')!.textContent).toContain('第一句<br>');
+    expect(view.state.doc.toString()).toBe(content);
+  });
+
+  it.each([
+    ['**第一句<br>**\n第二句', 0],
+    ['***~~第一句<br>~~***\n第二句', 0],
+    ['==第一句<br>==\n第二句', 0],
+    ['第一句<br>\\\n第二句', 0],
+    ['第一句<br>**粗**\n第二句', 1],
+    ['第一句<br>*\n第二句', 1],
+    ['第一句<br>\\', 1],
+  ])('treats invisible syntax after <br> as the line end: %j', (body, expected) => {
+    setupDocument(`开头\n\n${body}`);
+    const { container } = render(<LivePreviewEditor colorMode="light" />);
+    getEditorView(container);
+    expect(container.querySelectorAll('.cm-line')[2].querySelectorAll('span br')).toHaveLength(expected);
+  });
+
   it('keeps arrows and deletion working at every caret position around <br> and blank lines', () => {
     const content = '第一段\n\n都在这儿了。<br>\n为什么？\n\n\n\n<br>\n\n最后一段\n';
     setupDocument(content);

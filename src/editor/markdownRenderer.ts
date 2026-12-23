@@ -485,6 +485,24 @@ const renderInlineHtmlToken: NonNullable<(typeof markdownItInstance.renderer.rul
 markdownItInstance.renderer.rules.html_block = renderInlineHtmlToken;
 markdownItInstance.renderer.rules.html_inline = renderInlineHtmlToken;
 
+const HTML_BR_RE = /^<br\s*\/?>$/i;
+
+/** `<br>` right before a newline (common in AI-written files) is one line break, not two. */
+const renderLineBreakToken: typeof renderInlineHtmlToken = (tokens, idx, options) => {
+  let prev = idx - 1;
+  // Closing marks such as the end of `**bold<br>**` show nothing in between.
+  while (
+    prev >= 0 &&
+    (tokens[prev].nesting === -1 || (tokens[prev].type === 'text' && !tokens[prev].content.trim()))
+  ) {
+    prev -= 1;
+  }
+  if (tokens[prev]?.type === 'html_inline' && HTML_BR_RE.test(tokens[prev].content)) return '\n';
+  return options.xhtmlOut ? '<br />\n' : '<br>\n';
+};
+markdownItInstance.renderer.rules.softbreak = renderLineBreakToken;
+markdownItInstance.renderer.rules.hardbreak = renderLineBreakToken;
+
 const defaultTableOpen = getDefaultRule('table_open');
 const defaultTableClose = getDefaultRule('table_close');
 
