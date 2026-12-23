@@ -4594,6 +4594,48 @@ describe('vaultStore P0 and P1 actions', () => {
     await vi.waitFor(() => expect(useVaultStore.getState().content).toBe('# Saved\nv2'));
   });
 
+  it('reads the restored tab on a no-vault restart, and drops tabs whose file is gone', async () => {
+    const LOOSE = '/Users/reader/Desktop/restart.md';
+    const GONE = '/Users/reader/Desktop/gone.md';
+    diskFiles.set(LOOSE, { content: '# Restart', sha256: nextSha('restart-v1') });
+    vi.mocked(bridge.isTauriRuntime).mockReturnValue(true);
+    const register = vi.mocked(bridge.registerExternalFiles).getMockImplementation()!;
+    vi.mocked(bridge.registerExternalFiles).mockImplementation((paths) =>
+      register(paths.filter((path) => path !== GONE))
+    );
+    window.localStorage.setItem(
+      'beread.prefs.v1',
+      JSON.stringify({ vaultPath: '', scratchFiles: [LOOSE, GONE] })
+    );
+    const restart = async (activePath: string, openTabs: string[]) => {
+      useVaultStore.setState({
+        vaultPath: '',
+        vaultName: '',
+        openTabs,
+        pinnedTabs: [],
+        tabDocs: {},
+        activePath,
+        content: '',
+      });
+      expect(await useVaultStore.getState().initVault()).toBe(true);
+      return useVaultStore.getState();
+    };
+
+    let state = await restart(LOOSE, [LOOSE]);
+    expect(state.content).toBe('# Restart');
+    expect(state.tabDocs[LOOSE]?.loaded).toBe(true);
+
+    state = await restart(GONE, [GONE, LOOSE]);
+    expect(state.openTabs).toEqual([LOOSE]);
+    expect(state.activePath).toBe(LOOSE);
+    expect(state.content).toBe('# Restart');
+
+    state = await restart(GONE, [GONE]);
+    expect(state.openTabs).toEqual([]);
+    expect(state.activePath).toBeNull();
+    expect(state.scratchFiles).toEqual([LOOSE, GONE]);
+  });
+
   it('initVault preserves restored outside-vault tabs even when not listed in scratchFiles', async () => {
     const OUTSIDE_TAB = '/Users/reader/Desktop/outside-restored.md';
     diskFiles.set(OUTSIDE_TAB, {

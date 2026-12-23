@@ -2562,24 +2562,34 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
     if (relevant.length > 0) void handleExternalFileChangeInternal(relevant, { skipTreeRefresh: true });
   };
 
-  /** Saved loose files need registering and watching again when startup ends without an open vault. */
+  /** Saved loose files and tabs need registering and watching again when startup ends without an open vault. */
   const restoreLooseFilesWithoutVault = async (): Promise<void> => {
-    const saved = get().scratchFiles;
+    const saved = externalPathsToWatch(get());
     if (saved.length === 0) return;
     try {
       const entries = await bridge.registerExternalFiles(saved);
-      if (!Array.isArray(entries) || entries.length === 0) return;
-      const registered = entries.filter((entry) => Boolean(entry?.path));
-      set((state) => ({
-        scratchFileEntries: {
-          ...state.scratchFileEntries,
-          ...Object.fromEntries(registered.map((entry) => [entry.path, entry])),
-        },
-      }));
-      await bridge.watchExternalFiles(
-        registered.map((entry) => entry.path),
-        onExternalFilesChanged
-      );
+      if (!Array.isArray(entries)) return;
+      const byPath = new Map(entries.filter((e) => Boolean(e?.path)).map((e) => [e.path, e]));
+      set((state) => {
+        // A tab whose file is gone has nothing to show; the saved loose-file list is kept as is.
+        const openTabs = state.openTabs.filter((path) => byPath.has(path));
+        const scratchFileEntries = { ...state.scratchFileEntries };
+        for (const path of state.scratchFiles) {
+          const entry = byPath.get(path);
+          if (entry) scratchFileEntries[path] = entry;
+        }
+        return {
+          scratchFileEntries,
+          openTabs,
+          pinnedTabs: state.pinnedTabs.filter((path) => byPath.has(path)),
+          ...(state.activePath && !byPath.has(state.activePath)
+            ? { ...emptyActiveDocFields(), activePath: openTabs[0] ?? null }
+            : {}),
+        };
+      });
+      if (byPath.size > 0) {
+        await bridge.watchExternalFiles(Array.from(byPath.keys()), onExternalFilesChanged);
+      }
     } catch {
       // Non-fatal: the files stay listed and can still be added again.
     }
@@ -3464,6 +3474,11 @@ export const useVaultStore = create<VaultState>((rawSet, get, store) => {
             } catch {
               // Non-fatal startup drain error.
             }
+          }
+          // The restored tab is only a path until its file is read.
+          const { activePath, tabDocs } = get();
+          if (activePath && tabDocs[activePath]?.loaded !== true) {
+            await get().selectFile(activePath);
           }
           return true;
         }
